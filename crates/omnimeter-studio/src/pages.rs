@@ -516,9 +516,11 @@ impl OmniStudio {
                     }),
             );
 
-        let apps_section = v_flex()
+        let apps_section = hairline_panel(cx)
             .min_w_0()
-            .gap_2p5()
+            .p_4()
+            .gap_3()
+            .overflow_hidden()
             .child(
                 h_flex()
                     .justify_between()
@@ -532,60 +534,59 @@ impl OmniStudio {
             .when(self.hist_apps.is_empty(), |t| {
                 t.child(div().py_4().text_xs().text_color(cx.theme().muted_foreground).child(if self.svc_running { "No application traffic was recorded for this period and scope." } else { "Enable the telemetry service in Apps & Processes to collect per-application history." }))
             })
-            .child(
-                hairline_panel(cx)
-                    .overflow_hidden()
-                    .when(!self.hist_apps.is_empty(), |panel| {
-                        let count = self.hist_apps.len().min(12);
-                        let period_total = (total_rx + total_tx).max(1) as f32;
-                        panel.children(self.hist_apps.iter().take(12).enumerate().map(|(i, a)| {
-                            let frac = ((a.total() as f32 / max_app_bytes as f32) * 100.0).clamp(2.0, 100.0);
-                            let share_pct = (a.total() as f32 / period_total * 100.0).clamp(0.0, 100.0);
-                            let app_icon = {
-                                let mut cache = self.icon_cache.borrow_mut();
-                                studio_app_icon(&mut cache, &a.key, &a.file, 20.0, cx)
-                            };
-                            let hover_bg = cx.theme().secondary_hover;
-                            v_flex()
-                                .px_3p5()
-                                .py_2()
-                                .gap_1p5()
-                                .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
-                                .hover(move |s| s.bg(hover_bg))
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .min_w_0()
-                                                .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).child(format!("#{:02}", i + 1)))
-                                                .child(app_icon)
-                                                .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(a.name.clone())),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .flex_shrink_0()
-                                                .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::bytes(a.total())))
-                                                .child(meta_chip(&format!("{share_pct:.0}%"), None, cx)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(3.0))
-                                        .rounded_full()
-                                        .bg(cx.theme().muted)
-                                        .child(div().w(gpui_kit::relative(frac / 100.0)).h_full().rounded_full().bg(cx.theme().primary.opacity(0.84))),
-                                )
-                        }))
-                    }),
-            );
+            .when(!self.hist_apps.is_empty(), |panel| {
+                let count = self.hist_apps.len().min(12);
+                let period_total = (total_rx + total_tx).max(1) as f32;
+                panel.child(
+                    v_flex().overflow_hidden().children(self.hist_apps.iter().take(12).enumerate().map(|(i, a)| {
+                        let frac = ((a.total() as f32 / max_app_bytes as f32) * 100.0).clamp(2.0, 100.0);
+                        let share_pct = (a.total() as f32 / period_total * 100.0).clamp(0.0, 100.0);
+                        let app_icon = {
+                            let mut cache = self.icon_cache.borrow_mut();
+                            studio_app_icon(&mut cache, &a.key, &a.file, 20.0, cx)
+                        };
+                        let hover_bg = cx.theme().secondary_hover;
+                        v_flex()
+                            .px_2()
+                            .py_2()
+                            .gap_1p5()
+                            .rounded_md()
+                            .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
+                            .hover(move |s| s.bg(hover_bg))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).child(format!("#{:02}", i + 1)))
+                                            .child(app_icon)
+                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(a.name.clone())),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::bytes(a.total())))
+                                            .child(meta_chip(&format!("{share_pct:.0}%"), None, cx)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
+                                    .child(div().w(gpui_kit::relative(frac / 100.0)).h_full().rounded_full().bg(cx.theme().primary.opacity(0.84))),
+                            )
+                    })),
+                )
+            });
 
         if self.hist_scale == HistScale::Month {
             let compact_cal = vw < 720.0;
