@@ -2083,7 +2083,7 @@ impl OmniStudio {
 
         v_flex()
             .w_full()
-            .max_w(px(1400.))
+            .max_w(px(1100.))
             .mx_auto()
             .p(pad)
             .gap(gap)
@@ -2249,7 +2249,7 @@ impl OmniStudio {
 
         v_flex()
             .w_full()
-            .max_w(px(1400.))
+            .max_w(px(1100.))
             .mx_auto()
             .p(pad)
             .gap(gap)
