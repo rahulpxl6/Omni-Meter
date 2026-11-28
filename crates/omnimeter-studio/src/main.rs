@@ -31,10 +31,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
-use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
-    SidebarMenuItem, SidebarToggleButton,
-};
+use gpui_kit::component::sidebar::SidebarToggleButton;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt, TitleBar};
@@ -560,6 +558,9 @@ pub(crate) struct OmniStudio {
     pub(crate) cfg_mtime: Option<SystemTime>,
     pub(crate) pending_ping_sync: bool,
     pub(crate) sidebar_collapsed: bool,
+    pub(crate) sidebar_t: f32,
+    sidebar_animating: bool,
+    sidebar_anim_last: Instant,
     pub(crate) palette_open: bool,
     pub(crate) palette_t: f32,
     palette_animating: bool,
@@ -724,6 +725,9 @@ impl OmniStudio {
             cfg_mtime,
             pending_ping_sync: false,
             sidebar_collapsed: false,
+            sidebar_t: 1.0,
+            sidebar_animating: false,
+            sidebar_anim_last: Instant::now(),
             palette_open: false,
             palette_t: 0.0,
             palette_animating: false,
@@ -981,6 +985,51 @@ impl OmniStudio {
             });
             if keep_going {
                 Self::schedule_palette_frame(view, window);
+            }
+        });
+    }
+
+    fn kick_sidebar_anim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.sidebar_collapsed { 0.0 } else { 1.0 };
+        if !self.cfg.animations {
+            if (target - self.sidebar_t).abs() > 1e-4 {
+                self.sidebar_t = target;
+            }
+            self.sidebar_animating = false;
+            return;
+        }
+        if self.sidebar_animating || (target - self.sidebar_t).abs() <= 0.008 {
+            return;
+        }
+        self.sidebar_animating = true;
+        self.sidebar_anim_last = Instant::now();
+        Self::schedule_sidebar_frame(cx.entity().clone(), window);
+    }
+
+    fn schedule_sidebar_frame(view: Entity<Self>, window: &mut Window) {
+        window.on_next_frame(move |window, cx| {
+            let mut keep_going = false;
+            view.update(cx, |this, cx| {
+                let target = if this.sidebar_collapsed { 0.0 } else { 1.0 };
+                let now = Instant::now();
+                let dt = now
+                    .duration_since(this.sidebar_anim_last)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.05);
+                this.sidebar_anim_last = now;
+                let diff = target - this.sidebar_t;
+                if diff.abs() <= 0.008 {
+                    this.sidebar_t = target;
+                    this.sidebar_animating = false;
+                } else {
+                    let k = 1.0 - (-dt / 0.052).exp();
+                    this.sidebar_t += diff * k;
+                    keep_going = true;
+                }
+                cx.notify();
+            });
+            if keep_going {
+                Self::schedule_sidebar_frame(view, window);
             }
         });
     }
@@ -2695,7 +2744,6 @@ impl Render for OmniStudio {
         }
         self.kick_palette_anim(window, cx);
 
-
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let is_narrow = vw < 860.0;
@@ -2703,6 +2751,7 @@ impl Render for OmniStudio {
             self.prev_narrow = is_narrow;
             self.sidebar_collapsed = is_narrow;
         }
+        self.kick_sidebar_anim(window, cx);
         let compact_sidebar = self.sidebar_collapsed;
         let dither = self.dither_tex.clone();
         let ambient_accent = cx.theme().primary;
@@ -2829,203 +2878,335 @@ impl Render for OmniStudio {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(
-                        Sidebar::new("omni-nav")
-                            .w(px(222.))
-                            .collapsible(SidebarCollapsible::Icon)
-                            .collapsed(compact_sidebar)
-                            .header(
-                                SidebarHeader::new().w_full().py_1().overflow_hidden().child(
+                    .child({
+                        let t = self.sidebar_t;
+                        let sidebar_w = 64.0 + (224.0 - 64.0) * t;
+                        let label_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
+                        let collapsed_pill_alpha = (1.0 - t * 1.35).clamp(0.0, 1.0);
+                        let show_labels = t > 0.16;
+                        let render_group = |title: &'static str,
+                                            items: Vec<(StudioPage, &'static str, IconName)>,
+                                            cx: &mut Context<Self>| {
+                            v_flex()
+                                .w_full()
+                                .gap(px(4.))
+                                .child(
                                     h_flex()
                                         .w_full()
+                                        .h(px(24.))
                                         .items_center()
-                                        .when(compact_sidebar, |h| h.justify_center())
-                                        .when(!compact_sidebar, |h| h.px_1p5().justify_between())
-                                        .when(!compact_sidebar, |h| {
-                                            h.child(
+                                        .when(show_labels, |h| {
+                                            h.px(px(6.)).child(
                                                 div()
                                                     .text_size(px(11.))
-                                                    .font_semibold()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .truncate()
-                                                    .child("SYSTEM STUDIO"),
+                                                    .font_medium()
+                                                    .text_color(cx.theme().muted_foreground.opacity(label_alpha))
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .child(title),
                                             )
                                         })
-                                        .child(
-                                            SidebarToggleButton::new()
-                                                .collapsed(compact_sidebar)
-                                                .accessibility_label("Toggle navigation sidebar")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.sidebar_collapsed = !this.sidebar_collapsed;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                            )
-                            .child(
-                                SidebarGroup::new("Observatory").child(
-                                    SidebarMenu::new().children(telemetry_nav.into_iter().map(|(pg, label, icon)| {
-                                        SidebarMenuItem::new(label)
-                                            .icon(icon)
-                                            .active(self.page == pg)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.page = pg;
-                                                this.scroll.reset();
-                                                if pg == StudioPage::History {
-                                                    this.reload_history();
-                                                } else if pg == StudioPage::Diagnostics {
-                                                    this.refresh_diagnostics(cx);
-                                                } else if pg == StudioPage::Activity {
-                                                    this.refresh_activity_snapshot(cx);
-                                                }
-                                                cx.notify();
-                                            }))
-                                    })),
-                                ),
-                            )
-                            .child(
-                                SidebarGroup::new("Studio").child(
-                                    SidebarMenu::new().children(studio_nav.into_iter().map(|(pg, label, icon)| {
-                                        SidebarMenuItem::new(label)
-                                            .icon(icon)
-                                            .active(self.page == pg)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.page = pg;
-                                                this.scroll.reset();
-                                                cx.notify();
-                                            }))
-                                    })),
-                                ),
-                            )
-                            .footer(
-                                SidebarFooter::new().child(if compact_sidebar {
-                                    let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
-                                    div()
-                                        .id("rail-status-orb")
-                                        .w_full()
-                                        .h(px(32.))
-                                        .flex()
-                                        .justify_center()
-                                        .items_center()
+                                        .when(!show_labels, |h| {
+                                            h.justify_center().child(
+                                                div()
+                                                    .w(px(20.))
+                                                    .h(px(1.))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().border.opacity(0.55)),
+                                            )
+                                        }),
+                                )
+                                .children(items.into_iter().map(|(pg, label, icon)| {
+                                    let active = self.page == pg;
+                                    let row_bg = if active {
+                                        cx.theme().primary.opacity(0.16)
+                                    } else {
+                                        cx.theme().secondary.opacity(0.48 * collapsed_pill_alpha)
+                                    };
+                                    let row_border = if active {
+                                        cx.theme().primary.opacity(0.45)
+                                    } else {
+                                        cx.theme().border.opacity(0.42 * collapsed_pill_alpha)
+                                    };
+                                    let hover_bg = if active {
+                                        cx.theme().primary.opacity(0.22)
+                                    } else {
+                                        cx.theme().secondary_hover
+                                    };
+                                    let hover_border = if active {
+                                        cx.theme().primary.opacity(0.60)
+                                    } else {
+                                        cx.theme().border.opacity(0.70)
+                                    };
+                                    let icon_col = if active {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    };
+                                    let text_col = if active {
+                                        cx.theme().foreground.opacity(label_alpha)
+                                    } else {
+                                        cx.theme().muted_foreground.opacity(label_alpha)
+                                    };
+                                    h_flex()
+                                        .id(("omni-nav-item", pg as usize))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.page = StudioPage::Diagnostics;
-                                            this.refresh_diagnostics(cx);
+                                        .w_full()
+                                        .h(px(36.))
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(row_border)
+                                        .bg(row_bg)
+                                        .overflow_hidden()
+                                        .items_center()
+                                        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                                        .when(compact_sidebar, |el| {
+                                            el.tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.page = pg;
+                                            this.scroll.reset();
+                                            if pg == StudioPage::History {
+                                                this.reload_history();
+                                            } else if pg == StudioPage::Diagnostics {
+                                                this.refresh_diagnostics(cx);
+                                            } else if pg == StudioPage::Activity {
+                                                this.refresh_activity_snapshot(cx);
+                                            }
                                             cx.notify();
                                         }))
                                         .child(
                                             div()
-                                                .w(px(18.))
-                                                .h(px(18.))
+                                                .relative()
+                                                .w(px(38.))
+                                                .h_full()
                                                 .flex_shrink_0()
-                                                .rounded_full()
-                                                .bg(orb_col.opacity(0.20))
-                                                .hover(|s| s.bg(orb_col.opacity(0.32)))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(
-                                                    div()
-                                                        .w(px(8.))
-                                                        .h(px(8.))
-                                                        .flex_shrink_0()
-                                                        .rounded_full()
-                                                        .bg(orb_col),
-                                                ),
+                                                .when(active, |slot| {
+                                                    slot.child(
+                                                        div()
+                                                            .absolute()
+                                                            .left(px(0.))
+                                                            .w(px(3.))
+                                                            .h(px(16.))
+                                                            .rounded_full()
+                                                            .bg(cx.theme().primary),
+                                                    )
+                                                })
+                                                .child(Icon::new(icon).size(px(16.)).text_color(icon_col)),
                                         )
-                                        .into_any_element()
-                                } else {
-                                    let sync_col = if fresh { cx.theme().green } else { cx.theme().yellow };
-                                    v_flex()
-                                        .w_full()
-                                        .p_2p5()
-                                        .gap_2()
-                                        .rounded_xl()
-                                        .bg(cx.theme().muted)
-                                        .border_1()
-                                        .border_color(cx.theme().border.opacity(0.75))
-                                        .child(
-                                            h_flex()
-                                                .pb_1p5()
-                                                .border_b_1()
-                                                .border_color(cx.theme().border.opacity(0.55))
-                                                .justify_between()
-                                                .items_center()
-                                                .child(
-                                                    h_flex()
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(sync_col))
-                                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(if fresh { "Live Sync" } else { "Standby" })),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_md()
-                                                        .bg(cx.theme().background.opacity(0.70))
-                                                        .text_size(px(10.5))
-                                                        .font_features(tabular_nums())
-                                                        .font_medium()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(if fresh && latest.valid_mask & omnimeter_ipc::shm::VALID_PING != 0 { format::latency(latest.ping_ms) } else { "—".into() }),
-                                                ),
+                                        .when(show_labels, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .pr(px(10.))
+                                                    .text_xs()
+                                                    .when(active, |d| d.font_semibold())
+                                                    .when(!active, |d| d.font_medium())
+                                                    .text_color(text_col)
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(label),
+                                            )
+                                        })
+                                }))
+                        };
+
+                        v_flex()
+                            .id("omni-nav")
+                            .w(px(sidebar_w))
+                            .flex_shrink_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .bg(cx.theme().sidebar)
+                            .border_r_1()
+                            .border_color(cx.theme().sidebar_border)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(36.))
+                                    .mb(px(8.))
+                                    .items_center()
+                                    .justify_between()
+                                    .overflow_hidden()
+                                    .when(show_labels, |h| {
+                                        h.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .pl(px(6.))
+                                                .text_size(px(11.))
+                                                .font_semibold()
+                                                .text_color(cx.theme().muted_foreground.opacity(label_alpha))
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child("SYSTEM STUDIO"),
                                         )
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap_0p5()
-                                                        .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("DOWN"))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_features(tabular_nums())
-                                                                .font_semibold()
-                                                                .text_color(cx.theme().chart_1)
-                                                                .truncate()
-                                                                .child(rate(0)),
-                                                        ),
-                                                )
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .items_end()
-                                                        .gap_0p5()
-                                                        .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("UP"))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_features(tabular_nums())
-                                                                .font_semibold()
-                                                                .text_color(cx.theme().chart_2)
-                                                                .truncate()
-                                                                .child(rate(1)),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .pt_1p5()
-                                                .border_t_1()
-                                                .border_color(cx.theme().border.opacity(0.55))
-                                                .justify_between()
-                                                .text_size(px(10.5))
-                                                .font_features(tabular_nums())
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(div().child(if fresh { format!("Day {}", format::bytes(self.snap.today_rx + self.snap.today_tx)) } else { "Day —".into() }))
-                                                .child(div().child(if fresh { format!("Mo {}", format::bytes(self.snap.month_rx + self.snap.month_tx)) } else { "Mo —".into() })),
-                                        )
-                                        .into_any_element()
-                                }),
-                            ),
-                    )
+                                    })
+                                    .child(
+                                        div()
+                                            .when(!show_labels, |d| d.w(px(40.)))
+                                            .when(show_labels, |d| d.w(px(32.)))
+                                            .h(px(32.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                SidebarToggleButton::new()
+                                                    .collapsed(compact_sidebar)
+                                                    .accessibility_label("Toggle navigation sidebar")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.sidebar_collapsed = !this.sidebar_collapsed;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(render_group("Observatory", telemetry_nav.to_vec(), cx))
+                            .child(div().h(px(8.)))
+                            .child(render_group("Studio", studio_nav.to_vec(), cx))
+                            .child(div().flex_1())
+                            .child(if t < 0.72 {
+                                let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
+                                div()
+                                    .id("rail-status-orb")
+                                    .w(px(40.))
+                                    .h(px(36.))
+                                    .flex()
+                                    .justify_center()
+                                    .items_center()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(orb_col.opacity(0.35))
+                                    .bg(cx.theme().secondary.opacity(0.48))
+                                    .hover(|s| s.bg(cx.theme().secondary_hover).border_color(orb_col.opacity(0.65)))
+                                    .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if fresh { "Live Sync · Click for Network & Ping" } else { "Standby · Click for Network & Ping" }).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.page = StudioPage::Diagnostics;
+                                        this.refresh_diagnostics(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(18.))
+                                            .h(px(18.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(orb_col.opacity(0.22))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .w(px(8.))
+                                                    .h(px(8.))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(orb_col),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                let sync_col = if fresh { cx.theme().green } else { cx.theme().yellow };
+                                let card_alpha = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
+                                v_flex()
+                                    .w_full()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .rounded_xl()
+                                    .bg(cx.theme().muted.opacity(card_alpha))
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.75 * card_alpha))
+                                    .child(
+                                        h_flex()
+                                            .pb_1p5()
+                                            .border_b_1()
+                                            .border_color(cx.theme().border.opacity(0.55))
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(sync_col))
+                                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(if fresh { "Live Sync" } else { "Standby" })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(cx.theme().background.opacity(0.70))
+                                                    .text_size(px(10.5))
+                                                    .font_features(tabular_nums())
+                                                    .font_medium()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(if fresh && latest.valid_mask & omnimeter_ipc::shm::VALID_PING != 0 { format::latency(latest.ping_ms) } else { "—".into() }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("DOWN"))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_features(tabular_nums())
+                                                            .font_semibold()
+                                                            .text_color(cx.theme().chart_1)
+                                                            .truncate()
+                                                            .child(rate(0)),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_end()
+                                                    .gap_0p5()
+                                                    .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("UP"))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_features(tabular_nums())
+                                                            .font_semibold()
+                                                            .text_color(cx.theme().chart_2)
+                                                            .truncate()
+                                                            .child(rate(1)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .pt_1p5()
+                                            .border_t_1()
+                                            .border_color(cx.theme().border.opacity(0.55))
+                                            .justify_between()
+                                            .text_size(px(10.5))
+                                            .font_features(tabular_nums())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(div().child(if fresh { format!("Day {}", format::bytes(self.snap.today_rx + self.snap.today_tx)) } else { "Day —".into() }))
+                                            .child(div().child(if fresh { format!("Mo {}", format::bytes(self.snap.month_rx + self.snap.month_tx)) } else { "Mo —".into() })),
+                                    )
+                                    .into_any_element()
+                            })
+                    })
                     .child(
                         div()
                             .id("studio-scroll-host")
