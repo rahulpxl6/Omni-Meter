@@ -1,0 +1,1259 @@
+//! OmniMeter SQLite TSDB v2 (`telemetry.db`).
+//!
+//! Improvements over SpeedMeter's `history.db`:
+//! * Stores multi-metric snapshots (wire RX/TX, WAN RX/TX, peak speeds, CPU avg/peak,
+//!   RAM peak, GPU peak, thermal peaks, and Ping P50/P95).
+//! * Uses B-tree range predicates (`day >= ?1 AND day <= ?2`) instead of `substr()` full scans.
+//! * Uses prepared statement caching (`prepare_cached`) inside minute batches.
+//! * Separates read-only opens (`open_readonly`) from schema initialization.
+//! * Automatically imports historical data from `%LOCALAPPDATA%\SpeedMeter\history.db` on first run.
+
+use chrono::{Local, NaiveDate, TimeZone, Timelike};
+use omnimeter_core::config::legacy_speedmeter_db;
+use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OpenFlags, params};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct MinuteRecord {
+    pub ts: i64,
+    pub day: String,
+    pub rx: u64,
+    pub tx: u64,
+    pub wan_rx: u64,
+    pub wan_tx: u64,
+    pub peak_rx: f64,
+    pub peak_tx: f64,
+    pub cpu_avg: f32,
+    pub sample_count: u32,
+    pub wan_samples: u32,
+    pub ping_samples: Vec<f32>,
+    pub cpu_peak: f32,
+    pub ram_peak_bytes: u64,
+    pub gpu_peak: f32,
+    pub max_temp_c: f32,
+    pub ping_avg_ms: f32,
+    pub ping_p95_ms: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppDelta {
+    pub key: String,
+    pub name: String,
+    pub file: String,
+    pub rx: u64,
+    pub tx: u64,
+    pub wan_rx: u64,
+    pub wan_tx: u64,
+    pub disk_read: u64,
+    pub disk_write: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppMinute {
+    pub hour: i64,
+    pub day: String,
+    pub rows: Vec<AppDelta>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PeriodRow {
+    pub key: String,
+    pub rx: u64,
+    pub tx: u64,
+    pub wan_rx: u64,
+    pub wan_tx: u64,
+    pub peak_rx: f64,
+    pub peak_tx: f64,
+    pub cpu_peak: f32,
+    pub gpu_peak: f32,
+    pub max_temp_c: f32,
+}
+
+impl PeriodRow {
+    pub fn total(&self) -> u64 {
+        self.rx + self.tx
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AppHistoryRow {
+    pub key: String,
+    pub name: String,
+    pub file: String,
+    pub rx: u64,
+    pub tx: u64,
+    pub wan_rx: u64,
+    pub wan_tx: u64,
+    pub disk_read: u64,
+    pub disk_write: u64,
+}
+
+impl AppHistoryRow {
+    pub fn total(&self) -> u64 {
+        self.rx + self.tx
+    }
+}
+
+pub enum WriteMsg {
+    Bucket(MinuteRecord, AppMinute),
+    Prune { keep_days: u32 },
+    Flush(mpsc::Sender<()>),
+}
+
+pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(Duration::from_secs(5))?;
+    c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+    c.execute_batch(
+        "PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS minute(
+            ts INTEGER PRIMARY KEY,
+            rx INTEGER NOT NULL DEFAULT 0,
+            tx INTEGER NOT NULL DEFAULT 0,
+            wan_rx INTEGER NOT NULL DEFAULT 0,
+            wan_tx INTEGER NOT NULL DEFAULT 0,
+            peak_rx REAL NOT NULL DEFAULT 0,
+            peak_tx REAL NOT NULL DEFAULT 0,
+            cpu_avg REAL NOT NULL DEFAULT 0,
+            cpu_peak REAL NOT NULL DEFAULT 0,
+            ram_peak_bytes INTEGER NOT NULL DEFAULT 0,
+            gpu_peak REAL NOT NULL DEFAULT 0,
+            max_temp_c REAL NOT NULL DEFAULT 0,
+            ping_avg_ms REAL NOT NULL DEFAULT 0,
+            ping_p95_ms REAL NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS day(
+            day TEXT PRIMARY KEY,
+            rx INTEGER NOT NULL DEFAULT 0,
+            tx INTEGER NOT NULL DEFAULT 0,
+            wan_rx INTEGER NOT NULL DEFAULT 0,
+            wan_tx INTEGER NOT NULL DEFAULT 0,
+            peak_rx REAL NOT NULL DEFAULT 0,
+            peak_tx REAL NOT NULL DEFAULT 0,
+            cpu_peak REAL NOT NULL DEFAULT 0,
+            gpu_peak REAL NOT NULL DEFAULT 0,
+            max_temp_c REAL NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS app(
+            id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            file TEXT NOT NULL DEFAULT '');
+         CREATE INDEX IF NOT EXISTS idx_app_name_file ON app(name, file);
+         CREATE TABLE IF NOT EXISTS app_day(
+            day TEXT NOT NULL,
+            app INTEGER NOT NULL,
+            rx INTEGER NOT NULL DEFAULT 0,
+            tx INTEGER NOT NULL DEFAULT 0,
+            wan_rx INTEGER NOT NULL DEFAULT 0,
+            wan_tx INTEGER NOT NULL DEFAULT 0,
+            disk_read INTEGER NOT NULL DEFAULT 0,
+            disk_write INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(day, app)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS app_hour(
+            ts INTEGER NOT NULL,
+            app INTEGER NOT NULL,
+            rx INTEGER NOT NULL DEFAULT 0,
+            tx INTEGER NOT NULL DEFAULT 0,
+            wan_rx INTEGER NOT NULL DEFAULT 0,
+            wan_tx INTEGER NOT NULL DEFAULT 0,
+            disk_read INTEGER NOT NULL DEFAULT 0,
+            disk_write INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(ts, app)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS minute_samples(
+            ts INTEGER PRIMARY KEY, day TEXT NOT NULL, samples INTEGER NOT NULL,
+            wan_samples INTEGER NOT NULL, cpu_sum REAL NOT NULL, replies BLOB NOT NULL);
+         CREATE TRIGGER IF NOT EXISTS minute_samples_delete AFTER DELETE ON minute
+            BEGIN DELETE FROM minute_samples WHERE ts=old.ts; END;
+         CREATE TABLE IF NOT EXISTS meta(
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL);",
+    )?;
+    Ok(c)
+}
+
+/// Opens an existing database without executing DDL or switching journal modes.
+pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    c.busy_timeout(Duration::from_secs(3))?;
+    Ok(c)
+}
+
+pub fn write_minute(c: &mut Connection, r: &MinuteRecord) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    write_minute_rows(&tx, r)?;
+    tx.commit()
+}
+
+fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::Result<()> {
+    {
+        let mut st_m = tx.prepare_cached(
+            "INSERT INTO minute(ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(ts) DO UPDATE SET
+               rx=rx+excluded.rx, tx=tx+excluded.tx,
+               wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
+               peak_rx=max(peak_rx,excluded.peak_rx), peak_tx=max(peak_tx,excluded.peak_tx),
+               cpu_avg=excluded.cpu_avg, cpu_peak=max(cpu_peak,excluded.cpu_peak),
+               ram_peak_bytes=max(ram_peak_bytes,excluded.ram_peak_bytes),
+               gpu_peak=max(gpu_peak,excluded.gpu_peak), max_temp_c=max(max_temp_c,excluded.max_temp_c),
+               ping_avg_ms=excluded.ping_avg_ms, ping_p95_ms=max(ping_p95_ms,excluded.ping_p95_ms)",
+        )?;
+        st_m.execute(params![
+            r.ts,
+            r.rx as i64,
+            r.tx as i64,
+            r.wan_rx as i64,
+            r.wan_tx as i64,
+            r.peak_rx,
+            r.peak_tx,
+            r.cpu_avg,
+            r.cpu_peak,
+            r.ram_peak_bytes as i64,
+            r.gpu_peak,
+            r.max_temp_c,
+            r.ping_avg_ms,
+            r.ping_p95_ms,
+        ])?;
+
+        if r.sample_count > 0 {
+            // A restart may split one minute across two commits. Keep enough information to
+            // recompute its weighted mean and percentile when the second part arrives.
+            let mut replies: Vec<u8> = tx
+                .query_row(
+                    "SELECT replies FROM minute_samples WHERE ts=?1",
+                    [r.ts],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            for &value in &r.ping_samples {
+                if value.is_finite() {
+                    replies.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            tx.execute(
+                "INSERT INTO minute_samples(ts,day,samples,wan_samples,cpu_sum,replies)
+                VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(ts) DO UPDATE SET
+                samples=samples+excluded.samples, wan_samples=wan_samples+excluded.wan_samples,
+                cpu_sum=cpu_sum+excluded.cpu_sum,replies=excluded.replies",
+                params![
+                    r.ts,
+                    r.day,
+                    r.sample_count,
+                    r.wan_samples,
+                    r.cpu_avg as f64 * r.sample_count as f64,
+                    replies
+                ],
+            )?;
+            let mut values: Vec<f32> = replies
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            values.sort_by(f32::total_cmp);
+            let (mean, p95) = if values.is_empty() {
+                (0.0, 0.0)
+            } else {
+                (
+                    values.iter().sum::<f32>() / values.len() as f32,
+                    values[(values.len() * 95).div_ceil(100) - 1],
+                )
+            };
+            tx.execute("UPDATE minute SET cpu_avg=(SELECT cpu_sum/samples FROM minute_samples WHERE ts=?1),
+                ping_avg_ms=?2,ping_p95_ms=?3 WHERE ts=?1", params![r.ts,mean,p95])?;
+        }
+
+        let mut st_d = tx.prepare_cached(
+            "INSERT INTO day(day,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_peak,gpu_peak,max_temp_c)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(day) DO UPDATE SET
+               rx=rx+excluded.rx, tx=tx+excluded.tx,
+               wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
+               peak_rx=max(peak_rx,excluded.peak_rx), peak_tx=max(peak_tx,excluded.peak_tx),
+               cpu_peak=max(cpu_peak,excluded.cpu_peak), gpu_peak=max(gpu_peak,excluded.gpu_peak),
+               max_temp_c=max(max_temp_c,excluded.max_temp_c)",
+        )?;
+        st_d.execute(params![
+            r.day,
+            r.rx as i64,
+            r.tx as i64,
+            r.wan_rx as i64,
+            r.wan_tx as i64,
+            r.peak_rx,
+            r.peak_tx,
+            r.cpu_peak,
+            r.gpu_peak,
+            r.max_temp_c,
+        ])?;
+    }
+    Ok(())
+}
+
+pub fn write_apps(c: &mut Connection, m: &AppMinute) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    write_app_rows(&tx, m)?;
+    tx.commit()
+}
+
+fn write_app_rows(tx: &Connection, m: &AppMinute) -> rusqlite::Result<()> {
+    {
+        let mut st_find = tx.prepare_cached("SELECT id FROM app WHERE key=?1")?;
+        let mut st_ins =
+            tx.prepare_cached("INSERT OR IGNORE INTO app(key,name,file) VALUES(?1,?2,?3)")?;
+        let mut st_hour = tx.prepare_cached(
+            "INSERT INTO app_hour(ts,app,rx,tx,wan_rx,wan_tx,disk_read,disk_write)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(ts,app) DO UPDATE SET
+               rx=rx+excluded.rx, tx=tx+excluded.tx,
+               wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
+               disk_read=disk_read+excluded.disk_read, disk_write=disk_write+excluded.disk_write",
+        )?;
+        let mut st_day = tx.prepare_cached(
+            "INSERT INTO app_day(day,app,rx,tx,wan_rx,wan_tx,disk_read,disk_write)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(day,app) DO UPDATE SET
+               rx=rx+excluded.rx, tx=tx+excluded.tx,
+               wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
+               disk_read=disk_read+excluded.disk_read, disk_write=disk_write+excluded.disk_write",
+        )?;
+
+        for r in m
+            .rows
+            .iter()
+            .filter(|r| r.rx + r.tx + r.disk_read + r.disk_write > 0)
+        {
+            let id: i64 = match st_find.query_row(params![r.key], |row| row.get(0)) {
+                Ok(id) => id,
+                Err(_) => {
+                    st_ins.execute(params![r.key, r.name, r.file])?;
+                    st_find.query_row(params![r.key], |row| row.get(0))?
+                }
+            };
+            st_hour.execute(params![
+                m.hour,
+                id,
+                r.rx as i64,
+                r.tx as i64,
+                r.wan_rx as i64,
+                r.wan_tx as i64,
+                r.disk_read as i64,
+                r.disk_write as i64
+            ])?;
+            st_day.execute(params![
+                m.day,
+                id,
+                r.rx as i64,
+                r.tx as i64,
+                r.wan_rx as i64,
+                r.wan_tx as i64,
+                r.disk_read as i64,
+                r.disk_write as i64
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn write_bucket(
+    conn: &mut Connection,
+    minute: &MinuteRecord,
+    apps: &AppMinute,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    write_minute_rows(&tx, minute)?;
+    write_app_rows(&tx, apps)?;
+    tx.commit()
+}
+
+pub fn prune(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
+    let cutoff = Local::now().timestamp() - keep_days as i64 * 86_400;
+    c.execute("DELETE FROM app_hour WHERE ts < ?1", params![cutoff])?;
+    c.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])
+}
+
+/// Clears all recorded traffic history while preserving schema metadata.
+pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "BEGIN;
+         DELETE FROM minute;
+         DELETE FROM day;
+         DELETE FROM app_hour;
+         DELETE FROM app_day;
+         DELETE FROM app;
+         COMMIT;",
+    )
+}
+
+/// Non-destructive first-run migration from `%LOCALAPPDATA%\SpeedMeter\history.db`.
+pub fn import_legacy_speedmeter_if_needed(dst: &mut Connection) -> rusqlite::Result<bool> {
+    let already: Option<String> = dst
+        .query_row(
+            "SELECT v FROM meta WHERE k='migrated_speedmeter'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if already.is_some() {
+        return Ok(false);
+    }
+    let Some(legacy_path) = legacy_speedmeter_db() else {
+        dst.execute(
+            "INSERT OR REPLACE INTO meta(k,v) VALUES('migrated_speedmeter','none')",
+            [],
+        )?;
+        return Ok(false);
+    };
+    import_legacy_from_path(dst, &legacy_path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreSource {
+    OmniMeterBackup,
+    SpeedMeterLegacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreSummary {
+    pub source: RestoreSource,
+    pub days_imported: usize,
+    pub apps_imported: usize,
+}
+
+fn table_has_column(c: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut st) = c.prepare(&sql) else {
+        return false;
+    };
+    st.query_map([], |r| r.get::<_, String>(1))
+        .map(|rows| rows.flatten().any(|col| col == column))
+        .unwrap_or(false)
+}
+
+fn io_error(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(err.into())
+}
+
+pub fn backup_to_path(src_db: &Path, dst_path: &Path) -> rusqlite::Result<()> {
+    let src = open_readonly(src_db)?;
+    if dst_path.exists() && same_file::is_same_file(src_db, dst_path).map_err(io_error)? {
+        return Err(io_error(
+            "Choose a backup file separate from the active database",
+        ));
+    }
+    let parent = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(io_error)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".omnimeter-backup-")
+        .tempfile_in(parent)
+        .map_err(io_error)?;
+    let staged = temp.into_temp_path();
+    src.execute("VACUUM INTO ?1", [staged.to_string_lossy().as_ref()])?;
+    {
+        let check = open_readonly(&staged)?;
+        verify_integrity(&check)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)
+        .and_then(|f| f.sync_all())
+        .map_err(io_error)?;
+    staged.persist(dst_path).map_err(io_error)?;
+    Ok(())
+}
+
+fn verify_integrity(db: &Connection) -> rusqlite::Result<()> {
+    let result: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if result != "ok" {
+        return Err(io_error(format!("Database validation failed: {result}")));
+    }
+    Ok(())
+}
+
+/// A merge imports whole missing local days. Existing days win as a unit, including
+/// days whose detailed rows have expired but whose rollup remains.
+pub fn restore_from_path(
+    dst: &mut Connection,
+    src_path: &Path,
+    replace_existing: bool,
+) -> rusqlite::Result<RestoreSummary> {
+    if let Some(path) = dst.path().filter(|p| !p.is_empty()) {
+        if same_file::is_same_file(path, src_path).map_err(io_error)? {
+            return Err(io_error("Choose a different database to restore"));
+        }
+    }
+    let mut source_db = open_readonly(src_path)?;
+    let src = source_db.transaction()?;
+    verify_integrity(&src)?;
+    let v2 = table_has_column(&src, "day", "wan_rx");
+    let kind = if v2 {
+        RestoreSource::OmniMeterBackup
+    } else {
+        RestoreSource::SpeedMeterLegacy
+    };
+    let tx = dst.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if replace_existing {
+        tx.execute_batch("DELETE FROM minute; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day; DELETE FROM app;")?;
+    }
+    let occupied: std::collections::HashSet<String> = tx.prepare(
+        "SELECT day FROM day UNION SELECT day FROM app_day UNION SELECT COALESCE(q.day,date(m.ts,'unixepoch','localtime')) FROM minute m LEFT JOIN minute_samples q USING(ts) UNION SELECT day FROM minute_samples"
+    )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut id_map = std::collections::HashMap::new();
+    let mut apps_imported = 0;
+    let has_apps: bool = src.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='app')",
+        [],
+        |r| r.get(0),
+    )?;
+    if v2 || has_apps {
+        let mut stmt = src.prepare("SELECT id,key,name,file FROM app")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(1)?;
+            apps_imported += tx.execute(
+                "INSERT INTO app(key,name,file) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING",
+                params![key, row.get::<_, String>(2)?, row.get::<_, String>(3)?],
+            )?;
+            let new_id: i64 =
+                tx.query_row("SELECT id FROM app WHERE key=?1", [key], |r| r.get(0))?;
+            id_map.insert(row.get::<_, i64>(0)?, new_id);
+        }
+    }
+    let mut days_imported = 0;
+    let extended = table_has_column(&src, "minute_samples", "replies");
+    for (table, basic, extra) in [
+        (
+            "minute_samples",
+            "ts,day,samples,wan_samples,cpu_sum,replies",
+            "",
+        ),
+        (
+            "day",
+            "day,rx,tx,peak_rx,peak_tx",
+            ",wan_rx,wan_tx,cpu_peak,gpu_peak,max_temp_c",
+        ),
+        (
+            "minute",
+            "ts,rx,tx,peak_rx,peak_tx",
+            ",wan_rx,wan_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms",
+        ),
+        (
+            "app_day",
+            "day,app,rx,tx",
+            ",wan_rx,wan_tx,disk_read,disk_write",
+        ),
+        (
+            "app_hour",
+            "ts,app,rx,tx",
+            ",wan_rx,wan_tx,disk_read,disk_write",
+        ),
+    ] {
+        if table == "minute_samples" && !extended {
+            continue;
+        }
+        let app_table = table.starts_with("app_");
+        if app_table && !has_apps && !v2 {
+            continue;
+        }
+        let columns = format!("{basic}{}", if v2 { extra } else { "" });
+        let date = if table == "minute_samples" {
+            "day"
+        } else if extended && table == "minute" {
+            "COALESCE((SELECT q.day FROM minute_samples q WHERE q.ts=minute.ts),date(ts,'unixepoch','localtime'))"
+        } else if basic.starts_with("ts,") {
+            "date(ts,'unixepoch','localtime')"
+        } else {
+            "day"
+        };
+        let mut read = src.prepare(&format!("SELECT {date},{columns} FROM {table}"))?;
+        let count = read.column_count() - 1;
+        let placeholders = vec!["?"; count].join(",");
+        let mut write = tx.prepare(&format!(
+            "INSERT INTO {table}({columns}) VALUES({placeholders})"
+        ))?;
+        let mut rows = read.query([])?;
+        while let Some(row) = rows.next()? {
+            let day: String = row.get(0)?;
+            if occupied.contains(&day) {
+                continue;
+            }
+            let mut values = (1..=count)
+                .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if app_table {
+                let id = row.get::<_, i64>(2)?;
+                values[1] = (*id_map
+                    .get(&id)
+                    .ok_or_else(|| io_error("Backup contains an unknown app identity"))?)
+                .into();
+            }
+            write.execute(rusqlite::params_from_iter(values))?;
+            if table == "day" {
+                days_imported += 1;
+            }
+        }
+    }
+    if !v2 {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(k,v) VALUES('migrated_speedmeter','imported')",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(RestoreSummary {
+        source: kind,
+        days_imported,
+        apps_imported,
+    })
+}
+
+/// Imports SpeedMeter v0.4 `history.db` tables into OmniMeter TSDB v2 while
+/// cleanly remapping `app.id` foreign keys by unique `app.key`.
+pub fn import_legacy_from_path(dst: &mut Connection, src_path: &Path) -> rusqlite::Result<bool> {
+    if !src_path.exists() {
+        return Ok(false);
+    }
+    restore_from_path(dst, src_path, false).map(|_| true)
+}
+
+pub fn spawn_writer(path: PathBuf) -> mpsc::Sender<WriteMsg> {
+    let (tx, rx) = mpsc::channel::<WriteMsg>();
+    std::thread::Builder::new()
+        .name("omnimeter-tsdb".into())
+        .spawn(move || {
+            let mut conn = None;
+            let mut unsaved = std::collections::VecDeque::new();
+            for msg in rx {
+                let mut ack = None;
+                let mut retention = None;
+                match msg {
+                    WriteMsg::Bucket(minute, apps) => unsaved.push_back((minute, apps)),
+                    WriteMsg::Prune { keep_days } => retention = Some(keep_days),
+                    WriteMsg::Flush(reply) => ack = Some(reply),
+                }
+                let result = (|| -> rusqlite::Result<()> {
+                    if conn.is_none() {
+                        let mut db = open_writer(&path)?;
+                        if let Err(err) = import_legacy_speedmeter_if_needed(&mut db) {
+                            omnimeter_core::sys::log(&format!(
+                                "Could not import legacy history: {err}"
+                            ));
+                        }
+                        conn = Some(db);
+                    }
+                    let db = conn.as_mut().expect("connection initialized above");
+                    while let Some((minute, apps)) = unsaved.front() {
+                        write_bucket(db, minute, apps)?;
+                        unsaved.pop_front();
+                    }
+                    if let Some(days) = retention {
+                        prune(db, days)?;
+                    }
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => {
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
+                        }
+                    }
+                    Err(err) => {
+                        omnimeter_core::sys::log(&format!(
+                            "History writer {}: {err}. {} minutes pending.",
+                            path.display(),
+                            unsaved.len()
+                        ));
+                        conn = None;
+                    }
+                }
+            }
+        })
+        .expect("spawn omnimeter-tsdb");
+    tx
+}
+
+pub fn day_key(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+pub fn month_bounds(year: i32, month: u32) -> (String, String) {
+    let start = format!("{year:04}-{month:02}-01");
+    let end = format!("{year:04}-{month:02}-31");
+    (start, end)
+}
+
+pub fn day_totals(c: &Connection, day: &str) -> (u64, u64) {
+    c.query_row("SELECT rx, tx FROM day WHERE day=?1", params![day], |r| {
+        Ok((
+            r.get::<_, i64>(0)?.max(0) as u64,
+            r.get::<_, i64>(1)?.max(0) as u64,
+        ))
+    })
+    .unwrap_or((0, 0))
+}
+
+pub fn month_totals(c: &Connection, year: i32, month: u32) -> (u64, u64) {
+    let (a, b) = month_bounds(year, month);
+    c.query_row(
+        "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day WHERE day >= ?1 AND day <= ?2",
+        params![a, b],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        },
+    )
+    .unwrap_or((0, 0))
+}
+
+pub fn sum_days(c: &Connection, from: &str, to: &str) -> (u64, u64) {
+    c.query_row(
+        "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day WHERE day >= ?1 AND day < ?2",
+        params![from, to],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        },
+    )
+    .unwrap_or((0, 0))
+}
+
+/// Returns up to `limit` most recent 1-minute buckets from `minute` in chronological order.
+pub fn recent_minutes(c: &Connection, limit: usize) -> Vec<MinuteRecord> {
+    let lim = (limit.clamp(1, 240)) as i64;
+    let Ok(mut st) = c.prepare(
+        "SELECT ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,COALESCE(samples,0),COALESCE(wan_samples,0)
+         FROM minute LEFT JOIN minute_samples USING(ts) ORDER BY ts DESC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    let mut out: Vec<MinuteRecord> = st
+        .query_map(params![lim], |r| {
+            Ok(MinuteRecord {
+                ts: r.get(0)?,
+                day: String::new(),
+                rx: r.get::<_, i64>(1)?.max(0) as u64,
+                tx: r.get::<_, i64>(2)?.max(0) as u64,
+                wan_rx: r.get::<_, i64>(3)?.max(0) as u64,
+                wan_tx: r.get::<_, i64>(4)?.max(0) as u64,
+                peak_rx: r.get::<_, f64>(5)?.max(0.0),
+                peak_tx: r.get::<_, f64>(6)?.max(0.0),
+                cpu_avg: r.get(7)?,
+                cpu_peak: r.get(8)?,
+                ram_peak_bytes: r.get::<_, i64>(9)?.max(0) as u64,
+                gpu_peak: r.get(10)?,
+                max_temp_c: r.get(11)?,
+                ping_avg_ms: r.get(12)?,
+                ping_p95_ms: r.get(13)?,
+                sample_count: r.get(14)?,
+                wan_samples: r.get(15)?,
+                ping_samples: Vec::new(),
+            })
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    out.reverse();
+    out
+}
+
+pub fn days_of_month(c: &Connection, year: i32, month: u32) -> Vec<PeriodRow> {
+    let (a, b) = month_bounds(year, month);
+    let Ok(mut st) = c.prepare(
+        "SELECT day, rx, tx, wan_rx, wan_tx, peak_rx, peak_tx, cpu_peak, gpu_peak, max_temp_c
+         FROM day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![a, b], |r| {
+        Ok(PeriodRow {
+            key: r.get(0)?,
+            rx: r.get::<_, i64>(1)?.max(0) as u64,
+            tx: r.get::<_, i64>(2)?.max(0) as u64,
+            wan_rx: r.get::<_, i64>(3)?.max(0) as u64,
+            wan_tx: r.get::<_, i64>(4)?.max(0) as u64,
+            peak_rx: r.get(5)?,
+            peak_tx: r.get(6)?,
+            cpu_peak: r.get(7)?,
+            gpu_peak: r.get(8)?,
+            max_temp_c: r.get(9)?,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
+    let a = format!("{year:04}-01-01");
+    let b = format!("{year:04}-12-31");
+    let Ok(mut st) = c.prepare(
+        "SELECT substr(day,1,7) m, SUM(rx), SUM(tx), SUM(wan_rx), SUM(wan_tx), MAX(peak_rx), MAX(peak_tx), MAX(cpu_peak), MAX(gpu_peak), MAX(max_temp_c)
+         FROM day WHERE day >= ?1 AND day <= ?2 GROUP BY m ORDER BY m",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![a, b], |r| {
+        Ok(PeriodRow {
+            key: r.get(0)?,
+            rx: r.get::<_, i64>(1)?.max(0) as u64,
+            tx: r.get::<_, i64>(2)?.max(0) as u64,
+            wan_rx: r.get::<_, i64>(3)?.max(0) as u64,
+            wan_tx: r.get::<_, i64>(4)?.max(0) as u64,
+            peak_rx: r.get(5)?,
+            peak_tx: r.get(6)?,
+            cpu_peak: r.get(7)?,
+            gpu_peak: r.get(8)?,
+            max_temp_c: r.get(9)?,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT substr(day,1,4) y, SUM(rx), SUM(tx), SUM(wan_rx), SUM(wan_tx), MAX(peak_rx), MAX(peak_tx), MAX(cpu_peak), MAX(gpu_peak), MAX(max_temp_c)
+         FROM day GROUP BY y ORDER BY y",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([], |r| {
+        Ok(PeriodRow {
+            key: r.get(0)?,
+            rx: r.get::<_, i64>(1)?.max(0) as u64,
+            tx: r.get::<_, i64>(2)?.max(0) as u64,
+            wan_rx: r.get::<_, i64>(3)?.max(0) as u64,
+            wan_tx: r.get::<_, i64>(4)?.max(0) as u64,
+            peak_rx: r.get(5)?,
+            peak_tx: r.get(6)?,
+            cpu_peak: r.get(7)?,
+            gpu_peak: r.get(8)?,
+            max_temp_c: r.get(9)?,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
+    let from = Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .map(|t| t.timestamp())
+        .unwrap_or(0);
+    let to = date
+        .succ_opt()
+        .and_then(|next| next.and_hms_opt(0, 0, 0))
+        .and_then(|next| Local.from_local_datetime(&next).earliest())
+        .map_or(from + 86_400, |t| t.timestamp());
+    let mut out: Vec<PeriodRow> = (0..24)
+        .map(|h| PeriodRow {
+            key: format!("{h:02}"),
+            ..Default::default()
+        })
+        .collect();
+    let Ok(mut st) = c.prepare(
+        "SELECT ts, rx, tx, wan_rx, wan_tx, peak_rx, peak_tx, cpu_peak, gpu_peak, max_temp_c
+         FROM minute WHERE ts >= ?1 AND ts < ?2 ORDER BY ts",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = st.query_map(params![from, to], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?.max(0) as u64,
+            r.get::<_, i64>(2)?.max(0) as u64,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, i64>(4)?.max(0) as u64,
+            r.get::<_, f64>(5)?,
+            r.get::<_, f64>(6)?,
+            r.get::<_, f32>(7)?,
+            r.get::<_, f32>(8)?,
+            r.get::<_, f32>(9)?,
+        ))
+    }) {
+        for (ts, rx, tx, wan_rx, wan_tx, prx, ptx, cpup, gpup, temp) in rows.flatten() {
+            if let Some(t) = Local.timestamp_opt(ts, 0).single() {
+                let h = &mut out[t.hour() as usize];
+                h.rx += rx;
+                h.tx += tx;
+                h.wan_rx += wan_rx;
+                h.wan_tx += wan_tx;
+                h.peak_rx = h.peak_rx.max(prx);
+                h.peak_tx = h.peak_tx.max(ptx);
+                h.cpu_peak = h.cpu_peak.max(cpup);
+                h.gpu_peak = h.gpu_peak.max(gpup);
+                h.max_temp_c = h.max_temp_c.max(temp);
+            }
+        }
+    }
+    out
+}
+
+pub fn apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppHistoryRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT a.name, a.file, a.key, MAX(a.id), SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), SUM(d.disk_read), SUM(d.disk_write)
+         FROM app_day d JOIN app a ON a.id = d.app
+         WHERE d.day >= ?1 AND d.day <= ?2
+         GROUP BY a.id",
+    ) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<AppHistoryRow> = st
+        .query_map(params![from_day, to_day], |r| {
+            Ok(AppHistoryRow {
+                name: r.get(0)?,
+                file: r.get(1)?,
+                key: r.get(2)?,
+                rx: r.get::<_, i64>(4)?.max(0) as u64,
+                tx: r.get::<_, i64>(5)?.max(0) as u64,
+                wan_rx: r.get::<_, i64>(6)?.max(0) as u64,
+                wan_tx: r.get::<_, i64>(7)?.max(0) as u64,
+                disk_read: r.get::<_, i64>(8)?.max(0) as u64,
+                disk_write: r.get::<_, i64>(9)?.max(0) as u64,
+            })
+        })
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|r| r.total() > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+pub fn export_days_csv(c: &Connection, out_path: &Path) -> std::io::Result<usize> {
+    let mut st = c
+        .prepare("SELECT day,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_peak,gpu_peak,max_temp_c FROM day ORDER BY day")
+        .map_err(std::io::Error::other)?;
+    let mut csv = String::from(
+        "day,rx_bytes,tx_bytes,wan_rx_bytes,wan_tx_bytes,peak_rx_bps,peak_tx_bps,cpu_peak_pct,gpu_peak_pct,max_temp_c\n",
+    );
+    let mut count = 0usize;
+    let rows = st
+        .query_map([], |r| {
+            Ok(format!(
+                "{},{},{},{},{},{:.2},{:.2},{:.1},{:.1},{:.1}\n",
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, f64>(6)?,
+                r.get::<_, f32>(7)?,
+                r.get::<_, f32>(8)?,
+                r.get::<_, f32>(9)?,
+            ))
+        })
+        .map_err(std::io::Error::other)?;
+    for line in rows.flatten() {
+        csv.push_str(&line);
+        count += 1;
+    }
+    std::fs::write(out_path, csv)?;
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("omnimeter-test-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn tsdb_v2_round_trip_and_csv() {
+        let db_p = temp_path("tsdb.db");
+        let csv_p = temp_path("tsdb.csv");
+        let _ = std::fs::remove_file(&db_p);
+        let _ = std::fs::remove_file(&csv_p);
+
+        let mut c = open_writer(&db_p).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let ts = Local
+            .from_local_datetime(&day.and_hms_opt(12, 30, 0).unwrap())
+            .unwrap()
+            .timestamp();
+
+        write_minute(
+            &mut c,
+            &MinuteRecord {
+                ts,
+                day: "2026-11-26".into(),
+                rx: 1_000_000,
+                tx: 250_000,
+                wan_rx: 900_000,
+                wan_tx: 200_000,
+                peak_rx: 800_000.0,
+                peak_tx: 120_000.0,
+                cpu_avg: 18.5,
+                cpu_peak: 42.0,
+                ram_peak_bytes: 8 * 1024 * 1024 * 1024,
+                gpu_peak: 31.0,
+                max_temp_c: 64.0,
+                ping_avg_ms: 14.2,
+                ping_p95_ms: 19.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_apps(
+            &mut c,
+            &AppMinute {
+                hour: ts / 3600 * 3600,
+                day: "2026-11-26".into(),
+                rows: vec![AppDelta {
+                    key: r"C:\Apps\firefox.exe".into(),
+                    name: "Firefox".into(),
+                    file: "firefox.exe".into(),
+                    rx: 750_000,
+                    tx: 125_000,
+                    wan_rx: 700_000,
+                    wan_tx: 120_000,
+                    disk_read: 4096,
+                    disk_write: 2048,
+                }],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(day_totals(&c, "2026-11-26"), (1_000_000, 250_000));
+        assert_eq!(month_totals(&c, 2026, 11), (1_000_000, 250_000));
+        assert_eq!(days_of_month(&c, 2026, 11).len(), 1);
+        assert_eq!(months_of_year(&c, 2026).len(), 1);
+        assert_eq!(years_summary(&c).len(), 1);
+        let apps = apps_between(&c, "2026-11-01", "2026-11-30");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Firefox");
+        assert_eq!(export_days_csv(&c, &csv_p).unwrap(), 1);
+
+        drop(c);
+        let _ = std::fs::remove_file(&db_p);
+        let _ = std::fs::remove_file(&csv_p);
+    }
+
+    #[test]
+    fn legacy_speedmeter_migration_remaps_app_ids() {
+        let src_p = temp_path("legacy-sm.db");
+        let dst_p = temp_path("dst-om.db");
+        let _ = std::fs::remove_file(&src_p);
+        let _ = std::fs::remove_file(&dst_p);
+
+        let src = Connection::open(&src_p).unwrap();
+        src.execute_batch(
+            "CREATE TABLE minute(ts INTEGER PRIMARY KEY, rx INTEGER, tx INTEGER, peak_rx REAL, peak_tx REAL);
+             CREATE TABLE day(day TEXT PRIMARY KEY, rx INTEGER, tx INTEGER, peak_rx REAL, peak_tx REAL);
+             CREATE TABLE app(id INTEGER PRIMARY KEY, key TEXT UNIQUE, name TEXT, file TEXT);
+             CREATE TABLE app_day(day TEXT, app INTEGER, rx INTEGER, tx INTEGER, PRIMARY KEY(day, app));
+             CREATE TABLE app_hour(ts INTEGER, app INTEGER, rx INTEGER, tx INTEGER, PRIMARY KEY(ts, app));
+             INSERT INTO day VALUES('2026-10-15', 5000, 1000, 500.0, 100.0);
+             INSERT INTO app VALUES(1, 'legacy.exe', 'LegacyApp', 'legacy.exe');
+             INSERT INTO app_day VALUES('2026-10-15', 1, 5000, 1000);",
+        )
+        .unwrap();
+        drop(src);
+
+        let mut dst = open_writer(&dst_p).unwrap();
+        dst.execute("INSERT INTO app(id,key,name,file) VALUES(1,'existing.exe','ExistingApp','existing.exe')", [])
+            .unwrap();
+        assert!(import_legacy_from_path(&mut dst, &src_p).unwrap());
+        assert_eq!(day_totals(&dst, "2026-10-15"), (5000, 1000));
+        let apps = apps_between(&dst, "2026-10-01", "2026-10-31");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "LegacyApp");
+
+        drop(dst);
+        let _ = std::fs::remove_file(&src_p);
+        let _ = std::fs::remove_file(&dst_p);
+    }
+
+    #[test]
+    fn clear_history_wipes_traffic_preserving_meta() {
+        let db_p = temp_path("clear-hist.db");
+        let _ = std::fs::remove_file(&db_p);
+        let mut c = open_writer(&db_p).unwrap();
+        let rec = MinuteRecord {
+            ts: 1_700_000_000,
+            day: "2026-11-26".into(),
+            rx: 4096,
+            tx: 2048,
+            ..Default::default()
+        };
+        write_minute(&mut c, &rec).unwrap();
+        assert_eq!(day_totals(&c, "2026-11-26"), (4096, 2048));
+        clear_history(&c).unwrap();
+        assert_eq!(day_totals(&c, "2026-11-26"), (0, 0));
+        drop(c);
+        let _ = std::fs::remove_file(&db_p);
+    }
+
+    #[test]
+    fn backup_and_restore_tsdb_v2_and_legacy_speedmeter() {
+        let live_p = temp_path("live-src.db");
+        let bak_p = temp_path("backup-snap.db");
+        let rest_p = temp_path("restored-dst.db");
+        for p in [&live_p, &bak_p, &rest_p] {
+            let _ = std::fs::remove_file(p);
+        }
+
+        let mut src = open_writer(&live_p).unwrap();
+        write_minute(
+            &mut src,
+            &MinuteRecord {
+                ts: 1_700_003_600,
+                day: "2026-11-25".into(),
+                rx: 12_000,
+                tx: 3_000,
+                wan_rx: 11_000,
+                wan_tx: 2_500,
+                cpu_avg: 22.0,
+                cpu_peak: 55.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_apps(
+            &mut src,
+            &AppMinute {
+                hour: 1_700_003_600 / 3600 * 3600,
+                day: "2026-11-25".into(),
+                rows: vec![AppDelta {
+                    key: r"C:\Apps\chrome.exe".into(),
+                    name: "Chrome".into(),
+                    file: "chrome.exe".into(),
+                    rx: 10_000,
+                    tx: 2_000,
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+        drop(src);
+
+        backup_to_path(&live_p, &bak_p).unwrap();
+        assert!(bak_p.exists());
+
+        let mut dst = open_writer(&rest_p).unwrap();
+        let summary = restore_from_path(&mut dst, &bak_p, true).unwrap();
+        assert_eq!(summary.source, RestoreSource::OmniMeterBackup);
+        assert_eq!(summary.days_imported, 1);
+        assert_eq!(summary.apps_imported, 1);
+        assert_eq!(day_totals(&dst, "2026-11-25"), (12_000, 3_000));
+        let apps = apps_between(&dst, "2026-11-01", "2026-11-30");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Chrome");
+
+        drop(dst);
+        for p in [&live_p, &bak_p, &rest_p] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    #[test]
+    fn failed_backup_preserves_previous_snapshot_and_rejects_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.db");
+        let backup = dir.path().join("safe.db");
+        let db = open_writer(&source).unwrap();
+        backup_to_path(&source, &backup).unwrap();
+        let bytes = std::fs::read(&backup).unwrap();
+        assert!(backup_to_path(&dir.path().join("absent.db"), &backup).is_err());
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_to_path(&source, &source).is_err());
+        let alias = dir.path().join("hard-link.db");
+        std::fs::hard_link(&source, &alias).unwrap();
+        assert!(backup_to_path(&source, &alias).is_err());
+        assert_eq!(
+            db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn older_backup_cannot_replace_part_of_a_local_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        let backup = dir.path().join("snapshot.db");
+        let mut db = open_writer(&live).unwrap();
+        let ts = 1700000040;
+        let day: String = db
+            .query_row("SELECT date(?1,'unixepoch','localtime')", [ts], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut rec = MinuteRecord {
+            ts,
+            day: day.clone(),
+            rx: 100,
+            cpu_avg: 10.0,
+            sample_count: 1,
+            wan_samples: 1,
+            ping_samples: vec![3.0],
+            ..Default::default()
+        };
+        write_minute(&mut db, &rec).unwrap();
+        backup_to_path(&live, &backup).unwrap();
+        rec.rx = 900;
+        rec.cpu_avg = 40.0;
+        rec.sample_count = 2;
+        rec.ping_samples = vec![6.0, 9.0];
+        write_minute(&mut db, &rec).unwrap();
+        assert_eq!(
+            restore_from_path(&mut db, &backup, false)
+                .unwrap()
+                .days_imported,
+            0
+        );
+        assert_eq!(day_totals(&db, &day).0, 1000);
+        let row = recent_minutes(&db, 1).pop().unwrap();
+        assert_eq!((row.rx, row.sample_count, row.wan_samples), (1000, 3, 2));
+        assert_eq!(
+            (row.cpu_avg, row.ping_avg_ms, row.ping_p95_ms),
+            (30.0, 6.0, 9.0)
+        );
+        let invalid = dir.path().join("unrelated.db");
+        Connection::open(&invalid)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated(id INTEGER)")
+            .unwrap();
+        assert!(restore_from_path(&mut db, &invalid, true).is_err());
+        assert_eq!(day_totals(&db, &day).0, 1000);
+    }
+
+    #[test]
+    fn app_failure_rolls_back_the_entire_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_writer(&dir.path().join("live.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_app BEFORE INSERT ON app_day BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        let rec = MinuteRecord {
+            ts: 120,
+            day: "2000-05-10".into(),
+            rx: 900,
+            ..Default::default()
+        };
+        let apps = AppMinute {
+            hour: 0,
+            day: rec.day.clone(),
+            rows: vec![AppDelta {
+                key: "app".into(),
+                rx: 800,
+                ..Default::default()
+            }],
+        };
+        assert!(write_bucket(&mut db, &rec, &apps).is_err());
+        assert_eq!(day_totals(&db, &rec.day), (0, 0));
+        assert!(recent_minutes(&db, 1).is_empty());
+    }
+}

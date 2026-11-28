@@ -1,0 +1,124 @@
+//! `omnimeter-service.exe`: Least-privilege `LocalService` ETW telemetry service.
+//!
+//! Improvements over SpeedMeter:
+//! * Decouples `ProcessTrace` callback from all heavy lookups via a bounded channel
+//!   so ETW buffers never stall on `WTSEnumerateProcessesW` or `GetAdaptersAddresses`.
+//! * Publishes 4,096 flow entries (`Global\OmniMeter.Service.v1`).
+//! * Installs to `C:\Program Files\OmniMeter\omnimeter-service.exe` under `OmniMeterTelemetry`.
+
+#![windows_subsystem = "windows"]
+
+mod counters;
+mod etw;
+mod scm;
+
+use counters::{Counters, Publisher, RawEvent};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>) {
+    let mut note = |line: &str| {
+        if let Some(f) = log.as_mut() {
+            let _ = writeln!(f, "[{}] {line}", chrono::Local::now().format("%H:%M:%S%.3f"));
+        }
+    };
+    let mut publisher = match Publisher::create() {
+        Ok(p) => p,
+        Err(e) => {
+            note(&format!("can't create shared table: {e}"));
+            return;
+        }
+    };
+
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<RawEvent>(65_536);
+    let shared: &'static etw::Shared = Box::leak(Box::new(etw::Shared::new(ev_tx)));
+
+    let agg_stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let counters_handle = std::thread::Builder::new()
+        .name("omnimeter-svc-agg".into())
+        .spawn(move || {
+            let mut counters = Counters::new();
+            let mut last_pub = Instant::now();
+            while !agg_stop.load(Ordering::Acquire) {
+                match ev_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(ev) => {
+                        counters.apply(ev);
+                        while let Ok(more) = ev_rx.try_recv() {
+                            counters.apply(more);
+                            if last_pub.elapsed() >= Duration::from_millis(450) {
+                                break;
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if last_pub.elapsed() >= Duration::from_millis(450) {
+                    counters.publish(&mut publisher, shared);
+                    last_pub = Instant::now();
+                }
+            }
+        })
+        .ok();
+
+    let wait = |secs: u64| {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        let mut session = match etw::Session::start() {
+            Ok(s) => s,
+            Err((code, text)) => {
+                note(&format!("{text} ({code})"));
+                wait(30);
+                continue;
+            }
+        };
+        note("OmniMeter ETW trace started");
+        let consumer = std::thread::spawn(move || etw::consume(shared));
+        std::thread::sleep(Duration::from_millis(400));
+        session.request_rundown();
+
+        while !stop.load(Ordering::Acquire) && !consumer.is_finished() {
+            std::thread::sleep(Duration::from_millis(500));
+            let lost = session.events_lost() + shared.dropped.load(Ordering::Relaxed);
+            shared.latest_lost.store(lost, Ordering::Relaxed);
+        }
+        session.stop();
+        let _ = consumer.join();
+        drop(session);
+        if !stop.load(Ordering::Acquire) {
+            wait(10);
+        }
+    }
+    agg_stop.store(true, Ordering::Release);
+    if let Some(h) = counters_handle {
+        let _ = h.join();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--install") => std::process::exit(scm::install() as i32),
+        Some("--uninstall") => std::process::exit(scm::uninstall() as i32),
+        Some("--run") => {
+            let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(15);
+            let log = args.get(3).and_then(|p| std::fs::File::create(p).ok());
+            let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(secs));
+                stop.store(true, Ordering::Release);
+            });
+            run(stop, log);
+        }
+        _ => {
+            scm::dispatch();
+        }
+    }
+}

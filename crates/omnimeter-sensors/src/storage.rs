@@ -1,0 +1,389 @@
+//! Logical disk capacity, live throughput (`IOCTL_DISK_PERFORMANCE`),
+//! physical volume-to-disk mapping, real hardware model/bus names, and SMART temperature.
+
+use omnimeter_ipc::shm::LiveDisk;
+use std::collections::HashMap;
+use std::time::Instant;
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    BusTypeNvme, BusTypeSata, BusTypeUsb, CreateFileW, GetDiskFreeSpaceExW,
+    GetLogicalDriveStringsW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceProperty, StorageDeviceTemperatureProperty,
+    DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE, IOCTL_STORAGE_QUERY_PROPERTY,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, STORAGE_TEMPERATURE_DATA_DESCRIPTOR,
+    VOLUME_DISK_EXTENTS,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+
+struct PrevPerf {
+    read: u64,
+    write: u64,
+    at: Instant,
+}
+
+/// Stateful per-volume disk throughput, hardware identity, & thermal sampler.
+pub struct DiskSampler {
+    prev: HashMap<String, PrevPerf>,
+    cached: Vec<LiveDisk>,
+    tick: u64,
+}
+
+impl Default for DiskSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiskSampler {
+    pub fn new() -> Self {
+        Self {
+            prev: HashMap::new(),
+            cached: Vec::new(),
+            tick: 0,
+        }
+    }
+
+    pub fn sample(&mut self) -> Vec<LiveDisk> {
+        let now = Instant::now();
+        // Refresh volume geometry, hardware names, & temperature every 6 ticks (6s).
+        if self.tick.is_multiple_of(6) || self.cached.is_empty() {
+            let prev_rates: HashMap<String, (f32, f32)> = self
+                .cached
+                .iter()
+                .map(|d| (d.mount.clone(), (d.read_bps, d.write_bps)))
+                .collect();
+            self.cached = sample_volume_geometry();
+            for d in &mut self.cached {
+                if let Some(&(r, w)) = prev_rates.get(&d.mount) {
+                    d.read_bps = r;
+                    d.write_bps = w;
+                }
+            }
+        }
+        self.tick += 1;
+
+        for disk in &mut self.cached {
+            disk.read_bps = 0.0;
+            disk.write_bps = 0.0;
+            if let Some((read_bytes, write_bytes)) = volume_io_counters(&disk.mount) {
+                if let Some(prev) = self.prev.get_mut(&disk.mount) {
+                    let dt = now.duration_since(prev.at).as_secs_f64();
+                    if dt > 0.05 {
+                        let dr = read_bytes.saturating_sub(prev.read) as f64;
+                        let dw = write_bytes.saturating_sub(prev.write) as f64;
+                        disk.read_bps = (dr / dt).min(100_000_000_000.0) as f32;
+                        disk.write_bps = (dw / dt).min(100_000_000_000.0) as f32;
+                        prev.read = read_bytes;
+                        prev.write = write_bytes;
+                        prev.at = now;
+                    }
+                } else {
+                    disk.read_bps = 0.0;
+                    disk.write_bps = 0.0;
+                    self.prev.insert(
+                        disk.mount.clone(),
+                        PrevPerf { read: read_bytes, write: write_bytes, at: now },
+                    );
+                }
+            }
+        }
+        self.cached.clone()
+    }
+}
+
+pub fn sample_disks() -> Vec<LiveDisk> {
+    sample_volume_geometry()
+}
+
+fn sample_volume_geometry() -> Vec<LiveDisk> {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let slice = &buf[..n.min(buf.len())];
+    let mut phys_cache: HashMap<u32, (String, Option<f32>)> = HashMap::new();
+
+    while start < slice.len() {
+        let Some(rel_end) = slice[start..].iter().position(|&c| c == 0) else { break };
+        if rel_end == 0 {
+            break;
+        }
+        let drive = String::from_utf16_lossy(&slice[start..start + rel_end]);
+        let mount = drive.trim_end_matches('\\').to_string();
+        let (mut free, mut total) = (0u64, 0u64);
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(slice[start..].as_ptr()),
+                None,
+                Some(&mut total),
+                Some(&mut free),
+            )
+            .is_ok()
+        };
+        if ok && total > 0 {
+            let mut model = mount.clone();
+            let mut temp_c = 0.0_f32;
+            if let Some(disk_idx) = volume_physical_disk(&mount) {
+                let (hw_name, hw_temp) = phys_cache
+                    .entry(disk_idx)
+                    .or_insert_with(|| {
+                        let desc = physical_drive_model(disk_idx).unwrap_or_default();
+                        let temp = physical_drive_temp(disk_idx);
+                        (desc, temp)
+                    });
+                if !hw_name.is_empty() {
+                    model = hw_name.clone();
+                }
+                if let Some(t) = *hw_temp {
+                    temp_c = t;
+                }
+            }
+            out.push(LiveDisk {
+                model,
+                mount,
+                temp_c,
+                free_bytes: free,
+                total_bytes: total,
+                ..Default::default()
+            });
+        }
+        start += rel_end + 1;
+    }
+    out
+}
+
+fn volume_physical_disk(mount: &str) -> Option<u32> {
+    let dev = format!(r"\\.\{}", mount.trim_end_matches('\\'));
+    let path = HSTRING::from(dev);
+    let h = unsafe {
+        CreateFileW(
+            &path,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    }
+    .ok()?;
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut ext = VOLUME_DISK_EXTENTS::default();
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            None,
+            0,
+            Some(&mut ext as *mut _ as *mut _),
+            std::mem::size_of::<VOLUME_DISK_EXTENTS>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if ok && ext.NumberOfDiskExtents > 0 {
+        Some(ext.Extents[0].DiskNumber)
+    } else {
+        None
+    }
+}
+
+fn physical_drive_model(index: u32) -> Option<String> {
+    let path = HSTRING::from(format!(r"\\.\PhysicalDrive{index}"));
+    let h = unsafe {
+        CreateFileW(
+            &path,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    }
+    .ok()?;
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut out_buf = [0u8; 512];
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const _),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(out_buf.as_mut_ptr() as *mut _),
+            out_buf.len() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if !ok || (bytes as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return None;
+    }
+    let desc = unsafe { &*(out_buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+    let read_cstr = |off: u32| -> String {
+        let o = off as usize;
+        if o == 0 || o >= bytes as usize {
+            return String::new();
+        }
+        let sl = &out_buf[o..bytes as usize];
+        let end = sl.iter().position(|&b| b == 0).unwrap_or(sl.len());
+        String::from_utf8_lossy(&sl[..end]).trim().to_string()
+    };
+    let vendor = read_cstr(desc.VendorIdOffset);
+    let product = read_cstr(desc.ProductIdOffset);
+    let name = if !vendor.is_empty() && !product.is_empty() && !product.starts_with(&vendor) {
+        format!("{vendor} {product}")
+    } else if !product.is_empty() {
+        product
+    } else {
+        vendor
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let bus = if desc.BusType == BusTypeNvme {
+        "NVMe · "
+    } else if desc.BusType == BusTypeSata {
+        "SATA · "
+    } else if desc.BusType == BusTypeUsb {
+        "USB · "
+    } else if desc.BusType.0 == 8 {
+        "RAID · "
+    } else {
+        ""
+    };
+    Some(format!("{bus}{name}"))
+}
+
+fn volume_io_counters(mount: &str) -> Option<(u64, u64)> {
+    let dev = format!(r"\\.\{}", mount.trim_end_matches('\\'));
+    let path = HSTRING::from(dev);
+    let h = unsafe {
+        CreateFileW(
+            &path,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    }
+    .ok()?;
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut perf = DISK_PERFORMANCE::default();
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_DISK_PERFORMANCE,
+            None,
+            0,
+            Some(&mut perf as *mut _ as *mut _),
+            std::mem::size_of::<DISK_PERFORMANCE>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if ok && (bytes as usize) >= std::mem::size_of::<DISK_PERFORMANCE>() {
+        Some((perf.BytesRead.max(0) as u64, perf.BytesWritten.max(0) as u64))
+    } else {
+        None
+    }
+}
+
+pub fn physical_drive_temp(index: u32) -> Option<f32> {
+    let path = HSTRING::from(format!(r"\\.\PhysicalDrive{index}"));
+    let h = unsafe {
+        CreateFileW(&path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None)
+            .or_else(|_| CreateFileW(&path, GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None))
+    }
+    .ok()?;
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceTemperatureProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut out_buf = [0u8; 512];
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const _),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(out_buf.as_mut_ptr() as *mut _),
+            out_buf.len() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if !ok || (bytes as usize) < std::mem::size_of::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>() {
+        return None;
+    }
+    let desc = unsafe { &*(out_buf.as_ptr() as *const STORAGE_TEMPERATURE_DATA_DESCRIPTOR) };
+    if desc.InfoCount > 0 {
+        let temp = desc.TemperatureInfo[0].Temperature;
+        if (1..130).contains(&temp) {
+            return Some(temp as f32);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_sampler_enumerates_volumes_and_computes_non_negative_deltas() {
+        let mut s = DiskSampler::new();
+        let first = s.sample();
+        assert!(!first.is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let second = s.sample();
+        assert_eq!(first.len(), second.len());
+        assert!(second.iter().all(|d| d.read_bps >= 0.0 && d.write_bps >= 0.0));
+    }
+}

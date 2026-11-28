@@ -1,0 +1,1059 @@
+//! Custom high-precision telemetry charts built on `gpui_kit::component::plot`
+//! and `PathBuilder` canvases.
+//!
+//! Solves `gpui_base::plot::shape::Area`'s hardcoded 1px stroke by layering a
+//! smooth vertical gradient `Area` fill beneath a `Line` with explicit
+//! stroke widths (2.25px primary / 1.85px secondary), and adds a stacked
+//! Coral/Indigo `HistoryTrafficChart` plus Catmull-Rom `SparklineCurve`
+//! canvases for the Pill Designer preview and Diagnostics latency chart.
+
+use std::rc::Rc;
+
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::plot::label::{TEXT_GAP, TEXT_SIZE, Text, measure_text_width};
+use gpui_kit::component::plot::scale::{Scale, ScaleBand, ScaleLinear, ScalePoint};
+use gpui_kit::component::plot::shape::{Bar, BarAlignment};
+use gpui_kit::component::plot::tooltip::{CrossLine, Dot, PlotHover, Tooltip, TooltipState};
+use gpui_kit::component::plot::{
+    AxisText, Grid, Plot, PlotAxis, PlotElement, PlotLabel, axis_gutter,
+};
+use gpui_kit::*;
+
+/// Builds a Fritsch–Carlson monotone cubic Bezier path through `pts`, clamping control
+/// points inside `[min_y, max_y]` so flat baselines transitioning into sharp telemetry
+/// spikes never overshoot below the zero baseline or above chart bounds.
+fn build_monotone_curve(
+    pts: &[Point<Pixels>],
+    min_y: f32,
+    max_y: f32,
+    builder: &mut PathBuilder,
+) {
+    let n = pts.len();
+    if n == 0 {
+        return;
+    }
+    builder.move_to(pts[0]);
+    if n == 1 {
+        return;
+    }
+    if n == 2 {
+        builder.line_to(pts[1]);
+        return;
+    }
+
+    let mut d = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let dx = pts[i + 1].x.as_f32() - pts[i].x.as_f32();
+        let dy = pts[i + 1].y.as_f32() - pts[i].y.as_f32();
+        d.push(if dx.abs() > 1e-4 { dy / dx } else { 0.0 });
+    }
+
+    let mut m = vec![0.0_f32; n];
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for i in 1..n - 1 {
+        if d[i - 1] * d[i] > 0.0 {
+            m[i] = 2.0 * d[i - 1] * d[i] / (d[i - 1] + d[i]);
+        }
+    }
+
+    for i in 0..n - 1 {
+        let di = d[i];
+        if di.abs() < 1e-6 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / di;
+            let b = m[i + 1] / di;
+            let s = a * a + b * b;
+            if s > 9.0 {
+                let tau = 3.0 / s.sqrt();
+                m[i] = tau * a * di;
+                m[i + 1] = tau * b * di;
+            }
+        }
+    }
+
+    for i in 0..n - 1 {
+        let x0 = pts[i].x.as_f32();
+        let y0 = pts[i].y.as_f32();
+        let x1 = pts[i + 1].x.as_f32();
+        let y1 = pts[i + 1].y.as_f32();
+        let dx3 = (x1 - x0) / 3.0;
+        let c1y = (y0 + m[i] * dx3).clamp(min_y, max_y);
+        let c2y = (y1 - m[i + 1] * dx3).clamp(min_y, max_y);
+        builder.cubic_bezier_to(pts[i + 1], point(px(x0 + dx3), px(c1y)), point(px(x1 - dx3), px(c2y)));
+    }
+}
+
+const HOVER_DOT_SIZE: Pixels = px(8.0);
+const HOVER_HALO_SIZE: Pixels = px(20.0);
+const MIN_VALUE_AXIS_GAP: f32 = 36.0;
+
+#[inline]
+fn chart_axis_gap() -> f32 {
+    axis_gutter(px(TEXT_SIZE))
+}
+
+#[derive(Clone)]
+pub struct ChartSeries<T: 'static> {
+    pub name: SharedString,
+    pub stroke: Hsla,
+    pub stroke_width: f32,
+    pub fill_top_alpha: f32,
+    pub fill_bottom_alpha: f32,
+    pub y: Rc<dyn Fn(&T) -> f64>,
+}
+
+impl<T: 'static> ChartSeries<T> {
+    pub fn new(
+        name: impl Into<SharedString>,
+        stroke: Hsla,
+        stroke_width: f32,
+        y: impl Fn(&T) -> f64 + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            stroke,
+            stroke_width,
+            fill_top_alpha: 0.26,
+            fill_bottom_alpha: 0.01,
+            y: Rc::new(y),
+        }
+    }
+
+    pub fn fill_alpha(mut self, top: f32, bottom: f32) -> Self {
+        self.fill_top_alpha = top;
+        self.fill_bottom_alpha = bottom;
+        self
+    }
+}
+
+type TooltipValueFn<T> = Rc<dyn Fn(&T, usize, f64) -> SharedString>;
+type PointChartScales = (ScalePoint<usize>, ScaleLinear<f64>, (f64, f64, f32, f32));
+type BandChartScales = (ScaleBand<usize>, ScaleLinear<f64>, (f64, f64, f32, f32));
+
+/// Multi-series smooth telemetry area + thick stroke chart with responsive gutter,
+/// dashed grid, reference lines, and interactive crosshair tooltip.
+pub struct TelemetryAreaChart<T: 'static> {
+    id: ElementId,
+    data: Vec<T>,
+    x: Rc<dyn Fn(&T) -> SharedString>,
+    series: Vec<ChartSeries<T>>,
+    y_domain: Option<(f64, f64)>,
+    min_y_ceil: f64,
+    y_tick_count: usize,
+    y_tick_format: Rc<dyn Fn(f64) -> SharedString>,
+    tooltip_value: Option<TooltipValueFn<T>>,
+    x_tick_count: Option<usize>,
+    reference_lines: Vec<f64>,
+    y_label_gap: f32,
+}
+
+impl<T: 'static> TelemetryAreaChart<T> {
+    pub fn new<I>(
+        id: impl Into<ElementId>,
+        data: I,
+        x: impl Fn(&T) -> SharedString + 'static,
+    ) -> Self
+    where
+        I: IntoIterator<Item = T>,
+    {
+        Self {
+            id: id.into(),
+            data: data.into_iter().collect(),
+            x: Rc::new(x),
+            series: Vec::new(),
+            y_domain: None,
+            min_y_ceil: 1.0,
+            y_tick_count: 5,
+            y_tick_format: Rc::new(|v| {
+                if (v - v.round()).abs() < 0.05 {
+                    format!("{:.0}", v).into()
+                } else {
+                    format!("{:.1}", v).into()
+                }
+            }),
+            tooltip_value: None,
+            x_tick_count: Some(5),
+            reference_lines: Vec::new(),
+            y_label_gap: MIN_VALUE_AXIS_GAP,
+        }
+    }
+
+    pub fn series(mut self, series: ChartSeries<T>) -> Self {
+        self.series.push(series);
+        self
+    }
+
+    pub fn y_domain(mut self, min: f64, max: f64) -> Self {
+        self.y_domain = Some((min, max));
+        self
+    }
+
+    pub fn min_y_ceil(mut self, ceil: f64) -> Self {
+        self.min_y_ceil = ceil.max(0.01);
+        self
+    }
+
+    pub fn y_tick_count(mut self, count: usize) -> Self {
+        self.y_tick_count = count.max(2);
+        self
+    }
+
+    pub fn y_tick_format<S: Into<SharedString> + 'static>(
+        mut self,
+        f: impl Fn(f64) -> S + 'static,
+    ) -> Self {
+        self.y_tick_format = Rc::new(move |v| f(v).into());
+        self
+    }
+
+    pub fn tooltip_value<S: Into<SharedString> + 'static>(
+        mut self,
+        f: impl Fn(&T, usize, f64) -> S + 'static,
+    ) -> Self {
+        self.tooltip_value = Some(Rc::new(move |d, ix, v| f(d, ix, v).into()));
+        self
+    }
+
+    pub fn x_tick_count(mut self, count: usize) -> Self {
+        self.x_tick_count = Some(count.max(2));
+        self
+    }
+
+    pub fn reference_lines(mut self, vals: Vec<f64>) -> Self {
+        self.reference_lines = vals;
+        self
+    }
+
+    fn value_bounds(&self) -> (f64, f64) {
+        if let Some((lo, hi)) = self.y_domain {
+            if (hi - lo).abs() > 1e-9 {
+                return (lo, hi);
+            }
+            return (lo, lo + self.min_y_ceil);
+        }
+        let mut hi = 0.0_f64;
+        for d in &self.data {
+            for s in &self.series {
+                let v = (s.y)(d);
+                if v.is_finite() {
+                    hi = hi.max(v);
+                }
+            }
+        }
+        let top = (hi * 1.12).max(self.min_y_ceil);
+        (0.0, top)
+    }
+
+    fn scales(&self, bounds: Bounds<Pixels>) -> Option<PointChartScales> {
+        if self.data.is_empty() || self.series.is_empty() {
+            return None;
+        }
+        let w = bounds.size.width.as_f32() - self.y_label_gap;
+        let h = bounds.size.height.as_f32() - chart_axis_gap();
+        if w < 12.0 || h < 12.0 {
+            return None;
+        }
+
+        let x_scale = ScalePoint::new(0..self.data.len(), [self.y_label_gap, self.y_label_gap + w]);
+
+        let (lo, hi) = self.value_bounds();
+        let top_pad = 8.0_f32.min(h * 0.12);
+        let bottom_pad = 1.0_f32;
+        let y_scale = ScaleLinear::new([lo, hi], [h - bottom_pad, top_pad]);
+
+        Some((x_scale, y_scale, (lo, hi, top_pad, h - bottom_pad)))
+    }
+
+    fn y_ticks(&self, extent: (f64, f64, f32, f32)) -> Vec<(f64, f32)> {
+        let (lo, hi, top, bottom) = extent;
+        let n = self.y_tick_count.max(2);
+        if (hi - lo).abs() < 1e-9 {
+            return vec![(lo, bottom)];
+        }
+        (0..n)
+            .map(|i| {
+                let frac = 1.0 - (i as f64 / (n - 1) as f64);
+                let val = lo + (hi - lo) * frac;
+                let y = bottom - frac as f32 * (bottom - top);
+                (val, y)
+            })
+            .collect()
+    }
+
+    fn position_of(val: f64, (lo, hi, top, bottom): (f64, f64, f32, f32)) -> Option<f32> {
+        if (hi - lo).abs() < 1e-9 {
+            return None;
+        }
+        Some(bottom - ((val - lo) / (hi - lo)) as f32 * (bottom - top))
+    }
+}
+
+impl<T: 'static> IntoElement for TelemetryAreaChart<T> {
+    type Element = PlotElement<Self>;
+
+    fn into_element(self) -> Self::Element {
+        PlotElement::new(self)
+    }
+}
+
+impl<T: 'static> Plot for TelemetryAreaChart<T> {
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn prepaint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App) -> Vec<AnyElement> {
+        let h = (bounds.size.height.as_f32() - chart_axis_gap()).max(16.0);
+        let top_pad = 8.0_f32.min(h * 0.12);
+        let (lo, hi) = self.value_bounds();
+        let extent = (lo, hi, top_pad, h - 1.0);
+        let mut max_w = MIN_VALUE_AXIS_GAP;
+        for (val, _) in self.y_ticks(extent) {
+            let txt = (self.y_tick_format)(val);
+            let tw = measure_text_width(&txt, px(TEXT_SIZE), window) + TEXT_GAP * 3.0;
+            max_w = max_w.max(tw);
+        }
+        self.y_label_gap = max_w;
+        vec![]
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some((x_scale, y_scale, extent)) = self.scales(bounds) else {
+            return;
+        };
+
+        let left = self.y_label_gap;
+        let height = bounds.size.height.as_f32() - chart_axis_gap();
+        let plot_bounds = Bounds {
+            origin: bounds.origin + point(px(left), px(0.0)),
+            size: Size::new(bounds.size.width - px(left), px(height)),
+        };
+
+        // Horizontal gridlines aligned with domain tick values (excluding bottom baseline)
+        let ticks = self.y_ticks(extent);
+        let grid_ys: Vec<f32> = ticks.iter().take(ticks.len().saturating_sub(1)).map(|&(_, y)| y).collect();
+        Grid::new()
+            .y(grid_ys)
+            .stroke(cx.theme().chart_grid)
+            .dash_array(&[px(3.0), px(3.0)])
+            .paint(&plot_bounds, window);
+
+        // Optional reference lines (e.g. 50% / 100%)
+        let ref_rows: Vec<f32> = self
+            .reference_lines
+            .iter()
+            .filter_map(|v| Self::position_of(*v, extent))
+            .filter(|y| (2.0..=height - 2.0).contains(y))
+            .collect();
+        if !ref_rows.is_empty() {
+            Grid::new()
+                .y(ref_rows)
+                .stroke(cx.theme().muted_foreground.opacity(0.28))
+                .dash_array(&[px(4.0), px(3.0)])
+                .paint(&plot_bounds, window);
+        }
+
+        // X axis labels aligned inside plot bounds
+        let mut x_labels = Vec::new();
+        let n = self.data.len();
+        let target_ticks = self.x_tick_count.unwrap_or(5).min(n.max(1));
+        if n > 0 {
+            let color = cx.theme().muted_foreground;
+            if n == 1 {
+                if let Some(tx) = x_scale.tick_at(0) {
+                    x_labels.push(
+                        AxisText::new((self.x)(&self.data[0]), tx - left, color)
+                            .align(TextAlign::Left),
+                    );
+                }
+            } else {
+                for k in 0..target_ticks {
+                    let ix = (k as f32 * (n - 1) as f32 / (target_ticks - 1).max(1) as f32)
+                        .round() as usize;
+                    if let Some(tx) = x_scale.tick_at(ix) {
+                        let align = if ix == 0 {
+                            TextAlign::Left
+                        } else if ix >= n - 1 {
+                            TextAlign::Right
+                        } else {
+                            TextAlign::Center
+                        };
+                        x_labels.push(
+                            AxisText::new((self.x)(&self.data[ix]), tx - left, color).align(align),
+                        );
+                    }
+                }
+            }
+        }
+
+        let axis_bounds = Bounds {
+            origin: bounds.origin + point(px(left), px(0.0)),
+            size: Size::new(bounds.size.width - px(left), bounds.size.height),
+        };
+        PlotAxis::new()
+            .stroke(cx.theme().border.opacity(0.8))
+            .x(height)
+            .x_label(x_labels)
+            .paint(&axis_bounds, window, cx);
+
+        // Clip plotted series cleanly inside the plot region
+        let mask = ContentMask {
+            bounds: Bounds::from_corners(
+                bounds.origin + point(px(left - 2.0), px(-2.0)),
+                gpui_kit::point(bounds.right() + px(2.0), bounds.top() + px(height + 2.0)),
+            ),
+        };
+
+        let series_refs = &self.series;
+        let data_ref = &self.data;
+        let (_, _, top_pad, bottom_pad) = extent;
+        let min_y_px = bounds.top().as_f32() + top_pad - 1.0;
+        let max_y_px = bounds.top().as_f32() + bottom_pad;
+        let base_y_px = bounds.top().as_f32() + height;
+
+        let mut segments = Vec::new();
+        for series in series_refs {
+            let mut segment = Vec::new();
+            for (i, d) in data_ref.iter().enumerate() {
+                let value = (series.y)(d);
+                let screen = x_scale.tick_at(i).zip(y_scale.tick(&value));
+                if let Some((x, y)) = screen.filter(|(_,y)| value.is_finite() && y.is_finite()) {
+                    segment.push(bounds.origin + point(px(x), px(y)));
+                } else if !segment.is_empty() {
+                    segments.push((series, std::mem::take(&mut segment)));
+                }
+            }
+            if !segment.is_empty() { segments.push((series, segment)); }
+        }
+
+        window.with_content_mask(Some(mask), |window| {
+            // Paint translucent gradient fills back-to-front (secondary first so primary sits crisp on top)
+            for (s, pts) in segments.iter().rev() {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let mut area_builder = PathBuilder::fill();
+                build_monotone_curve(pts, min_y_px, max_y_px, &mut area_builder);
+                area_builder.line_to(point(pts[pts.len() - 1].x, px(base_y_px)));
+                area_builder.line_to(point(pts[0].x, px(base_y_px)));
+                area_builder.close();
+                if let Ok(path) = area_builder.build() {
+                    let fill = linear_gradient(
+                        0.0,
+                        linear_color_stop(s.stroke.opacity(s.fill_bottom_alpha), 0.0),
+                        linear_color_stop(s.stroke.opacity(s.fill_top_alpha), 1.0),
+                    );
+                    window.paint_path(path, fill);
+                }
+            }
+
+            // Paint thick crisp monotone Bezier strokes on top
+            for (s, pts) in segments.iter().rev() {
+                if pts.len() == 1 {
+                    window.paint_quad(fill(Bounds::new(pts[0] - point(px(1.5), px(1.5)), size(px(3.),px(3.))), s.stroke));
+                    continue;
+                }
+                let mut stroke_builder = PathBuilder::stroke(px(s.stroke_width));
+                build_monotone_curve(pts, min_y_px, max_y_px, &mut stroke_builder);
+                if let Ok(path) = stroke_builder.build() {
+                    window.paint_path(path, s.stroke);
+                }
+            }
+        });
+
+        // Paint Y-axis labels in left gutter aligned exactly to domain ticks
+        let label_color = cx.theme().muted_foreground;
+        let y_labels = ticks
+            .into_iter()
+            .map(|(val, y)| {
+                let txt = (self.y_tick_format)(val);
+                let top = (y - TEXT_SIZE / 2.0).clamp(0.0, (height - TEXT_SIZE).max(0.0));
+                Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color).align(TextAlign::Right)
+            })
+            .collect();
+        PlotLabel::new(y_labels).paint(&bounds, window, cx);
+    }
+
+    fn tooltip_state(&self, position: Point<Pixels>, bounds: Bounds<Pixels>, _cx: &App) -> Option<TooltipState> {
+        let (x_scale, y_scale, _) = self.scales(bounds)?;
+        let height = bounds.size.height.as_f32() - chart_axis_gap();
+        if position.y.as_f32() > height || position.x.as_f32() < self.y_label_gap {
+            return None;
+        }
+        let ix = x_scale.nearest_index(position.x.as_f32());
+        let d = self.data.get(ix)?;
+        let tx = x_scale.tick_at(ix)?;
+        let dots = self
+            .series
+            .iter()
+            .filter(|s| (s.y)(d).is_finite())
+            .filter_map(|s| Some(point(px(tx), px(y_scale.tick(&(s.y)(d))?))))
+            .collect();
+        Some(TooltipState::new(ix, point(px(tx), position.y), dots))
+    }
+
+    fn tooltip(
+        &self,
+        state: &TooltipState,
+        cursor: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let d = self.data.get(state.index)?;
+        let height = bounds.size.height.as_f32() - chart_axis_gap();
+        let mut tip = Tooltip::new(cursor, bounds.size)
+            .gap(px(8.0))
+            .cross_line(CrossLine::new(state.cross_line).height(height))
+            .dots(state.dots.iter().enumerate().map(|(i, p)| {
+                let color = self
+                    .series
+                    .iter().filter(|s| (s.y)(d).is_finite()).nth(i)
+                    .map(|s| s.stroke)
+                    .unwrap_or(cx.theme().primary);
+                Dot::new(*p)
+                    .size(HOVER_DOT_SIZE)
+                    .halo(HOVER_HALO_SIZE)
+                    .stroke(cx.theme().background)
+                    .fill(color)
+            }))
+            .title((self.x)(d));
+
+        for (i, s) in self.series.iter().enumerate() {
+            let v = (s.y)(d);
+            let txt = if !v.is_finite() { "No sample".into() } else if let Some(fmt) = &self.tooltip_value {
+                fmt(d, i, v)
+            } else {
+                (self.y_tick_format)(v)
+            };
+            tip = tip.row(s.stroke, s.name.clone(), txt);
+        }
+
+        Some(tip.into_any_element())
+    }
+}
+
+/// Stacked bar plot for History Traffic (Download bottom in primary Coral, Upload
+/// stacked on top in cool steel-blue `chart_2`) with zero duplicate Y ticks and
+/// rich Down + Up + Total tooltips.
+pub struct StackedTrafficChart<T: 'static> {
+    id: ElementId,
+    data: Vec<T>,
+    band: Rc<dyn Fn(&T) -> SharedString>,
+    title: Rc<dyn Fn(&T) -> SharedString>,
+    rx: Rc<dyn Fn(&T) -> f64>,
+    tx: Rc<dyn Fn(&T) -> f64>,
+    format_bytes: Rc<dyn Fn(f64) -> SharedString>,
+    y_label_gap: f32,
+    hover_index: Option<usize>,
+    hover_focus: f32,
+}
+
+impl<T: 'static> StackedTrafficChart<T> {
+    pub fn new<I>(
+        id: impl Into<ElementId>,
+        data: I,
+        band: impl Fn(&T) -> SharedString + 'static,
+        rx: impl Fn(&T) -> f64 + 'static,
+        tx: impl Fn(&T) -> f64 + 'static,
+        format_bytes: impl Fn(f64) -> SharedString + 'static,
+    ) -> Self
+    where
+        I: IntoIterator<Item = T>,
+    {
+        let band_rc: Rc<dyn Fn(&T) -> SharedString> = Rc::new(band);
+        Self {
+            id: id.into(),
+            data: data.into_iter().collect(),
+            band: band_rc.clone(),
+            title: band_rc,
+            rx: Rc::new(rx),
+            tx: Rc::new(tx),
+            format_bytes: Rc::new(format_bytes),
+            y_label_gap: MIN_VALUE_AXIS_GAP,
+            hover_index: None,
+            hover_focus: 0.0,
+        }
+    }
+
+    pub fn tooltip_title(mut self, title: impl Fn(&T) -> SharedString + 'static) -> Self {
+        self.title = Rc::new(title);
+        self
+    }
+
+    fn max_total(&self) -> f64 {
+        let mut mx = 0.0_f64;
+        for d in &self.data {
+            mx = mx.max((self.rx)(d).max(0.0) + (self.tx)(d).max(0.0));
+        }
+        (mx * 1.12).max(1024.0)
+    }
+
+    fn scales(&self, bounds: Bounds<Pixels>) -> Option<BandChartScales> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let w = bounds.size.width.as_f32() - self.y_label_gap;
+        let h = bounds.size.height.as_f32() - chart_axis_gap();
+        if w < 12.0 || h < 12.0 {
+            return None;
+        }
+        let band_scale = ScaleBand::new(0..self.data.len(), [self.y_label_gap, self.y_label_gap + w])
+            .padding_inner(0.32)
+            .padding_outer(0.18);
+        let hi = self.max_total();
+        let top_pad = 8.0_f32.min(h * 0.12);
+        let y_scale = ScaleLinear::new([0.0, hi], [h, top_pad]);
+        Some((band_scale, y_scale, (0.0, hi, top_pad, h)))
+    }
+}
+
+impl<T: 'static> IntoElement for StackedTrafficChart<T> {
+    type Element = PlotElement<Self>;
+
+    fn into_element(self) -> Self::Element {
+        PlotElement::new(self)
+    }
+}
+
+impl<T: 'static> Plot for StackedTrafficChart<T> {
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn prepaint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App) -> Vec<AnyElement> {
+        let _h = (bounds.size.height.as_f32() - chart_axis_gap()).max(16.0);
+        let hi = self.max_total();
+        let mut max_w = MIN_VALUE_AXIS_GAP;
+        for i in 0..5 {
+            let val = hi * (1.0 - i as f64 / 4.0);
+            let txt = format_axis_bytes(val.max(0.0));
+            max_w = max_w.max(measure_text_width(&txt, px(TEXT_SIZE), window) + TEXT_GAP * 3.0);
+        }
+        self.y_label_gap = max_w;
+        vec![]
+    }
+
+    fn hover(&mut self, hover: Option<&PlotHover>, _window: &mut Window, _cx: &mut App) {
+        if let Some(h) = hover {
+            self.hover_index = Some(h.state().index);
+            self.hover_focus = h.progress();
+        } else {
+            self.hover_index = None;
+            self.hover_focus = 0.0;
+        }
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some((band_scale, y_scale, (lo, hi, top_pad, height))) = self.scales(bounds) else {
+            return;
+        };
+        let left = self.y_label_gap;
+        let plot_bounds = Bounds {
+            origin: bounds.origin + point(px(left), px(0.0)),
+            size: Size::new(bounds.size.width - px(left), px(height)),
+        };
+
+        let ticks: Vec<(f64, f32)> = (0..5)
+            .map(|i| {
+                let frac = 1.0 - i as f64 / 4.0;
+                let val = lo + (hi - lo) * frac;
+                let y = height - frac as f32 * (height - top_pad);
+                (val, y)
+            })
+            .collect();
+        Grid::new()
+            .y(ticks[..4].iter().map(|&(_, y)| y))
+            .stroke(cx.theme().chart_grid)
+            .dash_array(&[px(3.0), px(3.0)])
+            .paint(&plot_bounds, window);
+
+        let bw = band_scale.band_width().min(32.0);
+        let n = self.data.len();
+        let step = if n > 14 { 2 } else { 1 };
+        let label_color = cx.theme().muted_foreground;
+        let x_labels: Vec<AxisText> = self
+            .data
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                if i % step != 0 && i != n - 1 {
+                    return None;
+                }
+                let tx = band_scale.tick(&i)? + band_scale.band_width() * 0.5 - left;
+                Some(AxisText::new((self.band)(d), tx, label_color).align(TextAlign::Center))
+            })
+            .collect();
+
+        let axis_bounds = Bounds {
+            origin: bounds.origin + point(px(left), px(0.0)),
+            size: Size::new(bounds.size.width - px(left), bounds.size.height),
+        };
+        PlotAxis::new()
+            .stroke(cx.theme().border.opacity(0.8))
+            .x(height)
+            .x_label(x_labels)
+            .paint(&axis_bounds, window, cx);
+
+        let rx_color = cx.theme().primary;
+        let tx_color = cx.theme().chart_2;
+        let rx_fn = &self.rx;
+        let tx_fn = &self.tx;
+        let hover_ix = self.hover_index;
+        let hover_focus = self.hover_focus;
+
+        let alpha_for = move |i: usize| -> f32 {
+            match hover_ix {
+                Some(hi_ix) if hi_ix != i => 1.0 - 0.52 * hover_focus,
+                _ => 1.0,
+            }
+        };
+
+        // Paint Download bars (bottom)
+        let rx_bar = Bar::new()
+            .data(self.data.iter().enumerate())
+            .alignment(BarAlignment::Bottom)
+            .band_width(bw)
+            .cross({
+                let bs = band_scale.clone();
+                move |(i, _)| bs.tick(i).map(|x| x + (bs.band_width() - bw) * 0.5)
+            })
+            .base(move |_| height)
+            .value({
+                let ys = y_scale.clone();
+                let rx_fn = rx_fn.clone();
+                move |(_, d)| {
+                    let r = rx_fn(d).max(0.0);
+                    let t = ys.tick(&r).unwrap_or(height);
+                    Some(if r > 0.0 { t.min(height - 2.0) } else { height })
+                }
+            })
+            .corner_radii(Corners {
+                top_left: px(3.0),
+                top_right: px(3.0),
+                bottom_left: px(0.0),
+                bottom_right: px(0.0),
+            })
+            .fill(move |(i, _), _, align| {
+                let a = alpha_for(*i);
+                linear_gradient(
+                    align.gradient_angle(),
+                    linear_color_stop(rx_color.opacity(0.76 * a), 0.0),
+                    linear_color_stop(rx_color.opacity(0.98 * a), 1.0),
+                )
+            });
+        rx_bar.paint(&bounds, window, cx);
+
+        // Paint Upload bars (stacked atop Download with crisp 1px seam)
+        let tx_bar = Bar::new()
+            .data(self.data.iter().enumerate())
+            .alignment(BarAlignment::Bottom)
+            .band_width(bw)
+            .cross({
+                let bs = band_scale.clone();
+                move |(i, _)| bs.tick(i).map(|x| x + (bs.band_width() - bw) * 0.5)
+            })
+            .base({
+                let ys = y_scale.clone();
+                let rx_fn = rx_fn.clone();
+                move |(_, d)| {
+                    let r = rx_fn(d).max(0.0);
+                    let base_y = ys.tick(&r).unwrap_or(height);
+                    if r > 0.0 {
+                        (base_y.min(height - 2.0) - 1.5).max(top_pad)
+                    } else {
+                        height
+                    }
+                }
+            })
+            .value({
+                let ys = y_scale.clone();
+                let rx_fn = rx_fn.clone();
+                let tx_fn = tx_fn.clone();
+                move |(_, d)| {
+                    let r = rx_fn(d).max(0.0);
+                    let u = tx_fn(d).max(0.0);
+                    if u <= 0.0 {
+                        return None;
+                    }
+                    let tot = (r + u).min(hi);
+                    let base_y = if r > 0.0 {
+                        (ys.tick(&r).unwrap_or(height).min(height - 2.0) - 1.5).max(top_pad)
+                    } else {
+                        height
+                    };
+                    let top_y = ys.tick(&tot).unwrap_or(base_y).min(base_y - 2.0);
+                    Some(top_y.max(top_pad - 2.0))
+                }
+            })
+            .corner_radii(Corners {
+                top_left: px(3.0),
+                top_right: px(3.0),
+                bottom_left: px(0.0),
+                bottom_right: px(0.0),
+            })
+            .fill(move |(i, _), _, _| {
+                let a = alpha_for(*i);
+                Background::from(tx_color.opacity(0.92 * a))
+            });
+        tx_bar.paint(&bounds, window, cx);
+
+        // Paint non-duplicate human Y-axis labels aligned to gridlines
+        let y_labels = ticks
+            .into_iter()
+            .map(|(val, y)| {
+                let txt = format_axis_bytes(val.max(0.0));
+                let top = (y - TEXT_SIZE / 2.0).clamp(0.0, (height - TEXT_SIZE).max(0.0));
+                Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color).align(TextAlign::Right)
+            })
+            .collect();
+        PlotLabel::new(y_labels).paint(&bounds, window, cx);
+    }
+
+    fn tooltip_state(&self, position: Point<Pixels>, bounds: Bounds<Pixels>, _cx: &App) -> Option<TooltipState> {
+        let (band_scale, _, _) = self.scales(bounds)?;
+        let height = bounds.size.height.as_f32() - chart_axis_gap();
+        if position.y.as_f32() > height || position.x.as_f32() < self.y_label_gap {
+            return None;
+        }
+        let ix = band_scale.nearest_index(position.x.as_f32());
+        let cx_pos = band_scale.tick(&ix)? + band_scale.band_width() * 0.5;
+        Some(TooltipState::new(ix, point(px(cx_pos), position.y), vec![]))
+    }
+
+    fn tooltip(
+        &self,
+        state: &TooltipState,
+        cursor: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let (band_scale, _, _) = self.scales(bounds)?;
+        let d = self.data.get(state.index)?;
+        let height = bounds.size.height.as_f32() - chart_axis_gap();
+        let rx_v = (self.rx)(d).max(0.0);
+        let tx_v = (self.tx)(d).max(0.0);
+        let total_v = rx_v + tx_v;
+
+        let tip = Tooltip::new(cursor, bounds.size)
+            .gap(px(8.0))
+            .cross_line(
+                CrossLine::new(state.cross_line)
+                    .band(band_scale.band_width().min(36.0))
+                    .height(height),
+            )
+            .title((self.title)(d))
+            .row(cx.theme().primary, "Download", (self.format_bytes)(rx_v))
+            .row(cx.theme().chart_2, "Upload", (self.format_bytes)(tx_v))
+            .plain_row("Total", (self.format_bytes)(total_v));
+
+        Some(tip.into_any_element())
+    }
+}
+
+/// Formats byte Y-axis tick values without integer-truncation collisions (e.g. "0", "250M", "1.2G").
+pub fn format_axis_bytes(b: f64) -> SharedString {
+    if b <= 1.0 {
+        return "0".into();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    if b >= TB {
+        format!("{:.1}T", b / TB).into()
+    } else if b >= GB {
+        let g = b / GB;
+        if (g - g.round()).abs() < 0.06 {
+            format!("{:.0}G", g).into()
+        } else {
+            format!("{:.1}G", g).into()
+        }
+    } else if b >= MB {
+        let m = b / MB;
+        if m >= 100.0 || (m - m.round()).abs() < 0.08 {
+            format!("{:.0}M", m).into()
+        } else {
+            format!("{:.1}M", m).into()
+        }
+    } else if b >= KB {
+        format!("{:.0}K", b / KB).into()
+    } else {
+        format!("{:.0}B", b).into()
+    }
+}
+
+/// Smooth Catmull-Rom Bezier sparkline canvas with translucent area fill and optional
+/// horizontal dashed threshold guides (used in Pill Designer live preview & Diagnostics).
+pub fn smooth_sparkline(
+    points: Vec<f32>,
+    stroke: Hsla,
+    stroke_width: f32,
+    fill_alpha: f32,
+    y_range: Option<(f32, f32)>,
+    thresholds: Vec<(f32, Hsla)>,
+    show_end_dot: bool,
+) -> impl IntoElement {
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _state, window, _cx| {
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            if w < 6.0 || h < 6.0 || points.len() < 2 {
+                return;
+            }
+
+            let (lo, hi) = match y_range {
+                Some((a, b)) if (b - a).abs() > 1e-4 => (a, b),
+                _ => {
+                    let mut min_v = f32::MAX;
+                    let mut max_v = f32::MIN;
+                    for &v in &points {
+                        if v.is_finite() {
+                            min_v = min_v.min(v);
+                            max_v = max_v.max(v);
+                        }
+                    }
+                    if !min_v.is_finite() || !max_v.is_finite() {
+                        (0.0, 1.0)
+                    } else if (max_v - min_v).abs() < 1e-4 {
+                        (0.0, (max_v * 1.2).max(1.0))
+                    } else {
+                        let pad = (max_v - min_v) * 0.14;
+                        ((min_v - pad).max(0.0), max_v + pad)
+                    }
+                }
+            };
+            let span = (hi - lo).max(1e-4);
+
+            // Paint dashed threshold rules first
+            for (val, col) in &thresholds {
+                if *val >= lo && *val <= hi {
+                    let norm = (*val - lo) / span;
+                    let y = bounds.top() + px(h - 2.0 - norm * (h - 4.0));
+                    let mut dash_x = 0.0_f32;
+                    while dash_x < w {
+                        let seg = 4.0_f32.min(w - dash_x);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.left() + px(dash_x), y),
+                                size(px(seg), px(1.0)),
+                            ),
+                            *col,
+                        ));
+                        dash_x += 7.0;
+                    }
+                }
+            }
+
+            let n = points.len();
+            let usable_h = (h - 3.0).max(2.0);
+            let top_y = bounds.top().as_f32() + 1.5;
+            let base_y = bounds.bottom().as_f32();
+            let left_x = bounds.left().as_f32();
+
+            let pts: Vec<Point<Pixels>> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let t = i as f32 / (n - 1).max(1) as f32;
+                    let norm = ((v - lo) / span).clamp(0.0, 1.0);
+                    let x = left_x + t * w;
+                    let y = top_y + (1.0 - norm) * usable_h;
+                    point(px(x), px(y))
+                })
+                .collect();
+
+            let min_y_px = bounds.top().as_f32();
+            let max_y_px = base_y - 0.5;
+
+            for run in pts.split(|p| !p.y.as_f32().is_finite()).filter(|s| !s.is_empty()) {
+                if run.len() == 1 {
+                    window.paint_quad(fill(Bounds::new(run[0], size(px(2.), px(2.))), stroke));
+                    continue;
+                }
+            if fill_alpha > 0.005 {
+                let mut area_builder = PathBuilder::fill();
+                build_monotone_curve(run, min_y_px, max_y_px, &mut area_builder);
+                area_builder.line_to(point(run[run.len() - 1].x, px(base_y)));
+                area_builder.line_to(point(run[0].x, px(base_y)));
+                area_builder.close();
+                if let Ok(path) = area_builder.build() {
+                    let grad = linear_gradient(
+                        0.0,
+                        linear_color_stop(stroke.opacity(fill_alpha * 0.12), 0.0),
+                        linear_color_stop(stroke.opacity(fill_alpha), 1.0),
+                    );
+                    window.paint_path(path, grad);
+                }
+            }
+
+            let mut stroke_builder = PathBuilder::stroke(px(stroke_width));
+            build_monotone_curve(run, min_y_px, max_y_px, &mut stroke_builder);
+            if let Ok(path) = stroke_builder.build() {
+                window.paint_path(path, stroke);
+            }
+
+            }
+            if show_end_dot {
+                if let Some(last) = pts.last().filter(|p| p.y.as_f32().is_finite()) {
+                    let r = stroke_width.max(1.5) * 1.5;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(last.x - px(r * 1.6), last.y - px(r * 1.6)),
+                            size(px(r * 3.2), px(r * 3.2)),
+                        ),
+                        px(r * 1.6),
+                        stroke.opacity(0.28),
+                        px(0.0),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(last.x - px(r * 0.8), last.y - px(r * 0.8)),
+                            size(px(r * 1.6), px(r * 1.6)),
+                        ),
+                        px(r * 0.8),
+                        stroke,
+                        px(0.0),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
+            }
+        },
+    )
+    .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TelemetryAreaChart, format_axis_bytes};
+
+    #[test]
+    fn history_axis_ticks_avoid_integer_collisions() {
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let ticks: Vec<String> = [0.0, 0.9 * GB, 1.3 * GB, 2.0 * GB, 3.4 * GB]
+            .into_iter()
+            .map(|v| format_axis_bytes(v).to_string())
+            .collect();
+        assert_eq!(ticks, vec!["0", "922M", "1.3G", "2G", "3.4G"]);
+    }
+
+    #[test]
+    fn area_chart_domain_ticks_never_overshoot_100_percent() {
+        let chart = TelemetryAreaChart::new("t", vec![0.0_f64, 50.0, 100.0], |_| "".into())
+            .y_domain(0.0, 100.0)
+            .y_tick_count(5);
+        let ticks = chart.y_ticks((0.0, 100.0, 8.0, 189.0));
+        let vals: Vec<f64> = ticks.iter().map(|&(v, _)| v).collect();
+        let ys: Vec<f32> = ticks.iter().map(|&(_, y)| y).collect();
+        assert_eq!(vals, vec![100.0, 75.0, 50.0, 25.0, 0.0]);
+        assert!((ys[0] - 8.0).abs() < 1e-3);
+        assert!((ys[4] - 189.0).abs() < 1e-3);
+    }
+}

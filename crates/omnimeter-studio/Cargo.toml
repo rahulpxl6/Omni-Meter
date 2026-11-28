@@ -1,0 +1,17 @@
+[package]
+name = "omnimeter-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+omnimeter-core = { workspace = true }
+omnimeter-ipc = { workspace = true }
+omnimeter-sensors = { workspace = true }
+omnimeter-storage = { workspace = true }
+gpui-kit = { workspace = true }
+chrono = { workspace = true }
+image = "0.25"
+smallvec = "1"
+smol = "2"
+windows = { workspace = true }

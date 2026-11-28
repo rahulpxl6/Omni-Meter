@@ -1,0 +1,1394 @@
+//! `omnimeter.exe`: Always-running multi-metric background agent (`~12–15 MB`).
+//!
+//! Responsibilities:
+//! * Samples Network, CPU, RAM, GPU, Storage, Battery, Ping/Wi-Fi every 1s.
+//! * Renders multi-monitor taskbar pills + optional floating OSD overlay.
+//! * Publishes to `Local\OmniMeter.Bus.v1` and persists TSDB v2 records to `telemetry.db`.
+//! * Listens on Named Pipe `\\.\pipe\OmniMeter.Control.v1` and global hotkey (`Alt+Space`).
+
+#![windows_subsystem = "windows"]
+
+mod apps;
+mod sampling;
+mod render;
+mod taskbar;
+mod tray;
+mod widget;
+
+use chrono::Local;
+use omnimeter_core::anim::{RowState, Track};
+use omnimeter_core::config::{self, Config, MetricChip, MultiMonitorMode, PillGrouping, Placement};
+use omnimeter_core::limits;
+use omnimeter_core::sys::{self, APP_USER_MODEL_ID};
+use omnimeter_core::{format, i18n};
+use omnimeter_ipc::control::{self, ControlCommand, ControlReply};
+use omnimeter_ipc::instance_suffix;
+use omnimeter_ipc::shm::{
+    BusWriter, PublishPayload, StudioPage, TelemetrySample,
+    VALID_PING,
+};
+use omnimeter_sensors::memory;
+use omnimeter_sensors::network::NetReading;
+use omnimeter_sensors::probe;
+use omnimeter_storage::{self as tsdb, MinuteRecord, WriteMsg};
+use render::{PillRenderer, PillScene};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use taskbar::SharedTaskbars;
+use tray::Tray;
+use widget::Widget;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, VK_SPACE};
+use windows::Win32::UI::Shell::{
+    SetCurrentProcessExplicitAppUserModelID, SHQueryUserNotificationState, QUNS_BUSY,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_APP_TRAY: u32 = WM_APP + 1;
+pub const WM_APP_RELOAD: u32 = WM_APP + 2;
+pub const WM_APP_QUIT: u32 = WM_APP + 3;
+pub const WM_APP_WIDGET: u32 = WM_APP + 4;
+pub const WM_APP_TOGGLE_OSD: u32 = WM_APP + 5;
+pub const WM_APP_TEST_ALERT: u32 = WM_APP + 6;
+const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
+const WM_APP_SAMPLE: u32 = WM_APP + 7;
+const TIMER_TICK: usize = 1;
+const TIMER_ANIM: usize = 2;
+const HOTKEY_HUD_ID: i32 = 1001;
+const HOTKEY_HUD_ALT_ID: i32 = 1002;
+const NIN_SELECT: u32 = WM_USER;
+const NIN_KEYSELECT: u32 = WM_USER + 1;
+
+pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static STATE: RefCell<Option<Agent>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Agent) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+fn main_class() -> &'static HSTRING {
+    static CLS: std::sync::OnceLock<HSTRING> = std::sync::OnceLock::new();
+    CLS.get_or_init(|| format!("OmniMeter.Agent{}", instance_suffix()).into())
+}
+
+fn main_window() -> Option<HWND> {
+    unsafe { FindWindowW(main_class(), None).ok().filter(|h| !h.is_invalid()) }
+}
+
+fn ink(dark: bool) -> [u8; 3] {
+    omnimeter_core::pill_layout::palette(dark, 0.0, false).ink
+}
+
+fn demo_reading(tick: u64) -> NetReading {
+    let t = (tick % 24) as f64;
+    let down_bps = if t < 14.0 {
+        4.0e3 * (80.0e6f64 / 4.0e3).powf(t / 13.0)
+    } else if t < 18.0 {
+        80.0e6 * (1.0 + 0.08 * (t * 2.7).sin())
+    } else {
+        20.0e3 * (1.0 + 0.5 * (t * 1.3).sin())
+    };
+    let up_bps = down_bps * 0.08;
+    NetReading { measured:true, down_bps, up_bps, rx: down_bps as u64, tx: up_bps as u64 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scene<'a>(
+    cfg: &'a Config,
+    chips: &'a [MetricChip],
+    sample: &TelemetrySample,
+    down: RowState,
+    up: RowState,
+    limit_fraction: Option<f32>,
+    spark_down: &'a VecDeque<f32>,
+    dark: bool,
+    hover: f32,
+    floating: bool,
+    scale: f32,
+) -> PillScene<'a> {
+    let ram_used_gb = sample.ram_used_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+    let ram_total_gb = sample.ram_total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+    let rates = sample.display_net_speeds(cfg.exclude_lan_from_live_speeds);
+    PillScene {
+        cfg,
+        chips,
+        down: RowState { speed: rates[0].into(), ..down },
+        up: RowState { speed: rates[1].into(), ..up },
+        ping_ms: if sample.valid_mask & VALID_PING != 0 { sample.ping_ms } else { f32::NAN },
+        cpu_pct: sample.cpu_pct,
+        cpu_temp_c: sample.cpu_temp_c,
+        ram_used_gb,
+        ram_total_gb,
+        gpu_pct: if sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { sample.gpu_pct } else { f32::NAN },
+        gpu_temp_c: sample.gpu_temp_c,
+        disk_bps: sample.disk_read_bps + sample.disk_write_bps,
+        battery_pct: sample.battery_pct,
+        limit_fraction,
+        spark_down,
+        dark,
+        floating,
+        hover,
+        scale,
+    }
+}
+
+fn chip_tooltip(chip: MetricChip, s: &TelemetrySample, full: &str) -> String {
+    match chip {
+        MetricChip::Net => full.to_string(),
+        MetricChip::Ping if s.valid_mask & VALID_PING == 0 => "No recent ICMP reply".into(),
+        MetricChip::Ping => format!("ICMP Latency: {:.1} ms · Jitter ±{:.1} ms · Loss {:.1}%", s.ping_ms, s.jitter_ms, s.packet_loss_pct),
+        MetricChip::Cpu => format!("CPU Load: {:.0}% · {:.0} MHz{}", s.cpu_pct, s.cpu_mhz, if s.cpu_temp_c > 0.0 { format!(" · {:.0}°C", s.cpu_temp_c) } else { String::new() }),
+        MetricChip::Ram => format!("Memory: {} / {}", format::bytes(s.ram_used_bytes), format::bytes(s.ram_total_bytes)),
+        MetricChip::Gpu => format!("GPU Engine: {:.0}% · VRAM {}{}", s.gpu_pct, format::sensor_bytes(s.vram_used_bytes), if s.gpu_temp_c > 0.0 { format!(" · {:.0}°C", s.gpu_temp_c) } else { String::new() }),
+        MetricChip::Disk => format!("Disk I/O: R {} · W {}", format::speed(s.disk_read_bps as f64, format::UnitMode::Bytes, format::Decimals::Auto), format::speed(s.disk_write_bps as f64, format::UnitMode::Bytes, format::Decimals::Auto)),
+        MetricChip::Battery => format!("Battery Level: {:.0}%", s.battery_pct),
+    }
+}
+
+struct Totals {
+    day: String,
+    month: String,
+    today: (u64, u64),
+    this_month: (u64, u64),
+    week_before: (u64, u64),
+    period_before: (u64, u64),
+}
+
+struct Agent {
+    hwnd: HWND,
+    cfg: Config,
+    cfg_mtime: Option<std::time::SystemTime>,
+    sampler: sampling::Sampler,
+    probe_target: Arc<Mutex<String>>,
+    writer: mpsc::Sender<WriteMsg>,
+    bus: Option<BusWriter>,
+    renderer: Option<PillRenderer>,
+    taskbars: SharedTaskbars,
+    widgets: Vec<Widget>,
+    osd: Option<Widget>,
+    tray: Tray,
+    hover: bool,
+    hover_t: f32,
+    dark: bool,
+    motion_ok: bool,
+    anim_running: bool,
+    last_frame: Instant,
+    down: Track,
+    up: Track,
+    spark_down: VecDeque<f32>,
+    last_sample: TelemetrySample,
+    bucket: MinuteRecord,
+    minute_apps: std::collections::HashMap<String, tsdb::AppDelta>,
+    ping_samples: Vec<f32>,
+    last_probe_attempt: u64,
+    cpu_sum: f32,
+    cpu_samples: u32,
+    totals: Totals,
+    notified: limits::Notified,
+    limit_bar: Option<f32>,
+    last_alert_at: Option<Instant>,
+    high_cpu_secs: u32,
+    last_tip: String,
+    ticks: u64,
+    label: (String, String),
+    demo: bool,
+}
+
+impl Agent {
+    fn new(hwnd: HWND, mut cfg: Config) -> Self {
+        i18n::configure(&mut cfg.language);
+        let probe_target = Arc::new(Mutex::new(cfg.ping_target.clone()));
+        let probe_state = probe::spawn_probe(probe_target.clone());
+        let writer = tsdb::spawn_writer(config::db_path());
+        let _ = writer.send(WriteMsg::Prune { keep_days: cfg.keep_minutes_days });
+        let now = Local::now();
+        let demo = std::env::var_os("OMNIMETER_DEMO").is_some();
+        let mut agent = Self {
+            hwnd,
+            sampler: sampling::Sampler::new(hwnd, probe_state, demo),
+            probe_target,
+            writer,
+            bus: BusWriter::create(),
+            renderer: PillRenderer::new().ok(),
+            taskbars: taskbar::spawn_layout_watcher(),
+            widgets: Vec::new(),
+            osd: None,
+            tray: Tray::new(hwnd),
+            hover: false,
+            hover_t: 0.0,
+            dark: sys::taskbar_is_dark(),
+            motion_ok: sys::windows_animations_enabled(),
+            anim_running: false,
+            last_frame: Instant::now(),
+            down: Track::default(),
+            up: Track::default(),
+            spark_down: VecDeque::with_capacity(24),
+            last_sample: TelemetrySample::default(),
+            bucket: MinuteRecord {
+                ts: now.timestamp() / 60 * 60,
+                day: now.format("%Y-%m-%d").to_string(),
+                ..Default::default()
+            },
+            minute_apps: Default::default(),
+            ping_samples: Vec::new(),
+            last_probe_attempt: 0,
+            cpu_sum: 0.0,
+            cpu_samples: 0,
+            totals: Totals {
+                day: String::new(),
+                month: String::new(),
+                today: (0, 0),
+                this_month: (0, 0),
+                week_before: (0, 0),
+                period_before: (0, 0),
+            },
+            notified: limits::Notified::load(),
+            limit_bar: None,
+            last_alert_at: None,
+            high_cpu_secs: 0,
+            last_tip: String::new(),
+            ticks: 0,
+            label: (String::new(), String::new()),
+            demo,
+            cfg_mtime: std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok()),
+            cfg,
+        };
+        let (ready, ack) = mpsc::channel();
+        if agent.writer.send(WriteMsg::Flush(ready)).is_ok() {
+            let _ = ack.recv_timeout(Duration::from_secs(5));
+        }
+        agent.load_totals();
+        agent.tray.set_visible(agent.cfg.show_tray_icon);
+        sys::set_menu_theme(sys::apps_are_dark());
+        agent
+    }
+
+    fn load_totals(&mut self) {
+        let now = Local::now();
+        let date = now.date_naive();
+        let day = now.format("%Y-%m-%d").to_string();
+        let (mut today, mut this_month, mut week_before, mut period_before) = ((0, 0), (0, 0), (0, 0), (0, 0));
+        if let Ok(c) = tsdb::open_readonly(&config::db_path()) {
+            today = tsdb::day_totals(&c, &day);
+            this_month = tsdb::month_totals(&c, chrono::Datelike::year(&date), chrono::Datelike::month(&date));
+            let week = tsdb::day_key(limits::week_start(date));
+            let period = tsdb::day_key(limits::month_start(date, self.cfg.limits.month_starts));
+            week_before = tsdb::sum_days(&c, &week, &day);
+            period_before = tsdb::sum_days(&c, &period, &day);
+        }
+        self.totals = Totals {
+            day,
+            month: now.format("%Y-%m").to_string(),
+            today: (today.0 + self.bucket.rx, today.1 + self.bucket.tx),
+            this_month: (this_month.0 + self.bucket.rx, this_month.1 + self.bucket.tx),
+            week_before,
+            period_before,
+        };
+    }
+
+    fn reload_cfg_from_disk(&mut self, history_changed: bool) {
+        let prev_billing_day = self.cfg.limits.month_starts;
+        let prev_retention = self.cfg.keep_minutes_days;
+        self.cfg = config::load();
+        if self.cfg.keep_minutes_days != prev_retention {
+            let _ = self.writer.send(WriteMsg::Prune { keep_days: self.cfg.keep_minutes_days });
+        }
+        self.cfg_mtime = std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok());
+        i18n::configure(&mut self.cfg.language);
+        if let Ok(mut t) = self.probe_target.lock() {
+            *t = self.cfg.ping_target.clone();
+        }
+        if history_changed {
+            self.bucket.rx = 0;
+            self.bucket.tx = 0;
+            self.bucket.wan_rx = 0;
+            self.bucket.wan_tx = 0;
+            self.minute_apps.clear();
+            self.ping_samples.clear();
+            self.cpu_sum = 0.0;
+            self.cpu_samples = 0;
+            self.bucket = MinuteRecord { ts: self.bucket.ts, day: self.bucket.day.clone(), ..Default::default() };
+        }
+        if history_changed || prev_billing_day != self.cfg.limits.month_starts { self.load_totals(); }
+        self.dark = sys::taskbar_is_dark();
+        self.sampler.refresh = true;
+        self.tray.set_visible(self.cfg.show_tray_icon);
+        sys::set_autostart(self.cfg.start_with_windows);
+    }
+
+    fn tick(&mut self) {
+        self.ticks += 1;
+        // Fallback config reload in case an external writer/elevated Studio updated config.toml.
+        let disk_mtime = std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok());
+        if disk_mtime.is_some() && disk_mtime != self.cfg_mtime {
+            self.reload_cfg_from_disk(false);
+        }
+        self.sampler.request(&self.cfg);
+    }
+
+    fn receive_sample(&mut self) {
+        let Ok(frame) = self.sampler.frames.try_recv() else { return; };
+        self.sampler.pending = false;
+        let sample = frame.sample;
+        let probe = frame.probe;
+        let traffic = frame.traffic;
+        let net_r = frame.net;
+        let mem_r = frame.memory;
+        self.label = frame.label;
+        self.last_sample = sample;
+        if !self.demo {
+            self.account_minute(&net_r, &sample, &traffic, probe.attempt);
+        }
+
+        let speeds = sample.net_speeds(self.cfg.exclude_lan_from_live_speeds);
+        let [live_down, live_up] = speeds.unwrap_or([0.0; 2]);
+        self.spark_down.push_back(live_down);
+        if self.spark_down.len() > 24 {
+            self.spark_down.pop_front();
+        }
+
+        if let Some(bus) = self.bus.as_mut() {
+            bus.publish(&PublishPayload {
+                sample,
+                today_rx: self.totals.today.0,
+                today_tx: self.totals.today.1,
+                month_rx: self.totals.this_month.0,
+                month_tx: self.totals.this_month.1,
+                iface_name: &self.label.0,
+                iface_desc: &self.label.1,
+                wifi_ssid: &probe.wifi_ssid,
+                wifi_rssi_dbm: probe.wifi_rssi_dbm,
+                wifi_link_mbps: probe.wifi_link_mbps,
+                apps_state: frame.state,
+                apps_exclude_lan: self.cfg.exclude_lan_from_live_speeds,
+                etw_events_lost: frame.lost,
+                ram_standby_bytes: mem_r.avail_bytes,
+                ram_commit_bytes: mem_r.commit_bytes,
+                ram_commit_limit_bytes: mem_r.commit_limit_bytes,
+                ram_speed_mts: mem_r.speed_mts,
+                specs: &frame.specs,
+                core_pcts: &frame.cores,
+                gpus: &frame.gpus,
+                disks: &frame.disks,
+                apps: &traffic.live,
+            });
+        }
+
+        if self.ticks.is_multiple_of(5) {
+            self.dark = sys::taskbar_is_dark();
+            self.motion_ok = sys::windows_animations_enabled();
+        }
+
+        let usage = limits::usages(
+            &self.cfg.limits,
+            Local::now().date_naive(),
+            self.totals.today,
+            (self.totals.week_before.0 + self.totals.today.0, self.totals.week_before.1 + self.totals.today.1),
+            (self.totals.period_before.0 + self.totals.today.0, self.totals.period_before.1 + self.totals.today.1),
+        );
+        self.limit_bar = limits::for_bar(&self.cfg.limits, &usage).map(|u| u.fraction() as f32);
+        self.tray.tidy(self.cfg.show_tray_icon);
+        if self.cfg.limits.notify {
+            for (u, lvl) in self.notified.due(&usage) {
+                let (title, msg) = limits::message(&u, lvl);
+                self.tray.notify(&title, &msg, lvl >= 100);
+            }
+        }
+
+        if self.cfg.alerts.enabled {
+            if sample.cpu_pct >= self.cfg.alerts.cpu_sustained_pct {
+                self.high_cpu_secs += 1;
+            } else {
+                self.high_cpu_secs = 0;
+            }
+            let cooldown_ok = self
+                .last_alert_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
+            if cooldown_ok {
+                let nvme_max = frame.disks.iter().map(|d| d.temp_c).fold(0.0f32, f32::max);
+                let alert: Option<(&'static str, String)> = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c >= self.cfg.alerts.cpu_temp_c {
+                    Some((
+                        "CPU Thermal Alert",
+                        format!(
+                            "Package reached {:.0}°C (limit {:.0}°C). Consider closing heavy background tasks.",
+                            sample.cpu_temp_c, self.cfg.alerts.cpu_temp_c
+                        ),
+                    ))
+                } else if sample.gpu_temp_c > 0.0 && sample.gpu_temp_c >= self.cfg.alerts.gpu_temp_c {
+                    Some((
+                        "GPU Thermal Alert",
+                        format!(
+                            "Graphics core reached {:.0}°C (limit {:.0}°C).",
+                            sample.gpu_temp_c, self.cfg.alerts.gpu_temp_c
+                        ),
+                    ))
+                } else if nvme_max > 0.0 && nvme_max >= self.cfg.alerts.nvme_temp_c {
+                    Some((
+                        "Storage Thermal Alert",
+                        format!(
+                            "NVMe drive reached {:.0}°C (limit {:.0}°C).",
+                            nvme_max, self.cfg.alerts.nvme_temp_c
+                        ),
+                    ))
+                } else if sample.ping_ms >= self.cfg.alerts.high_ping_ms {
+                    Some((
+                        "Network Latency Spike",
+                        format!(
+                            "ICMP latency to {} hit {:.0} ms (threshold {:.0} ms).",
+                            self.cfg.ping_target, sample.ping_ms, self.cfg.alerts.high_ping_ms
+                        ),
+                    ))
+                } else if self.high_cpu_secs >= self.cfg.alerts.sustained_secs {
+                    Some((
+                        "Sustained CPU Utilization",
+                        format!(
+                            "Processor load stayed >= {:.0}% for {} seconds.",
+                            self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((title, msg)) = alert {
+                    self.last_alert_at = Some(Instant::now());
+                    self.tray.notify(title, &msg, true);
+                }
+            }
+        }
+
+        let ds = format::speed(speeds.map_or(f32::NAN, |r| r[0]) as f64, self.cfg.unit, self.cfg.decimals);
+        let us = format::speed(speeds.map_or(f32::NAN, |r| r[1]) as f64, self.cfg.unit, self.cfg.decimals);
+        self.last_tip = format!(
+            "OmniMeter ({})\n↓ {ds}  ↑ {us}\nCPU {:.0}%  RAM {:.1} GiB  GPU {:.0}%  Ping {}\nToday: {}  ·  Month: {}",
+            self.label.0,
+            sample.cpu_pct,
+            sample.ram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            sample.gpu_pct,
+            if sample.valid_mask & VALID_PING != 0 { format!("{:.1} ms", sample.ping_ms) } else { "—".into() },
+            format::bytes(self.totals.today.0 + self.totals.today.1),
+            format::bytes(self.totals.this_month.0 + self.totals.this_month.1),
+        );
+        self.tray.set_tip(&self.last_tip);
+
+        if self.cfg.animations && self.motion_ok {
+            self.down.target = live_down as f64;
+            self.up.target = live_up as f64;
+            self.start_anim();
+        } else {
+            let eff_dark = self.cfg.theme.is_dark(self.dark);
+            self.down.snap(live_down as f64, &self.cfg.heat, eff_dark, ink(eff_dark));
+            self.up.snap(live_up as f64, &self.cfg.heat, eff_dark, ink(eff_dark));
+        }
+        self.render_all();
+    }
+
+    fn start_anim(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            self.last_frame = Instant::now();
+            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 16, None) };
+        }
+    }
+
+    fn flush_bucket(&mut self) {
+        if self.cpu_samples == 0 { return; }
+        self.bucket.cpu_avg = self.cpu_sum / self.cpu_samples as f32;
+        self.bucket.sample_count = self.cpu_samples;
+        self.bucket.ping_samples = std::mem::take(&mut self.ping_samples);
+        let apps = tsdb::AppMinute {
+            hour: self.bucket.ts.div_euclid(3600) * 3600, day: self.bucket.day.clone(),
+            rows: self.minute_apps.drain().map(|(_, row)| row).collect(),
+        };
+        let _ = self.writer.send(WriteMsg::Bucket(self.bucket.clone(), apps));
+        self.cpu_sum = 0.0;
+        self.cpu_samples = 0;
+        self.ping_samples.clear();
+    }
+
+    fn account_minute(&mut self, r: &NetReading, s: &TelemetrySample, traffic: &apps::AppTraffic, probe_attempt: u64) {
+        let now = chrono::DateTime::from_timestamp_millis(s.timestamp_ms)
+            .map(|t| t.with_timezone(&Local)).unwrap_or_else(Local::now);
+        let minute = now.timestamp() / 60 * 60;
+        let month_key = now.format("%Y-%m").to_string();
+        if self.bucket.ts != minute {
+            self.flush_bucket();
+            self.bucket = MinuteRecord {
+                ts: minute,
+                day: now.format("%Y-%m-%d").to_string(),
+                ..Default::default()
+            };
+            self.cpu_sum = 0.0;
+            self.cpu_samples = 0;
+        }
+        self.bucket.wan_samples += u32::from(traffic.wan_rates.is_some());
+        self.bucket.wan_rx += traffic.wan_bytes.rx;
+        self.bucket.wan_tx += traffic.wan_bytes.tx;
+        if probe_attempt != self.last_probe_attempt && s.valid_mask & VALID_PING != 0 {
+            self.ping_samples.push(s.ping_ms);
+            self.last_probe_attempt = probe_attempt;
+        }
+        for row in &traffic.history {
+            let stored = self.minute_apps.entry(row.key.clone()).or_insert_with(|| tsdb::AppDelta {
+                key: row.key.clone(), name: row.name.clone(), file: row.file.clone(), ..Default::default()
+            });
+            stored.rx += row.rx;
+            stored.tx += row.tx;
+            stored.wan_rx += row.wan_rx;
+            stored.wan_tx += row.wan_tx;
+        }
+        self.bucket.rx += r.rx;
+        self.bucket.tx += r.tx;
+        self.bucket.peak_rx = self.bucket.peak_rx.max(r.down_bps);
+        self.bucket.peak_tx = self.bucket.peak_tx.max(r.up_bps);
+        self.bucket.cpu_peak = self.bucket.cpu_peak.max(s.cpu_pct);
+        self.bucket.ram_peak_bytes = self.bucket.ram_peak_bytes.max(s.ram_used_bytes);
+        self.bucket.gpu_peak = self.bucket.gpu_peak.max(s.gpu_pct);
+        self.bucket.max_temp_c = self.bucket.max_temp_c.max(s.gpu_temp_c.max(s.cpu_temp_c));
+        self.cpu_sum += s.cpu_pct;
+        self.cpu_samples += 1;
+
+        if self.bucket.day != self.totals.day {
+            if let Ok(previous) = chrono::NaiveDate::parse_from_str(&self.totals.day, "%Y-%m-%d") {
+                let today = now.date_naive();
+                for (same_period, prior) in [
+                    (limits::week_start(previous) == limits::week_start(today), &mut self.totals.week_before),
+                    (limits::month_start(previous,self.cfg.limits.month_starts) == limits::month_start(today,self.cfg.limits.month_starts), &mut self.totals.period_before)
+                ] {
+                    *prior = if same_period { (prior.0+self.totals.today.0,prior.1+self.totals.today.1) } else { (0,0) };
+                }
+            }
+            let _ = self.writer.send(WriteMsg::Prune { keep_days: self.cfg.keep_minutes_days });
+            self.totals.day = self.bucket.day.clone();
+            self.totals.today = (0, 0);
+        }
+        if month_key != self.totals.month {
+            self.totals.month = month_key;
+            self.totals.this_month = (0, 0);
+        }
+        self.totals.today.0 += r.rx;
+        self.totals.today.1 += r.tx;
+        self.totals.this_month.0 += r.rx;
+        self.totals.this_month.1 += r.tx;
+    }
+
+    fn render_all(&mut self) {
+        let Some(mut renderer) = self.renderer.take() else { return };
+        let floating = self.cfg.placement == Placement::Floating;
+        let separate = self.cfg.pill_grouping == PillGrouping::Separate;
+        let tbs = self.taskbars.lock().map(|g| g.clone()).unwrap_or_default();
+        let target_tbs: Vec<_> = if floating {
+            Vec::new()
+        } else if self.cfg.multi_monitor == MultiMonitorMode::AllTaskbars {
+            tbs
+        } else {
+            tbs.into_iter().take(1).collect()
+        };
+
+        let chips_list: Vec<MetricChip> = if self.cfg.chips.is_empty() {
+            vec![MetricChip::Net]
+        } else {
+            self.cfg.chips.clone()
+        };
+
+        if floating {
+            if separate {
+                let need_rebuild = self.widgets.len() != chips_list.len()
+                    || self
+                        .widgets
+                        .iter()
+                        .zip(&chips_list)
+                        .any(|(w, &c)| !w.floating || !w.alive() || w.chip != Some(c));
+                if need_rebuild {
+                    self.widgets.clear();
+                    for &c in &chips_list {
+                        if let Some(w) = Widget::create(true, false, None, self.hwnd, Some(c)) {
+                            self.widgets.push(w);
+                        }
+                    }
+                }
+                let (mut cascade_x, cascade_y) = self.cfg.floating_pos.unwrap_or((72, 72));
+                for (w, &chip) in self.widgets.iter_mut().zip(&chips_list) {
+                    let dpi = unsafe { GetDpiForWindow(w.hwnd) }.max(96);
+                    let scale = dpi as f32 / 96.0;
+                    let slice = [chip];
+                    if let Ok((pw, ph)) = renderer.measure(&self.cfg, &slice, true, scale, None) {
+                        if let Some(&(fx, fy)) = self.cfg.separate_positions.get(chip.key()) {
+                            w.place_floating(fx, fy, pw, ph);
+                        } else {
+                            w.place_floating(cascade_x, cascade_y, pw, ph);
+                        }
+                        cascade_x += pw + (8.0 * scale).round() as i32;
+                        w.set_dark(self.dark);
+                        w.set_tooltip(&chip_tooltip(chip, &self.last_sample, &self.last_tip));
+                        w.set_visible(!fullscreen_blocked());
+                        let scene = build_scene(
+                            &self.cfg,
+                            &slice,
+                            &self.last_sample,
+                            self.down.row,
+                            self.up.row,
+                            if chip == MetricChip::Net { self.limit_bar } else { None },
+                            &self.spark_down,
+                            self.dark,
+                            w.hover_t.max(self.hover_t),
+                            true,
+                            scale,
+                        );
+                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                            let _ = w.present(dc, pw, ph);
+                        }
+                    }
+                }
+            } else {
+                if self.widgets.len() != 1
+                    || !self.widgets[0].floating
+                    || !self.widgets[0].alive()
+                    || self.widgets[0].chip.is_some()
+                {
+                    self.widgets.clear();
+                    if let Some(w) = Widget::create(true, false, None, self.hwnd, None) {
+                        self.widgets.push(w);
+                    }
+                }
+                if let Some(w) = self.widgets.first_mut() {
+                    let dpi = unsafe { GetDpiForWindow(w.hwnd) }.max(96);
+                    let scale = dpi as f32 / 96.0;
+                    if let Ok((pw, ph)) = renderer.measure(&self.cfg, &chips_list, true, scale, None) {
+                        if let Some((fx, fy)) = self.cfg.floating_pos {
+                            w.place_floating(fx, fy, pw, ph);
+                        } else {
+                            w.resize_floating(pw, ph);
+                        }
+                        w.set_dark(self.dark);
+                        w.set_tooltip(&self.last_tip);
+                        w.set_visible(!fullscreen_blocked());
+                        let scene = build_scene(
+                            &self.cfg,
+                            &chips_list,
+                            &self.last_sample,
+                            self.down.row,
+                            self.up.row,
+                            self.limit_bar,
+                            &self.spark_down,
+                            self.dark,
+                            w.hover_t.max(self.hover_t),
+                            true,
+                            scale,
+                        );
+                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                            let _ = w.present(dc, pw, ph);
+                        }
+                    }
+                }
+            }
+        } else if separate {
+            let expected: Vec<(HWND, MetricChip)> = target_tbs
+                .iter()
+                .flat_map(|tb| chips_list.iter().copied().map(move |c| (tb.hwnd, c)))
+                .collect();
+            let need_rebuild = self.widgets.len() != expected.len()
+                || self
+                    .widgets
+                    .iter()
+                    .zip(&expected)
+                    .any(|(w, (tb_hwnd, chip))| !w.alive() || w.floating || w.parent != *tb_hwnd || w.chip != Some(*chip));
+            if need_rebuild {
+                self.widgets.clear();
+                for &(tb_hwnd, chip) in &expected {
+                    if let Some(w) = Widget::create(false, false, Some(tb_hwnd), self.hwnd, Some(chip)) {
+                        self.widgets.push(w);
+                    }
+                }
+            }
+            let blocked = fullscreen_blocked();
+            let per_tb = chips_list.len().max(1);
+            for (tb_idx, tb) in target_tbs.iter().enumerate() {
+                let start = tb_idx * per_tb;
+                let end = (start + per_tb).min(self.widgets.len());
+                let Some(slice_w) = self.widgets.get_mut(start..end) else { continue };
+                if !tb.visible || blocked {
+                    for w in slice_w {
+                        w.set_visible(false);
+                    }
+                    continue;
+                }
+                let scale = tb.scale();
+                let mut cur_offset = self.cfg.offset;
+                let gap_dip = 6;
+                // Measure widths upfront so Left vs Right layout stays strictly ordered left-to-right.
+                let dims: Vec<(i32, i32, MetricChip)> = chips_list
+                    .iter()
+                    .filter_map(|&c| renderer.measure(&self.cfg, &[c], false, scale, Some(tb.height())).ok().map(|(w, h)| (w, h, c)))
+                    .collect();
+                let total_dip_w: i32 = dims
+                    .iter()
+                    .map(|(pw, _, _)| (*pw as f32 / scale).ceil() as i32)
+                    .sum::<i32>()
+                    + gap_dip * (dims.len().saturating_sub(1) as i32);
+
+                if self.cfg.placement == Placement::TaskbarLeft {
+                    let total_px = ((total_dip_w as f32) * scale).round() as i32;
+                    let base = tb.slot(Placement::TaskbarLeft, total_px, self.cfg.offset);
+                    let mut x = base.left;
+                    let gap_px = (gap_dip as f32 * scale).round() as i32;
+                    for (w, (pw, ph, chip)) in slice_w.iter_mut().zip(dims) {
+                        let slot = windows::Win32::Foundation::RECT {
+                            left: x,
+                            top: base.top,
+                            right: x + pw,
+                            bottom: base.bottom,
+                        };
+                        x += pw + gap_px;
+                        w.place_docked(slot);
+                        w.set_visible(true);
+                        w.set_dark(sys::apps_are_dark());
+                        w.set_tooltip(&chip_tooltip(chip, &self.last_sample, &self.last_tip));
+                        let chip_arr = [chip];
+                        let scene = build_scene(
+                            &self.cfg,
+                            &chip_arr,
+                            &self.last_sample,
+                            self.down.row,
+                            self.up.row,
+                            if chip == MetricChip::Net { self.limit_bar } else { None },
+                            &self.spark_down,
+                            self.dark,
+                            w.hover_t,
+                            false,
+                            scale,
+                        );
+                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                            let _ = w.present(dc, pw, ph);
+                        }
+                    }
+                } else {
+                    for (w, (pw, ph, chip)) in slice_w.iter_mut().zip(dims).rev() {
+                        let slot = tb.slot(Placement::TaskbarRight, pw, cur_offset);
+                        cur_offset += (pw as f32 / scale).ceil() as i32 + gap_dip;
+                        w.place_docked(slot);
+                        w.set_visible(true);
+                        w.set_dark(sys::apps_are_dark());
+                        w.set_tooltip(&chip_tooltip(chip, &self.last_sample, &self.last_tip));
+                        let chip_arr = [chip];
+                        let scene = build_scene(
+                            &self.cfg,
+                            &chip_arr,
+                            &self.last_sample,
+                            self.down.row,
+                            self.up.row,
+                            if chip == MetricChip::Net { self.limit_bar } else { None },
+                            &self.spark_down,
+                            self.dark,
+                            w.hover_t,
+                            false,
+                            scale,
+                        );
+                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                            let _ = w.present(dc, pw, ph);
+                        }
+                    }
+                }
+            }
+        } else {
+            if self.widgets.len() != target_tbs.len()
+                || self
+                    .widgets
+                    .iter()
+                    .zip(&target_tbs)
+                    .any(|(w, tb)| !w.alive() || w.floating || w.parent != tb.hwnd || w.chip.is_some())
+            {
+                self.widgets.clear();
+                for tb in &target_tbs {
+                    if let Some(w) = Widget::create(false, false, Some(tb.hwnd), self.hwnd, None) {
+                        self.widgets.push(w);
+                    }
+                }
+            }
+            let blocked = fullscreen_blocked();
+            for (w, tb) in self.widgets.iter_mut().zip(&target_tbs) {
+                if !tb.visible || blocked {
+                    w.set_visible(false);
+                    continue;
+                }
+                let scale = tb.scale();
+                if let Ok((pw, ph)) = renderer.measure(&self.cfg, &chips_list, false, scale, Some(tb.height())) {
+                    let slot = tb.slot(self.cfg.placement, pw, self.cfg.offset);
+                    w.place_docked(slot);
+                    w.set_visible(true);
+                    w.set_dark(sys::apps_are_dark());
+                    w.set_tooltip(&self.last_tip);
+                    let scene = build_scene(
+                        &self.cfg,
+                        &chips_list,
+                        &self.last_sample,
+                        self.down.row,
+                        self.up.row,
+                        self.limit_bar,
+                        &self.spark_down,
+                        self.dark,
+                        w.hover_t.max(self.hover_t),
+                        false,
+                        scale,
+                    );
+                    if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                        let _ = w.present(dc, pw, ph);
+                    }
+                }
+            }
+        }
+
+        // Optional click-through Gaming OSD overlay
+        if self.cfg.show_osd && !fullscreen_blocked() {
+            if self.osd.as_ref().is_none_or(|o| !o.alive()) {
+                self.osd = Widget::create(true, true, None, self.hwnd, None);
+            }
+            if let Some(osd) = self.osd.as_mut() {
+                let scale = unsafe { GetDpiForWindow(osd.hwnd) }.max(96) as f32 / 96.0;
+                if let Ok((ow, oh)) = renderer.measure(&self.cfg, &chips_list, true, scale, None) {
+                    osd.place_floating(18, 18, ow, oh);
+                    let scene = build_scene(
+                        &self.cfg,
+                        &chips_list,
+                        &self.last_sample,
+                        self.down.row,
+                        self.up.row,
+                        self.limit_bar,
+                        &self.spark_down,
+                        self.dark,
+                        self.hover_t,
+                        true,
+                        scale,
+                    );
+                    if let Ok(dc) = renderer.draw(&scene, ow, oh) {
+                        let _ = osd.present(dc, ow, oh);
+                    }
+                }
+            }
+        } else {
+            self.osd = None;
+        }
+        self.renderer = Some(renderer);
+    }
+
+    fn open_studio(&self, page: StudioPage, hud: bool) {
+        if hud {
+            unsafe {
+                if let Ok(existing) = FindWindowW(None, w!("OmniMeter Command HUD")) {
+                    if !existing.is_invalid() && IsWindowVisible(existing).as_bool() {
+                        let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        return;
+                    }
+                }
+            }
+        }
+        let studio = sys::studio_exe_path();
+        let mut cmd = std::process::Command::new(studio);
+        if hud {
+            cmd.arg("--hud");
+        } else {
+            cmd.args(["--page", page.as_str()]);
+        }
+        let _ = cmd.spawn();
+    }
+
+    fn shutdown(&mut self) {
+        self.receive_sample();
+        self.flush_bucket();
+        let (tx, rx) = mpsc::channel();
+        if self.writer.send(WriteMsg::Flush(tx)).is_ok()
+            && rx.recv_timeout(Duration::from_secs(10)).is_err()
+        {
+            sys::log("History writer could not confirm the final commit before shutdown");
+        }
+        self.widgets.clear();
+        self.osd = None;
+        self.tray.set_visible(false);
+        if let Some(bus) = self.bus.as_mut() {
+            bus.signal_shutdown();
+        }
+    }
+}
+
+fn fullscreen_blocked() -> bool {
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(s) => s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE,
+        Err(_) => false,
+    }
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_HISTORY_IMPORTED => { with(|a| a.load_totals()); LRESULT(0) }
+        WM_APP_SAMPLE => { with(|a| a.receive_sample()); LRESULT(0) }
+        WM_TIMER if wp.0 == TIMER_TICK => {
+            with(|a| a.tick());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ANIM => {
+            with(|a| {
+                let now = Instant::now();
+                let dt = now.duration_since(a.last_frame).as_secs_f32().clamp(0.0, 0.05);
+                a.last_frame = now;
+                let heat = a.cfg.heat.clone();
+                let eff_dark = a.cfg.theme.is_dark(a.dark);
+                let mut moving = a.down.step(dt, &heat, eff_dark, ink(eff_dark));
+                moving |= a.up.step(dt, &heat, eff_dark, ink(eff_dark));
+                let goal = if a.hover { 1.0 } else { 0.0 };
+                if (a.hover_t - goal).abs() > 0.005 {
+                    a.hover_t += (goal - a.hover_t) * (1.0 - (-dt / 0.09).exp());
+                    moving = true;
+                } else {
+                    a.hover_t = goal;
+                }
+                for w in &mut a.widgets {
+                    let wg = if w.hover { 1.0 } else { 0.0 };
+                    if (w.hover_t - wg).abs() > 0.005 {
+                        w.hover_t += (wg - w.hover_t) * (1.0 - (-dt / 0.09).exp());
+                        moving = true;
+                    } else {
+                        w.hover_t = wg;
+                    }
+                }
+                a.render_all();
+                if !moving {
+                    a.anim_running = false;
+                    let _ = KillTimer(a.hwnd, TIMER_ANIM);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_HUD_ID || wp.0 as i32 == HOTKEY_HUD_ALT_ID => {
+            with(|a| a.open_studio(StudioPage::Overview, true));
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            match (lp.0 & 0xFFFF) as u32 {
+                NIN_SELECT | NIN_KEYSELECT => {
+                    with(|a| a.open_studio(StudioPage::Overview, true));
+                }
+                WM_CONTEXTMENU => show_context_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIDGET => {
+            let src_hwnd = HWND(lp.0 as *mut _);
+            match wp.0 {
+                widget::EV_HOVER_ON | widget::EV_HOVER_OFF => with(|a| {
+                    let on = wp.0 == widget::EV_HOVER_ON;
+                    if let Some(w) = a.widgets.iter_mut().find(|w| w.hwnd == src_hwnd) {
+                        w.hover = on;
+                    }
+                    a.hover = a.widgets.iter().any(|w| w.hover);
+                    a.start_anim();
+                    a.render_all();
+                }),
+                widget::EV_DOUBLE_CLICK => with(|a| a.open_studio(StudioPage::Overview, false)),
+                widget::EV_SINGLE_CLICK => with(|a| a.open_studio(StudioPage::Overview, true)),
+                widget::EV_RIGHT_CLICK => {
+                    show_context_menu(hwnd);
+                    Some(())
+                }
+                widget::EV_MOVED => with(|a| {
+                    if let Some(w) = a.widgets.iter().find(|w| w.hwnd == src_hwnd).or(a.widgets.first()) {
+                        if w.floating {
+                            let r = w.screen_rect();
+                            if let Some(chip) = w.chip {
+                                a.cfg.separate_positions.insert(chip.key().to_string(), (r.left, r.top));
+                            } else {
+                                a.cfg.floating_pos = Some((r.left, r.top));
+                            }
+                            let _ = config::save(&a.cfg);
+                        }
+                    }
+                }),
+                _ => None,
+            };
+            LRESULT(0)
+        }
+        WM_APP_RELOAD => {
+            with(|a| {
+                a.reload_cfg_from_disk(wp.0 != 0);
+                a.render_all();
+            });
+            LRESULT(0)
+        }
+        WM_APP_TOGGLE_OSD => {
+            with(|a| {
+                a.cfg.show_osd = !a.cfg.show_osd;
+                let _ = config::save(&a.cfg);
+                a.render_all();
+            });
+            LRESULT(0)
+        }
+        WM_APP_TEST_ALERT => {
+            with(|a| {
+                let sample = a.last_sample;
+                let msg = format!(
+                    "CPU {:.0}% ({:.0}°C) · GPU {:.0}% · Ping {:.0} ms to {}",
+                    sample.cpu_pct,
+                    sample.cpu_temp_c.max(0.0),
+                    sample.gpu_pct,
+                    sample.ping_ms,
+                    a.cfg.ping_target,
+                );
+                a.tray.notify("OmniMeter Telemetry Check", &msg, true);
+            });
+            LRESULT(0)
+        }
+        WM_APP_QUIT | WM_CLOSE => {
+            with(|a| a.shutdown());
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            with(|a| {
+                a.widgets.clear();
+                a.tray.recreate(a.cfg.show_tray_icon);
+                a.render_all();
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn show_context_menu(hwnd: HWND) {
+    let Some(mut cfg) = with(|a| a.cfg.clone()) else { return };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add_to = |parent: HMENU, id: u32, label: &str, checked: Option<bool>| {
+            let w = sys::wide(&i18n::tr(label));
+            let flags = match checked {
+                Some(true) => MF_STRING | MF_CHECKED,
+                Some(false) => MF_STRING | MF_UNCHECKED,
+                None => MF_STRING,
+            };
+            let _ = AppendMenuW(parent, flags, id as usize, PCWSTR(w.as_ptr()));
+        };
+        let add_sub = |parent: HMENU, label: &str| -> Option<HMENU> {
+            let sub = CreatePopupMenu().ok()?;
+            let w = sys::wide(&i18n::tr(label));
+            let _ = AppendMenuW(parent, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
+            Some(sub)
+        };
+
+        add_to(menu, 1, "Open OmniMeter Studio", None);
+        add_to(menu, 2, "Open Command HUD (Alt+Space)", None);
+
+        if let Some(sub_pages) = add_sub(menu, "Open Page") {
+            add_to(sub_pages, 10, "Live Monitor", None);
+            add_to(sub_pages, 11, "Apps & Processes", None);
+            add_to(sub_pages, 12, "Usage History", None);
+            add_to(sub_pages, 13, "Network & Ping", None);
+            add_to(sub_pages, 14, "Pill Studio", None);
+            add_to(sub_pages, 15, "Preferences", None);
+        }
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+        if let Some(sub_chips) = add_sub(menu, "Taskbar Chips") {
+            let chip_items = [
+                (20u32, "Network Throughput", config::MetricChip::Net),
+                (21u32, "ICMP Ping / Jitter", config::MetricChip::Ping),
+                (22u32, "CPU Utilization", config::MetricChip::Cpu),
+                (23u32, "Memory Usage", config::MetricChip::Ram),
+                (24u32, "GPU Telemetry", config::MetricChip::Gpu),
+                (25u32, "Disk Throughput", config::MetricChip::Disk),
+                (26u32, "Battery / Power", config::MetricChip::Battery),
+            ];
+            for (id, label, chip) in chip_items {
+                add_to(sub_chips, id, label, Some(cfg.chips.contains(&chip)));
+            }
+        }
+
+        if let Some(sub_place) = add_sub(menu, "Placement") {
+            add_to(sub_place, 30, "Taskbar Right", Some(cfg.placement == Placement::TaskbarRight));
+            add_to(sub_place, 31, "Taskbar Left", Some(cfg.placement == Placement::TaskbarLeft));
+            add_to(sub_place, 32, "Floating Desk Gadget", Some(cfg.placement == Placement::Floating));
+        }
+
+        if let Some(sub_units) = add_sub(menu, "Units") {
+            add_to(sub_units, 40, "Bytes (MB/s)", Some(cfg.unit == format::UnitMode::Bytes));
+            add_to(sub_units, 41, "Bits (Mbps)", Some(cfg.unit == format::UnitMode::Bits));
+        }
+
+        add_to(menu, 3, "Toggle Gaming OSD", Some(cfg.show_osd));
+        add_to(
+            menu,
+            6,
+            "Separate Pill per Metric",
+            Some(cfg.pill_grouping == PillGrouping::Separate),
+        );
+        add_to(
+            menu,
+            5,
+            "All Taskbars",
+            Some(cfg.multi_monitor == MultiMonitorMode::AllTaskbars),
+        );
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add_to(menu, 4, "Trim process working sets", None);
+        add_to(menu, 9, "Exit OmniMeter", None);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+
+        let mut dirty_cfg = false;
+        match cmd.0 as u32 {
+            1 => {
+                with(|a| a.open_studio(StudioPage::Overview, false));
+            }
+            2 => {
+                with(|a| a.open_studio(StudioPage::Overview, true));
+            }
+            10 => {
+                with(|a| a.open_studio(StudioPage::Overview, false));
+            }
+            11 => {
+                with(|a| a.open_studio(StudioPage::Activity, false));
+            }
+            12 => {
+                with(|a| a.open_studio(StudioPage::History, false));
+            }
+            13 => {
+                with(|a| a.open_studio(StudioPage::Diagnostics, false));
+            }
+            14 => {
+                with(|a| a.open_studio(StudioPage::Designer, false));
+            }
+            15 => {
+                with(|a| a.open_studio(StudioPage::Settings, false));
+            }
+            id @ 20..=26 => {
+                let chip = match id {
+                    20 => config::MetricChip::Net,
+                    21 => config::MetricChip::Ping,
+                    22 => config::MetricChip::Cpu,
+                    23 => config::MetricChip::Ram,
+                    24 => config::MetricChip::Gpu,
+                    25 => config::MetricChip::Disk,
+                    _ => config::MetricChip::Battery,
+                };
+                if let Some(pos) = cfg.chips.iter().position(|c| *c == chip) {
+                    if cfg.chips.len() > 1 {
+                        cfg.chips.remove(pos);
+                    }
+                } else {
+                    cfg.chips.push(chip);
+                }
+                dirty_cfg = true;
+            }
+            30 => {
+                cfg.placement = Placement::TaskbarRight;
+                dirty_cfg = true;
+            }
+            31 => {
+                cfg.placement = Placement::TaskbarLeft;
+                dirty_cfg = true;
+            }
+            32 => {
+                cfg.placement = Placement::Floating;
+                dirty_cfg = true;
+            }
+            40 => {
+                cfg.unit = format::UnitMode::Bytes;
+                dirty_cfg = true;
+            }
+            41 => {
+                cfg.unit = format::UnitMode::Bits;
+                dirty_cfg = true;
+            }
+            3 => {
+                let _ = PostMessageW(hwnd, WM_APP_TOGGLE_OSD, WPARAM(0), LPARAM(0));
+            }
+            6 => {
+                cfg.pill_grouping = if cfg.pill_grouping == PillGrouping::Separate {
+                    PillGrouping::Unified
+                } else {
+                    PillGrouping::Separate
+                };
+                dirty_cfg = true;
+            }
+            5 => {
+                cfg.multi_monitor = if cfg.multi_monitor == MultiMonitorMode::AllTaskbars {
+                    MultiMonitorMode::PrimaryOnly
+                } else {
+                    MultiMonitorMode::AllTaskbars
+                };
+                dirty_cfg = true;
+            }
+            4 => {
+                std::thread::spawn(|| {
+                    let reclaimed = memory::trim_working_sets();
+                    sys::log(&format!("trimmed working sets: {} reclaimed", format::bytes(reclaimed)));
+                });
+            }
+            9 => {
+                let _ = PostMessageW(hwnd, WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }
+            _ => {}
+        }
+        if dirty_cfg {
+            let _ = config::save(&cfg);
+            let _ = PostMessageW(hwnd, WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--quit") {
+        let _ = control::send_command(&ControlCommand::QuitAll);
+        if let Some(h) = main_window() {
+            unsafe {
+                let _ = PostMessageW(h, WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_USER_MODEL_ID));
+        sys::register_aumid();
+
+        let lock = HSTRING::from(format!("Local\\OmniMeter.Agent{}", instance_suffix()));
+        let _mutex = CreateMutexW(None, true, &lock);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !args.iter().any(|a| a == "--background") {
+                let _ = control::send_command(&control::open_studio_cmd(StudioPage::Overview, false));
+            }
+            return;
+        }
+
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_WIN95_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(main_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(main_class().as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        widget::register_class();
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            main_class(),
+            w!("OmniMeter Agent"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+        MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let _ = RegisterHotKey(hwnd, HOTKEY_HUD_ID, MOD_ALT, VK_SPACE.0 as u32);
+        let _ = RegisterHotKey(hwnd, HOTKEY_HUD_ALT_ID, MOD_CONTROL | MOD_ALT, VK_SPACE.0 as u32);
+
+        let first_run = !config::exists();
+        let cfg = config::load();
+        if first_run {
+            let _ = config::save(&cfg);
+        }
+        sys::set_autostart(cfg.start_with_windows);
+        STATE.with(|s| *s.borrow_mut() = Some(Agent::new(hwnd, cfg)));
+
+        let hwnd_raw = hwnd.0 as isize;
+        control::spawn_server(move |cmd| match cmd {
+            ControlCommand::Ping => ControlReply::ok("pong"),
+            ControlCommand::HistoryImported => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_HISTORY_IMPORTED, WPARAM(0), LPARAM(0));
+                ControlReply::ok("refreshing history totals")
+            }
+            ControlCommand::ReloadConfig { history_changed } => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RELOAD, WPARAM(history_changed as usize), LPARAM(0));
+                ControlReply::ok("reloading")
+            }
+            ControlCommand::OpenStudio { page, hud } => {
+                let studio = sys::studio_exe_path();
+                let mut p = std::process::Command::new(studio);
+                if hud {
+                    p.arg("--hud");
+                } else {
+                    p.args(["--page", &page]);
+                }
+                let _ = p.spawn();
+                ControlReply::ok("launched")
+            }
+            ControlCommand::TrimStandbyRam => {
+                let reclaimed = memory::trim_working_sets();
+                ControlReply {
+                    ok: true,
+                    message: format!("Available memory change after trim: {}", format::bytes(reclaimed)),
+                    reclaimed_bytes: reclaimed,
+                }
+            }
+            ControlCommand::ToggleOsd => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_TOGGLE_OSD, WPARAM(0), LPARAM(0));
+                ControlReply::ok("toggled osd")
+            }
+            ControlCommand::ForceAdapterRefresh => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+                ControlReply::ok("refreshed")
+            }
+            ControlCommand::TestAlert => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_TEST_ALERT, WPARAM(0), LPARAM(0));
+                ControlReply::ok("sent")
+            }
+            ControlCommand::QuitAll => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+                ControlReply::ok("quitting")
+            }
+        });
+
+        SetTimer(hwnd, TIMER_TICK, 1000, None);
+        with(|a| a.tick());
+        if !args.iter().any(|a| a == "--background") {
+            with(|a| a.open_studio(StudioPage::Overview, false));
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        STATE.with(|s| *s.borrow_mut() = None);
+    }
+}

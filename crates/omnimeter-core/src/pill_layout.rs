@@ -1,0 +1,747 @@
+//! Shared Pill geometry, optical typography scale, normalized Bezier sparklines,
+//! semantic chip formatting, and brand palette constants so Windows Agent Pills
+//! and Studio's Pill Designer preview render 1:1 identically.
+
+use crate::config::{Config, MeterLayout, MetricChip, ThemePreset};
+use crate::fonts::resolve_font_families;
+use crate::format;
+use crate::heat;
+
+/// Canonical OmniMeter brand mark palette (Obsidian Carbon + Coral Rose).
+pub const BRAND_BG_RGB: [u8; 3] = [17, 17, 21];
+pub const BRAND_BORDER_RGB: [u8; 3] = [50, 50, 62];
+pub const BRAND_CORAL_RGB: [u8; 3] = [255, 99, 99];
+pub const BRAND_INK_RGB: [u8; 3] = [248, 248, 252];
+
+/// Minimum sparkline auto-scale peak (32 KB/s) so idle keepalive packets stay calm.
+pub const SPARK_MIN_PEAK_BPS: f32 = 32.0 * 1024.0;
+/// Below this peak (512 B/s), the sparkline renders as a quiet ambient baseline.
+pub const SPARK_IDLE_PEAK_BPS: f32 = 512.0;
+/// Maximum recent telemetry samples rendered inside the pill sparkline.
+pub const SPARK_SAMPLE_COUNT: usize = 18;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PillPalette {
+    pub effective_dark: bool,
+    pub bg: [u8; 3],
+    pub bg_alpha: f32,
+    pub border: [u8; 3],
+    pub border_alpha: f32,
+    pub ink: [u8; 3],
+    pub muted: [u8; 3],
+    pub divider: [u8; 3],
+    pub divider_alpha: f32,
+    pub track: [u8; 3],
+    pub track_alpha: f32,
+    pub down_accent: [u8; 3],
+    pub up_accent: [u8; 3],
+    pub cpu_accent: [u8; 3],
+    pub ram_accent: [u8; 3],
+    pub gpu_accent: [u8; 3],
+    pub bat_accent: [u8; 3],
+    pub ok_dot: [u8; 3],
+    pub warn_dot: [u8; 3],
+    pub crit_dot: [u8; 3],
+}
+
+/// Returns harmonized surface, typography, and semantic accent colors for the Pill,
+/// synced with the selected Studio/HUD `ThemePreset` (in Floating mode and hover chrome).
+pub fn palette_for_theme(theme: ThemePreset, dark: bool, hover: f32, floating: bool) -> PillPalette {
+    let resolved = match theme {
+        ThemePreset::System => {
+            if dark {
+                ThemePreset::ObsidianDither
+            } else {
+                ThemePreset::FluentLight
+            }
+        }
+        other => other,
+    };
+    let effective_dark = theme.is_dark(dark);
+    let t = hover.clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+
+    let (float_bg, _border_tint, down_a, up_a, cpu_a, ram_a, gpu_a) = match resolved {
+        ThemePreset::ObsidianDither => (
+            [17, 17, 22],
+            [255, 110, 110],
+            [255, 99, 99],
+            [82, 198, 158],
+            [255, 99, 99],
+            [82, 198, 158],
+            [245, 168, 54],
+        ),
+        ThemePreset::CyberHud => (
+            [18, 16, 30],
+            [162, 134, 255],
+            [168, 134, 255],
+            [92, 206, 248],
+            [168, 134, 255],
+            [92, 206, 248],
+            [245, 168, 54],
+        ),
+        ThemePreset::AuroraTeal => (
+            [12, 22, 25],
+            [72, 224, 176],
+            [72, 224, 176],
+            [74, 212, 232],
+            [72, 224, 176],
+            [74, 212, 232],
+            [245, 184, 72],
+        ),
+        ThemePreset::CobaltDusk => (
+            [13, 19, 32],
+            [102, 168, 255],
+            [102, 168, 255],
+            [78, 214, 178],
+            [102, 168, 255],
+            [78, 214, 178],
+            [245, 168, 54],
+        ),
+        ThemePreset::FluentDark => (
+            [17, 17, 19],
+            [230, 230, 238],
+            [236, 236, 244],
+            [118, 184, 255],
+            [236, 236, 244],
+            [118, 184, 255],
+            [235, 172, 72],
+        ),
+        ThemePreset::FluentLight | ThemePreset::System => (
+            [250, 250, 253],
+            [20, 22, 28],
+            [216, 56, 56],
+            [18, 136, 98],
+            [216, 56, 56],
+            [18, 136, 98],
+            [194, 118, 8],
+        ),
+    };
+
+    if effective_dark {
+        PillPalette {
+            effective_dark: true,
+            bg: if floating { float_bg } else { [255, 255, 255] },
+            bg_alpha: if floating { 0.95 } else { 0.085 * smooth },
+            border: [255, 255, 255],
+            border_alpha: if floating { 0.085 + 0.065 * smooth } else { 0.12 * smooth },
+            ink: [246, 246, 250],
+            muted: [148, 152, 166],
+            divider: [255, 255, 255],
+            divider_alpha: 0.11,
+            track: [255, 255, 255],
+            track_alpha: 0.13,
+            down_accent: down_a,
+            up_accent: up_a,
+            cpu_accent: cpu_a,
+            ram_accent: ram_a,
+            gpu_accent: gpu_a,
+            bat_accent: up_a,
+            ok_dot: [82, 198, 158],
+            warn_dot: [245, 168, 54],
+            crit_dot: [255, 99, 99],
+        }
+    } else {
+        PillPalette {
+            effective_dark: false,
+            bg: if floating { float_bg } else { [0, 0, 0] },
+            bg_alpha: if floating { 0.96 } else { 0.06 * smooth },
+            border: [0, 0, 0],
+            border_alpha: if floating { 0.075 + 0.055 * smooth } else { 0.09 * smooth },
+            ink: [20, 22, 26],
+            muted: [92, 96, 110],
+            divider: [0, 0, 0],
+            divider_alpha: 0.11,
+            track: [0, 0, 0],
+            track_alpha: 0.11,
+            down_accent: down_a,
+            up_accent: up_a,
+            cpu_accent: cpu_a,
+            ram_accent: ram_a,
+            gpu_accent: gpu_a,
+            bat_accent: up_a,
+            ok_dot: [18, 136, 98],
+            warn_dot: [194, 118, 8],
+            crit_dot: [216, 56, 56],
+        }
+    }
+}
+
+/// Returns harmonized surface, typography, and semantic accent colors for the Pill.
+pub fn palette(dark: bool, hover: f32, floating: bool) -> PillPalette {
+    palette_for_theme(ThemePreset::ObsidianDither, dark, hover, floating)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChipSlot {
+    pub chip: MetricChip,
+    pub x: f32,
+    pub width: f32,
+    pub net_val_w: f32,
+    pub net_unit_w: f32,
+    pub net_spark_x: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PillMetrics {
+    pub inline: bool,
+    pub floating: bool,
+    pub dense: bool,
+    pub single_chip: bool,
+    pub label_family: &'static str,
+    pub value_family: &'static str,
+    pub width: f32,
+    pub height: f32,
+    pub capsule_x: f32,
+    pub capsule_y: f32,
+    pub capsule_w: f32,
+    pub capsule_h: f32,
+    pub corner_radius: f32,
+    pub pad_h: f32,
+    pub sep_w: f32,
+    pub sep_inset_v: f32,
+    pub arrow_w: f32,
+    pub spark_w: f32,
+    pub spark_h: f32,
+    pub val_pt: f32,
+    pub unit_pt: f32,
+    pub label_pt: f32,
+    pub inline_val_pt: f32,
+    pub inline_label_pt: f32,
+    pub inline_unit_pt: f32,
+    pub chips: Vec<ChipSlot>,
+}
+
+/// Horizontal spacing tokens shared between `pill_layout` and `omnimeter-agent::render`.
+pub const STACKED_VAL_UNIT_GAP: f32 = 3.0;
+pub const STACKED_SPARK_GAP: f32 = 6.0;
+pub const INLINE_VAL_UNIT_GAP: f32 = 2.0;
+pub const INLINE_PAIR_GAP: f32 = 5.0;
+pub const INLINE_SPARK_GAP: f32 = 5.0;
+
+fn inline_net_metrics(fs: f32) -> (f32, f32) {
+    let inline_val_pt = (fs * 0.94).max(8.8);
+    let inline_unit_pt = (fs * 0.76).max(8.0);
+    let val_w = (inline_val_pt * 2.45).max(22.0);
+    let unit_w = (inline_unit_pt * 2.90).max(24.5);
+    (val_w, unit_w)
+}
+
+fn stacked_net_metrics(fs: f32) -> (f32, f32) {
+    let val_pt = fs;
+    let unit_pt = (fs * 0.76).max(8.0);
+    let val_w = (val_pt * 2.55).max(22.5);
+    let unit_w = (unit_pt * 3.15).max(26.5);
+    (val_w, unit_w)
+}
+
+/// Computes uniform chip width in DIPs from `Config` only (never jitters with live values).
+pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool) -> f32 {
+    let fs = cfg.font_size.clamp(8.5, 16.0);
+    let arrow_w = if cfg.show_arrows { 10.0 } else { 0.0 };
+    let spark_w = if cfg.layout == MeterLayout::Inline {
+        if dense { 24.0 } else { 28.0 }
+    } else if dense {
+        28.0
+    } else {
+        34.0
+    };
+
+    if cfg.layout == MeterLayout::Inline {
+        let (val_w, unit_w) = inline_net_metrics(fs);
+        let pair_w = arrow_w + val_w + INLINE_VAL_UNIT_GAP + unit_w;
+        return match chip {
+            MetricChip::Net => {
+                pair_w * 2.0
+                    + INLINE_PAIR_GAP
+                    + if cfg.show_sparkline_in_taskbar {
+                        INLINE_SPARK_GAP + spark_w
+                    } else {
+                        0.0
+                    }
+            }
+            MetricChip::Ping => (fs * 5.2).max(54.0),
+            MetricChip::Cpu | MetricChip::Gpu => (fs * 4.8).max(48.0),
+            MetricChip::Ram | MetricChip::Battery => (fs * 4.8).max(49.0),
+            MetricChip::Disk => (fs * 5.6).max(60.0),
+        };
+    }
+
+    let (val_w, unit_w) = stacked_net_metrics(fs);
+    match chip {
+        MetricChip::Net => {
+            arrow_w
+                + val_w
+                + STACKED_VAL_UNIT_GAP
+                + unit_w
+                + if cfg.show_sparkline_in_taskbar {
+                    STACKED_SPARK_GAP + spark_w
+                } else {
+                    0.0
+                }
+        }
+        MetricChip::Ping => if single_chip { fs * 3.70 } else if dense { fs * 3.55 } else { fs * 3.80 },
+        MetricChip::Cpu | MetricChip::Gpu => {
+            if cfg.show_temps_in_pill {
+                if single_chip { fs * 4.00 } else if dense { fs * 3.80 } else { fs * 4.05 }
+            } else if single_chip {
+                fs * 3.40
+            } else if dense {
+                fs * 3.25
+            } else {
+                fs * 3.50
+            }
+        }
+        MetricChip::Ram => if single_chip { fs * 3.45 } else if dense { fs * 3.30 } else { fs * 3.55 },
+        MetricChip::Battery => if single_chip { fs * 3.45 } else if dense { fs * 3.25 } else { fs * 3.50 },
+        MetricChip::Disk => if single_chip { fs * 4.00 } else if dense { fs * 3.80 } else { fs * 4.05 },
+    }
+}
+
+impl PillMetrics {
+    /// Computes complete 1:1 DIP geometry for any chip slice (`Unified` or `Separate` micro-pill).
+    pub fn compute(cfg: &Config, chips: &[MetricChip], floating: bool, explicit_h_dip: Option<f32>) -> Self {
+        let fs = cfg.font_size.clamp(8.5, 16.0);
+        let inline = cfg.layout == MeterLayout::Inline;
+        let effective_chips: &[MetricChip] = if chips.is_empty() { &[MetricChip::Net] } else { chips };
+        let n = effective_chips.len();
+        let single_chip = n == 1;
+        let dense = n >= 4;
+        let (label_family, value_family) = resolve_font_families(&cfg.font);
+
+        let pad_h = if inline {
+            if single_chip {
+                if floating { 13.5 } else { 11.0 }
+            } else if dense {
+                12.0
+            } else if floating {
+                14.5
+            } else {
+                12.0
+            }
+        } else if single_chip {
+            if floating { 14.0 } else { 11.0 }
+        } else if dense {
+            12.0
+        } else if floating {
+            14.5
+        } else {
+            12.0
+        };
+
+        let sep_w = if dense { 10.0 } else { 12.0 };
+        let arrow_w = if cfg.show_arrows { 10.0 } else { 0.0 };
+        let spark_w = if inline {
+            if dense { 24.0 } else { 28.0 }
+        } else if dense {
+            28.0
+        } else {
+            34.0
+        };
+
+        let base_capsule_h = if inline {
+            (fs * 2.40).clamp(25.0, 34.0)
+        } else {
+            (fs * 3.50).clamp(36.0, 50.0)
+        };
+        let pad_v = if floating { if inline { 2.5 } else { 3.0 } } else { 3.0 };
+        let default_h = base_capsule_h + if floating { pad_v * 2.0 } else { 4.0 };
+        let height = explicit_h_dip.map_or(default_h, |h| h.max(22.0));
+        let capsule_h = base_capsule_h.min((height - if floating { pad_v * 2.0 } else { 4.0 }).max(18.0));
+        let capsule_y = ((height - capsule_h) * 0.5).max(1.0);
+        let corner_radius = if inline {
+            (capsule_h * 0.5).min(17.0)
+        } else if floating {
+            (capsule_h * 0.48).clamp(11.0, 17.5)
+        } else {
+            (capsule_h * 0.42).clamp(9.0, 15.0)
+        };
+
+        let (net_val_w, net_unit_w) = if inline {
+            inline_net_metrics(fs)
+        } else {
+            stacked_net_metrics(fs)
+        };
+        let mut slots = Vec::with_capacity(n);
+        let mut x = pad_h;
+        for (idx, &chip) in effective_chips.iter().enumerate() {
+            let cw = chip_width(cfg, chip, dense, single_chip);
+            let net_spark_x = if inline {
+                x + (arrow_w + net_val_w + INLINE_VAL_UNIT_GAP + net_unit_w) * 2.0
+                    + INLINE_PAIR_GAP
+                    + INLINE_SPARK_GAP
+            } else {
+                x + arrow_w + net_val_w + STACKED_VAL_UNIT_GAP + net_unit_w + STACKED_SPARK_GAP
+            };
+            slots.push(ChipSlot {
+                chip,
+                x,
+                width: cw,
+                net_val_w,
+                net_unit_w,
+                net_spark_x,
+            });
+            x += cw;
+            if idx + 1 < n {
+                x += sep_w;
+            }
+        }
+        let width = (x + pad_h).max(40.0);
+
+        Self {
+            inline,
+            floating,
+            dense,
+            single_chip,
+            label_family,
+            value_family,
+            width,
+            height,
+            capsule_x: 1.0,
+            capsule_y,
+            capsule_w: (width - 2.0).max(20.0),
+            capsule_h,
+            corner_radius,
+            pad_h,
+            sep_w,
+            sep_inset_v: (capsule_h * 0.24).max(5.5),
+            arrow_w,
+            spark_w,
+            spark_h: if inline {
+                (capsule_h - 8.0).max(9.0)
+            } else {
+                (capsule_h - 11.0).clamp(14.0, 24.0)
+            },
+            val_pt: fs,
+            unit_pt: (fs * 0.76).max(8.0),
+            label_pt: (fs * 0.70).max(7.6),
+            inline_val_pt: (fs * 0.94).max(8.8),
+            inline_label_pt: (fs * 0.70).max(7.6),
+            inline_unit_pt: (fs * 0.76).max(8.0),
+            chips: slots,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChipDisplay {
+    pub label: &'static str,
+    pub inline_label: &'static str,
+    pub value: String,
+    pub temp_text: Option<String>,
+    pub value_rgb: [u8; 3],
+    pub temp_rgb: Option<[u8; 3]>,
+    pub bar_fraction: Option<f32>,
+    pub accent_rgb: [u8; 3],
+    pub status_dot_rgb: Option<[u8; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PillLiveValues {
+    pub ping_ms: f32,
+    pub cpu_pct: f32,
+    pub cpu_temp_c: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub gpu_pct: f32,
+    pub gpu_temp_c: f32,
+    pub disk_bps: f32,
+    pub battery_pct: f32,
+}
+
+/// Produces identical chip text, bar progress, and semantic colors for Agent and Studio Preview.
+pub fn chip_display(
+    chip: MetricChip,
+    cfg: &Config,
+    live: &PillLiveValues,
+    pal: &PillPalette,
+    dark: bool,
+) -> ChipDisplay {
+    let ramp = heat::ramp(dark);
+    match chip {
+        MetricChip::Net => ChipDisplay {
+            label: "NET",
+            inline_label: "NET",
+            value: String::new(),
+            temp_text: None,
+            value_rgb: pal.ink,
+            temp_rgb: None,
+            bar_fraction: None,
+            accent_rgb: pal.down_accent,
+            status_dot_rgb: None,
+        },
+        MetricChip::Ping => {
+            let dot = if !live.ping_ms.is_finite() {
+                pal.muted
+            } else if live.ping_ms >= cfg.alerts.high_ping_ms.min(110.0) {
+                pal.crit_dot
+            } else if live.ping_ms >= 45.0 {
+                pal.warn_dot
+            } else {
+                pal.ok_dot
+            };
+            let val_col = if live.ping_ms >= cfg.alerts.high_ping_ms { ramp.extreme } else { pal.ink };
+            let value = if live.ping_ms.is_finite() && live.ping_ms >= 0.0 { format!("{:.0}ms", live.ping_ms) } else { "—".into() };
+            ChipDisplay {
+                label: "PING",
+                inline_label: "MS",
+                value,
+                temp_text: None,
+                value_rgb: val_col,
+                temp_rgb: None,
+                bar_fraction: None,
+                accent_rgb: dot,
+                status_dot_rgb: Some(dot),
+            }
+        }
+        MetricChip::Cpu => {
+            let val_col = if live.cpu_pct >= 88.0 {
+                ramp.extreme
+            } else if live.cpu_pct >= 72.0 {
+                ramp.heavy
+            } else {
+                pal.ink
+            };
+            let bar_col = if live.cpu_pct >= 75.0 { val_col } else { pal.cpu_accent };
+            let show_temp = cfg.show_temps_in_pill && live.cpu_temp_c > 0.0;
+            ChipDisplay {
+                label: "CPU",
+                inline_label: "CPU",
+                value: format!("{:.0}%", live.cpu_pct),
+                temp_text: show_temp.then(|| format!("{:.0}°", live.cpu_temp_c)),
+                value_rgb: val_col,
+                temp_rgb: show_temp.then(|| heat::temp_color(live.cpu_temp_c, dark)),
+                bar_fraction: Some((live.cpu_pct / 100.0).clamp(0.0, 1.0)),
+                accent_rgb: bar_col,
+                status_dot_rgb: None,
+            }
+        }
+        MetricChip::Ram => {
+            let pct = if live.ram_total_gb > 0.0 {
+                (live.ram_used_gb / live.ram_total_gb) * 100.0
+            } else {
+                0.0
+            };
+            let val_col = if pct >= 90.0 { ramp.extreme } else { pal.ink };
+            let bar_col = if pct >= 90.0 { ramp.extreme } else { pal.ram_accent };
+            ChipDisplay {
+                label: "RAM",
+                inline_label: "RAM",
+                value: format!("{:.1}G", live.ram_used_gb),
+                temp_text: None,
+                value_rgb: val_col,
+                temp_rgb: None,
+                bar_fraction: Some((pct / 100.0).clamp(0.0, 1.0)),
+                accent_rgb: bar_col,
+                status_dot_rgb: None,
+            }
+        }
+        MetricChip::Gpu => {
+            let val_col = if live.gpu_temp_c >= cfg.alerts.gpu_temp_c {
+                ramp.extreme
+            } else {
+                pal.ink
+            };
+            let bar_col = if live.gpu_temp_c >= cfg.alerts.gpu_temp_c {
+                ramp.extreme
+            } else {
+                pal.gpu_accent
+            };
+            let show_temp = cfg.show_temps_in_pill && live.gpu_temp_c > 0.0;
+            ChipDisplay {
+                label: "GPU",
+                inline_label: "GPU",
+                value: if live.gpu_pct.is_finite() { format!("{:.0}%", live.gpu_pct) } else { "—".into() },
+                temp_text: show_temp.then(|| format!("{:.0}°", live.gpu_temp_c)),
+                value_rgb: val_col,
+                temp_rgb: show_temp.then(|| heat::temp_color(live.gpu_temp_c, dark)),
+                bar_fraction: Some((live.gpu_pct / 100.0).clamp(0.0, 1.0)),
+                accent_rgb: bar_col,
+                status_dot_rgb: None,
+            }
+        }
+        MetricChip::Disk => {
+            let sp = format::speed(live.disk_bps as f64, cfg.unit, cfg.decimals);
+            let frac = (live.disk_bps / (100.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0);
+            ChipDisplay {
+                label: "DISK",
+                inline_label: "DSK",
+                value: format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")),
+                temp_text: None,
+                value_rgb: pal.ink,
+                temp_rgb: None,
+                bar_fraction: (live.disk_bps > 1024.0).then_some(frac),
+                accent_rgb: pal.ram_accent,
+                status_dot_rgb: None,
+            }
+        }
+        MetricChip::Battery => {
+            let low = live.battery_pct <= 20.0;
+            let val_col = if low { ramp.extreme } else { pal.ink };
+            let bar_col = if low { ramp.extreme } else { pal.bat_accent };
+            ChipDisplay {
+                label: "BAT",
+                inline_label: "BAT",
+                value: format!("{:.0}%", live.battery_pct),
+                temp_text: None,
+                value_rgb: val_col,
+                temp_rgb: None,
+                bar_fraction: Some((live.battery_pct / 100.0).clamp(0.0, 1.0)),
+                accent_rgb: bar_col,
+                status_dot_rgb: None,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SparkPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SparkBezier {
+    pub cp1: SparkPoint,
+    pub cp2: SparkPoint,
+    pub to: SparkPoint,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparkCurve {
+    pub idle: bool,
+    pub start: SparkPoint,
+    pub segments: Vec<SparkBezier>,
+    pub end_x: f32,
+    pub baseline_y: f32,
+}
+
+/// Converts raw bytes/s telemetry samples into a smooth, bounded Catmull-Rom cubic Bezier curve.
+pub fn build_spark_curve(samples_bps: &[f32], sx: f32, sy: f32, sw: f32, sh: f32) -> SparkCurve {
+    let baseline_y = sy + sh - 0.5;
+    let take_n = samples_bps.len().min(SPARK_SAMPLE_COUNT);
+    let slice = &samples_bps[samples_bps.len().saturating_sub(take_n)..];
+    let peak = slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(0.0f32, f32::max);
+
+    if take_n < 2 || peak < SPARK_IDLE_PEAK_BPS {
+        return SparkCurve {
+            idle: true,
+            start: SparkPoint { x: sx, y: baseline_y },
+            segments: Vec::new(),
+            end_x: sx + sw,
+            baseline_y,
+        };
+    }
+
+    let max_v = peak.max(SPARK_MIN_PEAK_BPS);
+    let step = sw / (take_n - 1) as f32;
+    let usable_h = (sh - 1.5).max(2.0);
+    let pts: Vec<SparkPoint> = slice
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| {
+            let v = if val.is_finite() && val > 0.0 { val } else { 0.0 };
+            let frac = (v / max_v).clamp(0.0, 1.0);
+            SparkPoint {
+                x: sx + i as f32 * step,
+                y: (baseline_y - frac * usable_h).clamp(sy + 0.8, baseline_y),
+            }
+        })
+        .collect();
+
+    let mut segments = Vec::with_capacity(pts.len() - 1);
+    for i in 0..pts.len() - 1 {
+        let p0 = pts[i.saturating_sub(1)];
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = pts[(i + 2).min(pts.len() - 1)];
+        let cp1 = SparkPoint {
+            x: (p1.x + (p2.x - p0.x) / 6.0).clamp(p1.x, p2.x),
+            y: (p1.y + (p2.y - p0.y) / 6.0).clamp(sy + 0.5, baseline_y),
+        };
+        let cp2 = SparkPoint {
+            x: (p2.x - (p3.x - p1.x) / 6.0).clamp(p1.x, p2.x),
+            y: (p2.y - (p3.y - p1.y) / 6.0).clamp(sy + 0.5, baseline_y),
+        };
+        segments.push(SparkBezier { cp1, cp2, to: p2 });
+    }
+
+    SparkCurve {
+        idle: false,
+        start: pts[0],
+        segments,
+        end_x: sx + sw,
+        baseline_y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_value_scale_and_spark_floor() {
+        let cfg = Config::default();
+        let m = PillMetrics::compute(&cfg, &cfg.chips, true, None);
+        assert_eq!(m.val_pt, cfg.font_size);
+        assert!(m.label_pt >= 7.6 && m.label_pt < m.val_pt);
+        assert!(m.unit_pt >= 8.0 && m.unit_pt < m.val_pt);
+        assert_eq!(m.chips.len(), 3);
+        assert!(m.corner_radius >= 12.0);
+
+        let idle = build_spark_curve(&[120.0, 240.0, 180.0], 0.0, 0.0, 34.0, 18.0);
+        assert!(idle.idle);
+
+        let low_keepalive = build_spark_curve(&[0.0, 1024.0, 512.0, 1024.0], 0.0, 0.0, 34.0, 18.0);
+        assert!(!low_keepalive.idle);
+        // 1 KB/s against 32 KB/s floor stays calm near bottom (< 15% height) rather than spiking 100%
+        let min_y = low_keepalive.segments.iter().map(|s| s.to.y).fold(f32::MAX, f32::min);
+        assert!(min_y > 14.0, "expected calm ripple near baseline, got min_y={min_y}");
+    }
+
+    #[test]
+    fn inline_bits_small_font_no_overlap() {
+        for fs in [8.5_f32, 10.5, 16.0] {
+            let cfg = Config {
+                font_size: fs,
+                layout: MeterLayout::Inline,
+                unit: crate::format::UnitMode::Bits,
+                show_arrows: true,
+                show_sparkline_in_taskbar: true,
+                chips: vec![
+                    MetricChip::Net,
+                    MetricChip::Ping,
+                    MetricChip::Cpu,
+                    MetricChip::Ram,
+                    MetricChip::Gpu,
+                    MetricChip::Disk,
+                    MetricChip::Battery,
+                ],
+                ..Default::default()
+            };
+            let m = PillMetrics::compute(&cfg, &cfg.chips, true, None);
+            let net = &m.chips[0];
+            let text_end = net.x
+                + (m.arrow_w + net.net_val_w + INLINE_VAL_UNIT_GAP + net.net_unit_w) * 2.0
+                + INLINE_PAIR_GAP;
+            assert!(
+                net.net_spark_x >= text_end + INLINE_SPARK_GAP - 0.01,
+                "sparkline overlaps inline Net text at {fs}pt: spark_x={} text_end={text_end}",
+                net.net_spark_x
+            );
+            assert!(
+                net.net_spark_x + m.spark_w <= net.x + net.width + 0.01,
+                "sparkline overflows Net chip slot at {fs}pt"
+            );
+            assert!(net.net_unit_w >= 22.0, "unit_w too narrow for Mbps/Kbps: {}", net.net_unit_w);
+            assert!(m.chips[1].width >= 54.0);
+            assert!(m.chips[2].width >= 48.0);
+            assert!(m.chips[3].width >= 49.0);
+            assert!(m.chips[5].width >= 60.0);
+        }
+    }
+}

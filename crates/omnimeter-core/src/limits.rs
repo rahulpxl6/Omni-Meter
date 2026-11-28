@@ -1,0 +1,255 @@
+//! Daily, weekly, and monthly data allowances with atomic persistence.
+
+use crate::config::{data_dir, write_atomic, BarShows, Limits};
+use crate::format;
+use chrono::{Datelike, Duration, NaiveDate};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Period {
+    Day,
+    Week,
+    Month,
+}
+
+impl Period {
+    pub fn name(self) -> &'static str {
+        match self {
+            Period::Day => "Daily",
+            Period::Week => "Weekly",
+            Period::Month => "Monthly",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Period::Day => "today's",
+            Period::Week => "this week's",
+            Period::Month => "this month's",
+        }
+    }
+}
+
+pub fn week_start(d: NaiveDate) -> NaiveDate {
+    d - Duration::days(d.weekday().num_days_from_monday() as i64)
+}
+
+fn with_day(year: i32, month: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(year, month, day.clamp(1, 28))
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 1).unwrap())
+}
+
+pub fn month_start(d: NaiveDate, start_day: u32) -> NaiveDate {
+    if d.day() >= start_day {
+        with_day(d.year(), d.month(), start_day)
+    } else if d.month() == 1 {
+        with_day(d.year() - 1, 12, start_day)
+    } else {
+        with_day(d.year(), d.month() - 1, start_day)
+    }
+}
+
+pub fn next_start(period: Period, d: NaiveDate, start_day: u32) -> NaiveDate {
+    match period {
+        Period::Day => d + Duration::days(1),
+        Period::Week => week_start(d) + Duration::days(7),
+        Period::Month => {
+            let s = month_start(d, start_day);
+            if s.month() == 12 {
+                with_day(s.year() + 1, 1, start_day)
+            } else {
+                with_day(s.year(), s.month() + 1, start_day)
+            }
+        }
+    }
+}
+
+pub fn period_start(period: Period, d: NaiveDate, start_day: u32) -> NaiveDate {
+    match period {
+        Period::Day => d,
+        Period::Week => week_start(d),
+        Period::Month => month_start(d, start_day),
+    }
+}
+
+pub fn limit_text(bytes: u64) -> String {
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bytes.is_multiple_of(GB) {
+        format!("{} GB", bytes / GB)
+    } else {
+        format::bytes(bytes)
+    }
+}
+
+pub fn counted(cfg: &Limits, (rx, tx): (u64, u64)) -> u64 {
+    if cfg.download_only { rx } else { rx + tx }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usage {
+    pub period: Period,
+    pub used: u64,
+    pub limit: u64,
+    pub resets: NaiveDate,
+    pub start: NaiveDate,
+}
+
+impl Usage {
+    pub fn fraction(&self) -> f64 {
+        self.used as f64 / self.limit.max(1) as f64
+    }
+
+    pub fn percent(&self) -> u32 {
+        (self.fraction() * 100.0).floor() as u32
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{} of {} ({}%)", format::bytes(self.used), limit_text(self.limit), self.percent())
+    }
+
+    pub fn resets_text(&self) -> String {
+        match self.period {
+            Period::Day => "resets at midnight".into(),
+            Period::Week => "resets on Monday".into(),
+            Period::Month => format!("resets on {}", self.resets.format("%B %-d")),
+        }
+    }
+}
+
+pub fn usages(cfg: &Limits, today: NaiveDate, day: (u64, u64), week: (u64, u64), month: (u64, u64)) -> Vec<Usage> {
+    let mut out = Vec::new();
+    for (period, limit, used) in [
+        (Period::Day, cfg.daily, day),
+        (Period::Week, cfg.weekly, week),
+        (Period::Month, cfg.monthly, month),
+    ] {
+        if let Some(bytes) = limit.bytes() {
+            out.push(Usage {
+                period,
+                used: counted(cfg, used),
+                limit: bytes,
+                resets: next_start(period, today, cfg.month_starts),
+                start: period_start(period, today, cfg.month_starts),
+            });
+        }
+    }
+    out
+}
+
+pub fn tightest(list: &[Usage]) -> Option<Usage> {
+    list.iter().copied().max_by(|a, b| a.fraction().total_cmp(&b.fraction()))
+}
+
+pub fn for_bar(cfg: &Limits, list: &[Usage]) -> Option<Usage> {
+    if !cfg.bar {
+        return None;
+    }
+    let picked = match cfg.bar_shows {
+        BarShows::Closest => None,
+        BarShows::Daily => Some(Period::Day),
+        BarShows::Weekly => Some(Period::Week),
+        BarShows::Monthly => Some(Period::Month),
+    };
+    picked.and_then(|p| list.iter().find(|u| u.period == p).copied()).or_else(|| tightest(list))
+}
+
+pub fn level(fraction: f64) -> u32 {
+    let p = (fraction * 100.0).floor() as u32;
+    match p {
+        0..=79 => 0,
+        80..=99 => 80,
+        _ => 100 + (p - 100) / 25 * 25,
+    }
+}
+
+pub fn message(u: &Usage, level: u32) -> (String, String) {
+    let name = u.period.name().to_lowercase();
+    let resets = u.resets_text();
+    let resets = format!("{}{}.", resets[..1].to_uppercase(), &resets[1..]);
+    match level {
+        80 => (
+            format!("{}% of {} data used", u.percent(), u.period.noun()),
+            format!("{} of your {} {} limit. {resets}", format::bytes(u.used), limit_text(u.limit), name),
+        ),
+        100 => (
+            format!("{} data limit reached", u.period.name()),
+            format!("You've used {} of {}. {resets}", format::bytes(u.used), limit_text(u.limit)),
+        ),
+        _ => (
+            format!("{} data limit: {}% used", u.period.name(), u.percent()),
+            format!(
+                "{} of {}, {} over. {resets}",
+                format::bytes(u.used),
+                limit_text(u.limit),
+                format::bytes(u.used.saturating_sub(u.limit))
+            ),
+        ),
+    }
+}
+
+#[derive(Default)]
+pub struct Notified {
+    levels: HashMap<String, u32>,
+}
+
+fn key(u: &Usage) -> String {
+    format!("{:?}:{}", u.period, u.start)
+}
+
+impl Notified {
+    pub fn load() -> Self {
+        let path = data_dir().join("alerts.json");
+        let levels = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Self { levels }
+    }
+
+    fn save(&self) {
+        let path = data_dir().join("alerts.json");
+        if let Ok(text) = serde_json::to_string_pretty(&self.levels) {
+            let _ = write_atomic(&path, &text);
+        }
+    }
+
+    pub fn due(&mut self, list: &[Usage]) -> Vec<(Usage, u32)> {
+        let mut out = Vec::new();
+        let current: Vec<String> = list.iter().map(key).collect();
+        let before = self.levels.len();
+        self.levels.retain(|k, _| current.contains(k));
+        let mut changed = self.levels.len() != before;
+        for u in list {
+            let lvl = level(u.fraction());
+            let seen = self.levels.get(&key(u)).copied().unwrap_or(0);
+            if lvl > seen {
+                self.levels.insert(key(u), lvl);
+                changed = true;
+                out.push((*u, lvl));
+            }
+        }
+        if changed {
+            self.save();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Limit;
+
+    #[test]
+    fn levels_and_periods() {
+        let gb = 1024u64.pow(3);
+        let cfg = Limits {
+            monthly: Limit { on: true, gb: 100.0 },
+            ..Default::default()
+        };
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let list = usages(&cfg, d, (gb, 0), (0, 0), (105 * gb, 0));
+        assert_eq!(level(list[0].fraction()), 100);
+        assert_eq!(month_start(d, 28), NaiveDate::from_ymd_opt(2026, 10, 28).unwrap());
+    }
+}

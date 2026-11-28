@@ -1,0 +1,689 @@
+//! Lightweight full-system Windows Process & Service collector + lifecycle controls.
+//!
+//! Uses a single reusable `NtQuerySystemInformation(SystemProcessInformation)` buffer
+//! to sample all running processes (PID, PPID, threads, Working Set RAM, Private Bytes,
+//! CPU% delta) with zero per-process handle churn on steady refreshes, plus `EnumServicesStatusExW`
+//! for live Windows services.
+
+use omnimeter_ipc::shm::LiveApp;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::time::Instant;
+use std::os::windows::process::CommandExt;
+use windows::core::{s, w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, NTSTATUS};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
+    QueryServiceConfigW, QueryServiceStatus, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW,
+    QUERY_SERVICE_CONFIGW, SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
+    SERVICE_CONTROL_STOP, SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL,
+    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_WIN32,
+};
+use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct SystemProcessInformation {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
+}
+
+type NtQuerySystemInfoFn =
+    unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> NTSTATUS;
+
+fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
+    static FN: OnceLock<Option<NtQuerySystemInfoFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(w!("ntdll.dll")).ok()?;
+        let p = GetProcAddress(lib, s!("NtQuerySystemInformation"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuerySystemInfoFn>(p))
+    })
+}
+
+fn logical_cpu_count() -> f64 {
+    unsafe {
+        let mut si = SYSTEM_INFO::default();
+        GetSystemInfo(&mut si);
+        (si.dwNumberOfProcessors.max(1)) as f64
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    pub path: String,
+    pub threads: u32,
+    pub ram_bytes: u64,
+    pub private_bytes: u64,
+    pub cpu_pct: f32,
+    pub down_bps: f32,
+    pub up_bps: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceState {
+    Running,
+    Stopped,
+    Paused,
+    Pending,
+    Unknown,
+}
+
+impl ServiceState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Stopped => "Stopped",
+            Self::Paused => "Paused",
+            Self::Pending => "Pending",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceEntry {
+    pub name: String,
+    pub display_name: String,
+    pub pid: u32,
+    pub state: ServiceState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// Stateful, low-memory process sampler that reuses a scratch buffer and prunes dead PIDs.
+pub struct ProcessMonitor {
+    buf: Vec<u8>,
+    prev_ticks: HashMap<u32, i64>,
+    prev_at: Option<Instant>,
+    path_cache: HashMap<u32, String>,
+    cpus: f64,
+}
+
+impl Default for ProcessMonitor {
+    fn default() -> Self {
+        Self {
+            buf: vec![0u8; 256 * 1024],
+            prev_ticks: HashMap::with_capacity(256),
+            prev_at: None,
+            path_cache: HashMap::with_capacity(256),
+            cpus: logical_cpu_count(),
+        }
+    }
+}
+
+impl ProcessMonitor {
+    pub fn sample(&mut self, etw_apps: &[LiveApp]) -> Vec<ProcessEntry> {
+        let Some(nt_query) = nt_query_system_info() else {
+            return Vec::new();
+        };
+
+        let mut needed = 0u32;
+        for _ in 0..4 {
+            let status = unsafe {
+                nt_query(
+                    SYSTEM_PROCESS_INFORMATION,
+                    self.buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    self.buf.len() as u32,
+                    &mut needed,
+                )
+            };
+            if status.0 >= 0 {
+                break;
+            }
+            let next_len = (needed as usize).max(self.buf.len() * 2).saturating_add(65_536);
+            self.buf.resize(next_len, 0);
+        }
+
+        // Index ETW apps by PID once per snapshot for O(1) network telemetry merge.
+        let mut net_by_pid: HashMap<u32, &LiveApp> = HashMap::with_capacity(etw_apps.len());
+        for a in etw_apps {
+            if a.pid > 0 {
+                net_by_pid.insert(a.pid, a);
+            }
+        }
+
+        let now = Instant::now();
+        let elapsed_ticks = self
+            .prev_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64() * 10_000_000.0 * self.cpus)
+            .filter(|v| *v > 1_000.0);
+
+        let mut alive = HashSet::with_capacity(256);
+        let mut next_ticks = HashMap::with_capacity(256);
+        let mut out = Vec::with_capacity(256);
+        let mut offset = 0usize;
+
+        while offset + std::mem::size_of::<SystemProcessInformation>() <= self.buf.len() {
+            let entry = unsafe { &*(self.buf.as_ptr().add(offset) as *const SystemProcessInformation) };
+            let pid = entry.unique_process_id as u32;
+
+            if pid > 0 {
+                alive.insert(pid);
+                let total_ticks = entry.kernel_time.saturating_add(entry.user_time);
+                next_ticks.insert(pid, total_ticks);
+
+                let cpu_pct = match (elapsed_ticks, self.prev_ticks.get(&pid)) {
+                    (Some(denom), Some(&prev)) => {
+                        let d = total_ticks.saturating_sub(prev) as f64;
+                        ((d / denom) * 100.0).clamp(0.0, 100.0) as f32
+                    }
+                    _ => 0.0,
+                };
+
+                let raw_name = if pid == 4 {
+                    "System".to_string()
+                } else if entry.image_name.length > 0 && !entry.image_name.buffer.is_null() {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(
+                            entry.image_name.buffer,
+                            (entry.image_name.length as usize) / 2,
+                        )
+                    };
+                    String::from_utf16_lossy(slice)
+                } else {
+                    format!("pid-{pid}")
+                };
+
+                let etw = net_by_pid.get(&pid).copied();
+                let path = if let Some(a) = etw.filter(|a| !a.key.is_empty()) {
+                    let cached = self.path_cache.entry(pid).or_insert_with(|| a.key.clone());
+                    cached.clone()
+                } else if let Some(cached) = self.path_cache.get(&pid) {
+                    cached.clone()
+                } else {
+                    let p = query_exe_path(pid).unwrap_or_default();
+                    self.path_cache.insert(pid, p.clone());
+                    p
+                };
+
+                out.push(ProcessEntry {
+                    pid,
+                    parent_pid: entry.inherited_from_unique_process_id as u32,
+                    name: raw_name,
+                    path,
+                    threads: entry.number_of_threads,
+                    ram_bytes: entry.working_set_size as u64,
+                    private_bytes: entry.private_page_count as u64,
+                    cpu_pct,
+                    down_bps: etw.map_or(0.0, |a| a.down_bps),
+                    up_bps: etw.map_or(0.0, |a| a.up_bps),
+                });
+            }
+
+            if entry.next_entry_offset == 0 {
+                break;
+            }
+            offset = offset.saturating_add(entry.next_entry_offset as usize);
+        }
+
+        // Prune dead PIDs so long-running Studio instances retain flat memory usage.
+        self.path_cache.retain(|pid, _| alive.contains(pid));
+        self.prev_ticks = next_ticks;
+        self.prev_at = Some(now);
+        out
+    }
+}
+
+fn query_exe_path(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        (ok && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn system_exe(name: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"{root}\System32\{name}")
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    if pid <= 4 {
+        return true;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == 259 // STILL_ACTIVE
+    }
+}
+
+fn run_elevated(exe: &str, args: &str) -> Result<u32, String> {
+    let f = HSTRING::from(exe);
+    let p = HSTRING::from(args);
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: fg,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(f.as_ptr()),
+            lpParameters: PCWSTR(p.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info).map_err(|_| "Administrator UAC approval was declined or cancelled".to_string())?;
+        let mut code = 0u32;
+        if !info.hProcess.is_invalid() {
+            let _ = windows::Win32::System::Threading::WaitForSingleObject(info.hProcess, 15_000);
+            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+            let _ = CloseHandle(info.hProcess);
+        }
+        Ok(code)
+    }
+}
+
+/// Terminates a running Windows process (or its process tree when `tree = true`).
+/// Tries direct Win32 termination -> non-elevated `taskkill` -> UAC-elevated `taskkill`.
+pub fn terminate_process(pid: u32, tree: bool) -> Result<String, String> {
+    if pid <= 4 {
+        return Err("Refusing to terminate core Windows kernel process".into());
+    }
+    if pid == std::process::id() {
+        return Err("Refusing to terminate OmniMeter Studio itself".into());
+    }
+    if !is_process_alive(pid) {
+        return Ok(format!("Process PID {pid} already exited"));
+    }
+
+    if !tree {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let res = TerminateProcess(h, 1);
+                let _ = CloseHandle(h);
+                if res.is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if !is_process_alive(pid) {
+                        return Ok(format!("Ended process PID {pid}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let taskkill = system_exe("taskkill.exe");
+    let pid_s = pid.to_string();
+    let args: Vec<&str> = if tree {
+        vec!["/F", "/T", "/PID", &pid_s]
+    } else {
+        vec!["/F", "/PID", &pid_s]
+    };
+    if let Ok(out) = std::process::Command::new(&taskkill)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() || !is_process_alive(pid) {
+            return Ok(format!(
+                "Ended process{} PID {pid}",
+                if tree { " tree" } else { "" }
+            ));
+        }
+    }
+
+    let param = if tree {
+        format!("/F /T /PID {pid}")
+    } else {
+        format!("/F /PID {pid}")
+    };
+    let code = run_elevated(&taskkill, &param)?;
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    if code == 0 || !is_process_alive(pid) {
+        Ok(format!(
+            "Ended process{} PID {pid}",
+            if tree { " tree" } else { "" }
+        ))
+    } else {
+        Err(format!("Windows denied termination of PID {pid} (protected/PPL process, code {code})"))
+    }
+}
+
+/// Ends ALL running instances matching `exe_name` (entire application + child trees).
+pub fn terminate_all_by_name(exe_name: &str) -> Result<String, String> {
+    let self_pid = std::process::id();
+    let target = exe_name.trim().to_ascii_lowercase();
+    if target.is_empty() || target == "system" || target == "registry" || target == "smss.exe" || target == "csrss.exe" {
+        return Err("Refusing to terminate protected Windows core component".into());
+    }
+
+    let mut mon = ProcessMonitor::default();
+    let procs = mon.sample(&[]);
+    let matching: Vec<u32> = procs
+        .iter()
+        .filter(|p| p.pid > 4 && p.pid != self_pid && p.name.to_ascii_lowercase() == target)
+        .map(|p| p.pid)
+        .collect();
+    if matching.is_empty() {
+        return Ok(format!("No running instances of {exe_name}"));
+    }
+
+    // First pass: direct non-elevated termination on user-accessible PIDs.
+    let mut killed = 0usize;
+    for &pid in &matching {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let ok = TerminateProcess(h, 1).is_ok();
+                let _ = CloseHandle(h);
+                if ok {
+                    killed += 1;
+                }
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    let survivors: Vec<u32> = matching.iter().copied().filter(|&p| is_process_alive(p)).collect();
+    if survivors.is_empty() {
+        return Ok(format!("Ended entire {exe_name} ({} process{})", killed.max(matching.len()), if matching.len() == 1 { "" } else { "es" }));
+    }
+
+    // Second pass: non-elevated taskkill /IM
+    let taskkill = system_exe("taskkill.exe");
+    let _ = std::process::Command::new(&taskkill)
+        .args(["/F", "/T", "/IM", exe_name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(90));
+
+    let still_alive: Vec<u32> = survivors.into_iter().filter(|&p| is_process_alive(p)).collect();
+    if still_alive.is_empty() {
+        return Ok(format!(
+            "Ended entire {exe_name} ({} process{})",
+            matching.len(),
+            if matching.len() == 1 { "" } else { "es" }
+        ));
+    }
+
+    // Third pass: single UAC prompt for remaining elevated / WindowsApps processes.
+    let quoted = format!("\"{}\"", exe_name.replace('"', ""));
+    let code = run_elevated(&taskkill, &format!("/F /T /IM {quoted}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let remaining: Vec<u32> = still_alive.into_iter().filter(|&p| is_process_alive(p)).collect();
+    if remaining.is_empty() || code == 0 {
+        Ok(format!(
+            "Ended entire {exe_name} ({} process{})",
+            matching.len(),
+            if matching.len() == 1 { "" } else { "es" }
+        ))
+    } else {
+        Err(format!(
+            "{} process(es) of {exe_name} are Windows-protected (code {code})",
+            remaining.len()
+        ))
+    }
+}
+
+/// Lists all installed Win32 Windows services cleanly in a single SCM call.
+pub fn list_services() -> Vec<ServiceEntry> {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) else {
+            return Vec::new();
+        };
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        let mut resume = 0u32;
+        let _ = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            None,
+            &mut needed,
+            &mut count,
+            Some(&mut resume),
+            None,
+        );
+        if needed == 0 {
+            let _ = CloseServiceHandle(scm);
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; needed as usize];
+        resume = 0;
+        let ok = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            Some(&mut buf),
+            &mut needed,
+            &mut count,
+            Some(&mut resume),
+            None,
+        );
+        let _ = CloseServiceHandle(scm);
+        if let Err(e) = ok {
+            if e.code() != ERROR_MORE_DATA.to_hresult() || count == 0 {
+                return Vec::new();
+            }
+        }
+        let ptr = buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW;
+        let entries = std::slice::from_raw_parts(ptr, count as usize);
+        let mut out = Vec::with_capacity(entries.len());
+        for s in entries {
+            let name = s.lpServiceName.to_string().unwrap_or_default();
+            let display_name = s.lpDisplayName.to_string().unwrap_or_else(|_| name.clone());
+            let state = match s.ServiceStatusProcess.dwCurrentState {
+                SERVICE_RUNNING => ServiceState::Running,
+                SERVICE_STOPPED => ServiceState::Stopped,
+                SERVICE_PAUSED => ServiceState::Paused,
+                SERVICE_START_PENDING | SERVICE_STOP_PENDING | SERVICE_PAUSE_PENDING => {
+                    ServiceState::Pending
+                }
+                _ => ServiceState::Unknown,
+            };
+            out.push(ServiceEntry {
+                name,
+                display_name,
+                pid: s.ServiceStatusProcess.dwProcessId,
+                state,
+            });
+        }
+        out.sort_by(|a, b| {
+            (b.state == ServiceState::Running)
+                .cmp(&(a.state == ServiceState::Running))
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+        out
+    }
+}
+
+/// Queries the executable binary path for a single Windows service on demand.
+pub fn query_service_binary(service_name: &str) -> Option<String> {
+    unsafe {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).ok()?;
+        let wname = HSTRING::from(service_name);
+        let Ok(svc) = OpenServiceW(scm, &wname, SERVICE_QUERY_CONFIG) else {
+            let _ = CloseServiceHandle(scm);
+            return None;
+        };
+        let mut needed = 0u32;
+        let _ = QueryServiceConfigW(svc, None, 0, &mut needed);
+        let res = if needed > 0 {
+            let mut buf = vec![0u8; needed as usize];
+            let cfg_ptr = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+            if QueryServiceConfigW(svc, Some(cfg_ptr), needed, &mut needed).is_ok() {
+                (*cfg_ptr).lpBinaryPathName.to_string().ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        res
+    }
+}
+
+/// Starts, stops, or restarts a Windows service (elevating via UAC if access denied).
+pub fn control_service(name: &str, action: ServiceAction) -> Result<String, String> {
+    let direct_ok = unsafe {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT);
+        if let Ok(scm) = scm {
+            let wname = HSTRING::from(name);
+            let access = match action {
+                ServiceAction::Start => SERVICE_START | SERVICE_QUERY_STATUS,
+                ServiceAction::Stop => SERVICE_STOP | SERVICE_QUERY_STATUS,
+                ServiceAction::Restart => SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+            };
+            let ok = if let Ok(svc) = OpenServiceW(scm, &wname, access) {
+                let res = match action {
+                    ServiceAction::Start => StartServiceW(svc, None).is_ok(),
+                    ServiceAction::Stop => {
+                        let mut st = SERVICE_STATUS::default();
+                        ControlService(svc, SERVICE_CONTROL_STOP, &mut st).is_ok()
+                    }
+                    ServiceAction::Restart => {
+                        let mut st = SERVICE_STATUS::default();
+                        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+                        for _ in 0..20 {
+                            let mut cur = SERVICE_STATUS::default();
+                            if QueryServiceStatus(svc, &mut cur).is_ok()
+                                && cur.dwCurrentState == SERVICE_STOPPED
+                            {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                        }
+                        StartServiceW(svc, None).is_ok()
+                    }
+                };
+                let _ = CloseServiceHandle(svc);
+                res
+            } else {
+                false
+            };
+            let _ = CloseServiceHandle(scm);
+            ok
+        } else {
+            false
+        }
+    };
+
+    if direct_ok {
+        return Ok(format!("{action:?} succeeded for {name}"));
+    }
+
+    let quoted = format!("\"{}\"", name.replace('"', ""));
+    let code = match action {
+        ServiceAction::Start => run_elevated(&system_exe("net.exe"), &format!("start {quoted}"))?,
+        ServiceAction::Stop => run_elevated(&system_exe("net.exe"), &format!("stop {quoted}"))?,
+        ServiceAction::Restart => run_elevated(
+            &system_exe("cmd.exe"),
+            &format!("/c net stop {quoted} & net start {quoted}"),
+        )?,
+    };
+    if code != 0 {
+        return Err(format!("Service {action:?} for {name} exited with code {code}"));
+    }
+    Ok(format!("{action:?} completed for {name}"))
+}
+
+/// Reveals an executable or file inside Windows Explorer.
+pub fn open_file_location(path: &str) {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return;
+    }
+    let clean = trimmed.split(" -").next().unwrap_or(trimmed).trim();
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{clean}"))
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerates_current_process_with_ram() {
+        let mut mon = ProcessMonitor::default();
+        let procs = mon.sample(&[]);
+        assert!(procs.len() > 5, "expected multiple processes, got {}", procs.len());
+        let me = std::process::id();
+        let found = procs.iter().find(|p| p.pid == me);
+        assert!(found.is_some(), "current PID {me} missing from process snapshot");
+        assert!(found.unwrap().ram_bytes > 0);
+    }
+
+    #[test]
+    fn enumerates_windows_services() {
+        let svcs = list_services();
+        assert!(!svcs.is_empty(), "expected non-empty service list");
+    }
+}

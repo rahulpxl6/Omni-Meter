@@ -1,0 +1,12 @@
+[package]
+name = "omnimeter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+omnimeter-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+windows = { workspace = true }
