@@ -76,8 +76,9 @@ pub(super) fn live_series(
             ]);
         }
     }
+    let mut prev: Option<(usize, i64, [f64; 4])> = None;
     for sample in samples {
-        let Some(bucket) = index(sample.timestamp_ms).and_then(|i| buckets.get_mut(i)) else {
+        let Some(b1) = index(sample.timestamp_ms).filter(|&i| i < buckets.len()) else {
             continue;
         };
         let net = sample.net_speeds(wan).unwrap_or([f32::NAN; 2]);
@@ -86,13 +87,19 @@ pub(super) fn live_series(
         } else {
             f64::NAN
         };
-        bucket.add([
+        let vals = [
             f64::from(net[0]) / MIB,
             f64::from(net[1]) / MIB,
             sample.cpu_pct.into(),
             gpu,
-        ]);
+        ];
+        if width == 1000 {
+            bridge_jitter(&mut buckets, prev, b1, sample.timestamp_ms, vals);
+        }
+        buckets[b1].add(vals);
+        prev = Some((b1, sample.timestamp_ms, vals));
     }
+    let fmt = if width < 60000 { "%I:%M:%S %p" } else { "%I:%M %p" };
     buckets
         .into_iter()
         .enumerate()
@@ -102,8 +109,8 @@ pub(super) fn live_series(
                 .timestamp_millis_opt(ts)
                 .single()
                 .map(|d| {
-                    d.format(if width < 60000 { "%H:%M:%S" } else { "%H:%M" })
-                        .to_string()
+                    let s = d.format(fmt).to_string();
+                    s.strip_prefix('0').unwrap_or(&s).to_string()
                 })
                 .unwrap_or_default();
             ChartPoint {
@@ -115,6 +122,27 @@ pub(super) fn live_series(
             }
         })
         .collect()
+}
+
+fn bridge_jitter(
+    buckets: &mut [Bucket],
+    prev: Option<(usize, i64, [f64; 4])>,
+    b1: usize,
+    t1: i64,
+    v1: [f64; 4],
+) {
+    let Some((b0, t0, v0)) = prev else { return };
+    if b1 != b0 + 2 || !(1..=1600).contains(&(t1 - t0)) || buckets[b0 + 1].count != [0; 4] {
+        return;
+    }
+    let mid = std::array::from_fn(|c| {
+        if v0[c].is_finite() && v1[c].is_finite() {
+            0.5 * (v0[c] + v1[c])
+        } else {
+            f64::NAN
+        }
+    });
+    buckets[b0 + 1].add(mid);
 }
 
 #[cfg(test)]
@@ -152,5 +180,27 @@ mod tests {
         let points = live_series(&[sample], &[rec], 3600, false);
         assert_eq!(points[58].down_mb, 1.0);
         assert!(points[58].gpu_pct.is_nan());
+    }
+    #[test]
+    fn bridges_timer_phase_jitter_and_uses_12h_labels() {
+        let a = TelemetrySample {
+            timestamp_ms: 1990,
+            net_down_bps: 1048576.0,
+            cpu_pct: 10.0,
+            ..Default::default()
+        };
+        let b = TelemetrySample {
+            timestamp_ms: 3010,
+            net_down_bps: 3145728.0,
+            cpu_pct: 30.0,
+            ..Default::default()
+        };
+        let points = live_series(&[a, b], &[], 3, false);
+        assert_eq!(points[0].down_mb, 1.0);
+        assert_eq!(points[1].down_mb, 2.0);
+        assert_eq!(points[1].cpu_pct, 20.0);
+        assert_eq!(points[2].down_mb, 3.0);
+        assert!(points[0].t.ends_with(" AM") || points[0].t.ends_with(" PM"));
+        assert!(!points[0].t.starts_with('0'));
     }
 }
