@@ -2,7 +2,7 @@
 ; Keep AppId stable so new packages replace the existing OmniMeter installation.
 
 #ifndef AppVersion
-  #define AppVersion "1.9.0"
+  #define AppVersion "2.0.0"
 #endif
 
 #ifndef BinaryDir
@@ -92,8 +92,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ServiceResult: Integer;
 begin
-  if (CurStep = ssPostInstall) and not WizardSilent and WizardIsTaskSelected('telemetry') then begin
-    if not ShellExec('runas', ExpandConstant('{app}\omnimeter-service.exe'), '--install', '',
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('telemetry') then begin
+    if WizardSilent then
+      Exec(ExpandConstant('{app}\omnimeter-service.exe'), '--install', '',
+        SW_HIDE, ewWaitUntilTerminated, ServiceResult)
+    else if not ShellExec('runas', ExpandConstant('{app}\omnimeter-service.exe'), '--install', '',
       SW_HIDE, ewWaitUntilTerminated, ServiceResult) then
       SuppressibleMsgBox('OmniMeter was installed, but the telemetry service upgrade could not start. Windows error: ' +
         IntToStr(ServiceResult) + '.', mbInformation, MB_OK, IDOK)
@@ -111,6 +114,14 @@ begin
   Exe := ExpandConstant('{app}\omnimeter.exe');
   if FileExists(Exe) then
     Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if TelemetryInstalled then begin
+    if WizardSilent then
+      Exec(ExpandConstant('{sys}\net.exe'), 'stop OmniMeterTelemetry', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    else
+      ShellExec('runas', ExpandConstant('{sys}\net.exe'), 'stop OmniMeterTelemetry', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
   Result := '';
 end;
 
