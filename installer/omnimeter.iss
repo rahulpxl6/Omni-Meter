@@ -112,22 +112,22 @@ var
   Exe: String;
 begin
   Exe := ExpandConstant('{app}\omnimeter.exe');
-  if FileExists(Exe) then
+  if FileExists(Exe) then begin
     Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  if TelemetryInstalled then begin
-    if WizardSilent then
-      Exec(ExpandConstant('{sys}\net.exe'), 'stop OmniMeterTelemetry', '',
-        SW_HIDE, ewWaitUntilTerminated, ResultCode)
-    else
-      ShellExec('runas', ExpandConstant('{sys}\net.exe'), 'stop OmniMeterTelemetry', '',
-        SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
   end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM omnimeter-studio.exe /IM omnimeter.exe', '',
+    SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
   Result := '';
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
-    if MsgBox('Also delete your OmniMeter telemetry database and settings?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+  if CurUninstallStep = usPostUninstall then begin
+    DelTree(ExpandConstant('{localappdata}\OmniMeter\locales'), True, True, True);
+    if (not UninstallSilent) and
+       (MsgBox('Also delete your OmniMeter telemetry database and settings?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
       DelTree(ExpandConstant('{localappdata}\OmniMeter'), True, True, True);
+  end;
 end;

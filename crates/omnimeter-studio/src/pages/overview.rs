@@ -28,9 +28,6 @@ impl OmniStudio {
         let cpu_pct_disp = latest.cpu_pct;
         let gpu_pct_disp = if latest.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { latest.gpu_pct } else { f32::NAN };
         let data: Vec<_> = self.points.iter().cloned().collect();
-        let has_traffic = self.points.iter().any(|point| point.down_mb.is_finite());
-        let peak_dn = self.points.iter().map(|d| d.down_mb).fold(0.0f64, f64::max);
-        let peak_up = self.points.iter().map(|d| d.up_mb).fold(0.0f64, f64::max);
 
         let ranges = [(60usize, "1m"), (300, "5m"), (900, "15m"), (3600, "1h")];
         let resolution = match self.live_window_secs {
@@ -66,7 +63,7 @@ impl OmniStudio {
                 this.hist_anchor = Local::now().date_naive();
                 this.hist_pinned_hour = None;
                 this.pending_svc_check = true;
-                this.reload_history();
+                this.reload_history_async(cx);
                 cx.notify();
             }));
         let up = self
@@ -80,7 +77,7 @@ impl OmniStudio {
                 this.hist_anchor = Local::now().date_naive();
                 this.hist_pinned_hour = None;
                 this.pending_svc_check = true;
-                this.reload_history();
+                this.reload_history_async(cx);
                 cx.notify();
             }));
         let (latency, ping_missed) = self.recent_ping_headline();
@@ -147,12 +144,22 @@ impl OmniStudio {
         } else {
             ram_pct
         };
+        let ram_sub1 = if latest.memory_valid() {
+            let avail = format::bytes_with_unit(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes), dec);
+            if self.snap.ram_standby_bytes > 0 {
+                format!("{avail} free · {} standby", format::bytes_with_unit(self.snap.ram_standby_bytes, dec))
+            } else {
+                format!("{avail} available")
+            }
+        } else {
+            "Waiting for memory reading".into()
+        };
         let ram_cell = self.radial_cell(
             "ov-ram-ring",
             "MEMORY",
             ram_pct_disp,
             if latest.memory_valid() { format::ram_pair_text(latest.ram_used_bytes, latest.ram_total_bytes, dec) } else { "Unavailable".into() },
-            if latest.memory_valid() { format!("{} available", format::bytes_with_unit(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes), dec)) } else { "Waiting for memory reading".into() },
+            ram_sub1,
             if self.snap.ram_speed_mts > 0 { format!("{} MT/s", self.snap.ram_speed_mts) } else { "Memory speed unavailable".into() },
             cx.theme().chart_2,
             IconName::MemoryStick,
@@ -244,6 +251,31 @@ impl OmniStudio {
                 .into_any_element()
         });
 
+        let (slice_offset, view_data) = if let Some((a, b)) = self.live_scrub_range {
+            if data.len() >= 4 {
+                let lo = a.min(b).min(data.len().saturating_sub(2));
+                let hi = a.max(b).min(data.len().saturating_sub(1)).max(lo + 1);
+                (lo, data[lo..=hi].to_vec())
+            } else {
+                (0usize, data.clone())
+            }
+        } else {
+            (0usize, data.clone())
+        };
+        let drag_preview_range = self.live_drag_anchor.and_then(|anchor| {
+            let cur = self.live_crosshair_ix?;
+            let rel_a = anchor.saturating_sub(slice_offset).min(view_data.len().saturating_sub(1));
+            let rel_b = (cur + slice_offset).saturating_sub(slice_offset).min(view_data.len().saturating_sub(1));
+            if rel_a.abs_diff(rel_b) >= 2 {
+                Some((rel_a.min(rel_b), rel_a.max(rel_b)))
+            } else {
+                None
+            }
+        });
+        let peak_dn = view_data.iter().map(|d| d.down_mb).fold(0.0f64, f64::max);
+        let peak_up = view_data.iter().map(|d| d.up_mb).fold(0.0f64, f64::max);
+        let has_traffic = peak_dn > 0.0001 || peak_up > 0.0001;
+
         let is_bits = unit == format::UnitMode::Bits;
         let peak_dn_bytes = peak_dn * MB;
         let peak_up_bytes = peak_up * MB;
@@ -274,13 +306,12 @@ impl OmniStudio {
         let plot_h = (vw * 0.23).clamp(170.0, 270.0);
 
         let pinned_ix = self.pinned_spike.as_ref().and_then(|pin| {
-            self.points
+            view_data
                 .iter()
                 .position(|p| p.ts_ms == pin.ts_ms)
-                .or(Some(pin.index).filter(|&i| i < data.len()))
+                .or_else(|| pin.index.checked_sub(slice_offset).filter(|&i| i < view_data.len()))
         });
-        let peak_ix = self
-            .points
+        let peak_ix = view_data
             .iter()
             .enumerate()
             .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
@@ -289,8 +320,15 @@ impl OmniStudio {
                 let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
                 ta.total_cmp(&tb)
             })
-            .map(|(i, _)| i);
-        let chart_pts_len = data.len();
+            .map(|(i, _)| slice_offset + i);
+        let chart_pts_len = view_data.len();
+        let crosshair_ix = self.live_crosshair_ix.filter(|&i| i < view_data.len());
+        let crosshair_pt = crosshair_ix.and_then(|i| view_data.get(i));
+        let zoom_badge = self.live_scrub_range.and_then(|_| {
+            let first = view_data.first()?;
+            let last = view_data.last()?;
+            Some(format!("{}–{} ({} pts)", first.t, last.t, view_data.len()))
+        });
         let net_chart = v_flex()
             .gap_2()
             .child(
@@ -308,14 +346,36 @@ impl OmniStudio {
                             .min_w_0()
                             .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(scope))
                             .child(meta_chip(net_unit_lbl, None, cx))
+                            .when_some(zoom_badge, |header, z| header.child(meta_chip(&format!("Zoom {z}"), Some(cx.theme().primary), cx)))
                             .when(self.live_paused, |header| header.child(meta_chip("Paused · Space", Some(cx.theme().yellow), cx)))
-                            .when(vw >= 440.0 && !self.live_paused, |header| header.child(meta_chip(resolution, None, cx))),
+                            .when(vw >= 440.0 && !self.live_paused && self.live_scrub_range.is_none(), |header| header.child(meta_chip(resolution, None, cx))),
                     )
                     .child(
                         h_flex()
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
+                            .when_some(crosshair_pt, |row, pt| {
+                                row.child(meta_chip(
+                                    &format!("{} · ↓ {} ↑ {}", pt.t, format::speed_with_base(pt.down_mb * MB, unit, decimals, dec), format::speed_with_base(pt.up_mb * MB, unit, decimals, dec)),
+                                    Some(cx.theme().foreground),
+                                    cx,
+                                ))
+                            })
+                            .when(self.live_scrub_range.is_some(), |row| {
+                                row.child(
+                                    Button::new("ov-reset-zoom")
+                                        .xsmall()
+                                        .primary()
+                                        .icon(IconName::RotateCcw)
+                                        .label("Reset zoom")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.live_scrub_range = None;
+                                            this.live_drag_anchor = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .when(has_traffic, |row| row
                                 .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx))
                                 .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx)))
@@ -413,14 +473,54 @@ impl OmniStudio {
                         if rel_x >= 0.0 && rel_x <= plot_w && chart_pts_len > 0 {
                             let frac = (rel_x / plot_w).clamp(0.0, 1.0);
                             let ix = (frac * chart_pts_len.saturating_sub(1) as f32).round() as usize;
-                            this.pin_chart_index(ix);
+                            this.live_drag_anchor = Some(slice_offset + ix);
+                            this.live_crosshair_ix = Some(ix);
                             cx.notify();
                         }
                     }))
+                    .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+                        let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
+                        let plot_left = bounds.left().as_f32() + y_gap;
+                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
+                        let rel_x = ev.position.x.as_f32() - plot_left;
+                        let next_ix = if rel_x >= 0.0 && rel_x <= plot_w && chart_pts_len > 0 {
+                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
+                            Some((frac * chart_pts_len.saturating_sub(1) as f32).round() as usize)
+                        } else {
+                            None
+                        };
+                        if next_ix != this.live_crosshair_ix {
+                            this.live_crosshair_ix = next_ix;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &gpui_kit::MouseUpEvent, _, cx| {
+                        let Some(anchor) = this.live_drag_anchor.take() else { return; };
+                        let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
+                        let plot_left = bounds.left().as_f32() + y_gap;
+                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
+                        let rel_x = ev.position.x.as_f32() - plot_left;
+                        let ix = if chart_pts_len > 0 {
+                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
+                            (frac * chart_pts_len.saturating_sub(1) as f32).round() as usize
+                        } else {
+                            0
+                        };
+                        let abs_ix = slice_offset + ix;
+                        if anchor.abs_diff(abs_ix) >= 3 {
+                            this.live_scrub_range = Some((anchor.min(abs_ix), anchor.max(abs_ix)));
+                            this.live_crosshair_ix = None;
+                        } else {
+                            this.pin_chart_index(abs_ix);
+                        }
+                        cx.notify();
+                    }))
                     .child(
-                        TelemetryAreaChart::new("ov-net-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
+                        TelemetryAreaChart::new("ov-net-chart", view_data.clone(), |d: &ChartPoint| d.t.clone().into())
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
                             .pinned_index(pinned_ix)
+                            .crosshair_index(crosshair_ix)
+                            .selection_range(drag_preview_range)
                             .track_layout(self.net_chart_hit.clone())
                             .series(
                                 ChartSeries::new("Download", cx.theme().chart_1, 2.25, move |d: &ChartPoint| d.down_mb * scale_factor)
@@ -450,12 +550,16 @@ impl OmniStudio {
                     ),
             );
 
-        let compute_cpu_chip = if latest.cpu_pct.is_finite() {
+        let compute_cpu_chip = if let Some(pt) = crosshair_pt {
+            format!("CPU {:.0}% ({})", pt.cpu_pct, pt.t)
+        } else if latest.cpu_pct.is_finite() {
             format!("CPU {:.0}%", latest.cpu_pct)
         } else {
             "CPU —".into()
         };
-        let compute_gpu_chip = if gpu_util_raw.is_finite() {
+        let compute_gpu_chip = if let Some(pt) = crosshair_pt {
+            format!("GPU {:.0}%", pt.gpu_pct)
+        } else if gpu_util_raw.is_finite() {
             format!("GPU {:.0}%", gpu_util_raw)
         } else {
             "GPU —".into()
@@ -481,12 +585,66 @@ impl OmniStudio {
             )
             .child(
                 div()
+                    .id("ov-compute-chart-hit")
+                    .cursor_pointer()
                     .w_full()
                     .h(px(plot_h))
                     .pt_1()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let (bounds, y_gap) = (this.compute_chart_hit.0.get(), this.compute_chart_hit.1.get());
+                        let plot_left = bounds.left().as_f32() + y_gap;
+                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
+                        let rel_x = ev.position.x.as_f32() - plot_left;
+                        if rel_x >= 0.0 && rel_x <= plot_w && chart_pts_len > 0 {
+                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
+                            let ix = (frac * chart_pts_len.saturating_sub(1) as f32).round() as usize;
+                            this.live_drag_anchor = Some(slice_offset + ix);
+                            this.live_crosshair_ix = Some(ix);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+                        let (bounds, y_gap) = (this.compute_chart_hit.0.get(), this.compute_chart_hit.1.get());
+                        let plot_left = bounds.left().as_f32() + y_gap;
+                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
+                        let rel_x = ev.position.x.as_f32() - plot_left;
+                        let next_ix = if rel_x >= 0.0 && rel_x <= plot_w && chart_pts_len > 0 {
+                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
+                            Some((frac * chart_pts_len.saturating_sub(1) as f32).round() as usize)
+                        } else {
+                            None
+                        };
+                        if next_ix != this.live_crosshair_ix {
+                            this.live_crosshair_ix = next_ix;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &gpui_kit::MouseUpEvent, _, cx| {
+                        let Some(anchor) = this.live_drag_anchor.take() else { return; };
+                        let (bounds, y_gap) = (this.compute_chart_hit.0.get(), this.compute_chart_hit.1.get());
+                        let plot_left = bounds.left().as_f32() + y_gap;
+                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
+                        let rel_x = ev.position.x.as_f32() - plot_left;
+                        let ix = if chart_pts_len > 0 {
+                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
+                            (frac * chart_pts_len.saturating_sub(1) as f32).round() as usize
+                        } else {
+                            0
+                        };
+                        let abs_ix = slice_offset + ix;
+                        if anchor.abs_diff(abs_ix) >= 3 {
+                            this.live_scrub_range = Some((anchor.min(abs_ix), anchor.max(abs_ix)));
+                            this.live_crosshair_ix = None;
+                            cx.notify();
+                        }
+                    }))
                     .child(
-                        TelemetryAreaChart::new("ov-compute-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
+                        TelemetryAreaChart::new("ov-compute-chart", view_data, |d: &ChartPoint| d.t.clone().into())
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
+                            .pinned_index(pinned_ix)
+                            .crosshair_index(crosshair_ix)
+                            .selection_range(drag_preview_range)
+                            .track_layout(self.compute_chart_hit.clone())
                             .series(
                                 ChartSeries::new("CPU", cx.theme().chart_3, 2.25, |d: &ChartPoint| d.cpu_pct)
                                     .fill_alpha(0.26, 0.01),
@@ -632,7 +790,15 @@ impl OmniStudio {
                     }
                     None => div().flex_1().into_any_element(),
                 }))
-            }));
+            }))
+            .when(cores.len() > core_cols * 12, |col| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Showing first {} of {} logical threads · see System & Health for full list", core_cols * 12, cores.len())),
+                )
+            });
 
         // Clean hairline Storage & Power ledger (NO stacked nested boxes!)
         let storage_section = v_flex()
@@ -667,6 +833,7 @@ impl OmniStudio {
                 let used = d.total_bytes.saturating_sub(d.free_bytes);
                 let pct = if d.total_bytes > 0 { (used as f64 / d.total_bytes as f64 * 100.0) as f32 } else { 0.0 };
                 let rw = format::speed_with_base((d.read_bps + d.write_bps) as f64, self.cfg.unit, self.cfg.decimals, dec);
+                let bus_label = if d.bus_type.is_empty() { "Disk" } else { d.bus_type.as_str() };
                 v_flex()
                     .py_1p5()
                     .gap_1p5()
@@ -685,7 +852,7 @@ impl OmniStudio {
                                     .min_w_0()
                                     .child(Icon::new(IconName::HardDrive).small().flex_shrink_0().text_color(cx.theme().muted_foreground))
                                     .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child(d.mount.clone()))
-                                    .child(meta_chip("NVMe", None, cx)),
+                                    .child(meta_chip(bus_label, None, cx)),
                             )
                             .child(
                                 h_flex()
@@ -698,6 +865,14 @@ impl OmniStudio {
                     )
                     .child(Progress::new(format!("ov-disk-{i}")).xsmall().color(usage_accent(pct, cx)).value(pct))
             }))
+            .when(self.snap.disks.len() > 4, |v| {
+                v.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("+{} more drives · view in System & Health", self.snap.disks.len() - 4)),
+                )
+            })
             .when((latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0, |v| {
                 let has_health = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0;
                 let health_col = if latest.battery_health_pct >= 80.0 {
@@ -906,14 +1081,8 @@ impl OmniStudio {
                             .selected_index(range_ix)
                             .on_click(cx.listener(move |this, ix: &usize, _, cx| {
                                 if let Some(&(sec, _)) = ranges.get(*ix) {
-                                    this.live_window_secs = sec;
                                     this.live_paused = false;
-                                    this.cursor = None;
-                                    this.maybe_reload_recent_minutes(true);
-                                    this.poll_bus(cx);
-                                    this.rebuild_live_points();
-
-                                    cx.notify();
+                                    this.set_live_window(sec, cx);
                                 }
                             }))
                             .child(Tab::new().label("1m"))

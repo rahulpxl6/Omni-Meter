@@ -6,7 +6,7 @@ use crate::brand::{tabular_nums, temp_accent, usage_accent};
 use crate::{
     hairline_panel, meta_chip, page_header, page_spacing, OmniStudio, STUDIO_CONTENT_MAX,
 };
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -14,7 +14,10 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
-use omnimeter_core::config::{self, Config, MetricChip, OsdCorner, PaletteShortcut, PaletteSizeMode};
+use omnimeter_core::config::{
+    self, BarShows, Config, MetricChip, OsdCorner, OsdShortcut, PaletteShortcut, PaletteSizeMode,
+    MB,
+};
 use omnimeter_core::format::{self, UnitMode};
 use omnimeter_core::limits;
 use omnimeter_ipc::control::{self, ControlCommand};
@@ -61,6 +64,9 @@ impl OmniStudio {
                             this.confirm_clear_history = false;
                             this.confirm_reset_defaults = false;
                             if section == SettingsSection::Quotas { this.refresh_quota_usage(); }
+                            if section == SettingsSection::Monitoring && !this.alert_events_loaded {
+                                this.load_alert_events_async(cx);
+                            }
                             cx.notify();
                         }
                     }))
@@ -296,6 +302,18 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
+                                "Show Pill Hover Flyout",
+                                "Display an animated summary card with live CPU, RAM, Ping, and Top Apps when hovering the taskbar pill.",
+                                studio_switch("set-pill-flyout", self.cfg.show_pill_flyout, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.show_pill_flyout = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
                                 "Animate changes",
                                 "Ease pill network speeds and hover effects, and animate Studio panels. The pill respects Windows animation settings.",
                                 studio_switch("set-anim", self.cfg.animations, cx)
@@ -396,6 +414,132 @@ impl OmniStudio {
                                     cx,
                                 )),
                             )
+                                .child(div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
+                                    "Overlay hotkey & FPS",
+                                    "Toggle the Gaming OSD globally and display live DXGI Present FPS when available.",
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .children([
+                                            OsdShortcut::CtrlAltO,
+                                            OsdShortcut::CtrlShiftO,
+                                            OsdShortcut::Off,
+                                        ].into_iter().map(|sc| {
+                                            let active = self.cfg.osd_shortcut == sc;
+                                            Button::new(format!("osd-sc-{sc:?}"))
+                                                .small()
+                                                .disabled(!self.cfg.show_osd)
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.outline())
+                                                .label(sc.label())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.cfg.osd_shortcut = sc;
+                                                    this.save_and_apply(window, cx);
+                                                }))
+                                        }))
+                                        .child(
+                                            studio_switch("osd-fps-toggle", self.cfg.osd_show_fps, cx)
+                                                .disabled(!self.cfg.show_osd)
+                                                .label("Show FPS")
+                                                .on_click(cx.listener(|this, &v, window, cx| {
+                                                    this.cfg.osd_show_fps = v;
+                                                    this.save_and_apply(window, cx);
+                                                })),
+                                        )
+                                        .into_any_element(),
+                                    Some(hairline.opacity(0.6)),
+                                    cx,
+                                )))
+                            .child(div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
+                                "Overlay background opacity",
+                                "Adjust Gaming OSD backdrop transparency (25%–100%).",
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(Button::new("osd-op-dec").small().outline().disabled(!self.cfg.show_osd).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.osd_opacity = this.cfg.osd_opacity.saturating_sub(15).max(25);
+                                        this.save_and_apply(window, cx);
+                                    })))
+                                    .child(stepper_value_badge(format!("{}%", self.cfg.osd_opacity), cx))
+                                    .child(Button::new("osd-op-inc").small().outline().disabled(!self.cfg.show_osd).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.osd_opacity = (this.cfg.osd_opacity + 15).min(100);
+                                        this.save_and_apply(window, cx);
+                                    })))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            )))
+                            .child(settings_row(
+                                "Probe local gateway latency",
+                                "Simultaneously ping your active router gateway alongside WAN to isolate local Wi-Fi vs ISP delays.",
+                                studio_switch("set-ping-gw", self.cfg.ping_gateway, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.ping_gateway = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Speed Heat highlighting",
+                                "Tint pill throughput numbers from neutral to warm coral when traffic crosses Busy / Heavy / Extreme speeds.",
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(studio_switch("heat-enabled", self.cfg.heat.enabled, cx).on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.heat.enabled = v;
+                                        this.save_and_apply(window, cx);
+                                    })))
+                                    .child(
+                                        h_flex()
+                                            .when(!self.cfg.heat.enabled, |el| el.opacity(0.55))
+                                            .gap_1p5()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .children([
+                                                ("Busy", 0u8, self.cfg.heat.busy),
+                                                ("Heavy", 1u8, self.cfg.heat.heavy),
+                                                ("Extreme", 2u8, self.cfg.heat.extreme),
+                                            ].into_iter().map(|(lbl, idx, val)| {
+                                                let disp = if self.cfg.unit == UnitMode::Bits {
+                                                    format!("{:.0} Mbps", val * 8.0 / 1_000_000.0)
+                                                } else if self.cfg.limits.decimal_gb {
+                                                    format!("{:.0} MB/s", val / 1_000_000.0)
+                                                } else {
+                                                    format!("{:.0} MiB/s", val / MB)
+                                                };
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(lbl))
+                                                    .child(Button::new(format!("heat-dec-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).label("−").on_click(cx.listener(move |this, _, window, cx| {
+                                                        let step = if idx == 0 { 0.5 * MB } else { 2.0 * MB };
+                                                        match idx {
+                                                            0 => this.cfg.heat.busy = (this.cfg.heat.busy - step).max(0.5 * MB),
+                                                            1 => this.cfg.heat.heavy = (this.cfg.heat.heavy - step).max(this.cfg.heat.busy + MB),
+                                                            _ => this.cfg.heat.extreme = (this.cfg.heat.extreme - 5.0 * MB).max(this.cfg.heat.heavy + 2.0 * MB),
+                                                        }
+                                                        this.save_and_apply(window, cx);
+                                                    })))
+                                                    .child(stepper_value_badge(disp, cx))
+                                                    .child(Button::new(format!("heat-inc-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).label("+").on_click(cx.listener(move |this, _, window, cx| {
+                                                        let step = if idx == 0 { 0.5 * MB } else { 2.0 * MB };
+                                                        match idx {
+                                                            0 => this.cfg.heat.busy = (this.cfg.heat.busy + step).min(this.cfg.heat.heavy - 0.5 * MB),
+                                                            1 => this.cfg.heat.heavy = (this.cfg.heat.heavy + step).min(this.cfg.heat.extreme - MB),
+                                                            _ => this.cfg.heat.extreme = (this.cfg.heat.extreme + 5.0 * MB).min(500.0 * MB),
+                                                        }
+                                                        this.save_and_apply(window, cx);
+                                                    })))
+                                            })),
+                                    )
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
                             .child(settings_row(
                                 "Exclude LAN from Live Speeds",
                                 "Show internet-only live rates in the pill and Studio. Requires active traffic capture.",
@@ -441,13 +585,36 @@ impl OmniStudio {
                                             .icon(IconName::Bell)
                                             .label("Test Alert")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.status_toast = Some(match control::send_command(&ControlCommand::TestAlert) {
+                                                let reply = control::send_command(&ControlCommand::TestAlert);
+                                                this.status_is_err = reply.is_err();
+                                                this.status_toast = Some(match reply {
                                                     Ok(_) => "Dispatched Windows test toast alert".into(),
                                                     Err(e) => e,
                                                 });
                                                 cx.notify();
                                             })),
                                     )
+                                    .when(!self.svc_installed || !self.svc_running, |r| {
+                                        let action = if !self.svc_installed { "install" } else { "start" };
+                                        let label = if self.service_busy {
+                                            "Working..."
+                                        } else if !self.svc_installed {
+                                            "Install ETW Service"
+                                        } else {
+                                            "Start ETW Service"
+                                        };
+                                        r.child(
+                                            Button::new("set-mon-etw-btn")
+                                                .small()
+                                                .primary()
+                                                .icon(IconName::Shield)
+                                                .disabled(self.service_busy)
+                                                .label(label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_service_action(action, cx);
+                                                })),
+                                        )
+                                    })
                                     .into_any_element(),
                                 Some(hairline.opacity(0.6)),
                                 cx,
@@ -455,7 +622,7 @@ impl OmniStudio {
                             .child(
                                 div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row(
                                     "Alert Thresholds",
-                                    "Trigger bounds for CPU package °C, GPU core °C, and ICMP ping latency (5m cooldown)",
+                                    "Trigger bounds for CPU °C, GPU °C, NVMe °C, ICMP ping, and sustained high CPU (5m cooldown)",
                                     h_flex()
                                         .gap_3()
                                         .items_center()
@@ -465,12 +632,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("CPU"))
-                                                .child(Button::new("al-c-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-c-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.cpu_temp_c = (this.cfg.alerts.cpu_temp_c - 5.0).max(60.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}°C", self.cfg.alerts.cpu_temp_c), cx).text_color(temp_accent(self.cfg.alerts.cpu_temp_c, 95.0, cx)))
-                                                .child(Button::new("al-c-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-c-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.cpu_temp_c = (this.cfg.alerts.cpu_temp_c + 5.0).min(105.0);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -480,12 +647,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("GPU"))
-                                                .child(Button::new("al-g-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-g-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.gpu_temp_c = (this.cfg.alerts.gpu_temp_c - 5.0).max(55.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}°C", self.cfg.alerts.gpu_temp_c), cx))
-                                                .child(Button::new("al-g-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-g-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.gpu_temp_c = (this.cfg.alerts.gpu_temp_c + 5.0).min(105.0);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -494,14 +661,53 @@ impl OmniStudio {
                                             h_flex()
                                                 .gap_1()
                                                 .items_center()
+                                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("NVMe"))
+                                                .child(Button::new("al-n-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.alerts.nvme_temp_c = (this.cfg.alerts.nvme_temp_c - 5.0).max(50.0);
+                                                    this.save_and_apply(window, cx);
+                                                })))
+                                                .child(stepper_value_badge(format!("{:.0}°C", self.cfg.alerts.nvme_temp_c), cx))
+                                                .child(Button::new("al-n-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.alerts.nvme_temp_c = (this.cfg.alerts.nvme_temp_c + 5.0).min(95.0);
+                                                    this.save_and_apply(window, cx);
+                                                }))),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Ping"))
-                                                .child(Button::new("al-p-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-p-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.high_ping_ms = (this.cfg.alerts.high_ping_ms - 25.0).max(25.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}ms", self.cfg.alerts.high_ping_ms), cx))
-                                                .child(Button::new("al-p-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-p-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.high_ping_ms = (this.cfg.alerts.high_ping_ms + 25.0).min(1000.0);
+                                                    this.save_and_apply(window, cx);
+                                                }))),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Sustained CPU"))
+                                                .child(Button::new("al-cpu-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.alerts.cpu_sustained_pct = (this.cfg.alerts.cpu_sustained_pct - 5.0).max(70.0);
+                                                    this.save_and_apply(window, cx);
+                                                })))
+                                                .child(stepper_value_badge(format!("{:.0}%", self.cfg.alerts.cpu_sustained_pct), cx))
+                                                .child(Button::new("al-cpu-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.alerts.cpu_sustained_pct = (this.cfg.alerts.cpu_sustained_pct + 5.0).min(100.0);
+                                                    this.save_and_apply(window, cx);
+                                                })))
+                                                .child(Button::new("al-sec-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.alerts.sustained_secs = this.cfg.alerts.sustained_secs.saturating_sub(10).max(10);
+                                                    this.save_and_apply(window, cx);
+                                                })))
+                                                .child(stepper_value_badge(format!("{}s", self.cfg.alerts.sustained_secs), cx))
+                                                .child(Button::new("al-sec-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.alerts.sustained_secs = (this.cfg.alerts.sustained_secs + 10).min(180);
                                                     this.save_and_apply(window, cx);
                                                 }))),
                                         )
@@ -560,6 +766,105 @@ impl OmniStudio {
                                     cx,
                                 )),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_2()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Recent Alert Event Timeline"))
+                                    .child(meta_chip(&format!("{} events", self.alert_events.len()), None, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new("alerts-refresh")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::RefreshCw)
+                                            .label("Refresh")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.load_alert_events_async(cx);
+                                            })),
+                                    )
+                                    .when(!self.alert_events.is_empty(), |r| {
+                                        r.child(
+                                            Button::new("alerts-clear")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Trash)
+                                                .label("Clear Timeline")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_alert_events_async(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        hairline_panel(cx)
+                            .overflow_hidden()
+                            .when(self.alert_events.is_empty(), |p| {
+                                p.child(
+                                    div()
+                                        .p_4()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("No alert events recorded yet. Thermal, sustained CPU, high latency, quota, and battery alerts will appear here."),
+                                )
+                            })
+                            .children(self.alert_events.iter().enumerate().map(|(i, ev)| {
+                                let sev_col = match ev.severity.as_str() {
+                                    "critical" | "error" => cx.theme().red,
+                                    "warn" | "warning" => cx.theme().yellow,
+                                    _ => cx.theme().primary,
+                                };
+                                let when_str = Local
+                                    .timestamp_opt(ev.ts, 0)
+                                    .single()
+                                    .map(|dt| dt.format("%b %d %H:%M:%S").to_string())
+                                    .unwrap_or_else(|| "—".into());
+                                let app_badge = if !ev.app.is_empty() && ev.pid > 0 {
+                                    Some(format!("{} (PID {})", ev.app, ev.pid))
+                                } else if !ev.app.is_empty() {
+                                    Some(ev.app.clone())
+                                } else {
+                                    None
+                                };
+                                h_flex()
+                                    .px_4()
+                                    .py_2p5()
+                                    .justify_between()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .when(i + 1 < self.alert_events.len(), |r| r.border_b_1().border_color(hairline.opacity(0.5)))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .child(meta_chip(&ev.kind, Some(sev_col), cx))
+                                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(ev.title.clone()))
+                                                    .when_some(app_badge, |r, ab| r.child(meta_chip(&ab, None, cx))),
+                                            )
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(ev.detail.clone())),
+                                    )
+                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).flex_shrink_0().child(when_str))
+                            })),
                     ),
             ))
             // Section 3: Data Quotas & Retention (neatly separated aligned rows with inline steppers)
@@ -705,6 +1010,63 @@ impl OmniStudio {
                                     })).into_any_element(),
                                 Some(hairline.opacity(0.6)), cx,
                             ))
+                            .child(div().when(!self.cfg.limits.bar, |el| el.opacity(0.55)).child(settings_row(
+                                "Quota bar tracks",
+                                "Choose whether the pill bottom progress bar shows the tightest active limit or a specific period.",
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .children([
+                                        (BarShows::Closest, "Tightest"),
+                                        (BarShows::Daily, "Daily"),
+                                        (BarShows::Weekly, "Weekly"),
+                                        (BarShows::Monthly, "Monthly"),
+                                    ].into_iter().map(|(mode, lbl)| {
+                                        let active = self.cfg.limits.bar_shows == mode;
+                                        Button::new(format!("lim-bs-{mode:?}"))
+                                            .small()
+                                            .disabled(!self.cfg.limits.bar)
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.outline())
+                                            .label(lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.cfg.limits.bar_shows = mode;
+                                                this.save_and_apply(window, cx);
+                                            }))
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            )))
+                            .child(settings_row(
+                                "Quota profile label",
+                                "Tag this quota configuration for the active connection (for example Home Fiber or Mobile Hotspot).",
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .children([
+                                        ("", "Default"),
+                                        ("Home Fiber", "Home Fiber"),
+                                        ("Mobile Hotspot", "Hotspot"),
+                                        ("Metered 5G", "Metered 5G"),
+                                    ].into_iter().map(|(val, lbl)| {
+                                        let active = self.cfg.limits.profile_name.eq_ignore_ascii_case(val);
+                                        let v_owned = val.to_string();
+                                        Button::new(format!("lim-prof-{lbl}"))
+                                            .small()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.outline())
+                                            .label(lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.cfg.limits.profile_name = v_owned.clone();
+                                                this.save_and_apply(window, cx);
+                                            }))
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
                             .child(settings_row(
                                 "Quota threshold alerts",
                                 "Show Windows toast warnings at 80% and 100%+ of an enabled data limit.",
@@ -767,6 +1129,34 @@ impl OmniStudio {
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
+                            .child(settings_row(
+                                "Updates & Version Check",
+                                self.update_check_status.as_deref().unwrap_or(
+                                    concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Keep update checks enabled or inspect service state")
+                                ),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(studio_switch("set-auto-update", self.cfg.auto_update, cx).label("Auto Check").on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.auto_update = v;
+                                        this.save_and_apply(window, cx);
+                                    })))
+                                    .child(
+                                        Button::new("check-updates-btn")
+                                            .outline()
+                                            .small()
+                                            .disabled(self.update_check_busy)
+                                            .icon(IconName::RefreshCw)
+                                            .label(if self.update_check_busy { "Checking..." } else { "Check Now" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_for_updates_async(cx);
+                                            })),
+                                    )
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
                             .child(settings_row(
                                 "Backup & Restore Traffic Archive",
                                 "Export a SQLite snapshot or import missing days from an OmniMeter or SpeedMeter backup. Existing days are kept.",
@@ -976,13 +1366,20 @@ impl OmniStudio {
                                                     match tsdb::open_writer(&config::db_path()) {
                                                         Ok(db) => match tsdb::clear_history(&db) {
                                                             Ok(()) => {
-                                                                this.reload_history();
+                                                                this.reload_history_async(cx);
                                                                 let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: true });
+                                                                this.status_is_err = false;
                                                                 this.status_toast = Some("Cleared all recorded traffic history".into());
                                                             }
-                                                            Err(e) => this.status_toast = Some(format!("Clear failed: {e}")),
+                                                            Err(e) => {
+                                                                this.status_is_err = true;
+                                                                this.status_toast = Some(format!("Clear failed: {e}"));
+                                                            }
                                                         },
-                                                        Err(e) => this.status_toast = Some(format!("DB open error: {e}")),
+                                                        Err(e) => {
+                                                            this.status_is_err = true;
+                                                            this.status_toast = Some(format!("DB open error: {e}"));
+                                                        }
                                                     }
                                                     cx.notify();
                                                 })),

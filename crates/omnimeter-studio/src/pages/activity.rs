@@ -1,5 +1,6 @@
 use crate::brand::studio_app_icon;
 use crate::hud::{PaletteInspect, PendingKill};
+use crate::pages::studio_switch;
 use crate::{
     hairline_panel, meta_chip, page_header, page_spacing, ActivityTabMode, OmniStudio,
     STUDIO_CONTENT_MAX,
@@ -20,8 +21,25 @@ impl OmniStudio {
     pub(crate) fn render_activity(&self, vw: f32, vh: f32, cx: &Context<Self>) -> impl IntoElement {
         let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
-        let q_len = self.activity_search.read(cx).value().len();
-        let shown = self.activity_table.read(cx).delegate().rows_count(cx);
+        let q_text = self.activity_search.read(cx).value().to_string();
+        let q_len = q_text.len();
+        let q_tokens: Vec<String> = q_text.split_whitespace().map(|s| s.to_ascii_lowercase()).collect();
+        let startup_filtered: Vec<&processes::StartupEntry> = self
+            .startup_items
+            .iter()
+            .filter(|s| {
+                if q_tokens.is_empty() {
+                    return true;
+                }
+                let hay = format!("{} {} {}", s.name, s.command, s.scope).to_ascii_lowercase();
+                q_tokens.iter().all(|tok| hay.contains(tok.as_str()))
+            })
+            .collect();
+        let shown = if self.activity_mode == ActivityTabMode::Startup {
+            startup_filtered.len()
+        } else {
+            self.activity_table.read(cx).delegate().rows_count(cx)
+        };
         let total_procs = self.proc_snapshot.len();
         let net_procs = self.proc_snapshot.iter().filter(|p| p.down_bps + p.up_bps > 1.0).count();
         let total_ram: u64 = self.proc_snapshot.iter().map(|p| p.ram_bytes).sum();
@@ -34,12 +52,13 @@ impl OmniStudio {
             ActivityTabMode::NetworkActive => 1,
             ActivityTabMode::ByApp => 2,
             ActivityTabMode::Services => 3,
+            ActivityTabMode::Startup => 4,
         };
-        let has_selection = (self.activity_mode != ActivityTabMode::Services && self.selected_pid.is_some())
+        let has_selection = (matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) && self.selected_pid.is_some())
             || (self.activity_mode == ActivityTabMode::Services && self.selected_service.is_some());
-        let table_h = (vh - if has_selection { 350.0 } else { 286.0 }).max(280.0);
+        let table_h = (vh - if has_selection { 366.0 } else { 286.0 }).max(280.0);
 
-        let selected_proc = if self.activity_mode != ActivityTabMode::Services {
+        let selected_proc = if matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) {
             self.selected_pid
                 .and_then(|pid| self.proc_snapshot.iter().find(|p| p.pid == pid))
                 .cloned()
@@ -208,12 +227,21 @@ impl OmniStudio {
                                     1 => ActivityTabMode::NetworkActive,
                                     2 => ActivityTabMode::ByApp,
                                     3 => ActivityTabMode::Services,
+                                    4 => ActivityTabMode::Startup,
                                     _ => ActivityTabMode::AllProcesses,
                                 };
                                 this.activity_mode = next;
                                 this.selected_pid = None;
                                 this.selected_service = None;
+                                this.selected_app_group = None;
                                 this.pending_kill = None;
+                                if next == ActivityTabMode::Startup {
+                                    if this.startup_items.is_empty() {
+                                        this.reload_startup_items(cx);
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
                                 if next == ActivityTabMode::Services && this.svc_snapshot.is_empty() {
                                     this.refresh_activity_snapshot(cx);
                                 }
@@ -232,7 +260,8 @@ impl OmniStudio {
                             .child(Tab::new().label("All Processes"))
                             .child(Tab::new().label("Network Active"))
                             .child(Tab::new().label("By App"))
-                            .child(Tab::new().label("Services")),
+                            .child(Tab::new().label("Services"))
+                            .child(Tab::new().label("Startup")),
                     )
                     .child(
                         h_flex()
@@ -242,7 +271,7 @@ impl OmniStudio {
                             .flex_wrap()
                             .child(
                                 div()
-                                    .map(|d| if vw < 720.0 { d.flex_1().min_w(px(180.)) } else { d.w(px(260.)) })
+                                    .map(|d| if vw < 720.0 { d.flex_1().min_w(px(180.)) } else { d.w(px(240.)) })
                                     .child(
                                         Input::new(&self.activity_search)
                                             .small()
@@ -250,22 +279,28 @@ impl OmniStudio {
                                             .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground)),
                                     ),
                             )
-                            .child(
-                                Button::new("act-pause")
-                                    .small()
-                                    .when(self.activity_paused, |b| b.primary().icon(IconName::Play).label("Resume"))
-                                    .when(!self.activity_paused, |b| b.outline().icon(IconName::Pause).label("Pause"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_activity_pause(cx);
-                                    })),
-                            )
+                            .when(self.activity_mode != ActivityTabMode::Startup, |r| {
+                                r.child(
+                                    Button::new("act-pause")
+                                        .small()
+                                        .when(self.activity_paused, |b| b.primary().icon(IconName::Play).label("Resume"))
+                                        .when(!self.activity_paused, |b| b.outline().icon(IconName::Pause).label("Pause"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_activity_pause(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("act-refresh")
                                     .outline()
                                     .small()
                                     .icon(IconName::RefreshCw)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_activity_snapshot(cx);
+                                        if this.activity_mode == ActivityTabMode::Startup {
+                                            this.reload_startup_items(cx);
+                                        } else {
+                                            this.refresh_activity_snapshot(cx);
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -313,6 +348,72 @@ impl OmniStudio {
                                                 )
                                                 .when(has_path, |v| {
                                                     v.child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(p.path.clone()))
+                                                })
+                                                .when_some(self.proc_sparklines.get(&pid).filter(|(c, _)| c.len() >= 2), |v, (cpu_hist, net_hist)| {
+                                                    let max_cpu = cpu_hist.iter().copied().fold(25.0f32, f32::max);
+                                                    let max_net = net_hist.iter().copied().fold(1024.0f64, f64::max);
+                                                    let cpu_col = cx.theme().chart_3;
+                                                    let net_col = cx.theme().chart_1;
+                                                    let sibs: Vec<(u32, u64)> = self
+                                                        .proc_snapshot
+                                                        .iter()
+                                                        .filter(|x| x.name.eq_ignore_ascii_case(&p.name))
+                                                        .map(|x| (x.pid, x.ram_bytes))
+                                                        .collect();
+                                                    let dec = self.cfg.limits.decimal_gb;
+                                                    v.child(
+                                                        h_flex()
+                                                            .pt_1()
+                                                            .gap_3()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("CPU"))
+                                                                    .child(
+                                                                        h_flex().h(px(16.)).items_end().gap(px(1.5)).children(cpu_hist.iter().map(|&c| {
+                                                                            let h = ((c / max_cpu).clamp(0.08, 1.0) * 16.0).round();
+                                                                            div().w(px(2.5)).h(px(h)).rounded_sm().bg(cpu_col.opacity(0.85))
+                                                                        })),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Net"))
+                                                                    .child(
+                                                                        h_flex().h(px(16.)).items_end().gap(px(1.5)).children(net_hist.iter().map(|&n| {
+                                                                            let h = ((n / max_net).clamp(0.06, 1.0) as f32 * 16.0).round();
+                                                                            div().w(px(2.5)).h(px(h)).rounded_sm().bg(net_col.opacity(0.85))
+                                                                        })),
+                                                                    ),
+                                                            )
+                                                            .when(sibs.len() > 1, |row| {
+                                                                row.child(
+                                                                    h_flex()
+                                                                        .gap_1()
+                                                                        .items_center()
+                                                                        .flex_wrap()
+                                                                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} instances:", sibs.len())))
+                                                                        .children(sibs.into_iter().take(6).map(|(spid, sram)| {
+                                                                            let active = spid == pid;
+                                                                            Button::new(format!("sib-pid-{spid}"))
+                                                                                .xsmall()
+                                                                                .when(active, |b| b.primary())
+                                                                                .when(!active, |b| b.outline())
+                                                                                .label(format!("{spid} ({})", format::bytes_with_unit(sram, dec)))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.selected_pid = Some(spid);
+                                                                                    this.pending_kill = None;
+                                                                                    cx.notify();
+                                                                                }))
+                                                                        })),
+                                                                )
+                                                            }),
+                                                    )
                                                 }),
                                         ),
                                 )
@@ -352,22 +453,30 @@ impl OmniStudio {
                                                             .label("Confirm End")
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.pending_kill = None;
-                                                                let res = match &target_kill {
-                                                                    PendingKill::AllByName(name) => processes::terminate_all_by_name(name),
-                                                                    PendingKill::Process { pid, tree } => processes::terminate_process(*pid, *tree),
-                                                                };
-                                                                match res {
-                                                                    Ok(msg) => {
-                                                                        this.status_toast = Some(msg);
-                                                                        this.status_is_err = false;
-                                                                        this.selected_pid = None;
-                                                                        this.refresh_activity_snapshot(cx);
-                                                                    }
-                                                                    Err(e) => {
-                                                                        this.status_toast = Some(e);
-                                                                        this.status_is_err = true;
-                                                                    }
-                                                                }
+                                                                let target = target_kill.clone();
+                                                                cx.spawn(async move |view, cx| {
+                                                                    let res = cx.background_spawn(async move {
+                                                                        match &target {
+                                                                            PendingKill::AllByName(name) => processes::terminate_all_by_name(name),
+                                                                            PendingKill::Process { pid, tree } => processes::terminate_process(*pid, *tree),
+                                                                        }
+                                                                    }).await;
+                                                                    let _ = view.update(cx, |this, cx| {
+                                                                        match res {
+                                                                            Ok(msg) => {
+                                                                                this.status_toast = Some(msg);
+                                                                                this.status_is_err = false;
+                                                                                this.selected_pid = None;
+                                                                                this.refresh_activity_snapshot(cx);
+                                                                            }
+                                                                            Err(e) => {
+                                                                                this.status_toast = Some(e);
+                                                                                this.status_is_err = true;
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                }).detach();
                                                                 cx.notify();
                                                             })),
                                                     )
@@ -533,15 +642,27 @@ impl OmniStudio {
                                                     .small()
                                                     .icon(IconName::Play)
                                                     .label("Start")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        match processes::control_service(&s_start, ServiceAction::Start) {
-                                                            Ok(msg) => {
-                                                                this.status_toast = Some(msg);
-                                                                this.refresh_activity_snapshot(cx);
-                                                            }
-                                                            Err(e) => this.status_toast = Some(e),
-                                                        }
-                                                        cx.notify();
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        let svc = s_start.clone();
+                                                        cx.spawn(async move |view, cx| {
+                                                            let res = cx.background_spawn(async move {
+                                                                processes::control_service(&svc, ServiceAction::Start)
+                                                            }).await;
+                                                            let _ = view.update(cx, |this, cx| {
+                                                                match res {
+                                                                    Ok(msg) => {
+                                                                        this.status_is_err = false;
+                                                                        this.status_toast = Some(msg);
+                                                                        this.refresh_activity_snapshot(cx);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.status_is_err = true;
+                                                                        this.status_toast = Some(e);
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        }).detach();
                                                     })),
                                             )
                                         })
@@ -552,15 +673,27 @@ impl OmniStudio {
                                                     .small()
                                                     .icon(IconName::Square)
                                                     .label("Stop")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        match processes::control_service(&s_stop, ServiceAction::Stop) {
-                                                            Ok(msg) => {
-                                                                this.status_toast = Some(msg);
-                                                                this.refresh_activity_snapshot(cx);
-                                                            }
-                                                            Err(e) => this.status_toast = Some(e),
-                                                        }
-                                                        cx.notify();
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        let svc = s_stop.clone();
+                                                        cx.spawn(async move |view, cx| {
+                                                            let res = cx.background_spawn(async move {
+                                                                processes::control_service(&svc, ServiceAction::Stop)
+                                                            }).await;
+                                                            let _ = view.update(cx, |this, cx| {
+                                                                match res {
+                                                                    Ok(msg) => {
+                                                                        this.status_is_err = false;
+                                                                        this.status_toast = Some(msg);
+                                                                        this.refresh_activity_snapshot(cx);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.status_is_err = true;
+                                                                        this.status_toast = Some(e);
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        }).detach();
                                                     })),
                                             )
                                         })
@@ -570,15 +703,27 @@ impl OmniStudio {
                                                 .small()
                                                 .icon(IconName::RefreshCw)
                                                 .label("Restart")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    match processes::control_service(&s_restart, ServiceAction::Restart) {
-                                                        Ok(msg) => {
-                                                            this.status_toast = Some(msg);
-                                                            this.refresh_activity_snapshot(cx);
-                                                        }
-                                                        Err(e) => this.status_toast = Some(e),
-                                                    }
-                                                    cx.notify();
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    let svc = s_restart.clone();
+                                                    cx.spawn(async move |view, cx| {
+                                                        let res = cx.background_spawn(async move {
+                                                            processes::control_service(&svc, ServiceAction::Restart)
+                                                        }).await;
+                                                        let _ = view.update(cx, |this, cx| {
+                                                            match res {
+                                                                Ok(msg) => {
+                                                                    this.status_is_err = false;
+                                                                    this.status_toast = Some(msg);
+                                                                    this.refresh_activity_snapshot(cx);
+                                                                }
+                                                                Err(e) => {
+                                                                    this.status_is_err = true;
+                                                                    this.status_toast = Some(e);
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    }).detach();
                                                 })),
                                         )
                                         .child(
@@ -588,14 +733,29 @@ impl OmniStudio {
                                                 .icon(IconName::Command)
                                                 .label("Inspect")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let bin = processes::query_service_binary(&s_insp.name);
+                                                    let svc_entry = s_insp.clone();
+                                                    let sname = svc_entry.name.clone();
                                                     this.open_palette_with(
                                                         Some(PaletteInspect::Service {
-                                                            entry: s_insp.clone(),
-                                                            binary_path: bin,
+                                                            entry: svc_entry,
+                                                            binary_path: None,
                                                         }),
                                                         cx,
                                                     );
+                                                    cx.spawn(async move |view, cx| {
+                                                        let expect = sname.clone();
+                                                        let bin = cx.background_spawn(async move {
+                                                            processes::query_service_binary(&sname)
+                                                        }).await;
+                                                        let _ = view.update(cx, |this, cx| {
+                                                            if let Some(PaletteInspect::Service { entry, binary_path }) = &mut this.palette_inspect {
+                                                                if entry.name == expect {
+                                                                    *binary_path = bin;
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                        });
+                                                    }).detach();
                                                 })),
                                         )
                                         .child(
@@ -612,66 +772,166 @@ impl OmniStudio {
                         ),
                 )
             })
-            .child(
-                hairline_panel(cx)
-                    .relative()
-                    .w_full()
-                    .h(px(table_h))
-                    .overflow_hidden()
-                    .child(
-                        DataTable::new(&self.activity_table)
-                            .bordered(false)
-                            .scrollbar_mode(ScrollbarMode::Always),
-                    )
-                    .when(shown == 0, |panel| {
-                        panel.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
+            .when(self.activity_mode == ActivityTabMode::Startup, |col| {
+                let busy = self.startup_busy;
+                let items: Vec<processes::StartupEntry> = startup_filtered.iter().map(|s| (*s).clone()).collect();
+                let count = items.len();
+                col.child(
+                    hairline_panel(cx)
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .px_4()
+                                .py_2p5()
+                                .justify_between()
                                 .items_center()
-                                .justify_center()
+                                .border_b_1()
+                                .border_color(hairline)
                                 .child(
-                                    v_flex()
-                                        .items_center()
+                                    h_flex()
                                         .gap_2()
-                                        .px_6()
-                                        .py_5()
-                                        .rounded_xl()
-                                        .bg(cx.theme().secondary.opacity(0.92))
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .child(Icon::new(IconName::AppWindow).size(px(22.)).text_color(cx.theme().muted_foreground))
+                                        .items_center()
+                                        .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Windows Startup Applications"))
+                                        .child(meta_chip(&format!("{count} shown"), None, cx)),
+                                )
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("HKCU / HKLM Run Registry Entries")),
+                        )
+                        .when(items.is_empty(), |panel| {
+                            panel.child(
+                                div()
+                                    .py_8()
+                                    .px_4()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if busy {
+                                        "Scanning Windows startup registry entries..."
+                                    } else if q_len > 0 {
+                                        "No startup entries match your filter."
+                                    } else {
+                                        "No Windows Run startup entries found."
+                                    }),
+                            )
+                        })
+                        .children(items.into_iter().enumerate().map(|(i, item)| {
+                            let item_clone = item.clone();
+                            let cmd_open = item.command.clone();
+                            let enabled = item.enabled;
+                            let scope_lbl = item.scope;
+                            v_flex()
+                                .px_4()
+                                .py_2p5()
+                                .gap_1()
+                                .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
                                         .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(cx.theme().foreground)
-                                                .child(if q_len > 0 {
-                                                    "No items match your search"
-                                                } else if self.activity_mode == ActivityTabMode::NetworkActive {
-                                                    if capture_live { "No measured transfers right now" } else { capture_status }
-                                                } else {
-                                                    "Scanning running processes..."
-                                                }),
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .flex_wrap()
+                                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).truncate().child(item.name.clone()))
+                                                        .child(meta_chip(scope_lbl, None, cx))
+                                                        .child(meta_chip(if enabled { "Enabled" } else { "Disabled" }, Some(if enabled { cx.theme().green } else { cx.theme().muted_foreground }), cx)),
+                                                )
+                                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(item.command.clone())),
                                         )
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(if q_len > 0 {
-                                                    "Clear the filter box or search by name, service ID, or PID."
-                                                } else if self.activity_mode == ActivityTabMode::NetworkActive && !self.svc_installed {
-                                                    "Install the Windows Telemetry Service or switch to All Processes."
-                                                } else if self.activity_mode == ActivityTabMode::NetworkActive {
-                                                    if capture_live { "Apps appear here when a transfer is measured." } else { "All Processes still shows CPU and memory usage." }
-                                                } else {
-                                                    "Refresh the list to check for changes."
-                                                }),
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    Button::new(format!("startup-open-{i}"))
+                                                        .xsmall()
+                                                        .outline()
+                                                        .icon(IconName::FolderOpen)
+                                                        .label("Folder")
+                                                        .on_click(move |_, _, _| processes::open_file_location(&cmd_open)),
+                                                )
+                                                .child(
+                                                    studio_switch(format!("startup-sw-{i}"), enabled, cx)
+                                                        .disabled(busy)
+                                                        .on_click(cx.listener(move |this, &next, _, cx| {
+                                                            this.toggle_startup_item(item_clone.clone(), next, cx);
+                                                        })),
+                                                ),
                                         ),
-                                ),
+                                )
+                        })),
+                )
+            })
+            .when(self.activity_mode != ActivityTabMode::Startup, |col| {
+                col.child(
+                    hairline_panel(cx)
+                        .relative()
+                        .w_full()
+                        .h(px(table_h))
+                        .overflow_hidden()
+                        .child(
+                            DataTable::new(&self.activity_table)
+                                .bordered(false)
+                                .scrollbar_mode(ScrollbarMode::Always),
                         )
-                    }),
-            )
+                        .when(shown == 0, |panel| {
+                            panel.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        v_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_6()
+                                            .py_5()
+                                            .rounded_xl()
+                                            .bg(cx.theme().secondary.opacity(0.92))
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .child(Icon::new(IconName::AppWindow).size(px(22.)).text_color(cx.theme().muted_foreground))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(if q_len > 0 {
+                                                        "No items match your search"
+                                                    } else if self.activity_mode == ActivityTabMode::NetworkActive {
+                                                        if capture_live { "No measured transfers right now" } else { capture_status }
+                                                    } else {
+                                                        "Scanning running processes..."
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(if q_len > 0 {
+                                                        "Clear the filter box or search by name, service ID, or PID."
+                                                    } else if self.activity_mode == ActivityTabMode::NetworkActive && !self.svc_installed {
+                                                        "Install the Windows Telemetry Service or switch to All Processes."
+                                                    } else if self.activity_mode == ActivityTabMode::NetworkActive {
+                                                        if capture_live { "Apps appear here when a transfer is measured." } else { "All Processes still shows CPU and memory usage." }
+                                                    } else {
+                                                        "Refresh the list to check for changes."
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                        }),
+                )
+            })
     }
 }

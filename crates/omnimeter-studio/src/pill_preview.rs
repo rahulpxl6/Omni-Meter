@@ -42,10 +42,13 @@ fn live_values_from_sample(latest: &TelemetrySample, cfg: &Config) -> PillLiveVa
         cpu_temp_c: latest.cpu_temp_c,
         ram_used_gb,
         ram_total_gb,
+        ram_used_bytes: latest.ram_used_bytes,
+        ram_total_bytes: latest.ram_total_bytes,
         gpu_pct: if latest.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { latest.gpu_pct } else { f32::NAN },
         gpu_temp_c: latest.gpu_temp_c,
         disk_bps: latest.disk_read_bps + latest.disk_write_bps,
         battery_pct: latest.measured_battery_pct(),
+        fps: latest.fps,
     }
 }
 
@@ -137,7 +140,6 @@ fn paint_pill_spark(
 
 #[derive(Clone, Copy)]
 struct CapsuleFlags {
-    dark: bool,
     floating: bool,
 }
 
@@ -152,6 +154,11 @@ fn pill_limit_bar_rgb(frac: f32, pal: &PillPalette, dark: bool) -> [u8; 3] {
     }
 }
 
+fn net_speed_color(speed: f64, cfg: &Config, pal: &PillPalette) -> Hsla {
+    let rgb = omnimeter_core::heat::text_color(speed, &cfg.heat, pal.effective_dark).unwrap_or(pal.ink);
+    rgb_hsla(rgb, 1.0)
+}
+
 fn render_capsule(
     cfg: &Config,
     chips: &[MetricChip],
@@ -162,7 +169,7 @@ fn render_capsule(
     zoom: f32,
     limit_fraction: Option<f32>,
 ) -> AnyElement {
-    let sim_dark = flags.dark;
+    let sim_dark = pal.effective_dark;
     let is_floating = flags.floating;
     let z = zoom.clamp(1.0, 2.0);
     let m: PillMetrics = PillMetrics::compute(cfg, chips, is_floating, None);
@@ -170,13 +177,14 @@ fn render_capsule(
     let [dn, up] = latest.display_net_speeds(cfg.exclude_lan_from_live_speeds);
     let dn_fmt = format::speed_with_base(dn as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
     let up_fmt = format::speed_with_base(up as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
+    let dn_text_col = net_speed_color(dn as f64, cfg, pal);
+    let up_text_col = net_speed_color(up as f64, cfg, pal);
     let spark_samples = if snap.is_fresh() { preview_spark_samples(snap, cfg.exclude_lan_from_live_speeds) } else { Vec::new() };
 
     let appearance = cfg.pill_appearance;
     let opacity = if is_floating { f32::from(appearance.opacity) / 100.0 } else { 1.0 };
     let bg_col = rgb_hsla(pal.bg, pal.bg_alpha * opacity);
     let border_col = rgb_hsla(pal.border, pal.border_alpha);
-    let ink_col = rgb_hsla(pal.ink, 1.0);
     let muted_col = rgb_hsla(pal.muted, 1.0);
     let div_col = rgb_hsla(pal.divider, pal.divider_alpha);
     let track_col = rgb_hsla(pal.track, pal.track_alpha);
@@ -200,7 +208,7 @@ fn render_capsule(
                         .when(cfg.show_arrows, |r| {
                             r.child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(dn_col).child("↓"))
                         })
-                        .child(div().text_size(v_sz).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(dn_fmt.value.clone()))
+                        .child(div().text_size(v_sz).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(dn_text_col).child(dn_fmt.value.clone()))
                         .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(dn_fmt.unit.trim_end_matches("/s").to_string()));
                     let up_pair = h_flex()
                         .gap_0p5()
@@ -208,16 +216,16 @@ fn render_capsule(
                         .when(cfg.show_arrows, |r| {
                             r.child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(up_col).child("↑"))
                         })
-                        .child(div().text_size(v_sz).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(up_fmt.value.clone()))
+                        .child(div().text_size(v_sz).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(up_text_col).child(up_fmt.value.clone()))
                         .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(up_fmt.unit.trim_end_matches("/s").to_string()));
                     let speeds = if cfg.upload_first {
-                        h_flex().gap(px(6.0 * z)).items_baseline().child(up_pair).child(dn_pair)
+                        h_flex().gap(px(pill_layout::INLINE_PAIR_GAP * z)).items_baseline().child(up_pair).child(dn_pair)
                     } else {
-                        h_flex().gap(px(6.0 * z)).items_baseline().child(dn_pair).child(up_pair)
+                        h_flex().gap(px(pill_layout::INLINE_PAIR_GAP * z)).items_baseline().child(dn_pair).child(up_pair)
                     };
 
                     h_flex()
-                        .min_w(px(cw))
+                        .w(px(cw))
                         .h_full()
                         .gap(px(6.0 * z))
                         .items_center()
@@ -229,12 +237,12 @@ fn render_capsule(
                         .into_any_element()
                 }
                 _ => h_flex()
-                    .min_w(px(cw))
+                    .w(px(cw))
                     .h_full()
-                    .gap(px(4.0 * z))
+                    .gap(px(3.5 * z))
                     .items_center()
                     .when_some(disp.status_dot_rgb, |r, dot| {
-                        r.child(div().w(px(5. * z)).h(px(5. * z)).rounded_full().bg(rgb_hsla(dot, 1.0)))
+                        r.child(div().w(px(4.2 * z)).h(px(4.2 * z)).rounded_full().bg(rgb_hsla(dot, 1.0)))
                     })
                     .child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(muted_col).child(disp.inline_label))
                     .child(
@@ -260,7 +268,7 @@ fn render_capsule(
                         .when(cfg.show_arrows, |r| {
                             r.child(div().w(px(m.arrow_w * 0.7 * z)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(dn_col).child("↓"))
                         })
-                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08 * z)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(dn_fmt.value.clone()))
+                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08 * z)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(dn_text_col).child(dn_fmt.value.clone()))
                         .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(dn_fmt.unit));
                     let row_up = h_flex()
                         .gap(px(4.0 * z))
@@ -268,7 +276,7 @@ fn render_capsule(
                         .when(cfg.show_arrows, |r| {
                             r.child(div().w(px(m.arrow_w * 0.7 * z)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(up_col).child("↑"))
                         })
-                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08 * z)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(up_fmt.value.clone()))
+                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08 * z)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(up_text_col).child(up_fmt.value.clone()))
                         .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(up_fmt.unit));
 
                     h_flex()
@@ -294,18 +302,14 @@ fn render_capsule(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .child(
-                                h_flex()
-                                    .gap(px(4.0 * z))
-                                    .items_center()
-                                    .when_some(disp.status_dot_rgb, |r, dot| {
-                                        r.child(div().w(px(4.5 * z)).h(px(4.5 * z)).rounded_full().bg(rgb_hsla(dot, 1.0)))
-                                    })
-                                    .child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(muted_col).child(disp.label)),
-                            )
-                            .when_some(disp.temp_text, |r, tt| {
+                            .child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(muted_col).child(disp.label))
+                            .child(if let Some(tt) = disp.temp_text {
                                 let tcol = disp.temp_rgb.map(|c| rgb_hsla(c, 1.0)).unwrap_or(muted_col);
-                                r.child(div().text_size(l_sz).font_family(m.label_family).font_features(tabular_nums()).font_medium().text_color(tcol).child(tt))
+                                div().text_size(l_sz).font_family(m.label_family).font_features(tabular_nums()).font_medium().text_color(tcol).child(tt).into_any_element()
+                            } else if let Some(dot) = disp.status_dot_rgb {
+                                div().w(px(4.4 * z)).h(px(4.4 * z)).rounded_full().bg(rgb_hsla(dot, 0.96)).into_any_element()
+                            } else {
+                                div().into_any_element()
                             }),
                     )
                     .child(
@@ -349,6 +353,16 @@ fn render_capsule(
         .items_center()
         .rounded(px(m.corner_radius * z))
         .when(!is_floating || appearance.border, |body| body.border_1().border_color(border_col))
+        .when(is_floating && pal.effective_dark && cfg.dither_fx && appearance.border, |body| {
+            body.child(
+                div()
+                    .absolute()
+                    .inset(px(0.9 * z))
+                    .rounded(px((m.corner_radius - 0.9).max(1.0) * z))
+                    .border_1()
+                    .border_color(rgb_hsla([255, 255, 255], 0.035)),
+            )
+        })
         .bg(bg_col)
         .children(m.chips.iter().enumerate().map(|(idx, slot)| {
             h_flex()
@@ -400,13 +414,125 @@ fn render_capsule(
 }
 
 fn preview_theme(selected: ThemePreset, dark: bool) -> ThemePreset {
-    if selected.is_dark(dark) == dark {
+    if selected == ThemePreset::System {
+        ThemePreset::System
+    } else if selected.is_dark(dark) == dark {
         selected
-    } else if dark {
-        ThemePreset::ObsidianDither
     } else {
-        ThemePreset::FluentLight
+        selected
     }
+}
+
+pub(crate) fn render_osd_preview(
+    cfg: &Config,
+    latest: &TelemetrySample,
+    zoom: f32,
+) -> AnyElement {
+    let z = zoom.clamp(0.85, 1.4);
+    let alpha = (f32::from(cfg.osd_opacity.clamp(35, 100)) / 100.0 * 0.92).clamp(0.32, 0.96);
+    let fps_val = if latest.fps.is_finite() && latest.fps > 0.0 { latest.fps } else { 118.0 };
+    let ft_val = if latest.frametime_ms.is_finite() && latest.frametime_ms > 0.0 {
+        latest.frametime_ms
+    } else {
+        8.5
+    };
+    let mut items: Vec<(&'static str, String, Hsla)> = Vec::new();
+    if cfg.osd_show_fps {
+        items.push((
+            "FPS",
+            format!("{fps_val:.0} · {ft_val:.1}ms"),
+            rgb_hsla([96, 224, 148], 1.0),
+        ));
+    }
+    for &c in &cfg.osd_chips {
+        match c {
+            MetricChip::Cpu => items.push((
+                "CPU",
+                if latest.cpu_temp_c > 0.0 {
+                    format!("{:.0}% {:.0}°", latest.cpu_pct.max(0.0), latest.cpu_temp_c)
+                } else {
+                    format!("{:.0}%", latest.cpu_pct.max(0.0))
+                },
+                rgb_hsla([238, 240, 246], 1.0),
+            )),
+            MetricChip::Gpu => items.push((
+                "GPU",
+                if latest.gpu_temp_c > 0.0 {
+                    format!("{:.0}% {:.0}°", latest.gpu_pct.max(0.0), latest.gpu_temp_c)
+                } else {
+                    format!("{:.0}%", latest.gpu_pct.max(0.0))
+                },
+                rgb_hsla([202, 166, 255], 1.0),
+            )),
+            MetricChip::Ram => {
+                let g = if cfg.limits.decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+                let u = latest.ram_used_bytes as f64 / g;
+                items.push((
+                    "RAM",
+                    format!("{u:.1}{}", if cfg.limits.decimal_gb { "G" } else { "Gi" }),
+                    rgb_hsla([122, 188, 255], 1.0),
+                ));
+            }
+            MetricChip::Net => {
+                let sp = format::speed_with_base(
+                    latest.display_net_speeds(cfg.exclude_lan_from_live_speeds)[0] as f64,
+                    cfg.unit,
+                    format::Decimals::One,
+                    cfg.limits.decimal_gb,
+                );
+                items.push((
+                    "NET",
+                    format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")),
+                    rgb_hsla([118, 224, 174], 1.0),
+                ));
+            }
+            MetricChip::Ping => items.push((
+                "PING",
+                if latest.ping_ms.is_finite() { format!("{:.0}ms", latest.ping_ms) } else { "—".into() },
+                rgb_hsla([245, 194, 102], 1.0),
+            )),
+            MetricChip::Disk => {
+                let sp = format::speed_with_base(
+                    (latest.disk_read_bps + latest.disk_write_bps) as f64,
+                    format::UnitMode::Bytes,
+                    format::Decimals::One,
+                    cfg.limits.decimal_gb,
+                );
+                items.push((
+                    "DSK",
+                    format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")),
+                    rgb_hsla([122, 188, 255], 1.0),
+                ));
+            }
+            MetricChip::Battery => items.push((
+                "BAT",
+                if latest.measured_battery_pct().is_finite() {
+                    format!("{:.0}%", latest.measured_battery_pct())
+                } else {
+                    "—".into()
+                },
+                rgb_hsla([118, 224, 174], 1.0),
+            )),
+        }
+    }
+
+    h_flex()
+        .px(px(10.0 * z))
+        .py(px(5.0 * z))
+        .gap(px(12.0 * z))
+        .items_center()
+        .rounded(px(8.0 * z))
+        .bg(rgb_hsla([14, 16, 22], alpha))
+        .border_1()
+        .border_color(rgb_hsla([255, 255, 255], 0.14))
+        .children(items.into_iter().map(|(tag, val, col)| {
+            h_flex()
+                .gap(px(4.0 * z))
+                .items_baseline()
+                .child(div().text_size(px(9.0 * z)).font_semibold().text_color(rgb_hsla([168, 176, 196], 0.9)).child(tag))
+                .child(div().text_size(px(10.5 * z)).font_features(tabular_nums()).font_semibold().text_color(col).child(val))
+        }))
+        .into_any_element()
 }
 
 pub(crate) fn render_pill_simulation(
@@ -426,12 +552,12 @@ pub(crate) fn render_pill_simulation(
     let z = zoom.clamp(1.0, 2.0);
     let hover_f = if sim_hover { 1.0 } else { 0.0 };
     let pal = pill_layout::palette_for_theme(preview_theme(cfg.theme, sim_dark), sim_dark, hover_f, is_floating);
+    let shell_pal = pill_layout::palette_for_theme(ThemePreset::System, sim_dark, 0.0, false);
 
-    let sim_ink = rgb_hsla(pal.ink, 1.0);
-    let sim_muted = rgb_hsla(pal.muted, 1.0);
+    let sim_ink = rgb_hsla(shell_pal.ink, 1.0);
+    let sim_muted = rgb_hsla(shell_pal.muted, 1.0);
 
     let flags = CapsuleFlags {
-        dark: sim_dark,
         floating: is_floating,
     };
 
@@ -441,7 +567,7 @@ pub(crate) fn render_pill_simulation(
                 .gap(px(pill_layout::separate_pill_gap(cfg) * z))
                 .items_center()
                 .flex_wrap()
-                .children(cfg.chips.iter().enumerate().map(|(idx, &c)| {
+                .children(cfg.chips.iter().map(|&c| {
                     render_capsule(
                         cfg,
                         &[c],
@@ -450,7 +576,7 @@ pub(crate) fn render_pill_simulation(
                         &pal,
                         flags,
                         z,
-                        if idx == 0 { limit_fraction } else { None },
+                        if c == MetricChip::Net { limit_fraction } else { None },
                     )
                 }))
                 .into_any_element()
@@ -581,10 +707,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_appearance_overrides_fixed_themes_without_changing_the_selection() {
+    fn preview_fixed_themes_stay_faithful_to_agent() {
         assert_eq!(preview_theme(ThemePreset::AuroraTeal, true), ThemePreset::AuroraTeal);
-        assert_eq!(preview_theme(ThemePreset::AuroraTeal, false), ThemePreset::FluentLight);
-        assert_eq!(preview_theme(ThemePreset::FluentLight, true), ThemePreset::ObsidianDither);
+        assert_eq!(preview_theme(ThemePreset::AuroraTeal, false), ThemePreset::AuroraTeal);
+        assert_eq!(preview_theme(ThemePreset::FluentLight, true), ThemePreset::FluentLight);
         assert_eq!(preview_theme(ThemePreset::System, false), ThemePreset::System);
     }
 

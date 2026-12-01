@@ -1,8 +1,9 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
+use crate::pages::pick_save_csv_path;
 use crate::{
-    hairline_panel, inset_well, meta_chip, page_header, page_spacing, HistScale, OmniStudio,
-    STUDIO_CONTENT_MAX,
+    hairline_panel, inset_well, meta_chip, page_header, page_spacing, HistScale, HistoryMetric,
+    OmniStudio, STUDIO_CONTENT_MAX,
 };
 use chrono::{Datelike, Local, NaiveDate};
 use gpui_kit::assets::IconName;
@@ -53,8 +54,9 @@ fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str) -> (Stri
 struct HistBarPoint {
     label: String,
     full_period: String,
-    rx: u64,
-    tx: u64,
+    v1: u64,
+    v2: u64,
+    extra: String,
 }
 
 impl OmniStudio {
@@ -100,6 +102,12 @@ impl OmniStudio {
             (HistScale::All, "All Time"),
         ];
         let scale_ix = scales.iter().position(|(s, _)| *s == self.hist_scale).unwrap_or(1);
+        let metric_ix = match self.hist_metric {
+            HistoryMetric::Network => 0,
+            HistoryMetric::ComputePeak => 1,
+            HistoryMetric::MaxTemp => 2,
+            HistoryMetric::PeakSpeed => 3,
+        };
         let chart_rx: u64 = self.hist_rows.iter().map(|r| r.rx).sum();
         let chart_tx: u64 = self.hist_rows.iter().map(|r| r.tx).sum();
         let (total_rx, total_tx) = self.history_day_total.unwrap_or((chart_rx, chart_tx));
@@ -109,15 +117,34 @@ impl OmniStudio {
             .iter()
             .map(|r| {
                 let (label, full_period) = format_period_bucket(self.hist_scale, self.hist_anchor, &r.key);
+                let (v1, v2, extra) = match self.hist_metric {
+                    HistoryMetric::Network => (r.rx, r.tx, String::new()),
+                    HistoryMetric::ComputePeak => (
+                        r.cpu_peak.max(0.0).round() as u64,
+                        r.gpu_peak.max(0.0).round() as u64,
+                        format!("CPU {:.0}% · GPU {:.0}%", r.cpu_peak.max(0.0), r.gpu_peak.max(0.0)),
+                    ),
+                    HistoryMetric::MaxTemp => (
+                        r.max_temp_c.max(0.0).round() as u64,
+                        0,
+                        if r.max_temp_c > 0.0 { format!("Peak {:.0}°C", r.max_temp_c) } else { "No thermal data".into() },
+                    ),
+                    HistoryMetric::PeakSpeed => (
+                        r.peak_rx.max(0.0).round() as u64,
+                        r.peak_tx.max(0.0).round() as u64,
+                        String::new(),
+                    ),
+                };
                 HistBarPoint {
                     label,
                     full_period,
-                    rx: r.rx,
-                    tx: r.tx,
+                    v1,
+                    v2,
+                    extra,
                 }
             })
             .collect();
-        let active_buckets = bars.iter().filter(|b| b.rx + b.tx > 0).count();
+        let active_buckets = bars.iter().filter(|b| b.v1 + b.v2 > 0).count();
 
         let today = Local::now().date_naive();
         let y = self.hist_anchor.year();
@@ -218,6 +245,7 @@ impl OmniStudio {
                                     .disabled(!can_step_prev)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.hist_pinned_hour = None;
+                                        this.hist_hour_apps.clear();
                                         this.step_history(-1);
                                         cx.notify();
                                     })),
@@ -231,6 +259,7 @@ impl OmniStudio {
                                     .disabled(!can_step_next)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.hist_pinned_hour = None;
+                                        this.hist_hour_apps.clear();
                                         this.step_history(1);
                                         cx.notify();
                                     })),
@@ -244,7 +273,7 @@ impl OmniStudio {
                             .label("Today")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let now = Local::now().date_naive();
-                                if this.hist_scale == HistScale::All
+                                if matches!(this.hist_scale, HistScale::Year | HistScale::All)
                                     || (this.hist_scale == HistScale::Month
                                         && this.hist_anchor.year() == now.year()
                                         && this.hist_anchor.month() == now.month())
@@ -253,7 +282,7 @@ impl OmniStudio {
                                 }
                                 this.hist_anchor = now;
                                 this.hist_pinned_hour = None;
-                                this.reload_history();
+                                this.reload_history_async(cx);
                                 cx.notify();
                             })),
                     )
@@ -264,20 +293,23 @@ impl OmniStudio {
                             .icon(IconName::Download)
                             .label("Export CSV")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
-                                    let out = config::data_dir().join("omnimeter-export.csv");
-                                    match tsdb::export_days_csv(&db, &out) {
-                                        Ok(n) => {
-                                            this.status_is_err = false;
-                                            this.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
-                                        }
-                                        Err(e) => {
-                                            this.status_is_err = true;
-                                            this.status_toast = Some(format!("Export error: {e}"));
-                                        }
-                                    }
+                                let def = format!("omnimeter-{}.csv", this.hist_anchor.format("%Y-%m-%d"));
+                                if let Some(out) = pick_save_csv_path(&def) {
+                                    this.export_scoped_csv_async(out, false, cx);
                                 }
-                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("export-apps-csv")
+                            .outline()
+                            .small()
+                            .icon(IconName::Layers)
+                            .label("Apps CSV")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let def = format!("omnimeter-apps-{}.csv", this.hist_anchor.format("%Y-%m-%d"));
+                                if let Some(out) = pick_save_csv_path(&def) {
+                                    this.export_scoped_csv_async(out, true, cx);
+                                }
                             })),
                     )
                     .child(
@@ -341,7 +373,8 @@ impl OmniStudio {
                                 if let Some(&(s, _)) = scales.get(*ix) {
                                     this.hist_scale = s;
                                     this.hist_pinned_hour = None;
-                                    this.reload_history();
+                                    this.hist_hour_apps.clear();
+                                    this.reload_history_async(cx);
                                     cx.notify();
                                 }
                             }))
@@ -397,16 +430,39 @@ impl OmniStudio {
                                     .flex_wrap()
                                     .gap_2()
                                     .items_center()
-                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(match self.hist_scale {
-                                        HistScale::Day => "Hourly Wire Traffic",
-                                        HistScale::Month => "Daily Wire Traffic",
-                                        HistScale::Year => "Monthly Wire Traffic",
-                                        HistScale::All => "Annual Wire Traffic",
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(match (self.hist_metric, self.hist_scale) {
+                                        (HistoryMetric::Network, HistScale::Day) => "Hourly Wire Traffic",
+                                        (HistoryMetric::Network, HistScale::Month) => "Daily Wire Traffic",
+                                        (HistoryMetric::Network, HistScale::Year) => "Monthly Wire Traffic",
+                                        (HistoryMetric::Network, HistScale::All) => "Annual Wire Traffic",
+                                        (HistoryMetric::ComputePeak, _) => "Peak CPU & GPU Load",
+                                        (HistoryMetric::MaxTemp, _) => "Peak Temperature (°C)",
+                                        (HistoryMetric::PeakSpeed, _) => "Peak Transfer Speeds",
                                     }))
+                                    .child(
+                                        TabBar::new("hist-metric")
+                                            .segmented()
+                                            .xsmall()
+                                            .selected_index(metric_ix)
+                                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                                this.hist_metric = match *ix {
+                                                    1 => HistoryMetric::ComputePeak,
+                                                    2 => HistoryMetric::MaxTemp,
+                                                    3 => HistoryMetric::PeakSpeed,
+                                                    _ => HistoryMetric::Network,
+                                                };
+                                                cx.notify();
+                                            }))
+                                            .child(Tab::new().label("Traffic"))
+                                            .child(Tab::new().label("Compute"))
+                                            .child(Tab::new().label("Temp"))
+                                            .child(Tab::new().label("Peak Speed")),
+                                    )
                                     .when_some(self.hist_pinned_hour.filter(|_| self.hist_scale == HistScale::Day), |row, hr| {
-                                        row.child(meta_chip(&format!("Pinned {hr:02}:00"), Some(cx.theme().primary), cx))
+                                        row.child(meta_chip(&format!("Hour {hr:02}:00"), Some(cx.theme().primary), cx))
                                             .child(Button::new("hist-clear-pin").xsmall().ghost().label("Clear").on_click(cx.listener(|this, _, _, cx| {
                                                 this.hist_pinned_hour = None;
+                                                this.hist_hour_apps.clear();
                                                 cx.notify();
                                             })))
                                     }),
@@ -415,11 +471,22 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(meta_chip("↓ Download", Some(cx.theme().primary), cx))
-                                    .child(meta_chip("↑ Upload", Some(cx.theme().chart_2), cx)),
+                                    .map(|row| match self.hist_metric {
+                                        HistoryMetric::Network => row
+                                            .child(meta_chip("↓ Download", Some(cx.theme().primary), cx))
+                                            .child(meta_chip("↑ Upload", Some(cx.theme().chart_2), cx)),
+                                        HistoryMetric::ComputePeak => row
+                                            .child(meta_chip("CPU Peak", Some(cx.theme().primary), cx))
+                                            .child(meta_chip("GPU Peak", Some(cx.theme().chart_2), cx)),
+                                        HistoryMetric::MaxTemp => row
+                                            .child(meta_chip("Peak Sensor °C", Some(cx.theme().primary), cx)),
+                                        HistoryMetric::PeakSpeed => row
+                                            .child(meta_chip("Peak ↓", Some(cx.theme().primary), cx))
+                                            .child(meta_chip("Peak ↑", Some(cx.theme().chart_2), cx)),
+                                    }),
                             ),
                     )
-                    .child(if bars.is_empty() {
+                    .child(if bars.is_empty() || active_buckets == 0 {
                         div()
                             .flex_1()
                             .flex()
@@ -427,7 +494,12 @@ impl OmniStudio {
                             .justify_center()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("No traffic recorded for this period yet.")
+                            .child(match self.hist_metric {
+                                HistoryMetric::Network => "No traffic recorded for this period yet.",
+                                HistoryMetric::ComputePeak => "No CPU/GPU peak samples recorded for this period yet.",
+                                HistoryMetric::MaxTemp => "No thermal peak samples recorded for this period yet.",
+                                HistoryMetric::PeakSpeed => "No throughput peaks recorded for this period yet.",
+                            })
                             .into_any_element()
                     } else {
                         let pinned_hour_ix = if self.hist_scale == HistScale::Day {
@@ -438,6 +510,9 @@ impl OmniStudio {
                         } else {
                             None
                         };
+                        let metric_mode = self.hist_metric;
+                        let unit_mode = self.cfg.unit;
+                        let unit_dec = self.cfg.decimals;
                         div()
                             .id("hist-chart-hit")
                             .cursor_pointer()
@@ -450,22 +525,44 @@ impl OmniStudio {
                                 }
                             }))
                             .child(StackedTrafficChart::new(
-                                format!("hist-bar-{}-{}", scale_ix, self.hist_anchor),
+                                format!("hist-bar-{}-{}-{}", scale_ix, metric_ix, self.hist_anchor),
                                 bars,
                                 |b| b.label.clone().into(),
-                                |b| b.rx as f64,
-                                |b| b.tx as f64,
-                                move |v| format::bytes_with_unit(v.max(0.0) as u64, dec).into(),
+                                |b| b.v1 as f64,
+                                |b| b.v2 as f64,
+                                move |v| match metric_mode {
+                                    HistoryMetric::Network => format::bytes_with_unit(v.max(0.0) as u64, dec).into(),
+                                    HistoryMetric::ComputePeak => format!("{:.0}%", v.max(0.0)).into(),
+                                    HistoryMetric::MaxTemp => format!("{:.0}°C", v.max(0.0)).into(),
+                                    HistoryMetric::PeakSpeed => format::speed_with_base(v.max(0.0), unit_mode, unit_dec, dec).to_string().into(),
+                                },
                             )
                             .decimal_gb(dec)
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
                             .pinned_index(pinned_hour_ix)
                             .band_hit_test(self.hist_bar_hit.clone())
-                            .tooltip_title(|b| b.full_period.clone().into()))
+                            .tooltip_title(|b| {
+                                if b.extra.is_empty() {
+                                    b.full_period.clone().into()
+                                } else {
+                                    format!("{} · {}", b.full_period, b.extra).into()
+                                }
+                            }))
                             .into_any_element()
                     }),
             );
 
+        let showing_hour = self.hist_scale == HistScale::Day && self.hist_pinned_hour.is_some();
+        let active_apps: &[tsdb::AppHistoryRow] = if showing_hour {
+            &self.hist_hour_apps
+        } else {
+            &self.hist_apps
+        };
+        let apps_period_bytes: u64 = if showing_hour {
+            active_apps.iter().map(|a| a.total()).sum()
+        } else {
+            self.captured_period_bytes
+        };
         let apps_section = hairline_panel(cx)
             .min_w_0()
             .p_4()
@@ -484,7 +581,13 @@ impl OmniStudio {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Top apps"))
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(
+                                if let Some(hr) = self.hist_pinned_hour.filter(|_| showing_hour) {
+                                    format!("Top apps · {hr:02}:00")
+                                } else {
+                                    "Top apps".into()
+                                }
+                            ))
                             .child(
                                 div()
                                     .id("hist-top-apps-info")
@@ -492,7 +595,7 @@ impl OmniStudio {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(Icon::new(IconName::Info).small())
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("Share of captured app traffic. ETW app capture and interface counters measure different layers, so totals can differ when capture is paused.").build(window, cx)
+                                        Tooltip::new("Share of captured app traffic. Click any hour bar in Day view to filter to that hour, or click Trend to view 30-day app history.").build(window, cx)
                                     }),
                             ),
                     )
@@ -505,13 +608,15 @@ impl OmniStudio {
                                 None,
                                 cx,
                             ))
-                            .when(!self.hist_apps.is_empty(), |row| {
-                                row.child(meta_chip(&format!("{} shown", self.hist_apps.len()), None, cx))
+                            .when(!active_apps.is_empty(), |row| {
+                                row.child(meta_chip(&format!("{} shown", active_apps.len()), None, cx))
                             }),
                     ),
             )
-            .when(self.hist_apps.is_empty(), |t| {
-                let msg = if self.svc_running {
+            .when(active_apps.is_empty(), |t| {
+                let msg = if showing_hour {
+                    "No application traffic was recorded during this specific hour."
+                } else if self.svc_running {
                     "No application traffic was recorded for this period and filter."
                 } else if self.svc_installed {
                     "No app traffic was recorded for this period and filter. The capture service is currently stopped."
@@ -524,7 +629,7 @@ impl OmniStudio {
                         .gap_2p5()
                         .items_start()
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(msg))
-                        .when(!self.svc_installed || !self.svc_running, |box_col| {
+                        .when(!showing_hour && (!self.svc_installed || !self.svc_running), |box_col| {
                             let action = if !self.svc_installed { "install" } else { "start" };
                             let label = if self.service_busy {
                                 "Working..."
@@ -547,16 +652,18 @@ impl OmniStudio {
                         }),
                 )
             })
-            .when(!self.hist_apps.is_empty(), |panel| {
-                let count = self.hist_apps.len();
-                let period_total = self.captured_period_bytes.max(1) as f32;
+            .when(!active_apps.is_empty(), |panel| {
+                let count = active_apps.len();
+                let period_total = apps_period_bytes.max(1) as f32;
                 panel.child(
-                    v_flex().overflow_hidden().children(self.hist_apps.iter().enumerate().map(|(i, a)| {
+                    v_flex().overflow_hidden().children(active_apps.iter().enumerate().map(|(i, a)| {
                         let share_pct = (a.total() as f32 / period_total * 100.0).clamp(0.0, 100.0);
                         let app_icon = {
                             let mut cache = self.icon_cache.borrow_mut();
                             studio_app_icon(&mut cache, &a.key, &a.file, 20.0, cx)
                         };
+                        let app_key_drill = a.key.clone();
+                        let app_name_drill = a.name.clone();
                         let app_filter = a
                             .key
                             .rsplit(['\\', '/'])
@@ -564,6 +671,7 @@ impl OmniStudio {
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&a.name)
                             .to_string();
+                        let is_selected = self.hist_selected_app.as_ref().is_some_and(|(k, _)| k == &a.key);
                         let hover_bg = cx.theme().secondary_hover;
                         v_flex()
                             .id(format!("hist-app-{i}"))
@@ -572,10 +680,11 @@ impl OmniStudio {
                             .py_2()
                             .gap_1p5()
                             .rounded_md()
+                            .when(is_selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
                             .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.jump_to_activity_app(&app_filter, window, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_app_history_async(app_key_drill.clone(), app_name_drill.clone(), cx);
                             }))
                             .child(
                                 h_flex()
@@ -594,11 +703,20 @@ impl OmniStudio {
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap_1p5()
                                             .items_center()
                                             .flex_shrink_0()
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::bytes_with_unit(a.total(), dec)))
-                                            .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx)),
+                                            .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
+                                            .child(
+                                                Button::new(format!("hist-app-act-{i}"))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::ArrowUpRight)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.jump_to_activity_app(&app_filter, window, cx);
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(
@@ -610,6 +728,88 @@ impl OmniStudio {
                                     .child(div().w(gpui_kit::relative(share_pct / 100.0)).h_full().rounded_full().bg(cx.theme().primary.opacity(0.84))),
                             )
                     })),
+                )
+            })
+            .when_some(self.hist_selected_app.clone(), |panel, (sel_key, sel_name)| {
+                let series = self.hist_app_series.clone();
+                let max_day: u64 = series.iter().map(|(_, rx, tx, _, _)| rx + tx).max().unwrap_or(1).max(1);
+                let total_30d: u64 = series.iter().map(|(_, rx, tx, _, _)| rx + tx).sum();
+                let disk_30d: u64 = series.iter().map(|(_, _, _, dr, dw)| dr + dw).sum();
+                let app_filter = sel_key
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&sel_name)
+                    .to_string();
+                panel.child(
+                    inset_well(cx)
+                        .mt_2()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(format!("30-Day Trend · {sel_name}")))
+                                        .child(meta_chip(&format!("Net {}", format::bytes_with_unit(total_30d, dec)), Some(cx.theme().primary), cx))
+                                        .when(disk_30d > 0, |r| r.child(meta_chip(&format!("Disk {}", format::bytes_with_unit(disk_30d, dec)), None, cx))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new("hist-drill-activity")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Layers)
+                                                .label("Open in Activity")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.jump_to_activity_app(&app_filter, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("hist-drill-close")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::X)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.hist_selected_app = None;
+                                                    this.hist_app_series.clear();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(if series.is_empty() {
+                            div().text_xs().text_color(cx.theme().muted_foreground).child("No multi-day history recorded for this app yet.").into_any_element()
+                        } else {
+                            let primary_col = cx.theme().primary;
+                            h_flex()
+                                .h(px(46.))
+                                .w_full()
+                                .items_end()
+                                .gap(px(3.))
+                                .children(series.into_iter().enumerate().map(|(di, (day_str, rx, tx, _, _))| {
+                                    let tot = rx + tx;
+                                    let frac = (tot as f32 / max_day as f32).clamp(0.06, 1.0);
+                                    let tip = format!("{day_str} · ↓ {} · ↑ {}", format::bytes_with_unit(rx, dec), format::bytes_with_unit(tx, dec));
+                                    div()
+                                        .id(format!("hist-app-day-{di}"))
+                                        .flex_1()
+                                        .h(px((frac * 46.0).round()))
+                                        .rounded_sm()
+                                        .bg(if tot > 0 { primary_col.opacity(0.85) } else { cx.theme().muted })
+                                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                }))
+                                .into_any_element()
+                        }),
                 )
             });
 

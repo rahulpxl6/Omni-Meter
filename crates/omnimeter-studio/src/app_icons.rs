@@ -7,10 +7,11 @@
 use gpui_kit::RenderImage;
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::smallvec;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -20,17 +21,82 @@ use windows::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW, FIL
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
-const MAX_CACHED_ICONS: usize = 96;
+const MAX_CACHED_ICONS: usize = 512;
 
-#[derive(Default)]
+struct IconWorker {
+    req_tx: mpsc::Sender<(String, String)>,
+    res_rx: mpsc::Receiver<(String, Option<Arc<RenderImage>>)>,
+}
+
+impl IconWorker {
+    fn spawn() -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<(String, String)>();
+        let (res_tx, res_rx) = mpsc::channel::<(String, Option<Arc<RenderImage>>)>();
+        let _ = std::thread::Builder::new()
+            .name("omnimeter-icon-loader".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                while let Ok((cache_key, hint_path)) = req_rx.recv() {
+                    let resolved = executable_path(&hint_path)
+                        .or_else(|| (!hint_path.contains(['\\', '/'])).then(|| installed_path(&hint_path.to_ascii_lowercase())).flatten());
+                    let img = resolved.and_then(|p| extract_exe_icon(&p));
+                    if res_tx.send((cache_key, img)).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self { req_tx, res_rx }
+    }
+}
+
 pub struct AppIconCache {
     entries: HashMap<String, Option<Arc<RenderImage>>>,
     order: VecDeque<String>,
+    pending: HashSet<String>,
     running_paths: HashMap<String, Option<String>>,
-    installed_paths: HashMap<String, Option<String>>,
+    worker: Option<IconWorker>,
+}
+
+impl Default for AppIconCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::with_capacity(64),
+            order: VecDeque::with_capacity(64),
+            pending: HashSet::with_capacity(32),
+            running_paths: HashMap::with_capacity(64),
+            worker: None,
+        }
+    }
 }
 
 impl AppIconCache {
+    pub fn drain_loaded(&mut self) -> bool {
+        let Some(w) = self.worker.as_ref() else {
+            return false;
+        };
+        let mut loaded = false;
+        while let Ok((cache_key, img)) = w.res_rx.try_recv() {
+            self.pending.remove(&cache_key);
+            if let Some(pos) = self.order.iter().position(|k| k == &cache_key) {
+                self.order.remove(pos);
+            }
+            while self.entries.len() >= MAX_CACHED_ICONS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    self.entries.clear();
+                    break;
+                }
+            }
+            self.order.push_back(cache_key.clone());
+            self.entries.insert(cache_key, img);
+            loaded = true;
+        }
+        loaded
+    }
+
     pub fn set_running_paths(&mut self, paths: impl IntoIterator<Item = String>) {
         self.running_paths.clear();
         for path in paths {
@@ -47,37 +113,34 @@ impl AppIconCache {
     }
 
     pub fn icon_for(&mut self, key: &str, file: &str) -> Option<Arc<RenderImage>> {
-        let lookup = [file, key].into_iter().find_map(executable_path).or_else(|| {
-                let name = [file, key].into_iter().find(|name| {
-                    name.to_ascii_lowercase().ends_with(".exe")
-                        && Path::new(name).file_name().and_then(|part| part.to_str()) == Some(*name)
-                })?.to_ascii_lowercase();
-                // Conflicting live paths must not borrow an icon from another executable.
-                match self.running_paths.get(&name) {
-                    Some(None) => return None,
-                    Some(Some(path)) if existing_executable(Path::new(path)) => return Some(path.clone()),
-                    _ => {}
-                }
-                if self.installed_paths.len() >= MAX_CACHED_ICONS && !self.installed_paths.contains_key(&name) {
-                    self.installed_paths.clear();
-                }
-                self.installed_paths.entry(name.clone()).or_insert_with(|| installed_path(&name)).clone()
-            })?;
-        if let Some(cached) = self.entries.get(&lookup) {
+        let _ = self.drain_loaded();
+        let raw_lookup = [file, key]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map(|s| s.to_string())?;
+        let exe_name = Path::new(&raw_lookup)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .unwrap_or(&raw_lookup)
+            .to_ascii_lowercase();
+        let hint_path = if Path::new(&raw_lookup).is_absolute() || raw_lookup.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\Device\")) {
+            raw_lookup.clone()
+        } else if let Some(Some(running)) = self.running_paths.get(&exe_name) {
+            running.clone()
+        } else if exe_name.ends_with(".exe") {
+            exe_name.clone()
+        } else {
+            return None;
+        };
+        let cache_key = hint_path.to_ascii_lowercase();
+        if let Some(cached) = self.entries.get(&cache_key) {
             return cached.clone();
         }
-        while self.entries.len() >= MAX_CACHED_ICONS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
-                self.entries.clear();
-                break;
-            }
+        if self.pending.insert(cache_key.clone()) {
+            let worker = self.worker.get_or_insert_with(IconWorker::spawn);
+            let _ = worker.req_tx.send((cache_key, hint_path));
         }
-        let img = extract_exe_icon(&lookup);
-        self.order.push_back(lookup.clone());
-        self.entries.insert(lookup, img.clone());
-        img
+        None
     }
 }
 

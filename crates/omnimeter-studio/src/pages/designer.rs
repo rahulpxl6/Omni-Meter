@@ -1,6 +1,6 @@
 use super::{hex_hsla, settings_row, stepper_value_badge, studio_switch};
 use crate::brand::tabular_nums;
-use crate::pill_preview::render_pill_simulation;
+use crate::pill_preview::{render_osd_preview, render_pill_simulation};
 use crate::{
     hairline_panel, interactive_card, meta_chip, page_header, page_spacing,
     OmniStudio, STUDIO_CONTENT_MAX,
@@ -11,10 +11,10 @@ use gpui_kit::component::slider::{Slider, SliderValue};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context, Div, IntoElement, ParentElement, Styled};
+use gpui_kit::{div, px, ClipboardItem, Context, Div, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
-    self, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping, PillShadow,
-    PillShape, PillSpacing, Placement, ThemePreset, FONT_CHOICES,
+    self, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
+    PillProfilePreset, PillShadow, PillShape, PillSpacing, Placement, ThemePreset, FONT_CHOICES,
 };
 
 impl OmniStudio {
@@ -308,6 +308,7 @@ impl OmniStudio {
                         row.child(Button::new("des-reset-pos").small().outline().icon(IconName::RotateCcw).label("Reset position").on_click(cx.listener(|this, _, window, cx| {
                             this.cfg.floating_pos = None;
                             this.cfg.separate_positions.clear();
+                            this.status_is_err = false;
                             this.status_toast = Some("Reset floating pill positions".into());
                             this.save_and_apply(window, cx);
                         })))
@@ -539,10 +540,104 @@ impl OmniStudio {
             1
         };
 
+        let presets_bar = hairline_panel(cx)
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Quick Profile Presets & JSON"))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Apply curated layouts or share pill configurations as JSON")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Button::new("pill-export-json")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Copy)
+                                    .label("Copy JSON")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match this.cfg.export_pill_json() {
+                                            Ok(json) => {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                                this.status_is_err = false;
+                                                this.status_toast = Some("Copied Pill Studio profile JSON to clipboard".into());
+                                            }
+                                            Err(e) => {
+                                                this.status_is_err = true;
+                                                this.status_toast = Some(e);
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("pill-import-json")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Download)
+                                    .label("Import Clipboard")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                                            this.status_is_err = true;
+                                            this.status_toast = Some("Clipboard does not contain profile JSON text".into());
+                                            cx.notify();
+                                            return;
+                                        };
+                                        match this.cfg.import_pill_json(&txt) {
+                                            Ok(()) => {
+                                                this.status_is_err = false;
+                                                this.status_toast = Some("Imported Pill Studio profile from clipboard".into());
+                                                this.save_and_apply(window, cx);
+                                            }
+                                            Err(e) => {
+                                                this.status_is_err = true;
+                                                this.status_toast = Some(e);
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(PillProfilePreset::ALL.into_iter().enumerate().map(|(pi, preset)| {
+                        interactive_card(format!("pill-preset-{pi}"), false, cx)
+                            .flex_1()
+                            .min_w(px(160.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                preset.apply(&mut this.cfg);
+                                this.designer_preview_dark = this.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
+                                this.status_is_err = false;
+                                this.status_toast = Some(format!("Applied {} preset", preset.label()));
+                                this.save_and_apply(window, cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(preset.label()))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(preset.description())),
+                            )
+                    })),
+            );
+
         let body_scroll = div()
             .id("designer-body-scroll")
             .flex_1()
-            .min_h_0()
+            .min_h(px(180.))
             .w_full()
             .overflow_y_scroll()
             .child(
@@ -550,7 +645,7 @@ impl OmniStudio {
                     .w_full()
                     .pb_6()
                     .gap(gap)
-                    .when(self.pill_studio_tab == 0, |view| view.child(self.pill_appearance_panel(cx)))
+                    .when(self.pill_studio_tab == 0, |view| view.child(presets_bar).child(self.pill_appearance_panel(cx)))
                     .when(self.pill_studio_tab == 2, |view| {
                         view.child(
                             v_flex()
@@ -731,19 +826,34 @@ impl OmniStudio {
                                     ),
                             ),
                     )
-                    .child({
-                        let limit_fraction = omnimeter_core::limits::for_bar(&preview_cfg.limits, &self.quota_usage)
-                            .map(|u| u.fraction() as f32);
-                        render_pill_simulation(
-                            &preview_cfg,
-                            &self.snap,
-                            &latest,
-                            sim_dark,
-                            self.designer_preview_hover,
-                            self.pill_backdrop_dark,
-                            self.pill_preview_zoom,
-                            limit_fraction,
-                            cx,
+                    .child(
+                        div().w_full().overflow_hidden().child({
+                            let limit_fraction = omnimeter_core::limits::for_bar(&preview_cfg.limits, &self.quota_usage)
+                                .map(|u| u.fraction() as f32);
+                            render_pill_simulation(
+                                &preview_cfg,
+                                &self.snap,
+                                &latest,
+                                sim_dark,
+                                self.designer_preview_hover,
+                                self.pill_backdrop_dark,
+                                self.pill_preview_zoom,
+                                limit_fraction,
+                                cx,
+                            )
+                        }),
+                    )
+                    .when(self.cfg.show_osd, |card| {
+                        card.child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .pt_1()
+                                .child(meta_chip("Gaming OSD v2 live preview", Some(cx.theme().chart_2), cx))
+                                .child(render_osd_preview(&preview_cfg, &latest, 0.95)),
                         )
                     })
                     .when(!is_floating && live_preview && latest.pill_dock_no_space == 1, |card| {

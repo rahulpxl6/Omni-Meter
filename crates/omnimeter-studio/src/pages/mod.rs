@@ -107,20 +107,23 @@ pub(super) fn settings_row(
         .child(h_flex().min_w_0().max_w_full().items_center().gap_2().child(control))
 }
 
-pub(super) fn pick_save_backup_path() -> Option<PathBuf> {
+fn pick_save_path(
+    title: PCWSTR,
+    default_ext: PCWSTR,
+    default_name: &str,
+    filter_name: PCWSTR,
+    filter_spec: PCWSTR,
+) -> Option<PathBuf> {
     unsafe {
         let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
         let base: IFileDialog = windows::core::Interface::cast(&dlg).ok()?;
-        let _ = base.SetTitle(w!("Backup OmniMeter History Database"));
-        let _ = base.SetDefaultExtension(w!("db"));
-        let default_name = windows::core::HSTRING::from(format!(
-            "omnimeter-backup-{}.db",
-            Local::now().format("%Y%m%d")
-        ));
+        let _ = base.SetTitle(title);
+        let _ = base.SetDefaultExtension(default_ext);
+        let default_name = windows::core::HSTRING::from(default_name);
         let _ = base.SetFileName(&default_name);
         let filters = [COMDLG_FILTERSPEC {
-            pszName: w!("SQLite History Database (*.db)"),
-            pszSpec: w!("*.db"),
+            pszName: filter_name,
+            pszSpec: filter_spec,
         }];
         let _ = base.SetFileTypes(&filters);
         let _ = base.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT);
@@ -133,6 +136,27 @@ pub(super) fn pick_save_backup_path() -> Option<PathBuf> {
         CoTaskMemFree(Some(pwstr.0 as *const _));
         s.map(PathBuf::from)
     }
+}
+
+pub(super) fn pick_save_backup_path() -> Option<PathBuf> {
+    let default_name = format!("omnimeter-backup-{}.db", Local::now().format("%Y%m%d"));
+    pick_save_path(
+        w!("Backup OmniMeter History Database"),
+        w!("db"),
+        &default_name,
+        w!("SQLite History Database (*.db)"),
+        w!("*.db"),
+    )
+}
+
+pub(super) fn pick_save_csv_path(default_name: &str) -> Option<PathBuf> {
+    pick_save_path(
+        w!("Export OmniMeter CSV Report"),
+        w!("csv"),
+        default_name,
+        w!("Comma-Separated Values (*.csv)"),
+        w!("*.csv"),
+    )
 }
 
 pub(super) fn pick_open_restore_path() -> Option<PathBuf> {

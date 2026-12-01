@@ -386,12 +386,37 @@ impl OmniStudio {
                     .child(Progress::new(format!("hw-temp-{i}")).xsmall().color(col).value(norm))
             }));
 
+        let avg_bat_w: Option<f32> = if !self.bat_rate_samples.is_empty() {
+            let sum: f32 = self.bat_rate_samples.iter().copied().sum();
+            Some(sum / self.bat_rate_samples.len() as f32)
+        } else if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0
+            && latest.battery_watts.is_finite()
+            && latest.battery_watts.abs() > 0.15
+        {
+            Some(latest.battery_watts)
+        } else {
+            None
+        };
         let bat_eta = if has_bat && latest.battery_life_secs < 86_400 * 4 && latest.battery_life_secs > 0 {
             let h = latest.battery_life_secs / 3600;
             let m = (latest.battery_life_secs % 3600) / 60;
             format!("{h}h {m}m left")
+        } else if has_bat && latest.battery_ac_online == 0 {
+            if let Some(w) = avg_bat_w.filter(|&w| w < -0.4 && latest.battery_remaining_mwh > 0) {
+                let hrs = (latest.battery_remaining_mwh as f32 / 1000.0) / w.abs();
+                let mins = (hrs * 60.0).round() as u32;
+                format!("~{}h {}m left ({:.1}W)", mins / 60, mins % 60, w.abs())
+            } else {
+                "On battery".into()
+            }
         } else if latest.battery_charging != 0 {
-            "Charging".into()
+            if let Some(w) = avg_bat_w.filter(|&w| w > 0.4 && latest.battery_full_mwh > 0 && latest.battery_pct < 80.0) {
+                let wh_to_80 = ((latest.battery_full_mwh as f32 * 0.80) - latest.battery_remaining_mwh as f32).max(0.0) / 1000.0;
+                let mins = ((wh_to_80 / w) * 60.0).round() as u32;
+                format!("Charging · ~{}m to 80%", mins.max(1))
+            } else {
+                "Charging".into()
+            }
         } else if latest.battery_ac_online != 0 {
             "Plugged in · Not charging".into()
         } else {
@@ -617,11 +642,12 @@ impl OmniStudio {
                 .gap_3()
                 .py_1p5()
                 .when(!last, |r| r.border_b_1().border_color(hairline.opacity(0.5)))
-                .child(div().w(px(74.)).text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child(k))
+                .child(div().w(px(68.)).text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child(k))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .text_right()
                         .text_xs()
                         .truncate()
@@ -794,11 +820,32 @@ impl OmniStudio {
                                     .gap_1p5()
                                     .items_center()
                                     .child(meta_chip(&vram_txt, Some(cx.theme().chart_4), cx))
-                                    .when(fresh && g.core_mhz > 0, |r| r.child(meta_chip(&format!("{} MHz", g.core_mhz), None, cx))),
+                                    .when(g.shared_used_bytes > 0 && g.shared_used_bytes != u64::MAX, |r| {
+                                        r.child(meta_chip(&format!("Shared {}", format::bytes_with_unit(g.shared_used_bytes, dec)), None, cx))
+                                    })
+                                    .when(fresh && g.core_mhz > 0, |r| r.child(meta_chip(&format!("{} MHz", g.core_mhz), None, cx)))
+                                    .when(fresh && g.mem_mhz > 0, |r| r.child(meta_chip(&format!("Mem {} MHz", g.mem_mhz), None, cx)))
+                                    .when(fresh && g.power_w > 0.0, |r| r.child(meta_chip(&format!("{:.1} W", g.power_w), None, cx)))
+                                    .when(fresh && g.fan_rpm > 0, |r| r.child(meta_chip(&format!("{} RPM", g.fan_rpm), None, cx))),
                             ),
                     )
+                    .when(fresh && (g.util_3d_pct >= 0.0 || g.util_copy_pct >= 0.0 || g.util_encode_pct >= 0.0 || g.util_decode_pct >= 0.0), |col| {
+                        col.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .items_center()
+                                .when(g.util_3d_pct >= 0.0, |r| r.child(meta_chip(&format!("3D {:.0}%", g.util_3d_pct), Some(cx.theme().chart_4), cx)))
+                                .when(g.util_copy_pct > 0.0, |r| r.child(meta_chip(&format!("Copy {:.0}%", g.util_copy_pct), None, cx)))
+                                .when(g.util_encode_pct > 0.0, |r| r.child(meta_chip(&format!("Enc {:.0}%", g.util_encode_pct), None, cx)))
+                                .when(g.util_decode_pct > 0.0, |r| r.child(meta_chip(&format!("Dec {:.0}%", g.util_decode_pct), None, cx)))
+                                .when(g.hotspot_c > 0.0, |r| r.child(meta_chip(&format!("Hotspot {}", format::temp_c(g.hotspot_c)), Some(temp_accent(g.hotspot_c, self.cfg.alerts.gpu_temp_c + 10.0, cx)), cx))),
+                        )
+                    })
             }));
 
+        let unit_speed = self.cfg.unit;
+        let dec_speed = self.cfg.decimals;
         let disk_count = self.snap.disks.len();
         let disk_col = v_flex()
             .flex_1()
@@ -818,7 +865,7 @@ impl OmniStudio {
                     .child(meta_chip(&format!("{disk_count} volumes"), Some(cx.theme().primary), cx)),
             )
             .children(self.snap.disks.iter().enumerate().map(|(i, d)| {
-                let model_short = d.model.trim();
+                let model_short = compact_hw(d.model.trim());
                 let (cap_label, low_space_col, used_pct) = if d.total_bytes > 0 && d.free_bytes <= d.total_bytes {
                     let free_pct = (d.free_bytes as f64 / d.total_bytes as f64) * 100.0;
                     let used = 100.0 - free_pct as f32;
@@ -837,9 +884,11 @@ impl OmniStudio {
                 } else {
                     cx.theme().primary
                 };
+                let rw_total = d.read_bps.max(0.0) + d.write_bps.max(0.0);
+                let bus_label = d.bus_type.trim();
                 v_flex()
                     .gap_1p5()
-                    .py_1()
+                    .py_1p5()
                     .when(i + 1 < disk_count, |r| r.border_b_1().border_color(hairline.opacity(0.5)))
                     .child(
                         h_flex()
@@ -854,8 +903,9 @@ impl OmniStudio {
                                     .flex_1()
                                     .min_w_0()
                                     .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child(d.mount.clone()))
+                                    .when(!bus_label.is_empty(), |r| r.child(meta_chip(bus_label, None, cx)))
                                     .when(!model_short.is_empty(), |r| {
-                                        r.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(format!("· {model_short}")))
+                                        r.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(model_short))
                                     }),
                             )
                             .child(
@@ -869,6 +919,27 @@ impl OmniStudio {
                                     }),
                             ),
                     )
+                    .when(fresh && (rw_total > 100.0 || d.active_pct > 0.0 || d.latency_ms > 0.0 || d.wear_pct > 0.0), |col| {
+                        col.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .items_center()
+                                .when(rw_total > 100.0, |r| {
+                                    r.child(meta_chip(
+                                        &format!("R {} · W {}", format::speed_with_base(d.read_bps.max(0.0) as f64, unit_speed, dec_speed, dec), format::speed_with_base(d.write_bps.max(0.0) as f64, unit_speed, dec_speed, dec)),
+                                        None,
+                                        cx,
+                                    ))
+                                })
+                                .when(d.active_pct > 0.0, |r| r.child(meta_chip(&format!("Active {:.0}%", d.active_pct), Some(cx.theme().chart_1), cx)))
+                                .when(d.latency_ms > 0.0, |r| r.child(meta_chip(&format!("{:.1} ms", d.latency_ms), None, cx)))
+                                .when(d.wear_pct > 0.0, |r| {
+                                    let wear_col = if d.wear_pct >= 80.0 { cx.theme().red } else if d.wear_pct >= 50.0 { cx.theme().yellow } else { cx.theme().green };
+                                    r.child(meta_chip(&format!("Wear {:.0}%", d.wear_pct), Some(wear_col), cx))
+                                }),
+                        )
+                    })
                     .when(d.total_bytes > 0, |r| {
                         r.child(Progress::new(format!("hw-disk-use-{i}")).xsmall().color(bar_col).value(used_pct))
                     })

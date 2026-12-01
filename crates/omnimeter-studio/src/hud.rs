@@ -344,6 +344,17 @@ fn app_command_row(
     })
 }
 
+fn matches_all_tokens(fields: &[&str], query: &str) -> bool {
+    let mut has_token = false;
+    for tok in query.split_whitespace() {
+        has_token = true;
+        if !fields.iter().any(|f| f.to_ascii_lowercase().contains(tok)) {
+            return false;
+        }
+    }
+    has_token
+}
+
 fn build_palette_entries(
     query: &str,
     data: &PalettePanelData<'_>,
@@ -432,11 +443,7 @@ fn build_palette_entries(
     let mut nav_group = CommandGroup::new().label("Navigation");
     let mut nav_acts = Vec::new();
     for (pg, icon, title, sub, shortcut, kws) in nav_specs {
-        if is_search
-            && !title.to_ascii_lowercase().contains(&q)
-            && !sub.to_ascii_lowercase().contains(&q)
-            && !kws.iter().any(|k| k.contains(&q))
-        {
+        if is_search && !matches_all_tokens(&[title, sub, &kws.join(" ")], &q) {
             continue;
         }
         nav_group = nav_group.item(palette_command_row(
@@ -451,10 +458,7 @@ fn build_palette_entries(
     }
     if is_search {
         for (pg, sec, icon, title, sub, kws) in sub_nav_specs {
-            if !title.to_ascii_lowercase().contains(&q)
-                && !sub.to_ascii_lowercase().contains(&q)
-                && !kws.iter().any(|k| k.contains(&q))
-            {
+            if !matches_all_tokens(&[title, sub, &kws.join(" ")], &q) {
                 continue;
             }
             nav_group = nav_group.item(palette_command_row(
@@ -628,11 +632,7 @@ fn build_palette_entries(
     let mut act_group = CommandGroup::new().label("System Commands");
     let mut act_acts = Vec::new();
     for (icon, title, sub, badge, kws, act) in cmd_specs {
-        if is_search
-            && !title.to_ascii_lowercase().contains(&q)
-            && !sub.to_ascii_lowercase().contains(&q)
-            && !kws.iter().any(|k| k.contains(&q))
-        {
+        if is_search && !matches_all_tokens(&[title, sub, &kws.join(" ")], &q) {
             continue;
         }
         act_group = act_group.item(palette_command_row(
@@ -658,11 +658,9 @@ fn build_palette_entries(
         if !is_search && is_system_noise(&g.name) {
             continue;
         }
-        let nl = g.name.to_ascii_lowercase();
-        let pl = g.path.to_ascii_lowercase();
         if is_search {
             let term = kill_prefix.unwrap_or(&q);
-            if !term.is_empty() && !nl.contains(term) && !pl.contains(term) {
+            if !term.is_empty() && !matches_all_tokens(&[&g.name, &g.path], term) {
                 continue;
             }
         }
@@ -736,10 +734,8 @@ fn build_palette_entries(
     let mut proc_acts = Vec::new();
     if is_search && !kill_intent {
         for p in data.procs {
-            let nl = p.name.to_ascii_lowercase();
-            let pl = p.path.to_ascii_lowercase();
             let pid_s = p.pid.to_string();
-            if !nl.contains(&q) && !pl.contains(&q) && !pid_s.contains(&q) {
+            if !matches_all_tokens(&[&p.name, &p.path, &pid_s], &q) {
                 continue;
             }
             let net_txt = if p.down_bps + p.up_bps > 128.0 {
@@ -779,14 +775,11 @@ fn build_palette_entries(
     let mut svc_acts = Vec::new();
     let svc_cap = if is_search { 16 } else { 4 };
     for s in data.svcs {
-        let dl = s.display_name.to_ascii_lowercase();
         let nl = s.name.to_ascii_lowercase();
         if is_search {
             let term = kill_prefix.unwrap_or(&q);
             if !term.is_empty()
-                && !dl.contains(term)
-                && !nl.contains(term)
-                && !s.state.label().to_ascii_lowercase().contains(term)
+                && !matches_all_tokens(&[&s.display_name, &s.name, s.state.label(), "service"], term)
             {
                 continue;
             }
@@ -1605,6 +1598,17 @@ impl RaycastHud {
             self.cfg_mtime = modified;
         }
         self.snap = snap;
+        let _ = self.icon_cache.borrow_mut().drain_loaded();
+        self.procs = self.proc_mon.sample(&self.snap.apps);
+        self.procs.sort_by(|a, b| {
+            let a_net = a.down_bps + a.up_bps > 128.0;
+            let b_net = b.down_bps + b.up_bps > 128.0;
+            b_net
+                .cmp(&a_net)
+                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+                .then_with(|| b.ram_bytes.cmp(&a.ram_bytes))
+        });
+        self.app_groups = build_app_groups(&self.procs);
         cx.notify();
     }
 
@@ -1792,28 +1796,36 @@ impl RaycastHud {
                 }
             }
             PaletteAction::ToggleEtwService => {
-                let (installed, running) = crate::is_telemetry_service_running();
-                let res = if !installed {
-                    crate::manage_service_elevated(true).map(|()| "Telemetry Service installed")
-                } else if running {
-                    processes::control_service(
-                        omnimeter_ipc::service_table::SERVICE_NAME_STR,
-                        ServiceAction::Stop,
-                    )
-                    .map(|_| "Telemetry Service stopped")
-                } else {
-                    crate::start_service_elevated().map(|()| "Telemetry Service started")
-                };
-                match res {
-                    Ok(m) => {
-                        self.status_msg = Some(m.into());
-                        self.status_is_err = false;
-                    }
-                    Err(e) => {
-                        self.status_msg = Some(e);
-                        self.status_is_err = true;
-                    }
-                }
+                cx.spawn(async move |view, cx| {
+                    let res = cx.background_spawn(async move {
+                        let (installed, running) = crate::is_telemetry_service_running();
+                        if !installed {
+                            crate::manage_service_elevated(true).map(|()| "Telemetry Service installed")
+                        } else if running {
+                            processes::control_service(
+                                omnimeter_ipc::service_table::SERVICE_NAME_STR,
+                                ServiceAction::Stop,
+                            )
+                            .map(|_| "Telemetry Service stopped")
+                        } else {
+                            crate::start_service_elevated().map(|()| "Telemetry Service started")
+                        }
+                    }).await;
+                    let _ = view.update(cx, |this, cx| {
+                        match res {
+                            Ok(m) => {
+                                this.status_msg = Some(m.into());
+                                this.status_is_err = false;
+                            }
+                            Err(e) => {
+                                this.status_msg = Some(e);
+                                this.status_is_err = true;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }).detach();
+                return;
             }
             PaletteAction::CycleTheme => {
                 let mut cfg = omnimeter_core::config::load();
@@ -1963,14 +1975,28 @@ impl RaycastHud {
                 window.focus(&self.focus_handle, cx);
             }
             PaletteAction::InspectService(s) => {
-                let bin = processes::query_service_binary(&s.name);
                 self.inspect = Some(PaletteInspect::Service {
-                    entry: s,
-                    binary_path: bin,
+                    entry: s.clone(),
+                    binary_path: None,
                 });
                 self.pending_kill = None;
                 self.status_is_err = false;
                 window.focus(&self.focus_handle, cx);
+                let svc_name = s.name.clone();
+                let expect_name = s.name;
+                cx.spawn(async move |view, cx| {
+                    let bin = cx.background_spawn(async move {
+                        processes::query_service_binary(&svc_name)
+                    }).await;
+                    let _ = view.update(cx, |this, cx| {
+                        if let Some(PaletteInspect::Service { entry, binary_path }) = &mut this.inspect {
+                            if entry.name == expect_name {
+                                *binary_path = bin;
+                                cx.notify();
+                            }
+                        }
+                    });
+                }).detach();
             }
         }
         cx.notify();
@@ -1996,26 +2022,29 @@ impl RaycastHud {
             }
             PaletteInspectCmd::ConfirmKill(target) => {
                 self.pending_kill = None;
-                let res = match target {
-                    PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
-                    PendingKill::Process { pid, tree } => processes::terminate_process(pid, tree),
-                };
-                match res {
-                    Ok(msg) => {
-                        self.status_msg = Some(msg);
-                        self.status_is_err = false;
-                        self.inspect = None;
-                        self.refresh_lists();
-                        self.cmd_state.update(cx, |s, cx| {
-                            s.set_query("", window, cx);
-                            s.focus(window, cx);
-                        });
-                    }
-                    Err(e) => {
-                        self.status_msg = Some(e);
-                        self.status_is_err = true;
-                    }
-                }
+                cx.spawn(async move |view, cx| {
+                    let res = cx.background_spawn(async move {
+                        match target {
+                            PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
+                            PendingKill::Process { pid, tree } => processes::terminate_process(pid, tree),
+                        }
+                    }).await;
+                    let _ = view.update(cx, |this, cx| {
+                        match res {
+                            Ok(msg) => {
+                                this.status_msg = Some(msg);
+                                this.status_is_err = false;
+                                this.inspect = None;
+                                this.refresh_lists();
+                            }
+                            Err(e) => {
+                                this.status_msg = Some(e);
+                                this.status_is_err = true;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }).detach();
             }
             PaletteInspectCmd::OpenPath(path) => {
                 processes::open_file_location(&path);
@@ -2038,24 +2067,35 @@ impl RaycastHud {
                 return;
             }
             PaletteInspectCmd::ControlService { name, action } => {
-                match processes::control_service(&name, action) {
-                    Ok(msg) => {
-                        self.status_msg = Some(msg);
-                        self.status_is_err = false;
-                        self.refresh_lists();
-                        if let Some(updated) = self.svcs.iter().find(|s| s.name == name).cloned() {
-                            let bin = processes::query_service_binary(&name);
-                            self.inspect = Some(PaletteInspect::Service {
-                                entry: updated,
-                                binary_path: bin,
-                            });
+                let expect = name.clone();
+                cx.spawn(async move |view, cx| {
+                    let (res, svcs, bin) = cx.background_spawn(async move {
+                        let res = processes::control_service(&name, action);
+                        let svcs = processes::list_services();
+                        let bin = processes::query_service_binary(&name);
+                        (res, svcs, bin)
+                    }).await;
+                    let _ = view.update(cx, |this, cx| {
+                        this.svcs = svcs;
+                        match res {
+                            Ok(msg) => {
+                                this.status_msg = Some(msg);
+                                this.status_is_err = false;
+                                if let Some(updated) = this.svcs.iter().find(|s| s.name == expect).cloned() {
+                                    this.inspect = Some(PaletteInspect::Service {
+                                        entry: updated,
+                                        binary_path: bin,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                this.status_msg = Some(e);
+                                this.status_is_err = true;
+                            }
                         }
-                    }
-                    Err(e) => {
-                        self.status_msg = Some(e);
-                        self.status_is_err = true;
-                    }
-                }
+                        cx.notify();
+                    });
+                }).detach();
             }
         }
         cx.notify();

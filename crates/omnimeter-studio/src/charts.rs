@@ -152,6 +152,8 @@ pub struct TelemetryAreaChart<T: 'static> {
     reference_lines: Vec<f64>,
     y_label_gap: f32,
     pinned_index: Option<usize>,
+    crosshair_index: Option<usize>,
+    selection_range: Option<(usize, usize)>,
     bounds_out: Option<ChartLayoutOut>,
 }
 
@@ -185,6 +187,8 @@ impl<T: 'static> TelemetryAreaChart<T> {
             reference_lines: Vec::new(),
             y_label_gap: MIN_VALUE_AXIS_GAP,
             pinned_index: None,
+            crosshair_index: None,
+            selection_range: None,
             bounds_out: None,
         }
     }
@@ -196,6 +200,16 @@ impl<T: 'static> TelemetryAreaChart<T> {
 
     pub fn pinned_index(mut self, idx: Option<usize>) -> Self {
         self.pinned_index = idx;
+        self
+    }
+
+    pub fn crosshair_index(mut self, idx: Option<usize>) -> Self {
+        self.crosshair_index = idx;
+        self
+    }
+
+    pub fn selection_range(mut self, range: Option<(usize, usize)>) -> Self {
+        self.selection_range = range;
         self
     }
 
@@ -489,6 +503,56 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                 build_monotone_curve(pts, min_y_px, max_y_px, &mut stroke_builder);
                 if let Ok(path) = stroke_builder.build() {
                     window.paint_path(path, s.stroke);
+                }
+            }
+
+            // Paint active drag-scrub selection band if dragging across points
+            if let Some((a, b)) = self.selection_range {
+                let lo = a.min(b);
+                let hi = a.max(b);
+                if hi > lo && hi < data_ref.len() {
+                    if let (Some(xa), Some(xb)) = (x_scale.tick_at(lo), x_scale.tick_at(hi)) {
+                        let x0 = bounds.left() + px(xa.min(xb));
+                        let w = (xb - xa).abs().max(2.0);
+                        window.paint_quad(fill(
+                            Bounds::new(point(x0, px(min_y_px)), size(px(w), px((base_y_px - min_y_px).max(1.0)))),
+                            cx.theme().primary.opacity(0.14),
+                        ));
+                        for edge_x in [x0, x0 + px(w)] {
+                            let mut eb = PathBuilder::stroke(px(1.0));
+                            eb.move_to(point(edge_x, px(min_y_px)));
+                            eb.line_to(point(edge_x, px(base_y_px)));
+                            if let Ok(ep) = eb.build() {
+                                window.paint_path(ep, cx.theme().primary.opacity(0.55));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Paint synchronized hover crosshair hairline + dots
+            if let Some(cx_ix) = self.crosshair_index.filter(|&i| i < data_ref.len() && self.pinned_index != Some(i)) {
+                if let Some(tx) = x_scale.tick_at(cx_ix) {
+                    let ch_x = bounds.left() + px(tx);
+                    let mut line_b = PathBuilder::stroke(px(1.0));
+                    line_b.move_to(point(ch_x, px(min_y_px)));
+                    line_b.line_to(point(ch_x, px(base_y_px)));
+                    if let Ok(p) = line_b.build() {
+                        window.paint_path(p, cx.theme().muted_foreground.opacity(0.45));
+                    }
+                    let d = &data_ref[cx_ix];
+                    for s in series_refs {
+                        let v = (s.y)(d);
+                        if v.is_finite() {
+                            if let Some(py) = y_scale.tick(&v) {
+                                let center = bounds.origin + point(px(tx), px(py));
+                                window.paint_quad(
+                                    fill(Bounds::new(center - point(px(3.2), px(3.2)), size(px(6.4), px(6.4))), s.stroke.opacity(0.85))
+                                        .corner_radii(Corners::all(px(3.2))),
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
@@ -795,21 +859,18 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
             .paint(&plot_bounds, window);
 
         let bw = band_scale.band_width().min(32.0);
-        let n = self.data.len();
-        let max_labels = (plot_bounds.size.width.as_f32() / 34.0).floor().max(3.0) as usize;
-        let step = n.div_ceil(max_labels).max(1);
         let label_color = cx.theme().muted_foreground;
+        let mut last_label_x: Option<f32> = None;
         let x_labels: Vec<AxisText> = self
             .data
             .iter()
             .enumerate()
             .filter_map(|(i, d)| {
-                let is_step = i % step == 0;
-                let last_far_enough = i + 1 == n && (i % step >= (step + 1) / 2);
-                if !is_step && !last_far_enough {
+                let tx = band_scale.tick(&i)? + band_scale.band_width() * 0.5 - left;
+                if last_label_x.is_some_and(|prev_x| (tx - prev_x).abs() < 38.0) {
                     return None;
                 }
-                let tx = band_scale.tick(&i)? + band_scale.band_width() * 0.5 - left;
+                last_label_x = Some(tx);
                 Some(AxisText::new((self.band)(d), tx, label_color).align(TextAlign::Center))
             })
             .collect();
