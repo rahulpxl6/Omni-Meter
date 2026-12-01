@@ -117,12 +117,25 @@ pub fn palette_for_theme(theme: ThemePreset, dark: bool, hover: f32, floating: b
     };
 
     if effective_dark {
+        let contrasted_dock = !floating && !dark;
         PillPalette {
             effective_dark: true,
-            bg: if floating { float_bg } else { [255, 255, 255] },
-            bg_alpha: if floating { 0.95 } else { 0.085 * smooth },
+            bg: if floating || contrasted_dock { float_bg } else { [255, 255, 255] },
+            bg_alpha: if floating {
+                0.95
+            } else if contrasted_dock {
+                0.88 + 0.07 * smooth
+            } else {
+                0.085 * smooth
+            },
             border: [255, 255, 255],
-            border_alpha: if floating { 0.085 + 0.065 * smooth } else { 0.12 * smooth },
+            border_alpha: if floating {
+                0.085 + 0.065 * smooth
+            } else if contrasted_dock {
+                0.14 + 0.08 * smooth
+            } else {
+                0.12 * smooth
+            },
             ink: [246, 246, 250],
             muted: [148, 152, 166],
             divider: [255, 255, 255],
@@ -140,12 +153,25 @@ pub fn palette_for_theme(theme: ThemePreset, dark: bool, hover: f32, floating: b
             crit_dot: [255, 99, 99],
         }
     } else {
+        let contrasted_dock = !floating && dark;
         PillPalette {
             effective_dark: false,
-            bg: if floating { float_bg } else { [0, 0, 0] },
-            bg_alpha: if floating { 0.96 } else { 0.06 * smooth },
+            bg: if floating || contrasted_dock { float_bg } else { [0, 0, 0] },
+            bg_alpha: if floating {
+                0.96
+            } else if contrasted_dock {
+                0.90 + 0.06 * smooth
+            } else {
+                0.06 * smooth
+            },
             border: [0, 0, 0],
-            border_alpha: if floating { 0.075 + 0.055 * smooth } else { 0.09 * smooth },
+            border_alpha: if floating {
+                0.075 + 0.055 * smooth
+            } else if contrasted_dock {
+                0.14 + 0.06 * smooth
+            } else {
+                0.09 * smooth
+            },
             ink: [20, 22, 26],
             muted: [92, 96, 110],
             divider: [0, 0, 0],
@@ -460,10 +486,13 @@ pub struct PillLiveValues {
     pub cpu_temp_c: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
     pub gpu_pct: f32,
     pub gpu_temp_c: f32,
     pub disk_bps: f32,
     pub battery_pct: f32,
+    pub fps: f32,
 }
 
 /// Produces identical chip text, bar progress, and semantic colors for Agent and Studio Preview.
@@ -532,18 +561,33 @@ pub fn chip_display(
             }
         }
         MetricChip::Ram => {
-            let pct = if live.ram_total_gb > 0.0 {
-                (live.ram_used_gb / live.ram_total_gb) * 100.0
+            let used_val = if live.ram_used_bytes > 0 {
+                format::gigabytes_value(live.ram_used_bytes, cfg.limits.decimal_gb) as f32
+            } else {
+                live.ram_used_gb
+            };
+            let total_val = if live.ram_total_bytes > 0 {
+                format::gigabytes_value(live.ram_total_bytes, cfg.limits.decimal_gb) as f32
+            } else {
+                live.ram_total_gb
+            };
+            let pct = if total_val > 0.0 {
+                (used_val / total_val) * 100.0
             } else {
                 0.0
             };
             let sev = heat::severity(pct, 82.0, 92.0);
             let val_col = heat::severity_color(sev, pal.ink, dark);
             let bar_col = heat::severity_color(sev, pal.ram_accent, dark);
+            let unit_suffix = if cfg.limits.decimal_gb { "GB" } else { "GiB" };
             ChipDisplay {
                 label: "RAM",
                 inline_label: "RAM",
-                value: if live.ram_used_gb.is_finite() { format!("{:.1}G",live.ram_used_gb) } else { "—".into() },
+                value: if used_val.is_finite() {
+                    format!("{used_val:.1}{}", &unit_suffix[..1])
+                } else {
+                    "—".into()
+                },
                 temp_text: None,
                 value_rgb: val_col,
                 temp_rgb: None,
@@ -573,7 +617,8 @@ pub fn chip_display(
         }
         MetricChip::Disk => {
             let sp = format::speed_with_base(live.disk_bps as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
-            let frac = (live.disk_bps / (100.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0);
+            let unit_base = if cfg.limits.decimal_gb { 1000.0 * 1000.0 } else { 1024.0 * 1024.0 };
+            let frac = (live.disk_bps / (100.0 * unit_base)).clamp(0.0, 1.0);
             ChipDisplay {
                 label: "DISK",
                 inline_label: "DSK",
@@ -727,6 +772,12 @@ mod tests {
         assert!(m.label_pt >= 7.6 && m.label_pt < m.val_pt);
         assert!(m.unit_pt >= 8.0 && m.unit_pt < m.val_pt);
         assert_eq!(m.chips.len(), 3);
+
+        let docked_dark_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, false);
+        assert!(docked_dark_on_light.bg_alpha >= 0.85);
+        assert!(docked_dark_on_light.effective_dark);
+        let docked_sys_on_light = palette_for_theme(ThemePreset::System, false, 0.0, false);
+        assert_eq!(docked_sys_on_light.bg_alpha, 0.0);
 
 
         let idle = build_spark_curve(&[120.0, 240.0, 180.0], 0.0, 0.0, 34.0, 18.0);

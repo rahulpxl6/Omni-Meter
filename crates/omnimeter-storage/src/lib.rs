@@ -100,8 +100,21 @@ impl AppHistoryRow {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AlertEventRow {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub pid: u32,
+    pub app: String,
+}
+
 pub enum WriteMsg {
     Bucket(MinuteRecord, AppMinute),
+    Alert(AlertEventRow),
     Prune { keep_days: u32 },
     Flush(mpsc::Sender<()>),
 }
@@ -171,6 +184,16 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
          CREATE TRIGGER IF NOT EXISTS minute_samples_delete AFTER DELETE ON minute
             BEGIN DELETE FROM minute_samples WHERE ts=old.ts; END;
          CREATE TABLE IF NOT EXISTS committed_bucket(id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS alert_events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            pid INTEGER NOT NULL DEFAULT 0,
+            app TEXT NOT NULL DEFAULT '');
+         CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events(ts DESC);
          CREATE TABLE IF NOT EXISTS meta(
             k TEXT PRIMARY KEY,
             v TEXT NOT NULL);",
@@ -383,12 +406,28 @@ fn write_bucket(
 
 pub fn prune(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
     let cutoff = Local::now().timestamp() - keep_days as i64 * 86_400;
-    c.execute(
+    let day_keep = keep_days.max(365).saturating_mul(3);
+    let cutoff_day = day_key(
+        Local::now().date_naive() - chrono::Duration::days(day_keep as i64),
+    );
+    let mut removed = c.execute(
         "DELETE FROM committed_bucket WHERE ts < ?1",
         params![cutoff],
     )?;
-    c.execute("DELETE FROM app_hour WHERE ts < ?1", params![cutoff])?;
-    c.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])
+    removed += c.execute("DELETE FROM app_hour WHERE ts < ?1", params![cutoff])?;
+    removed += c.execute("DELETE FROM alert_events WHERE ts < ?1", params![cutoff])?;
+    removed += c.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])?;
+    removed += c.execute("DELETE FROM day WHERE day < ?1", params![cutoff_day])?;
+    removed += c.execute("DELETE FROM app_day WHERE day < ?1", params![cutoff_day])?;
+    let _ = c.execute(
+        "DELETE FROM app WHERE id NOT IN (
+            SELECT DISTINCT app FROM app_day
+            UNION
+            SELECT DISTINCT app FROM app_hour
+        )",
+        [],
+    );
+    Ok(removed)
 }
 
 /// Clears all recorded traffic history while preserving schema metadata.
@@ -400,6 +439,8 @@ pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
          DELETE FROM app_hour;
          DELETE FROM app_day;
          DELETE FROM app;
+         DELETE FROM committed_bucket;
+         DELETE FROM alert_events;
          COMMIT;",
     )
 }
@@ -655,6 +696,9 @@ impl HistoryWriter {
     pub fn send(&self, msg: WriteMsg) -> Result<(), Box<mpsc::SendError<WriteMsg>>> {
         self.sender.send(msg).map_err(Box::new)
     }
+    pub fn try_send(&self, msg: WriteMsg) {
+        let _ = self.sender.try_send(msg);
+    }
     pub fn status(&self) -> u32 {
         self.status.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -746,15 +790,25 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             let directory = path.with_extension("pending");
             let mut conn = None;
             let mut unsaved = std::collections::VecDeque::new();
+            let mut pending_alerts = std::collections::VecDeque::new();
             let mut retention = None;
             let mut acknowledgements = Vec::new();
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(WriteMsg::Bucket(minute, apps)) => unsaved.push_back((minute, apps)),
+                    Ok(WriteMsg::Alert(ev)) => pending_alerts.push_back(ev),
                     Ok(WriteMsg::Prune { keep_days }) => retention = Some(keep_days),
                     Ok(WriteMsg::Flush(ack)) => acknowledgements.push(ack),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                while let Ok(extra) = rx.try_recv() {
+                    match extra {
+                        WriteMsg::Bucket(minute, apps) => unsaved.push_back((minute, apps)),
+                        WriteMsg::Alert(ev) => pending_alerts.push_back(ev),
+                        WriteMsg::Prune { keep_days } => retention = Some(keep_days),
+                        WriteMsg::Flush(ack) => acknowledgements.push(ack),
+                    }
                 }
                 loop {
                     let result = (|| -> rusqlite::Result<usize> {
@@ -771,6 +825,10 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         }
                         let db = conn.as_mut().expect("connection initialized");
                         let damaged = drain_buckets(db, &directory)?;
+                        while let Some(ev) = pending_alerts.front() {
+                            insert_alert_event(db, ev)?;
+                            pending_alerts.pop_front();
+                        }
                         if let Some(days) = retention {
                             prune(db, days)?;
                             retention = None;
@@ -1009,7 +1067,8 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
         ))
     }) {
         for (ts, rx, tx, wan_rx, wan_tx, prx, ptx, cpup, gpup, temp) in rows.flatten() {
-            if let Some(t) = Local.timestamp_opt(ts, 0).single() {
+            if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
+                let t = dt.with_timezone(&Local);
                 let h = &mut out[t.hour() as usize];
                 h.rx += rx;
                 h.tx += tx;
@@ -1024,6 +1083,101 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
         }
     }
     out
+}
+
+pub fn apps_for_hour(c: &Connection, hour_ts: i64) -> Vec<AppHistoryRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT a.name, a.file, a.key, h.rx, h.tx, h.wan_rx, h.wan_tx, h.disk_read, h.disk_write
+         FROM app_hour h JOIN app a ON a.id = h.app
+         WHERE h.ts = ?1",
+    ) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<AppHistoryRow> = st
+        .query_map(params![hour_ts], |r| {
+            Ok(AppHistoryRow {
+                name: r.get(0)?,
+                file: r.get(1)?,
+                key: r.get(2)?,
+                rx: r.get::<_, i64>(3)?.max(0) as u64,
+                tx: r.get::<_, i64>(4)?.max(0) as u64,
+                wan_rx: r.get::<_, i64>(5)?.max(0) as u64,
+                wan_tx: r.get::<_, i64>(6)?.max(0) as u64,
+                disk_read: r.get::<_, i64>(7)?.max(0) as u64,
+                disk_write: r.get::<_, i64>(8)?.max(0) as u64,
+            })
+        })
+        .map(|it| it.filter_map(Result::ok).filter(|r| r.total() > 0).collect())
+        .unwrap_or_default();
+    rows.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+pub fn app_history_series(c: &Connection, app_key: &str, days: u32) -> Vec<(String, u64, u64, u64, u64)> {
+    let cutoff = day_key(Local::now().date_naive() - chrono::Duration::days(days.saturating_sub(1) as i64));
+    let Ok(mut st) = c.prepare(
+        "SELECT d.day, SUM(d.rx), SUM(d.tx), SUM(d.disk_read), SUM(d.disk_write)
+         FROM app_day d JOIN app a ON a.id = d.app
+         WHERE a.key = ?1 AND d.day >= ?2
+         GROUP BY d.day ORDER BY d.day ASC",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![app_key, cutoff], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?.max(0) as u64,
+            r.get::<_, i64>(2)?.max(0) as u64,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, i64>(4)?.max(0) as u64,
+        ))
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn insert_alert_event(c: &Connection, ev: &AlertEventRow) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO alert_events(ts,kind,severity,title,detail,pid,app) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            ev.ts,
+            &ev.kind,
+            &ev.severity,
+            &ev.title,
+            &ev.detail,
+            ev.pid as i64,
+            &ev.app,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn recent_alert_events(c: &Connection, limit: usize) -> Vec<AlertEventRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT id, ts, kind, severity, title, detail, pid, app
+         FROM alert_events ORDER BY ts DESC, id DESC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![limit as i64], |r| {
+        Ok(AlertEventRow {
+            id: r.get(0)?,
+            ts: r.get(1)?,
+            kind: r.get(2)?,
+            severity: r.get(3)?,
+            title: r.get(4)?,
+            detail: r.get(5)?,
+            pid: r.get::<_, i64>(6)?.max(0) as u32,
+            app: r.get(7)?,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn clear_alert_events(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM alert_events", [])?;
+    Ok(())
 }
 
 pub fn apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppHistoryRow> {
@@ -1059,19 +1213,36 @@ pub fn apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppHist
     rows
 }
 
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
 pub fn export_days_csv(c: &Connection, out_path: &Path) -> std::io::Result<usize> {
+    export_range_csv(c, out_path, "0000-00-00", "9999-99-99")
+}
+
+pub fn export_range_csv(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+) -> std::io::Result<usize> {
     let mut st = c
-        .prepare("SELECT day,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_peak,gpu_peak,max_temp_c FROM day ORDER BY day")
+        .prepare("SELECT day,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_peak,gpu_peak,max_temp_c FROM day WHERE day >= ?1 AND day <= ?2 ORDER BY day")
         .map_err(std::io::Error::other)?;
     let mut csv = String::from(
         "day,rx_bytes,tx_bytes,wan_rx_bytes,wan_tx_bytes,peak_rx_bps,peak_tx_bps,cpu_peak_pct,gpu_peak_pct,max_temp_c\n",
     );
     let mut count = 0usize;
     let rows = st
-        .query_map([], |r| {
+        .query_map(params![from_day, to_day], |r| {
             Ok(format!(
                 "{},{},{},{},{},{:.2},{:.2},{:.1},{:.1},{:.1}\n",
-                r.get::<_, String>(0)?,
+                csv_escape(&r.get::<_, String>(0)?),
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
@@ -1090,6 +1261,33 @@ pub fn export_days_csv(c: &Connection, out_path: &Path) -> std::io::Result<usize
     }
     std::fs::write(out_path, csv)?;
     Ok(count)
+}
+
+pub fn export_apps_csv(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+) -> std::io::Result<usize> {
+    let apps = apps_between(c, from_day, to_day);
+    let mut csv = String::from(
+        "app_name,exe_path,rx_bytes,tx_bytes,wan_rx_bytes,wan_tx_bytes,disk_read_bytes,disk_write_bytes\n",
+    );
+    for a in &apps {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            csv_escape(&a.name),
+            csv_escape(&a.file),
+            a.rx,
+            a.tx,
+            a.wan_rx,
+            a.wan_tx,
+            a.disk_read,
+            a.disk_write,
+        ));
+    }
+    std::fs::write(out_path, csv)?;
+    Ok(apps.len())
 }
 
 #[cfg(test)]

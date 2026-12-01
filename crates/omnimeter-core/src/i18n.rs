@@ -94,7 +94,20 @@ pub fn configure(language: &mut String) {
         *language = default_language();
     }
     if let Ok(mut g) = state().write() {
-        if let Some(ix) = g.0.iter().position(|p| p.code.eq_ignore_ascii_case(language)) {
+        let base = language.split('-').next().unwrap_or("");
+        if let Some(ix) = g
+            .0
+            .iter()
+            .position(|p| p.code.eq_ignore_ascii_case(language))
+            .or_else(|| {
+                (!base.is_empty()).then(|| {
+                    g.0.iter().position(|p| {
+                        p.code.split('-').next().is_some_and(|b| b.eq_ignore_ascii_case(base))
+                    })
+                }).flatten()
+            })
+        {
+            *language = g.0[ix].code.clone();
             g.1 = ix;
         } else {
             *language = "en-US".into();
@@ -111,8 +124,20 @@ pub fn default_language() -> String {
         return "en-US".into();
     }
     let locale = String::from_utf16_lossy(&buf[..len as usize - 1]);
+    let base = locale.split('-').next().unwrap_or("");
     if let Ok(g) = state().read() {
-        if let Some(p) = g.0.iter().find(|p| p.code.eq_ignore_ascii_case(&locale)) {
+        if let Some(p) = g
+            .0
+            .iter()
+            .find(|p| p.code.eq_ignore_ascii_case(&locale))
+            .or_else(|| {
+                (!base.is_empty()).then(|| {
+                    g.0.iter().find(|p| {
+                        p.code.split('-').next().is_some_and(|b| b.eq_ignore_ascii_case(base))
+                    })
+                }).flatten()
+            })
+        {
             return p.code.clone();
         }
     }

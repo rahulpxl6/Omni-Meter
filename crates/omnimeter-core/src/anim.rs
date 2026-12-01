@@ -97,7 +97,7 @@ impl Track {
             self.row.heat = goal_hot;
         }
 
-        self.row.speed != self.target || self.velocity != 0.0 || intensity > 0.02 || fading
+        self.row.speed != self.target || self.velocity != 0.0 || fading
     }
 }
 

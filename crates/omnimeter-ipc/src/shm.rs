@@ -22,7 +22,7 @@ pub const MAX_DISKS: usize = 8;
 pub const MAX_CORES: usize = 128;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 4;
+const BUS_VERSION: u32 = 5;
 
 pub const VALID_BATTERY_REMAINING: u32 = 1 << 13;
 pub const VALID_BATTERY_POWER: u32 = 1 << 12;
@@ -35,7 +35,7 @@ pub const VALID_PING: u32 = 1 << 1;
 pub const VALID_GPU: u32 = 1 << 2;
 pub const VALID_BATTERY: u32 = 1 << 3;
 pub const VALID_WIFI: u32 = 1 << 4;
-pub const VALID_PAWNIO_TEMPS: u32 = 1 << 5;
+pub const VALID_GATEWAY_PING: u32 = 1 << 5;
 pub const VALID_BATTERY_HEALTH: u32 = 1 << 6;
 pub const VALID_THERMAL: u32 = 1 << 7;
 
@@ -142,8 +142,12 @@ pub struct TelemetrySample {
     pub disk_write_bps: f32,
     /// Gateway / primary internet RTT (ms) & jitter (ms).
     pub ping_ms: f32,
+    pub gateway_ping_ms: f32,
     pub jitter_ms: f32,
     pub packet_loss_pct: f32,
+    /// Active foreground DXGI Present FPS and frametime (ms) when available.
+    pub fps: f32,
+    pub frametime_ms: f32,
     /// Battery charge % (0..=100), signed power rate (Watts, negative = discharging),
     /// hardware health % (Full/Design * 100), temperature (°C), voltage (V), cycles & capacities.
     pub battery_pct: f32,
@@ -250,8 +254,12 @@ impl TelemetrySample {
         self.valid_mask & VALID_MEMORY != 0
     }
     pub fn memory_used_gib(&self) -> f32 {
+        self.memory_used_gb(false)
+    }
+    pub fn memory_used_gb(&self, decimal_gb: bool) -> f32 {
         if self.memory_valid() {
-            self.ram_used_bytes as f32 / 1073741824.0
+            let div = if decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+            (self.ram_used_bytes as f64 / div) as f32
         } else {
             f32::NAN
         }
@@ -377,6 +385,7 @@ impl Default for PodGpuInfo {
 pub struct PodDiskInfo {
     pub model: [u16; 64],
     pub mount: [u16; 16],
+    pub bus_type: [u16; 16],
     pub read_bps: f32,
     pub write_bps: f32,
     pub active_pct: f32,
@@ -394,6 +403,7 @@ impl Default for PodDiskInfo {
         Self {
             model: [0; 64],
             mount: [0; 16],
+            bus_type: [0; 16],
             read_bps: 0.0,
             write_bps: 0.0,
             active_pct: 0.0,
@@ -482,11 +492,18 @@ struct LiveBusLayout {
     ram_speed_mts: u32,
     wifi_rssi_dbm: i32,
     wifi_link_mbps: u32,
+    wifi_tx_mbps: u32,
+    wifi_channel: u16,
+    wifi_band_ghz: u8,
+    _pad_wifi: u8,
+    alert_active_count: u32,
     oem_charge_limit_pct: u32,
     etw_events_lost: u64,
     iface_name: [u16; 64],
     iface_desc: [u16; 128],
     wifi_ssid: [u16; 64],
+    wifi_phy: [u16; 16],
+    gateway_ip: [u16; 48],
     specs: PodSystemSpecs,
     core_pcts: [f32; MAX_CORES],
     gpus: [PodGpuInfo; MAX_GPUS],
@@ -554,6 +571,7 @@ pub struct LiveGpu {
 pub struct LiveDisk {
     pub model: String,
     pub mount: String,
+    pub bus_type: String,
     pub read_bps: f32,
     pub write_bps: f32,
     pub active_pct: f32,
@@ -570,6 +588,7 @@ impl Default for LiveDisk {
         Self {
             model: String::new(),
             mount: String::new(),
+            bus_type: String::new(),
             read_bps: 0.0,
             write_bps: 0.0,
             active_pct: 0.0,
@@ -596,6 +615,12 @@ pub struct BusSnapshot {
     pub wifi_ssid: String,
     pub wifi_rssi_dbm: i32,
     pub wifi_link_mbps: u32,
+    pub wifi_tx_mbps: u32,
+    pub wifi_channel: u16,
+    pub wifi_band_ghz: u8,
+    pub wifi_phy: String,
+    pub gateway_ip: String,
+    pub alert_active_count: u32,
     pub oem_charge_limit_pct: u32,
     pub apps_state: AppsServiceState,
     pub apps_exclude_lan: bool,
@@ -640,6 +665,12 @@ pub struct PublishPayload<'a> {
     pub wifi_ssid: &'a str,
     pub wifi_rssi_dbm: i32,
     pub wifi_link_mbps: u32,
+    pub wifi_tx_mbps: u32,
+    pub wifi_channel: u16,
+    pub wifi_band_ghz: u8,
+    pub wifi_phy: &'a str,
+    pub gateway_ip: &'a str,
+    pub alert_active_count: u32,
     pub oem_charge_limit_pct: u32,
     pub apps_state: AppsServiceState,
     pub apps_exclude_lan: bool,
@@ -656,7 +687,7 @@ pub struct PublishPayload<'a> {
 }
 
 fn mapping_name() -> HSTRING {
-    HSTRING::from(format!("Local\\OmniMeter.Bus.v4{}", instance_suffix()))
+    HSTRING::from(format!("Local\\OmniMeter.Bus.v5{}", instance_suffix()))
 }
 
 struct Mapping {
@@ -736,11 +767,35 @@ impl BusWriter {
                 Ordering::Release,
             );
             bus.head.store(0, Ordering::Release);
+            bus.today_rx = 0;
+            bus.today_tx = 0;
+            bus.month_rx = 0;
+            bus.month_tx = 0;
+            bus.apps_state = 0;
+            bus.apps_exclude_lan = 0;
             bus.shutting_down = 0;
             bus.apps_count = 0;
             bus.gpu_count = 0;
             bus.disk_count = 0;
             bus.core_count = 0;
+            bus.ram_standby_bytes = 0;
+            bus.ram_commit_bytes = 0;
+            bus.ram_commit_limit_bytes = 0;
+            bus.ram_speed_mts = 0;
+            bus.wifi_rssi_dbm = 0;
+            bus.wifi_link_mbps = 0;
+            bus.wifi_tx_mbps = 0;
+            bus.wifi_channel = 0;
+            bus.wifi_band_ghz = 0;
+            bus.alert_active_count = 0;
+            bus.oem_charge_limit_pct = 0;
+            bus.etw_events_lost = 0;
+            bus.iface_name.fill(0);
+            bus.iface_desc.fill(0);
+            bus.wifi_ssid.fill(0);
+            bus.wifi_phy.fill(0);
+            bus.gateway_ip.fill(0);
+            bus.specs = PodSystemSpecs::default();
             bus.seq.store(writing.wrapping_add(1), Ordering::Release);
         }
         drop(guard);
@@ -773,11 +828,17 @@ impl BusWriter {
         bus.ram_speed_mts = p.ram_speed_mts;
         bus.wifi_rssi_dbm = p.wifi_rssi_dbm;
         bus.wifi_link_mbps = p.wifi_link_mbps;
+        bus.wifi_tx_mbps = p.wifi_tx_mbps;
+        bus.wifi_channel = p.wifi_channel;
+        bus.wifi_band_ghz = p.wifi_band_ghz;
+        bus.alert_active_count = p.alert_active_count;
         bus.oem_charge_limit_pct = p.oem_charge_limit_pct;
 
         set_wide(&mut bus.iface_name, p.iface_name);
         set_wide(&mut bus.iface_desc, p.iface_desc);
         set_wide(&mut bus.wifi_ssid, p.wifi_ssid);
+        set_wide(&mut bus.wifi_phy, p.wifi_phy);
+        set_wide(&mut bus.gateway_ip, p.gateway_ip);
 
         set_wide(&mut bus.specs.cpu_brand, &p.specs.cpu_brand);
         set_wide(
@@ -829,6 +890,7 @@ impl BusWriter {
         for (dst, src) in bus.disks[..nd].iter_mut().zip(&p.disks[..nd]) {
             set_wide(&mut dst.model, &src.model);
             set_wide(&mut dst.mount, &src.mount);
+            set_wide(&mut dst.bus_type, &src.bus_type);
             dst.read_bps = src.read_bps;
             dst.write_bps = src.write_bps;
             dst.active_pct = src.active_pct;
@@ -909,11 +971,22 @@ impl BusReader {
     }
 
     /// Reads a snapshot ONLY if `(generation, head)` advanced beyond `last_cursor`.
-    /// Returns `Ok(None)` when unchanged, eliminating 60–144 FPS ring-copy churn.
+    /// Returns `Ok(false)` when unchanged, eliminating 60–144 FPS ring-copy churn.
     #[allow(clippy::result_unit_err)]
     pub fn read_if_changed(
         &self,
         last_cursor: Option<(u64, u64)>,
+        out: &mut BusSnapshot,
+    ) -> Result<bool, ()> {
+        self.read_tail_if_changed(last_cursor, RING_CAP, out)
+    }
+
+    /// Reads header telemetry plus at most `max_samples` trailing samples when `(generation, head)` changed.
+    #[allow(clippy::result_unit_err)]
+    pub fn read_tail_if_changed(
+        &self,
+        last_cursor: Option<(u64, u64)>,
+        max_samples: usize,
         out: &mut BusSnapshot,
     ) -> Result<bool, ()> {
         let _guard = self.lock.acquire().ok_or(())?;
@@ -932,7 +1005,7 @@ impl BusReader {
                 return Ok(false);
             }
             unsafe {
-                let n = head.min(RING_CAP as u64) as usize;
+                let n = head.min(RING_CAP as u64).min(max_samples as u64) as usize;
                 candidate.samples.clear();
                 candidate.samples.reserve(n);
                 let start = head - n as u64;
@@ -953,6 +1026,12 @@ impl BusReader {
                 candidate.wifi_ssid = get_wide(&std::ptr::read_volatile(&bus.wifi_ssid));
                 candidate.wifi_rssi_dbm = std::ptr::read_volatile(&bus.wifi_rssi_dbm);
                 candidate.wifi_link_mbps = std::ptr::read_volatile(&bus.wifi_link_mbps);
+                candidate.wifi_tx_mbps = std::ptr::read_volatile(&bus.wifi_tx_mbps);
+                candidate.wifi_channel = std::ptr::read_volatile(&bus.wifi_channel);
+                candidate.wifi_band_ghz = std::ptr::read_volatile(&bus.wifi_band_ghz);
+                candidate.wifi_phy = get_wide(&std::ptr::read_volatile(&bus.wifi_phy));
+                candidate.gateway_ip = get_wide(&std::ptr::read_volatile(&bus.gateway_ip));
+                candidate.alert_active_count = std::ptr::read_volatile(&bus.alert_active_count);
                 candidate.oem_charge_limit_pct = std::ptr::read_volatile(&bus.oem_charge_limit_pct);
                 candidate.apps_state = match std::ptr::read_volatile(&bus.apps_state) {
                     1 => AppsServiceState::Counting,
@@ -1025,6 +1104,7 @@ impl BusReader {
                     candidate.disks.push(LiveDisk {
                         model: get_wide(&d.model),
                         mount: get_wide(&d.mount),
+                        bus_type: get_wide(&d.bus_type),
                         read_bps: d.read_bps,
                         write_bps: d.write_bps,
                         active_pct: d.active_pct,
@@ -1116,6 +1196,12 @@ mod tests {
             wifi_ssid: "",
             wifi_rssi_dbm: 0,
             wifi_link_mbps: 2500,
+            wifi_tx_mbps: 0,
+            wifi_channel: 0,
+            wifi_band_ghz: 0,
+            wifi_phy: "",
+            gateway_ip: "",
+            alert_active_count: 0,
             oem_charge_limit_pct: 80,
             apps_state: AppsServiceState::Counting,
             apps_exclude_lan: true,

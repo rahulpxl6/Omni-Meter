@@ -172,6 +172,97 @@ impl PaletteSizeMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdShortcut {
+    #[default]
+    CtrlAltO,
+    CtrlShiftO,
+    Off,
+}
+
+impl OsdShortcut {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltO => "Ctrl+Alt+O",
+            Self::CtrlShiftO => "Ctrl+Shift+O",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillProfilePreset {
+    MinimalNet,
+    DevWorkstation,
+    GamerHud,
+    BatterySaver,
+}
+
+impl PillProfilePreset {
+    pub const ALL: [Self; 4] = [
+        Self::MinimalNet,
+        Self::DevWorkstation,
+        Self::GamerHud,
+        Self::BatterySaver,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MinimalNet => "Minimal Net",
+            Self::DevWorkstation => "Dev Workstation",
+            Self::GamerHud => "Gamer HUD",
+            Self::BatterySaver => "Battery Saver",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::MinimalNet => "Clean throughput + ping inline pill without clutter.",
+            Self::DevWorkstation => "Network, CPU, RAM & Disk I/O with balanced Obsidian styling.",
+            Self::GamerHud => "High-contrast CyberHud pill + FPS Gaming OSD enabled.",
+            Self::BatterySaver => "Network + Battery & CPU essentials with reduced animations.",
+        }
+    }
+
+    pub fn apply(self, c: &mut Config) {
+        match self {
+            Self::MinimalNet => {
+                c.chips = vec![MetricChip::Net, MetricChip::Ping];
+                c.layout = MeterLayout::Inline;
+                c.pill_grouping = PillGrouping::Unified;
+                c.show_sparkline_in_taskbar = true;
+                c.show_temps_in_pill = false;
+                c.show_osd = false;
+            }
+            Self::DevWorkstation => {
+                c.chips = vec![MetricChip::Net, MetricChip::Cpu, MetricChip::Ram, MetricChip::Disk];
+                c.layout = MeterLayout::Stacked;
+                c.pill_grouping = PillGrouping::Unified;
+                c.theme = ThemePreset::ObsidianDither;
+                c.show_sparkline_in_taskbar = true;
+                c.show_temps_in_pill = true;
+            }
+            Self::GamerHud => {
+                c.chips = vec![MetricChip::Net, MetricChip::Ping, MetricChip::Gpu];
+                c.layout = MeterLayout::Stacked;
+                c.theme = ThemePreset::CyberHud;
+                c.show_osd = true;
+                c.osd_show_fps = true;
+                c.osd_chips = vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram];
+            }
+            Self::BatterySaver => {
+                c.chips = vec![MetricChip::Net, MetricChip::Battery, MetricChip::Cpu];
+                c.layout = MeterLayout::Inline;
+                c.animations = false;
+                c.show_sparkline_in_taskbar = false;
+                c.show_temps_in_pill = false;
+                c.show_osd = false;
+            }
+        }
+    }
+}
+
 /// Metric chips displayed inside the taskbar pill / desktop gadget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -406,18 +497,21 @@ pub struct Config {
     pub show_osd: bool,
     pub osd_corner: OsdCorner,
     pub osd_chips: Vec<MetricChip>,
+    pub osd_opacity: u8,
+    pub osd_show_fps: bool,
+    pub osd_shortcut: OsdShortcut,
+    pub show_pill_flyout: bool,
     pub palette_shortcut: PaletteShortcut,
     pub palette_size: PaletteSizeMode,
     pub palette_custom_width: u32,
     pub palette_custom_height: u32,
     pub ping_target: String,
+    pub ping_gateway: bool,
     pub preferred_gpu: String,
-    pub enable_pawnio_sensors: bool,
     pub theme: ThemePreset,
     pub language: String,
     pub keep_minutes_days: u32,
     pub auto_update: bool,
-    pub migrated_from_speedmeter: bool,
     pub studio_bounds: Option<(i32, i32, i32, i32)>,
     pub studio_sidebar_collapsed: bool,
     pub limits: Limits,
@@ -459,18 +553,21 @@ impl Default for Config {
             show_osd: false,
             osd_corner: OsdCorner::default(),
             osd_chips: vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram],
+            osd_opacity: 88,
+            osd_show_fps: true,
+            osd_shortcut: OsdShortcut::default(),
+            show_pill_flyout: true,
             palette_shortcut: PaletteShortcut::default(),
             palette_size: PaletteSizeMode::default(),
             palette_custom_width: 620,
             palette_custom_height: 550,
             ping_target: "1.1.1.1".into(),
+            ping_gateway: true,
             preferred_gpu: String::new(),
-            enable_pawnio_sensors: true,
             theme: ThemePreset::ObsidianDither,
             language: String::new(),
             keep_minutes_days: 90,
             auto_update: true,
-            migrated_from_speedmeter: false,
             studio_bounds: None,
             studio_sidebar_collapsed: false,
             limits: Limits::default(),
@@ -500,6 +597,104 @@ impl Config {
                 self.palette_custom_width.clamp(420, 1080) as f32,
                 self.palette_custom_height.clamp(360, 860) as f32,
             ),
+        }
+    }
+
+    pub fn export_pill_json(&self) -> Result<String, String> {
+        let p = PillProfileExport {
+            placement: self.placement,
+            layout: self.layout,
+            pill_grouping: self.pill_grouping,
+            pill_appearance: self.pill_appearance,
+            chips: self.chips.clone(),
+            show_sparkline_in_taskbar: self.show_sparkline_in_taskbar,
+            show_temps_in_pill: self.show_temps_in_pill,
+            upload_first: self.upload_first,
+            font: self.font.clone(),
+            font_size: self.font_size,
+            show_arrows: self.show_arrows,
+            theme: self.theme,
+            show_osd: self.show_osd,
+            osd_corner: self.osd_corner,
+            osd_chips: self.osd_chips.clone(),
+            osd_opacity: self.osd_opacity,
+            osd_show_fps: self.osd_show_fps,
+            show_pill_flyout: self.show_pill_flyout,
+        };
+        serde_json::to_string_pretty(&p).map_err(|e| e.to_string())
+    }
+
+    pub fn import_pill_json(&mut self, json: &str) -> Result<(), String> {
+        let p: PillProfileExport = serde_json::from_str(json.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("Invalid pill profile JSON: {e}"))?;
+        self.placement = p.placement;
+        self.layout = p.layout;
+        self.pill_grouping = p.pill_grouping;
+        self.pill_appearance = p.pill_appearance;
+        self.chips = p.chips;
+        self.show_sparkline_in_taskbar = p.show_sparkline_in_taskbar;
+        self.show_temps_in_pill = p.show_temps_in_pill;
+        self.upload_first = p.upload_first;
+        self.font = p.font;
+        self.font_size = p.font_size;
+        self.show_arrows = p.show_arrows;
+        self.theme = p.theme;
+        self.show_osd = p.show_osd;
+        self.osd_corner = p.osd_corner;
+        self.osd_chips = p.osd_chips;
+        self.osd_opacity = p.osd_opacity;
+        self.osd_show_fps = p.osd_show_fps;
+        self.show_pill_flyout = p.show_pill_flyout;
+        *self = sanitize(self.clone());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PillProfileExport {
+    pub placement: Placement,
+    pub layout: MeterLayout,
+    pub pill_grouping: PillGrouping,
+    pub pill_appearance: PillAppearance,
+    pub chips: Vec<MetricChip>,
+    pub show_sparkline_in_taskbar: bool,
+    pub show_temps_in_pill: bool,
+    pub upload_first: bool,
+    pub font: String,
+    pub font_size: f32,
+    pub show_arrows: bool,
+    pub theme: ThemePreset,
+    pub show_osd: bool,
+    pub osd_corner: OsdCorner,
+    pub osd_chips: Vec<MetricChip>,
+    pub osd_opacity: u8,
+    pub osd_show_fps: bool,
+    pub show_pill_flyout: bool,
+}
+
+impl Default for PillProfileExport {
+    fn default() -> Self {
+        let d = Config::default();
+        Self {
+            placement: d.placement,
+            layout: d.layout,
+            pill_grouping: d.pill_grouping,
+            pill_appearance: d.pill_appearance,
+            chips: d.chips,
+            show_sparkline_in_taskbar: d.show_sparkline_in_taskbar,
+            show_temps_in_pill: d.show_temps_in_pill,
+            upload_first: d.upload_first,
+            font: d.font,
+            font_size: d.font_size,
+            show_arrows: d.show_arrows,
+            theme: d.theme,
+            show_osd: d.show_osd,
+            osd_corner: d.osd_corner,
+            osd_chips: d.osd_chips,
+            osd_opacity: d.osd_opacity,
+            osd_show_fps: d.osd_show_fps,
+            show_pill_flyout: d.show_pill_flyout,
         }
     }
 }
@@ -605,7 +800,9 @@ fn sanitize(mut c: Config) -> Config {
     }
     c.palette_custom_width = c.palette_custom_width.clamp(420, 1080);
     c.palette_custom_height = c.palette_custom_height.clamp(360, 860);
-    if c.ping_target.trim().is_empty() {
+    c.osd_opacity = c.osd_opacity.clamp(30, 100);
+    c.ping_target = c.ping_target.trim().to_string();
+    if c.ping_target.is_empty() {
         c.ping_target = "1.1.1.1".into();
     }
     let h = &mut c.heat;
@@ -775,11 +972,26 @@ mod tests {
         custom.palette_size = PaletteSizeMode::Custom;
         custom.palette_custom_width = 9999;
         custom.palette_custom_height = 120;
+        custom.osd_opacity = 5;
+        custom.ping_target = "  9.9.9.9  ".into();
         let sanitized = sanitize(custom);
         assert_eq!(sanitized.palette_custom_width, 1080);
         assert_eq!(sanitized.palette_custom_height, 360);
+        assert_eq!(sanitized.osd_opacity, 30);
+        assert_eq!(sanitized.ping_target, "9.9.9.9");
         assert_eq!(sanitized.palette_dimensions(false), (1080.0, 360.0));
         assert_eq!(sanitized.palette_dimensions(true), (1080.0, 360.0));
+
+        let mut preset_cfg = sanitized;
+        PillProfilePreset::GamerHud.apply(&mut preset_cfg);
+        assert!(preset_cfg.show_osd);
+        assert_eq!(preset_cfg.theme, ThemePreset::CyberHud);
+        let json = preset_cfg.export_pill_json().unwrap();
+        let mut imported = Config::default();
+        imported.import_pill_json(&json).unwrap();
+        assert_eq!(imported.theme, ThemePreset::CyberHud);
+        assert_eq!(imported.chips, preset_cfg.chips);
+        assert!(imported.show_osd);
     }
     #[test]
     fn stale_surfaces_merge_settings_and_nested_edits() {
