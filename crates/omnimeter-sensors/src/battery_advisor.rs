@@ -662,6 +662,33 @@ pub fn detect_oem_charge_limit(brand: OemBrand) -> Option<u8> {
     }
 }
 
+/// Fast registry-cached OEM battery charge limit check (refreshed every 60s, zero subprocess calls).
+pub fn cached_oem_charge_limit_pct(manufacturer: &str) -> u32 {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<(Instant, String, u32)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(120),
+            String::new(),
+            0,
+        ))
+    });
+    let Ok(mut g) = lock.lock() else {
+        return 0;
+    };
+    if g.1 == manufacturer && g.0.elapsed() < Duration::from_secs(60) {
+        return g.2;
+    }
+    let pct = detect_oem_charge_limit(OemBrand::detect(manufacturer))
+        .filter(|&p| (50..=95).contains(&p))
+        .map(u32::from)
+        .unwrap_or(0);
+    *g = (Instant::now(), manufacturer.to_string(), pct);
+    pct
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

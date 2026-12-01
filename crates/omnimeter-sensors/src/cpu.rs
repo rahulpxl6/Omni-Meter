@@ -9,6 +9,10 @@ use std::sync::OnceLock;
 use windows::core::{s, w};
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+};
 use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
 use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -61,11 +65,23 @@ pub struct CpuSampler {
     prev: Vec<SystemProcessorPerformanceInformation>,
     p_cores: u32,
     e_cores: u32,
+    perf_query: isize,
+    perf_counter: isize,
 }
 
 impl Default for CpuSampler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for CpuSampler {
+    fn drop(&mut self) {
+        if self.perf_query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.perf_query);
+            }
+        }
     }
 }
 
@@ -77,13 +93,47 @@ pub(crate) fn logical_processor_count() -> u32 {
 impl CpuSampler {
     pub fn new() -> Self {
         let (p_cores, e_cores) = detect_core_topology();
+        let mut perf_query = 0isize;
+        let mut perf_counter = 0isize;
+        unsafe {
+            if PdhOpenQueryW(None, 0, &mut perf_query) == 0 {
+                let _ = PdhAddEnglishCounterW(
+                    perf_query,
+                    w!(r"\Processor Information(_Total)\% Processor Performance"),
+                    0,
+                    &mut perf_counter,
+                );
+                let _ = PdhCollectQueryData(perf_query);
+            }
+        }
         let mut s = Self {
             prev: Vec::new(),
             p_cores,
             e_cores,
+            perf_query,
+            perf_counter,
         };
         let _ = s.sample();
         s
+    }
+
+    fn effective_perf_pct(&self) -> Option<f32> {
+        if self.perf_query == 0 || self.perf_counter == 0 {
+            return None;
+        }
+        unsafe {
+            if PdhCollectQueryData(self.perf_query) != 0 {
+                return None;
+            }
+            let mut val = PDH_FMT_COUNTERVALUE::default();
+            if PdhGetFormattedCounterValue(self.perf_counter, PDH_FMT_DOUBLE, None, &mut val) != 0
+                || val.CStatus > 1
+            {
+                return None;
+            }
+            let pct = val.Anonymous.doubleValue as f32;
+            (pct.is_finite() && pct > 1.0 && pct < 1000.0).then_some(pct)
+        }
     }
 
     pub fn sample(&mut self) -> CpuReading {
@@ -123,7 +173,13 @@ impl CpuSampler {
         } else {
             f32::NAN
         };
-        let (current_mhz, max_mhz) = query_cpu_clocks(actual.max(1));
+        let (mut current_mhz, max_mhz) = query_cpu_clocks(actual.max(1));
+        if let Some(perf_pct) = self.effective_perf_pct() {
+            let base = if max_mhz > 0.0 { max_mhz } else { current_mhz };
+            if base > 0.0 {
+                current_mhz = base * (perf_pct / 100.0);
+            }
+        }
 
         CpuReading {
             total_pct,

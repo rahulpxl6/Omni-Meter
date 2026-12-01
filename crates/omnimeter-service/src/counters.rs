@@ -95,6 +95,17 @@ impl Addr {
         }
     }
 
+    /// Private RFC1918, WSL2/Docker virtual switches, mesh/CGNAT (`100.64/10`), and IPv6 ULA (`fc00::/7`).
+    fn is_private_lan(self) -> bool {
+        match self {
+            Addr::V4([10, ..]) | Addr::V4([192, 168, ..]) => true,
+            Addr::V4([172, b, ..]) => (16..=31).contains(&b),
+            Addr::V4([100, b, ..]) => (64..=127).contains(&b),
+            Addr::V6(a) => (a[0] & 0xfe) == 0xfc,
+            _ => false,
+        }
+    }
+
     fn same_subnet(self, peer: Self, prefix: u8) -> bool {
         match (self, peer) {
             (Addr::V4(a), Addr::V4(b)) if (1..=32).contains(&prefix) => {
@@ -129,6 +140,7 @@ impl Adapters {
         let (luid, peer) = endpoints.unwrap_or((0, second));
         let lan = peer.is_some_and(|peer| {
             peer.is_link_scoped()
+                || peer.is_private_lan()
                 || self.by_addr.contains_key(&peer)
                 || self
                     .subnets
@@ -405,6 +417,28 @@ impl Publisher {
             Ok(p)
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn classifies_private_wsl_cgnat_and_ula_as_lan() {
+        let mut adapters = Adapters {
+            by_addr: HashMap::new(),
+            subnets: HashMap::new(),
+            refreshed: Some(Instant::now()),
+        };
+        let local = Addr::V4([192, 168, 1, 50]);
+        adapters.by_addr.insert(local, 7);
+        adapters.subnets.insert(7, vec![(local, 24)]);
+
+        assert!(adapters.classify(local, Some(Addr::V4([192, 168, 2, 10]))).1);
+        assert!(adapters.classify(local, Some(Addr::V4([172, 24, 0, 1]))).1);
+        assert!(adapters.classify(local, Some(Addr::V4([100, 100, 1, 5]))).1);
+        assert!(adapters.classify(local, Some(Addr::V6([0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))).1);
+        assert!(!adapters.classify(local, Some(Addr::V4([1, 1, 1, 1]))).1);
+        assert!(!adapters.classify(local, Some(Addr::V6([0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]))).1);
+    }
 }

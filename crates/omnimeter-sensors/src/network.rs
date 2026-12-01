@@ -8,11 +8,12 @@
 
 use omnimeter_core::config::Connection;
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GetBestInterfaceEx, GetIfEntry2, GAA_FLAG_SKIP_ANYCAST,
-    GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
+    GetAdaptersAddresses, GetBestInterfaceEx, GetIfEntry2, GAA_FLAG_INCLUDE_GATEWAYS,
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
@@ -41,6 +42,8 @@ pub struct Adapter {
     pub kind: AdapterKind,
     pub up: bool,
     pub ipv4: Option<String>,
+    pub gateways: Vec<String>,
+    pub dns_servers: Vec<String>,
     pub link_speed: u64,
 }
 
@@ -64,6 +67,15 @@ fn looks_virtual(desc: &str) -> bool {
     .any(|k| d.contains(k))
 }
 
+/// Filters NDIS unknown/unconnected sentinel link speeds (such as `u64::MAX`) and inactive links.
+pub fn normalized_link_speed(up: bool, rx_bps: u64, tx_bps: u64) -> u64 {
+    if !up {
+        return 0;
+    }
+    let valid = |bps: u64| if bps > 0 && bps < 1_000_000_000_000_000 { bps } else { 0 };
+    valid(rx_bps).max(valid(tx_bps))
+}
+
 pub fn list_adapters() -> Vec<Adapter> {
     let mut size: u32 = 32 * 1024;
     for _ in 0..4 {
@@ -71,7 +83,7 @@ pub fn list_adapters() -> Vec<Adapter> {
         let ret = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
-                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS,
                 None,
                 Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
                 &mut size,
@@ -112,7 +124,13 @@ pub fn list_adapters() -> Vec<Adapter> {
                 kind,
                 up: a.OperStatus.0 == IF_OPER_STATUS_UP,
                 ipv4: first_ipv4(a),
-                link_speed: a.ReceiveLinkSpeed.max(a.TransmitLinkSpeed),
+                gateways: collect_gateways(a),
+                dns_servers: collect_dns_servers(a),
+                link_speed: normalized_link_speed(
+                    a.OperStatus.0 == IF_OPER_STATUS_UP,
+                    a.ReceiveLinkSpeed,
+                    a.TransmitLinkSpeed,
+                ),
             });
         }
         return out;
@@ -120,19 +138,70 @@ pub fn list_adapters() -> Vec<Adapter> {
     Vec::new()
 }
 
+fn is_legacy_site_local_dns(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    seg[0] == 0xfec0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0xffff
+}
+
+fn sockaddr_ip(sa: *const SOCKADDR, ipv4_only: bool) -> Option<String> {
+    if sa.is_null() {
+        return None;
+    }
+    match unsafe { (*sa).sa_family } {
+        AF_INET => {
+            let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
+            let b = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
+            Some(Ipv4Addr::from(b).to_string())
+        }
+        AF_INET6 if !ipv4_only => {
+            let sin6 = unsafe { &*(sa as *const SOCKADDR_IN6) };
+            let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
+            (!is_legacy_site_local_dns(ip)).then(|| ip.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn push_unique_ip(out: &mut Vec<String>, ip: Option<String>) {
+    if let Some(ip) = ip {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+}
+
 fn first_ipv4(a: &IP_ADAPTER_ADDRESSES_LH) -> Option<String> {
     let mut u = a.FirstUnicastAddress;
     while !u.is_null() {
         let ua = unsafe { &*u };
-        let sa = ua.Address.lpSockaddr;
-        if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
-            let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
-            let b = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
-            return Some(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]));
+        if let Some(ip) = sockaddr_ip(ua.Address.lpSockaddr, true) {
+            return Some(ip);
         }
         u = ua.Next;
     }
     None
+}
+
+fn collect_gateways(a: &IP_ADAPTER_ADDRESSES_LH) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut g = a.FirstGatewayAddress;
+    while !g.is_null() {
+        let ga = unsafe { &*g };
+        push_unique_ip(&mut out, sockaddr_ip(ga.Address.lpSockaddr, false));
+        g = ga.Next;
+    }
+    out
+}
+
+fn collect_dns_servers(a: &IP_ADAPTER_ADDRESSES_LH) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut d = a.FirstDnsServerAddress;
+    while !d.is_null() {
+        let da = unsafe { &*d };
+        push_unique_ip(&mut out, sockaddr_ip(da.Address.lpSockaddr, false));
+        d = da.Next;
+    }
+    out
 }
 
 pub fn counters(luid: u64) -> Option<(u64, u64)> {
@@ -316,6 +385,51 @@ pub fn selection_label(sel: &Connection, active: &[&Adapter]) -> (String, String
 #[cfg(test)]
 mod live_counter_tests {
     use super::*;
+
+    #[test]
+    fn filters_windows_site_local_dns_and_parses_sockaddr_ips() {
+        let mut sin = SOCKADDR_IN {
+            sin_family: AF_INET,
+            ..Default::default()
+        };
+        sin.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 1, 1]);
+        assert_eq!(
+            sockaddr_ip(&sin as *const SOCKADDR_IN as *const SOCKADDR, false),
+            Some("192.168.1.1".to_string())
+        );
+
+        let mut legacy_dns = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            ..Default::default()
+        };
+        legacy_dns.sin6_addr.u.Byte = [
+            0xfe, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ];
+        assert_eq!(
+            sockaddr_ip(&legacy_dns as *const SOCKADDR_IN6 as *const SOCKADDR, false),
+            None
+        );
+
+        let mut real_v6 = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            ..Default::default()
+        };
+        real_v6.sin6_addr.u.Byte = [
+            0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11,
+        ];
+        assert_eq!(
+            sockaddr_ip(&real_v6 as *const SOCKADDR_IN6 as *const SOCKADDR, false),
+            Some("2606:4700:4700::1111".to_string())
+        );
+    }
+
+    #[test]
+    fn filters_ndis_sentinel_link_speeds() {
+        assert_eq!(normalized_link_speed(false, 1_000_000_000, 1_000_000_000), 0);
+        assert_eq!(normalized_link_speed(true, u64::MAX, u64::MAX), 0);
+        assert_eq!(normalized_link_speed(true, 866_000_000, u64::MAX), 866_000_000);
+        assert_eq!(normalized_link_speed(true, 425_000_000, 425_000_000), 425_000_000);
+    }
 
     #[test]
     #[ignore = "requires a connected Windows network adapter"]

@@ -4,11 +4,12 @@ use super::{MAIN_HWND, WM_APP_WIDGET};
 use omnimeter_core::config::MetricChip;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    MapWindowPoints, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC,
+    GetMonitorInfoW, MapWindowPoints, MonitorFromPoint, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
+    HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -27,6 +28,11 @@ pub const EV_SINGLE_CLICK: usize = 7;
 
 const CLASS: PCWSTR = w!("OmniMeter.TaskbarBar");
 const CLICK_TIMER: usize = 1;
+static WAIT_DOUBLE_CLICK: AtomicBool = AtomicBool::new(true);
+
+pub fn set_wait_double_click(wait: bool) {
+    WAIT_DOUBLE_CLICK.store(wait, Ordering::Release);
+}
 
 thread_local! {
     static PENDING_CLICK: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
@@ -107,7 +113,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if PRESSED.get().is_some_and(|(owner, _)| owner == key) {
                 PRESSED.set(None);
                 let _ = ReleaseCapture();
-                if SetTimer(hwnd, CLICK_TIMER, GetDoubleClickTime(), None) != 0 {
+                if WAIT_DOUBLE_CLICK.load(Ordering::Acquire)
+                    && SetTimer(hwnd, CLICK_TIMER, GetDoubleClickTime(), None) != 0
+                {
                     PENDING_CLICK.with(|pending| pending.borrow_mut().insert(key));
                 } else {
                     post(hwnd, EV_SINGLE_CLICK);
@@ -273,6 +281,7 @@ impl Widget {
     }
 
     pub fn place_floating(&mut self, x: i32, y: i32, w: i32, h: i32, topmost: bool) {
+        let (x, y) = Self::clamp_to_work_area(x, y, w, h);
         let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
         let stacking_changed = self.topmost != topmost;
         if self.rect == Some(r) && !stacking_changed {
@@ -300,6 +309,30 @@ impl Widget {
                 let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
         }
+    }
+
+    /// Clamps floating coordinates cleanly inside the nearest connected monitor's work area (`rcWork`)
+    /// so monitor disconnects or resolution switches never strand the pill off-screen.
+    fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+        let pt = POINT { x: x + w / 2, y: y + h / 2 };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(mon, &mut mi).as_bool()
+        };
+        if !ok {
+            return (x, y);
+        }
+        Self::clamp_rect_to_work(x, y, w, h, mi.rcWork)
+    }
+
+    fn clamp_rect_to_work(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
+        let cx = x.clamp(work.left, (work.right - w).max(work.left));
+        let cy = y.clamp(work.top, (work.bottom - h).max(work.top));
+        (cx, cy)
     }
 
     pub fn present(&self, dc: HDC, w: i32, h: i32) -> windows::core::Result<()> {
@@ -334,5 +367,17 @@ impl Drop for Widget {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_floating_coords_inside_work_area() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert_eq!(Widget::clamp_rect_to_work(2500, 1200, 140, 32, work), (1780, 1000));
+        assert_eq!(Widget::clamp_rect_to_work(-200, -50, 140, 32, work), (0, 0));
     }
 }

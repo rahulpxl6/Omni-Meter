@@ -140,7 +140,9 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
         if ok && total > 0 {
             let mut model = mount.clone();
             let mut temp_c = 0.0_f32;
+            let mut physical_index = u32::MAX;
             if let Some(disk_idx) = volume_physical_disk(&mount) {
+                physical_index = disk_idx;
                 let (hw_name, hw_temp) = phys_cache
                     .entry(disk_idx)
                     .or_insert_with(|| {
@@ -161,6 +163,7 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
                 temp_c,
                 free_bytes: free,
                 total_bytes: total,
+                physical_index,
                 ..Default::default()
             });
         }

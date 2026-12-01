@@ -6,6 +6,7 @@ use omnimeter_core::config::Connection;
 use omnimeter_ipc::get_wide;
 use omnimeter_ipc::service_table::{ByteCounters, FlowEntry, ServiceReader, ServiceSnapshot};
 use omnimeter_ipc::shm::{AppsServiceState, LiveApp};
+use omnimeter_sensors::processes::ProcessIoDelta;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
@@ -251,6 +252,88 @@ impl AppTracker {
     }
 }
 
+/// Merges per-process Disk Read/Write deltas into live SHM rows & 1-minute TSDB deltas.
+pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
+    if io_deltas.is_empty() {
+        return;
+    }
+    let mut by_pid: HashMap<u32, &ProcessIoDelta> = HashMap::with_capacity(io_deltas.len());
+    for d in io_deltas {
+        by_pid.insert(d.pid, d);
+    }
+
+    for app in &mut traffic.live {
+        if let Some(d) = by_pid.remove(&app.pid) {
+            app.disk_read_bps = d.read_bps;
+            app.disk_write_bps = d.write_bps;
+            app.disk_bps = d.read_bps + d.write_bps;
+        }
+    }
+
+    // Append active disk-heavy processes when live slots still remain.
+    if traffic.live.len() < omnimeter_ipc::shm::LIVE_APPS_CAP {
+        let mut extras: Vec<&ProcessIoDelta> = by_pid.into_values().collect();
+        extras.sort_by(|a, b| (b.read_bps + b.write_bps).total_cmp(&(a.read_bps + a.write_bps)));
+        for d in extras {
+            if traffic.live.len() >= omnimeter_ipc::shm::LIVE_APPS_CAP {
+                break;
+            }
+            let key = if !d.path.is_empty() {
+                d.path.to_lowercase()
+            } else {
+                d.name.to_lowercase()
+            };
+            traffic.live.push(LiveApp {
+                key,
+                pid: d.pid,
+                ram_bytes: d.ram_bytes,
+                disk_bps: d.read_bps + d.write_bps,
+                disk_read_bps: d.read_bps,
+                disk_write_bps: d.write_bps,
+                ..Default::default()
+            });
+        }
+    }
+
+    let mut hist_idx: HashMap<String, usize> = HashMap::with_capacity(traffic.history.len());
+    for (idx, h) in traffic.history.iter().enumerate() {
+        hist_idx.insert(h.key.clone(), idx);
+    }
+    for d in io_deltas {
+        if d.read_bytes == 0 && d.write_bytes == 0 {
+            continue;
+        }
+        let key = if !d.path.is_empty() {
+            d.path.to_lowercase()
+        } else if !d.name.is_empty() {
+            d.name.to_lowercase()
+        } else {
+            format!("pid:{}", d.pid)
+        };
+        if let Some(&idx) = hist_idx.get(&key) {
+            traffic.history[idx].disk_read = traffic.history[idx].disk_read.saturating_add(d.read_bytes);
+            traffic.history[idx].disk_write = traffic.history[idx].disk_write.saturating_add(d.write_bytes);
+        } else {
+            let name = std::path::Path::new(&key)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let file = if d.path.is_empty() { d.name.clone() } else { d.path.clone() };
+            let next_idx = traffic.history.len();
+            traffic.history.push(omnimeter_storage::AppDelta {
+                key: key.clone(),
+                name,
+                file,
+                disk_read: d.read_bytes,
+                disk_write: d.write_bytes,
+                ..Default::default()
+            });
+            hist_idx.insert(key, next_idx);
+        }
+    }
+}
+
 fn resolve_key(f: &FlowEntry) -> String {
     if f.pid == 0 || f.pid == 4 {
         return "system".into();
@@ -338,5 +421,53 @@ mod tests {
         assert!(tracker.consume_snapshot(&scope, &[8], true).wan_rates.is_none());
         tracker.snap.updated_ms = 4000;
         assert!(tracker.consume_snapshot(&scope, &[], true).wan_rates.is_none());
+    }
+
+    #[test]
+    fn merges_per_process_disk_io_into_live_and_history() {
+        let mut traffic = AppTraffic {
+            live: vec![LiveApp {
+                key: r"c:\app\browser.exe".into(),
+                pid: 101,
+                down_bps: 1024.0,
+                ..Default::default()
+            }],
+            history: vec![omnimeter_storage::AppDelta {
+                key: r"c:\app\browser.exe".into(),
+                name: "browser.exe".into(),
+                file: r"c:\app\browser.exe".into(),
+                rx: 500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let deltas = [
+            ProcessIoDelta {
+                pid: 101,
+                name: "browser.exe".into(),
+                path: r"C:\App\browser.exe".into(),
+                ram_bytes: 10_000,
+                read_bytes: 2048,
+                write_bytes: 1024,
+                read_bps: 2048.0,
+                write_bps: 1024.0,
+            },
+            ProcessIoDelta {
+                pid: 202,
+                name: "indexer.exe".into(),
+                path: r"C:\App\indexer.exe".into(),
+                ram_bytes: 5_000,
+                read_bytes: 0,
+                write_bytes: 4096,
+                read_bps: 0.0,
+                write_bps: 4096.0,
+            },
+        ];
+        merge_disk_io(&mut traffic, &deltas);
+        assert_eq!(traffic.live[0].disk_read_bps, 2048.0);
+        assert_eq!(traffic.live[0].disk_write_bps, 1024.0);
+        assert_eq!(traffic.live[1].pid, 202);
+        assert_eq!(traffic.history[0].disk_read, 2048);
+        assert_eq!(traffic.history[1].disk_write, 4096);
     }
 }

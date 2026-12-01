@@ -600,8 +600,8 @@ impl PillRenderer {
         top_y: f32,
         row_h: f32,
     ) {
-        let up_s = format::speed(s.up.speed, s.cfg.unit, s.cfg.decimals);
-        let dn_s = format::speed(s.down.speed, s.cfg.unit, s.cfg.decimals);
+        let up_s = format::speed_with_base(s.up.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
+        let dn_s = format::speed_with_base(s.down.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
         let rows = if s.cfg.upload_first {
             [(true, &up_s, s.up), (false, &dn_s, s.down)]
         } else {
@@ -652,8 +652,8 @@ impl PillRenderer {
         mid_y: f32,
         mid_h: f32,
     ) {
-        let up_s = format::speed(s.up.speed, s.cfg.unit, s.cfg.decimals);
-        let dn_s = format::speed(s.down.speed, s.cfg.unit, s.cfg.decimals);
+        let up_s = format::speed_with_base(s.up.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
+        let dn_s = format::speed_with_base(s.down.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
         let pairs = if s.cfg.upload_first {
             [(true, &up_s, s.up), (false, &dn_s, s.down)]
         } else {

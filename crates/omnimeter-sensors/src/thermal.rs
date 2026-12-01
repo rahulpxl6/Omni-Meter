@@ -1,11 +1,10 @@
 //! System-wide thermal telemetry aggregator:
-//! * CPU Package temperature & power from PawnIO (when installed) or AMD ADL2 APU telemetry.
+//! * CPU Package temperature & power from AMD ADL2 APU telemetry (or LibreHardwareMonitor WMI).
 //! * Unprivileged ACPI Thermal Zone high-precision temperatures via Windows PDH
 //!   (`\Thermal Zone Information(*)\High Precision Temperature`, 0.1 K -> °C).
 //! * NVMe / SSD peak temperature from `storage::DiskSampler`.
 
 use crate::gpu::AdlAuxSensors;
-use crate::pawnio::HardwareSensors;
 use omnimeter_ipc::shm::LiveDisk;
 use windows::core::w;
 use windows::Win32::System::Performance::{
@@ -26,6 +25,7 @@ pub struct ThermalSampler {
     query: isize,
     hi_counter: isize,
     std_counter: isize,
+    last_zone: std::sync::Mutex<Option<String>>,
 }
 
 impl Default for ThermalSampler {
@@ -60,24 +60,25 @@ impl ThermalSampler {
             query,
             hi_counter,
             std_counter,
+            last_zone: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn acpi_zone_name(&self) -> Option<String> {
+        self.last_zone.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn sample(
         &self,
         adl: &AdlAuxSensors,
-        pawnio: &HardwareSensors,
         disks: &[LiveDisk],
     ) -> ThermalReading {
-        let acpi_tz = self.sample_acpi_tz_c();
-        let cpu_temp_c = pawnio
-            .cpu_package_temp_c
-            .or(adl.cpu_temp_c)
-            .unwrap_or(0.0);
-        let cpu_power_w = pawnio
-            .cpu_package_watts
-            .or(adl.package_power_w)
-            .unwrap_or(0.0);
+        let (acpi_tz, acpi_zone) = self.sample_acpi_tz_c();
+        if let Ok(mut g) = self.last_zone.lock() {
+            *g = acpi_zone;
+        }
+        let cpu_temp_c = adl.cpu_temp_c.unwrap_or(0.0);
+        let cpu_power_w = adl.package_power_w.unwrap_or(0.0);
         let soc_temp_c = adl.soc_temp_c.unwrap_or(0.0);
         let board_temp_c = acpi_tz.unwrap_or(0.0);
         let nvme_max_temp_c = disks
@@ -95,19 +96,22 @@ impl ThermalSampler {
         }
     }
 
-    fn sample_acpi_tz_c(&self) -> Option<f32> {
+    fn sample_acpi_tz_c(&self) -> (Option<f32>, Option<String>) {
         if self.query == 0 {
-            return None;
+            return (None, None);
         }
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
-                return None;
+                return (None, None);
             }
         }
-        if let Some(v) = read_tz_counter(self.hi_counter, true) {
-            return Some(v);
+        if let Some((v, name)) = read_tz_counter(self.hi_counter, true) {
+            return (Some(v), name);
         }
-        read_tz_counter(self.std_counter, false)
+        match read_tz_counter(self.std_counter, false) {
+            Some((v, name)) => (Some(v), name),
+            None => (None, None),
+        }
     }
 }
 
@@ -121,7 +125,7 @@ impl Drop for ThermalSampler {
     }
 }
 
-fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<f32> {
+fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<(f32, Option<String>)> {
     if counter == 0 {
         return None;
     }
@@ -151,6 +155,7 @@ fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<f32> {
             return None;
         }
         let mut max_c = 0.0_f32;
+        let mut max_name: Option<String> = None;
         for item in std::slice::from_raw_parts(ptr, count as usize) {
             if item.FmtValue.CStatus > 1 {
                 continue;
@@ -161,11 +166,19 @@ fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<f32> {
             } else {
                 raw_k - 273.15
             };
-            if (5.0..=125.0).contains(&c) {
-                max_c = max_c.max(c);
+            if (5.0..=125.0).contains(&c) && c > max_c {
+                max_c = c;
+                let z = item
+                    .szName
+                    .to_string()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_start_matches('\\')
+                    .to_string();
+                max_name = (!z.is_empty()).then_some(z);
             }
         }
-        (max_c > 0.0).then_some(max_c)
+        (max_c > 0.0).then_some((max_c, max_name))
     }
 }
 
@@ -174,9 +187,9 @@ mod tests {
     use super::*;
     #[test]
     fn acpi_zone_is_never_a_cpu_fallback() {
-        let sampler=ThermalSampler::new();
-        let reading=sampler.sample(&AdlAuxSensors::default(),&HardwareSensors::default(),&[]);
-        assert_eq!(reading.cpu_temp_c,0.0);
-        assert_eq!(reading.cpu_power_w,0.0);
+        let sampler = ThermalSampler::new();
+        let reading = sampler.sample(&AdlAuxSensors::default(), &[]);
+        assert_eq!(reading.cpu_temp_c, 0.0);
+        assert_eq!(reading.cpu_power_w, 0.0);
     }
 }

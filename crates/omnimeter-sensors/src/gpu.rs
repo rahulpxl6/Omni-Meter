@@ -11,14 +11,16 @@ use omnimeter_ipc::shm::LiveGpu;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+    IDXGIFactory1,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCloseQuery,
     PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
-use windows::core::w;
+use windows::core::{Interface, w};
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCloseAdapter,
     D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, D3DKMT_CLOSEADAPTER,
@@ -628,6 +630,34 @@ impl GpuSampler {
     }
 }
 
+/// Picks the preferred or most active discrete GPU instead of blindly taking iGPU `#0`.
+pub fn select_gpu<'a>(gpus: &'a [LiveGpu], preferred_name: &str) -> Option<(usize, &'a LiveGpu)> {
+    if gpus.is_empty() {
+        return None;
+    }
+    let pref = preferred_name.trim();
+    if !pref.is_empty() {
+        if let Some(found) = gpus
+            .iter()
+            .enumerate()
+            .find(|(_, g)| g.name.eq_ignore_ascii_case(pref))
+        {
+            return Some(found);
+        }
+    }
+    if let Some(active) = gpus
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.util_3d_pct.total_cmp(&b.util_3d_pct))
+        .filter(|(_, g)| g.util_3d_pct >= 2.0)
+    {
+        return Some(active);
+    }
+    gpus.iter()
+        .enumerate()
+        .max_by_key(|(_, g)| g.vram_total_bytes)
+}
+
 fn read_windows_gpu_sensors(luid: windows::Win32::Foundation::LUID, gpu: &mut LiveGpu) {
     let mut adapter = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, ..Default::default() };
     unsafe {
@@ -661,6 +691,16 @@ fn apply_windows_performance(gpu: &mut LiveGpu, data: &D3DKMT_ADAPTER_PERFDATA) 
         gpu.mem_mhz = u32::try_from(data.MemoryFrequency / 1_000_000).unwrap_or(0);
     }
     // WDDM Power is a percentage of a driver-defined limit, not watts.
+}
+
+#[cfg(test)]
+#[test]
+fn select_gpu_prefers_named_or_active_discrete_gpu() {
+    let igpu = LiveGpu { name: "Intel UHD".into(), util_3d_pct: 1.0, vram_total_bytes: 128 * 1024 * 1024, ..Default::default() };
+    let dgpu = LiveGpu { name: "RTX 4070".into(), util_3d_pct: 0.0, vram_total_bytes: 8 * 1024 * 1024 * 1024, ..Default::default() };
+    let gpus = [igpu, dgpu];
+    assert_eq!(select_gpu(&gpus, "").map(|(i, _)| i), Some(1));
+    assert_eq!(select_gpu(&gpus, "Intel UHD").map(|(i, _)| i), Some(0));
 }
 
 #[cfg(test)]
@@ -706,16 +746,44 @@ fn dxgi_adapters() -> (Vec<(LiveGpu, String)>, Vec<u32>) {
         vendors.push(desc.VendorId);
         let name = omnimeter_core::sys::from_wide(&desc.Description);
         let luid_hex = format!("0x{:08x}_0x{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
+        let (vram_used, shared_used) = query_dxgi_vram(&adapter);
         let mut gpu = LiveGpu {
                 name,
                 util_3d_pct: -1.0,
-                vram_used_bytes: u64::MAX,
+                vram_used_bytes: vram_used,
                 vram_total_bytes: desc.DedicatedVideoMemory as u64,
-                shared_used_bytes: 0,
+                shared_used_bytes: shared_used,
                 ..Default::default()
             };
         read_windows_gpu_sensors(desc.AdapterLuid, &mut gpu);
         out.push((gpu, luid_hex));
     }
     (out, vendors)
+}
+
+fn query_dxgi_vram(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> (u64, u64) {
+    let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() else {
+        return (u64::MAX, 0);
+    };
+    let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    let local_used = if unsafe {
+        adapter3
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+            .is_ok()
+    } {
+        local.CurrentUsage
+    } else {
+        u64::MAX
+    };
+    let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    let shared_used = if unsafe {
+        adapter3
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
+            .is_ok()
+    } {
+        non_local.CurrentUsage
+    } else {
+        0
+    };
+    (local_used, shared_used)
 }

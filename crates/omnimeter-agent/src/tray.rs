@@ -25,6 +25,7 @@ pub struct Tray {
     icon: HICON,
     added: bool,
     temporary_until: Option<Instant>,
+    tip: String,
 }
 
 impl Tray {
@@ -39,6 +40,23 @@ impl Tray {
             icon,
             added: false,
             temporary_until: None,
+            tip: "OmniMeter".into(),
+        }
+    }
+
+    pub fn update_tooltip(&mut self, next: &str) {
+        if self.tip == next {
+            return;
+        }
+        self.tip = next.to_string();
+        if !self.added {
+            return;
+        }
+        let mut nid = self.data();
+        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+        set_wide(&mut nid.szTip, &self.tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 
@@ -82,7 +100,7 @@ impl Tray {
             Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 },
             ..Default::default()
         };
-        set_wide(&mut nid.szTip, "OmniMeter");
+        set_wide(&mut nid.szTip, &self.tip);
         nid
     }
 

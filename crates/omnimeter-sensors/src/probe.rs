@@ -1,16 +1,20 @@
 //! Background ICMP ping/jitter/loss probe and Wi-Fi link/RSSI diagnostics.
 
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::IpHelper::{
-    IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
+    Icmp6CreateFile, Icmp6ParseReplies, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile,
+    IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY,
 };
 use windows::Win32::NetworkManagement::WiFi::{
     WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
     wlan_intf_opcode_current_connection, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+};
+use windows::Win32::Networking::WinSock::{
+    AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6, SOCKADDR_IN6_0,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -41,13 +45,6 @@ pub fn reply_jitter(attempts: &[f32]) -> Option<f32> {
     (count > 0).then(|| sum / count as f32)
 }
 
-#[cfg(test)]
-#[test]
-fn jitter_requires_adjacent_replies() {
-    assert_eq!(reply_jitter(&[1.0, f32::NAN, 9.0]), None);
-    assert_eq!(reply_jitter(&[5.0, 5.0, f32::NAN, 12.0, 16.0]), Some(2.0));
-}
-
 pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
     let status = Arc::new(Mutex::new(ProbeStatus::default()));
     let out = status.clone();
@@ -55,21 +52,36 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
         .name("omnimeter-net-probe".into())
         .spawn(move || {
             let mut rtts: VecDeque<f32> = VecDeque::with_capacity(20);
-
             let mut tick = 0u64;
             let mut last_target = String::new();
+            let mut cached_ip: Option<IpAddr> = None;
+            let mut resolved_at: Option<Instant> = None;
+            let mut consecutive_miss = 0u32;
             loop {
                 tick += 1;
                 let host = target.lock().map(|s| s.trim().to_owned()).unwrap_or_default();
                 if host != last_target {
                     rtts.clear();
-
                     last_target.clone_from(&host);
+                    cached_ip = None;
+                    resolved_at = None;
+                    consecutive_miss = 0;
                 }
-                let ip = (host.as_str(), 0).to_socket_addrs().ok().and_then(|mut addresses| {
-                    addresses.find_map(|a| match a.ip() { IpAddr::V4(v4) => Some(v4), _ => None })
-                });
-                let ping = ip.and_then(|addr| icmp_ping(addr, 900));
+                let stale_dns = resolved_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+                if cached_ip.is_none() || stale_dns || consecutive_miss >= 3 {
+                    if let Some(ip) = resolve_host(&host) {
+                        cached_ip = Some(ip);
+                        resolved_at = Some(Instant::now());
+                    } else if consecutive_miss >= 3 {
+                        cached_ip = None;
+                    }
+                }
+                let ping = cached_ip.and_then(|addr| icmp_ping_ip(addr, 900));
+                if ping.is_some() {
+                    consecutive_miss = 0;
+                } else {
+                    consecutive_miss = consecutive_miss.saturating_add(1);
+                }
                 rtts.push_back(ping.unwrap_or(f32::NAN));
                 if rtts.len() > 20 { rtts.pop_front(); }
                 let jitter = reply_jitter(rtts.make_contiguous()).unwrap_or(f32::NAN);
@@ -98,6 +110,28 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
     status
 }
 
+fn resolve_host(host: &str) -> Option<IpAddr> {
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let addrs: Vec<IpAddr> = (host, 0).to_socket_addrs().ok()?.map(|a| a.ip()).collect();
+    addrs
+        .iter()
+        .copied()
+        .find(|ip| matches!(ip, IpAddr::V4(_)))
+        .or_else(|| addrs.into_iter().next())
+}
+
+pub fn icmp_ping_ip(addr: IpAddr, timeout_ms: u32) -> Option<f32> {
+    match addr {
+        IpAddr::V4(v4) => icmp_ping(v4, timeout_ms),
+        IpAddr::V6(v6) => icmp6_ping(v6, timeout_ms),
+    }
+}
+
 pub fn icmp_ping(addr: Ipv4Addr, timeout_ms: u32) -> Option<f32> {
     unsafe {
         let h = IcmpCreateFile().ok()?;
@@ -120,6 +154,61 @@ pub fn icmp_ping(addr: Ipv4Addr, timeout_ms: u32) -> Option<f32> {
         }
         let reply = &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
         (reply.Status == 0).then_some(reply.RoundTripTime as f32)
+    }
+}
+
+pub fn icmp6_ping(addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
+    unsafe {
+        let h = Icmp6CreateFile().ok()?;
+        let data = [0x4Fu8; 32];
+        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + data.len() + 32];
+        let src = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 { Byte: [0; 16] },
+            },
+            Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+        };
+        let dst = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 {
+                    Byte: addr.octets(),
+                },
+            },
+            Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+        };
+        let count = Icmp6SendEcho2(
+            h,
+            None,
+            None,
+            None,
+            &src,
+            &dst,
+            data.as_ptr() as *const _,
+            data.len() as u16,
+            None,
+            reply_buf.as_mut_ptr() as *mut _,
+            reply_buf.len() as u32,
+            timeout_ms,
+        );
+        let ok = if count > 0 {
+            let parsed = Icmp6ParseReplies(reply_buf.as_mut_ptr() as *mut _, reply_buf.len() as u32);
+            if parsed > 0 {
+                let reply = &*(reply_buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
+                (reply.Status == 0).then_some(reply.RoundTripTime as f32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = IcmpCloseHandle(h);
+        ok
     }
 }
 
@@ -165,5 +254,22 @@ pub fn query_wifi() -> Option<(String, i32, u32)> {
         }
         let _ = WlanCloseHandle(client, None);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_requires_adjacent_replies() {
+        assert_eq!(reply_jitter(&[1.0, f32::NAN, 9.0]), None);
+        assert_eq!(reply_jitter(&[5.0, 5.0, f32::NAN, 12.0, 16.0]), Some(2.0));
+    }
+
+    #[test]
+    fn resolves_ipv4_and_ipv6_literals() {
+        assert_eq!(resolve_host("127.0.0.1"), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(resolve_host("::1"), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     }
 }

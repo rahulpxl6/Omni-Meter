@@ -113,6 +113,20 @@ pub struct ProcessEntry {
     pub cpu_pct: f32,
     pub down_bps: f32,
     pub up_bps: f32,
+    pub disk_read_bps: f32,
+    pub disk_write_bps: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessIoDelta {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub ram_bytes: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub read_bps: f32,
+    pub write_bps: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,10 +165,35 @@ pub enum ServiceAction {
     Restart,
 }
 
+fn query_process_buffer(buf: &mut Vec<u8>) -> bool {
+    let Some(nt_query) = nt_query_system_info() else {
+        return false;
+    };
+    let mut needed = 0u32;
+    for _ in 0..4 {
+        let status = unsafe {
+            nt_query(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+                &mut needed,
+            )
+        };
+        if status.0 >= 0 {
+            return true;
+        }
+        let next_len = (needed as usize)
+            .max(buf.len() * 2)
+            .saturating_add(65_536);
+        buf.resize(next_len, 0);
+    }
+    false
+}
+
 /// Stateful, low-memory process sampler that reuses a scratch buffer and prunes dead PIDs.
 pub struct ProcessMonitor {
     buf: Vec<u8>,
-    prev_ticks: HashMap<(u32, i64), i64>,
+    prev_ticks: HashMap<(u32, i64), (i64, u64, u64)>,
     prev_at: Option<Instant>,
     path_cache: HashMap<(u32, i64), String>,
     cpus: f64,
@@ -174,32 +213,7 @@ impl Default for ProcessMonitor {
 
 impl ProcessMonitor {
     pub fn sample(&mut self, etw_apps: &[LiveApp]) -> Vec<ProcessEntry> {
-        let Some(nt_query) = nt_query_system_info() else {
-            return Vec::new();
-        };
-
-        let mut needed = 0u32;
-        let mut queried = false;
-        for _ in 0..4 {
-            let status = unsafe {
-                nt_query(
-                    SYSTEM_PROCESS_INFORMATION,
-                    self.buf.as_mut_ptr() as *mut core::ffi::c_void,
-                    self.buf.len() as u32,
-                    &mut needed,
-                )
-            };
-            if status.0 >= 0 {
-                queried = true;
-                break;
-            }
-            let next_len = (needed as usize)
-                .max(self.buf.len() * 2)
-                .saturating_add(65_536);
-            self.buf.resize(next_len, 0);
-        }
-
-        if !queried {
+        if !query_process_buffer(&mut self.buf) {
             return Vec::new();
         }
 
@@ -212,10 +226,11 @@ impl ProcessMonitor {
         }
 
         let now = Instant::now();
-        let elapsed_ticks = self
+        let wall_secs = self
             .prev_at
-            .map(|t| now.saturating_duration_since(t).as_secs_f64() * 10_000_000.0 * self.cpus)
-            .filter(|v| *v > 1_000.0);
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .filter(|v| *v > 0.05);
+        let elapsed_ticks = wall_secs.map(|s| s * 10_000_000.0 * self.cpus).filter(|v| *v > 1_000.0);
 
         let mut alive = HashSet::with_capacity(256);
         let mut next_ticks = HashMap::with_capacity(256);
@@ -231,15 +246,20 @@ impl ProcessMonitor {
                 let identity = (pid, entry.create_time);
                 alive.insert(identity);
                 let total_ticks = entry.kernel_time.saturating_add(entry.user_time);
-                next_ticks.insert(identity, total_ticks);
+                let read_tot = entry.read_transfer_count.max(0) as u64;
+                let write_tot = entry.write_transfer_count.max(0) as u64;
+                next_ticks.insert(identity, (total_ticks, read_tot, write_tot));
 
-                let cpu_pct = match (elapsed_ticks, self.prev_ticks.get(&identity)) {
-                    (Some(denom), Some(&prev)) => {
-                        let d = total_ticks.saturating_sub(prev) as f64;
-                        ((d / denom) * 100.0).clamp(0.0, 100.0) as f32
-                    }
-                    _ => 0.0,
-                };
+                let (cpu_pct, disk_read_bps, disk_write_bps) =
+                    match (elapsed_ticks, wall_secs, self.prev_ticks.get(&identity)) {
+                        (Some(denom), Some(secs), Some(&(prev_t, prev_r, prev_w))) => {
+                            let d = total_ticks.saturating_sub(prev_t) as f64;
+                            let dr = read_tot.saturating_sub(prev_r) as f64 / secs;
+                            let dw = write_tot.saturating_sub(prev_w) as f64 / secs;
+                            (((d / denom) * 100.0).clamp(0.0, 100.0) as f32, dr as f32, dw as f32)
+                        }
+                        _ => (0.0, 0.0, 0.0),
+                    };
 
                 let raw_name = if pid == 4 {
                     "System".to_string()
@@ -281,6 +301,8 @@ impl ProcessMonitor {
                     cpu_pct,
                     down_bps: etw.map_or(0.0, |a| a.down_bps),
                     up_bps: etw.map_or(0.0, |a| a.up_bps),
+                    disk_read_bps,
+                    disk_write_bps,
                 });
             }
 
@@ -293,6 +315,99 @@ impl ProcessMonitor {
         // Prune dead PIDs so long-running Studio instances retain flat memory usage.
         self.path_cache.retain(|pid, _| alive.contains(pid));
         self.prev_ticks = next_ticks;
+        self.prev_at = Some(now);
+        out
+    }
+}
+
+/// Lightweight per-process disk I/O delta tracker for Agent SHM & 1-minute SQLite history.
+pub struct ProcessIoSampler {
+    buf: Vec<u8>,
+    prev_io: HashMap<(u32, i64), (u64, u64)>,
+    prev_at: Option<Instant>,
+    path_cache: HashMap<(u32, i64), String>,
+}
+
+impl Default for ProcessIoSampler {
+    fn default() -> Self {
+        Self {
+            buf: vec![0u8; 256 * 1024],
+            prev_io: HashMap::with_capacity(256),
+            prev_at: None,
+            path_cache: HashMap::with_capacity(256),
+        }
+    }
+}
+
+impl ProcessIoSampler {
+    pub fn sample_deltas(&mut self) -> Vec<ProcessIoDelta> {
+        if !query_process_buffer(&mut self.buf) {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let wall_secs = self
+            .prev_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .filter(|v| *v > 0.05);
+        let mut alive = HashSet::with_capacity(256);
+        let mut next_io = HashMap::with_capacity(256);
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+
+        while offset + std::mem::size_of::<SystemProcessInformation>() <= self.buf.len() {
+            let entry =
+                unsafe { &*(self.buf.as_ptr().add(offset) as *const SystemProcessInformation) };
+            let pid = entry.unique_process_id as u32;
+            if pid > 0 {
+                let identity = (pid, entry.create_time);
+                alive.insert(identity);
+                let read_tot = entry.read_transfer_count.max(0) as u64;
+                let write_tot = entry.write_transfer_count.max(0) as u64;
+                next_io.insert(identity, (read_tot, write_tot));
+
+                if let (Some(secs), Some(&(prev_r, prev_w))) = (wall_secs, self.prev_io.get(&identity)) {
+                    let dr = read_tot.saturating_sub(prev_r);
+                    let dw = write_tot.saturating_sub(prev_w);
+                    if dr > 0 || dw > 0 {
+                        let name = if pid == 4 {
+                            "System".to_string()
+                        } else if entry.image_name.length > 0 && !entry.image_name.buffer.is_null() {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts(
+                                    entry.image_name.buffer,
+                                    (entry.image_name.length as usize) / 2,
+                                )
+                            };
+                            String::from_utf16_lossy(slice)
+                        } else {
+                            format!("pid-{pid}")
+                        };
+                        let path = self
+                            .path_cache
+                            .entry(identity)
+                            .or_insert_with(|| query_exe_path(pid).unwrap_or_default())
+                            .clone();
+                        out.push(ProcessIoDelta {
+                            pid,
+                            name,
+                            path,
+                            ram_bytes: entry.working_set_size as u64,
+                            read_bytes: dr,
+                            write_bytes: dw,
+                            read_bps: (dr as f64 / secs) as f32,
+                            write_bps: (dw as f64 / secs) as f32,
+                        });
+                    }
+                }
+            }
+            if entry.next_entry_offset == 0 {
+                break;
+            }
+            offset = offset.saturating_add(entry.next_entry_offset as usize);
+        }
+
+        self.path_cache.retain(|pid, _| alive.contains(pid));
+        self.prev_io = next_io;
         self.prev_at = Some(now);
         out
     }

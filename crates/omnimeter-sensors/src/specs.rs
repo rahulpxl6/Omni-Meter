@@ -83,6 +83,7 @@ pub fn collect_static_specs(power: &PowerReading) -> SystemSpecs {
         ram_summary,
         battery_name,
         power_plan: active_power_plan(),
+        acpi_zone: String::new(),
         cpu_phys_cores: phys_cores,
         cpu_threads: threads,
         cpu_p_cores: p_cores,

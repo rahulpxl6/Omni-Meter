@@ -29,7 +29,10 @@ fn hourly_app_archive_starts_at_local_midnight() {
     assert_eq!(local_hour_start(time), midnight.timestamp());
 }
 use omnimeter_core::anim::{RowState, Track};
-use omnimeter_core::config::{self, Config, MetricChip, MultiMonitorMode, PaletteShortcut, PillGrouping, Placement};
+use omnimeter_core::config::{
+    self, Config, MetricChip, MultiMonitorMode, OsdCorner, PaletteShortcut, PillClickAction,
+    PillGrouping, Placement,
+};
 use omnimeter_core::limits;
 use omnimeter_core::sys::{self, APP_USER_MODEL_ID};
 use omnimeter_core::{format, i18n};
@@ -46,14 +49,15 @@ use omnimeter_storage::{self as tsdb, MinuteRecord, WriteMsg};
 use render::{PillRenderer, PillScene};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::SharedTaskbars;
 use tray::Tray;
 use widget::Widget;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
@@ -80,6 +84,7 @@ const TIMER_ANIM: usize = 2;
 const HOTKEY_HUD_ID: i32 = 1001;
 const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
 pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -123,6 +128,7 @@ fn build_scene<'a>(
     cfg: &'a Config,
     chips: &'a [MetricChip],
     sample: &TelemetrySample,
+    ping_ms: f32,
     down: RowState,
     up: RowState,
     limit_fraction: Option<f32>,
@@ -132,15 +138,19 @@ fn build_scene<'a>(
     floating: bool,
     scale: f32,
 ) -> PillScene<'a> {
-    let ram_used_gb = sample.memory_used_gib();
-    let ram_total_gb = sample.ram_total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+    let ram_used_gb = if sample.memory_valid() {
+        format::gigabytes_value(sample.ram_used_bytes, cfg.limits.decimal_gb) as f32
+    } else {
+        f32::NAN
+    };
+    let ram_total_gb = format::gigabytes_value(sample.ram_total_bytes, cfg.limits.decimal_gb) as f32;
     let rates = sample.display_net_speeds(cfg.exclude_lan_from_live_speeds);
     PillScene {
         cfg,
         chips,
         down: displayed_rate(rates[0], down),
         up: displayed_rate(rates[1], up),
-        ping_ms: sample.ping_for_target(&cfg.ping_target).unwrap_or(f32::NAN),
+        ping_ms,
         cpu_pct: sample.cpu_pct,
         cpu_temp_c: sample.cpu_temp_c,
         ram_used_gb,
@@ -186,6 +196,8 @@ struct Agent {
     bus: Option<BusWriter>,
     renderer: Option<PillRenderer>,
     taskbars: SharedTaskbars,
+    docked_active: Arc<AtomicBool>,
+    oem_charge_limit_pct: u32,
     widgets: Vec<Widget>,
     osd: Option<Widget>,
     tray: Tray,
@@ -203,6 +215,7 @@ struct Agent {
     minute_apps: std::collections::HashMap<String, tsdb::AppDelta>,
     ping_samples: Vec<f32>,
     last_probe_attempt: u64,
+    recent_ping: Option<(u64, u64, f32)>,
     cpu_sum: f32,
     cpu_samples: u32,
     totals: Totals,
@@ -216,6 +229,7 @@ struct Agent {
     app_hour_totals: std::collections::HashMap<String, u64>,
     app_hour_alerted: std::collections::HashSet<String>,
     palette_shortcut_registered: bool,
+    last_alert_target: Option<(StudioPage, Option<&'static str>)>,
     ticks: u64,
     label: (String, String),
     demo: bool,
@@ -230,6 +244,8 @@ impl Agent {
         let _ = writer.send(WriteMsg::Prune { keep_days: cfg.keep_minutes_days });
         let now = Local::now();
         let demo = std::env::var_os("OMNIMETER_DEMO").is_some();
+        let docked_active = Arc::new(AtomicBool::new(cfg.placement != Placement::Floating));
+        widget::set_wait_double_click(cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble);
         let mut agent = Self {
             hwnd,
             sampler: sampling::Sampler::new(hwnd, probe_state, demo),
@@ -237,7 +253,9 @@ impl Agent {
             writer,
             bus: BusWriter::create(),
             renderer: PillRenderer::new().ok(),
-            taskbars: taskbar::spawn_layout_watcher(),
+            taskbars: taskbar::spawn_layout_watcher(Arc::clone(&docked_active)),
+            docked_active,
+            oem_charge_limit_pct: 0,
             widgets: Vec::new(),
             osd: None,
             tray: Tray::new(hwnd),
@@ -259,6 +277,7 @@ impl Agent {
             minute_apps: Default::default(),
             ping_samples: Vec::new(),
             last_probe_attempt: 0,
+            recent_ping: None,
             cpu_sum: 0.0,
             cpu_samples: 0,
             totals: Totals {
@@ -279,6 +298,7 @@ impl Agent {
             app_hour_totals: std::collections::HashMap::new(),
             app_hour_alerted: std::collections::HashSet::new(),
             palette_shortcut_registered: false,
+            last_alert_target: None,
             ticks: 0,
             label: (String::new(), String::new()),
             demo,
@@ -379,6 +399,10 @@ impl Agent {
         if history_changed || prev_billing_day != self.cfg.limits.month_starts { self.load_totals(); }
         self.dark = sys::taskbar_is_dark();
         self.sampler.refresh = true;
+        self.docked_active.store(self.cfg.placement != Placement::Floating, Ordering::Release);
+        widget::set_wait_double_click(
+            self.cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble,
+        );
         self.tray.set_visible(self.cfg.show_tray_icon);
         sys::set_autostart(self.cfg.start_with_windows);
         let scope_changed = previous_scope != self.cfg.exclude_lan_from_live_speeds;
@@ -412,6 +436,15 @@ impl Agent {
         let net_r = frame.net;
         let mem_r = frame.memory;
         self.label = frame.label;
+        self.oem_charge_limit_pct = frame.oem_charge_limit_pct;
+        if let Some(rtt) = sample.ping_for_target(&self.cfg.ping_target) {
+            self.recent_ping = Some((sample.probe_target_id, sample.probe_attempt, rtt));
+        } else if self.recent_ping.is_some_and(|(tid, att, _)| {
+            tid != omnimeter_ipc::shm::ping_target_id(&self.cfg.ping_target)
+                || sample.probe_attempt.saturating_sub(att) > 2
+        }) {
+            self.recent_ping = None;
+        }
         self.last_sample = sample;
         if !self.demo && self.writer.status() != 2 {
             self.account_minute(&net_r, &sample, &traffic, probe.attempt);
@@ -436,6 +469,7 @@ impl Agent {
                 wifi_ssid: &probe.wifi_ssid,
                 wifi_rssi_dbm: probe.wifi_rssi_dbm,
                 wifi_link_mbps: probe.wifi_link_mbps,
+                oem_charge_limit_pct: self.oem_charge_limit_pct,
                 apps_state: frame.state,
                 apps_exclude_lan: self.cfg.exclude_lan_from_live_speeds,
                 etw_events_lost: frame.lost,
@@ -465,9 +499,19 @@ impl Agent {
         );
         self.limit_bar = limits::for_bar(&self.cfg.limits, &usage).map(|u| u.fraction() as f32);
         self.tray.tidy(self.cfg.show_tray_icon);
+        let tip_rates = sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+        let tip_down = format::speed_short_with_base(tip_rates[0] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
+        let tip_up = format::speed_short_with_base(tip_rates[1] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
+        let tip = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c.is_finite() {
+            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · CPU {:.0}% ({:.0}°C)", sample.cpu_pct.max(0.0), sample.cpu_temp_c)
+        } else {
+            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · CPU {:.0}%", sample.cpu_pct.max(0.0))
+        };
+        self.tray.update_tooltip(&tip);
         if self.cfg.limits.notify {
             for (u, lvl) in self.notified.due(&usage) {
-                let (title, msg) = limits::message(&u, lvl);
+                let (title, msg) = limits::message_with_unit(&u, lvl, self.cfg.limits.decimal_gb);
+                self.last_alert_target = Some((StudioPage::Settings, Some("quotas")));
                 self.tray.notify(&title, &msg, lvl >= 100);
             }
         }
@@ -483,13 +527,14 @@ impl Agent {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
             if cooldown_ok {
                 let nvme_max = frame.disks.iter().map(|d| d.temp_c).fold(0.0f32, f32::max);
-                let alert: Option<(&'static str, String)> = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c >= self.cfg.alerts.cpu_temp_c {
+                let alert: Option<(&'static str, String, (StudioPage, Option<&'static str>))> = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c >= self.cfg.alerts.cpu_temp_c {
                     Some((
                         "CPU Thermal Alert",
                         format!(
                             "Package reached {:.0}°C (limit {:.0}°C). Consider closing heavy background tasks.",
                             sample.cpu_temp_c, self.cfg.alerts.cpu_temp_c
                         ),
+                        (StudioPage::Hardware, None),
                     ))
                 } else if sample.gpu_temp_c > 0.0 && sample.gpu_temp_c >= self.cfg.alerts.gpu_temp_c {
                     Some((
@@ -498,6 +543,7 @@ impl Agent {
                             "Graphics core reached {:.0}°C (limit {:.0}°C).",
                             sample.gpu_temp_c, self.cfg.alerts.gpu_temp_c
                         ),
+                        (StudioPage::Hardware, None),
                     ))
                 } else if nvme_max > 0.0 && nvme_max >= self.cfg.alerts.nvme_temp_c {
                     Some((
@@ -506,6 +552,7 @@ impl Agent {
                             "Storage device reached {:.0}°C (limit {:.0}°C).",
                             nvme_max, self.cfg.alerts.nvme_temp_c
                         ),
+                        (StudioPage::Hardware, None),
                     ))
                 } else if sample.ping_ms >= self.cfg.alerts.high_ping_ms {
                     Some((
@@ -514,6 +561,7 @@ impl Agent {
                             "ICMP latency to {} hit {:.0} ms (threshold {:.0} ms).",
                             self.cfg.ping_target, sample.ping_ms, self.cfg.alerts.high_ping_ms
                         ),
+                        (StudioPage::Diagnostics, None),
                     ))
                 } else if self.high_cpu_secs >= self.cfg.alerts.sustained_secs {
                     Some((
@@ -522,12 +570,14 @@ impl Agent {
                             "Processor load stayed >= {:.0}% for {} seconds.",
                             self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
                         ),
+                        (StudioPage::Activity, None),
                     ))
                 } else {
                     None
                 };
-                if let Some((title, msg)) = alert {
+                if let Some((title, msg, target)) = alert {
                     self.last_alert_at = Some(Instant::now());
+                    self.last_alert_target = Some(target);
                     self.tray.notify(title, &msg, true);
                 }
             }
@@ -537,9 +587,11 @@ impl Agent {
                 if sample.battery_ac_online != 0
                     && sample.battery_charging != 0
                     && sample.battery_pct >= 80.0
+                    && self.oem_charge_limit_pct == 0
                     && !self.battery_high_latched
                 {
                     self.battery_high_latched = true;
+                    self.last_alert_target = Some((StudioPage::Hardware, None));
                     self.tray.notify(
                         "Battery at 80% on AC",
                         "Unplug charger to reduce Li-Ion wear if you don't use an OEM charge limit.",
@@ -554,6 +606,7 @@ impl Agent {
                     && !self.battery_low_latched
                 {
                     self.battery_low_latched = true;
+                    self.last_alert_target = Some((StudioPage::Hardware, None));
                     self.tray.notify(
                         "Low Battery (20%)",
                         "Plug in charger soon to avoid deep discharge cycles.",
@@ -570,7 +623,8 @@ impl Agent {
                     self.app_hour_totals.clear();
                     self.app_hour_alerted.clear();
                 }
-                let limit_bytes = (self.cfg.alerts.app_hourly_gb_limit * 1_000_000_000.0) as u64;
+                let gb_scale = if self.cfg.limits.decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+                let limit_bytes = (self.cfg.alerts.app_hourly_gb_limit * gb_scale) as u64;
                 for app in &traffic.history {
                     let bytes = app.rx.saturating_add(app.tx);
                     if bytes == 0 {
@@ -580,12 +634,14 @@ impl Agent {
                     *total = total.saturating_add(bytes);
                     if *total >= limit_bytes && self.app_hour_alerted.insert(app.key.clone()) {
                         let name = app.key.rsplit(['\\', '/']).next().unwrap_or(&app.key);
+                        self.last_alert_target = Some((StudioPage::Activity, None));
                         self.tray.notify(
                             "High Per-App Bandwidth",
                             &format!(
-                                "{name} used {} this hour (limit {:.1} GB).",
-                                omnimeter_core::format::bytes(*total),
-                                self.cfg.alerts.app_hourly_gb_limit
+                                "{name} used {} this hour (limit {:.1} {}).",
+                                omnimeter_core::format::bytes_with_unit(*total, self.cfg.limits.decimal_gb),
+                                self.cfg.alerts.app_hourly_gb_limit,
+                                omnimeter_core::format::gigabytes_unit(self.cfg.limits.decimal_gb),
                             ),
                             true,
                         );
@@ -674,6 +730,8 @@ impl Agent {
             stored.tx += row.tx;
             stored.wan_rx += row.wan_rx;
             stored.wan_tx += row.wan_tx;
+            stored.disk_read += row.disk_read;
+            stored.disk_write += row.disk_write;
         }
         self.bucket.rx += r.rx;
         self.bucket.tx += r.tx;
@@ -714,6 +772,7 @@ impl Agent {
         let floating = self.cfg.placement == Placement::Floating;
         let floating_topmost = self.cfg.floating_always_on_top;
         let separate = self.cfg.pill_grouping == PillGrouping::Separate;
+        let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
         let tbs = self.taskbars.lock().map(|g| g.clone()).unwrap_or_default();
         let target_tbs: Vec<_> = if floating {
             Vec::new()
@@ -763,6 +822,7 @@ impl Agent {
                             &self.cfg,
                             &slice,
                             &self.last_sample,
+                            pill_ping,
                             self.down.row,
                             self.up.row,
                             if chip == MetricChip::Net { self.limit_bar } else { None },
@@ -802,6 +862,7 @@ impl Agent {
                             &self.cfg,
                             &chips_list,
                             &self.last_sample,
+                            pill_ping,
                             self.down.row,
                             self.up.row,
                             self.limit_bar,
@@ -879,6 +940,7 @@ impl Agent {
                         &self.cfg,
                         &chip_arr,
                         &self.last_sample,
+                        pill_ping,
                         self.down.row,
                         self.up.row,
                         if chip == MetricChip::Net { self.limit_bar } else { None },
@@ -927,6 +989,7 @@ impl Agent {
                         &self.cfg,
                         &chips_list,
                         &self.last_sample,
+                        pill_ping,
                         self.down.row,
                         self.up.row,
                         self.limit_bar,
@@ -943,25 +1006,32 @@ impl Agent {
             }
         }
 
-        // Optional click-through Gaming OSD overlay
-        if self.cfg.show_osd && !fullscreen_blocked() {
+        // Optional click-through Gaming OSD overlay (independent of taskbar fullscreen block + dedicated metrics & corner)
+        if self.cfg.show_osd {
             if self.osd.as_ref().is_none_or(|o| !o.alive()) {
                 self.osd = Widget::create(true, true, None, None);
             }
             if let Some(osd) = self.osd.as_mut() {
                 let scale = unsafe { GetDpiForWindow(osd.hwnd) }.max(96) as f32 / 96.0;
-                if let Ok((ow, oh)) = renderer.measure(&self.cfg, &chips_list, true, scale, None) {
-                    osd.place_floating(18, 18, ow, oh, true);
+                let osd_chips = if self.cfg.osd_chips.is_empty() {
+                    vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram]
+                } else {
+                    self.cfg.osd_chips.clone()
+                };
+                if let Ok((ow, oh)) = renderer.measure(&self.cfg, &osd_chips, true, scale, None) {
+                    let (ox, oy) = osd_corner_coords(osd.hwnd, self.cfg.osd_corner, ow, oh);
+                    osd.place_floating(ox, oy, ow, oh, true);
                     let scene = build_scene(
                         &self.cfg,
-                        &chips_list,
+                        &osd_chips,
                         &self.last_sample,
+                        pill_ping,
                         self.down.row,
                         self.up.row,
-                        self.limit_bar,
+                        None,
                         &self.spark_down,
                         self.dark,
-                        self.hover_t,
+                        0.0,
                         true,
                         scale,
                     );
@@ -978,6 +1048,16 @@ impl Agent {
     }
 
     fn open_studio(&self, page: StudioPage, hud: bool) {
+        self.open_studio_target(page, hud, None, None);
+    }
+
+    fn open_studio_target(
+        &self,
+        page: StudioPage,
+        hud: bool,
+        filter_pid: Option<u32>,
+        section: Option<&str>,
+    ) {
         {
             unsafe {
                 if let Ok(existing) = FindWindowW(None, w!("OmniMeter Command HUD")) {
@@ -994,6 +1074,12 @@ impl Agent {
             cmd.arg("--hud");
         } else {
             cmd.args(["--page", page.as_str()]);
+            if let Some(pid) = filter_pid {
+                cmd.args(["--pid", &pid.to_string()]);
+            }
+            if let Some(sec) = section {
+                cmd.args(["--section", sec]);
+            }
         }
         let _ = cmd.spawn();
     }
@@ -1013,6 +1099,32 @@ impl Agent {
         if let Some(bus) = self.bus.as_mut() {
             bus.signal_shutdown();
         }
+    }
+}
+
+fn osd_corner_coords(hwnd: HWND, corner: OsdCorner, w: i32, h: i32) -> (i32, i32) {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(mon, &mut mi).as_bool()
+    };
+    let work = if ok {
+        mi.rcWork
+    } else {
+        RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+    };
+    let pad = 18;
+    match corner {
+        OsdCorner::TopLeft => (work.left + pad, work.top + pad),
+        OsdCorner::TopRight => ((work.right - w - pad).max(work.left), work.top + pad),
+        OsdCorner::BottomLeft => (work.left + pad, (work.bottom - h - pad).max(work.top)),
+        OsdCorner::BottomRight => (
+            (work.right - w - pad).max(work.left),
+            (work.bottom - h - pad).max(work.top),
+        ),
     }
 }
 
@@ -1078,6 +1190,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 NIN_SELECT | NIN_KEYSELECT => {
                     with(|a| a.open_studio(StudioPage::Overview, true));
                 }
+                NIN_BALLOONUSERCLICK => {
+                    with(|a| {
+                        let (page, section) = a.last_alert_target.unwrap_or((StudioPage::Overview, None));
+                        a.open_studio_target(page, false, None, section);
+                    });
+                }
                 WM_CONTEXTMENU => {
                     let x = wp.0 as u16 as i16 as i32;
                     let y = (wp.0 >> 16) as u16 as i16 as i32;
@@ -1112,7 +1230,48 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     };
                     a.open_studio(page, false);
                 }),
-                widget::EV_SINGLE_CLICK => with(|a| a.open_studio(StudioPage::Overview, true)),
+                widget::EV_SINGLE_CLICK => with(|a| {
+                    let chip = a.widgets.iter().find(|w| w.hwnd == src_hwnd).and_then(|w| w.chip);
+                    match a.cfg.pill_click_action {
+                        PillClickAction::HudOnSingleStudioOnDouble | PillClickAction::InstantHud => {
+                            a.open_studio(StudioPage::Overview, true);
+                        }
+                        PillClickAction::InstantStudio => {
+                            let page = match chip {
+                                Some(MetricChip::Ping) => StudioPage::Diagnostics,
+                                Some(MetricChip::Cpu | MetricChip::Ram | MetricChip::Gpu | MetricChip::Disk | MetricChip::Battery) => StudioPage::Hardware,
+                                _ => StudioPage::Overview,
+                            };
+                            a.open_studio(page, false);
+                        }
+                        PillClickAction::CycleMetric => {
+                            let original = a.cfg.clone();
+                            if a.cfg.chips.len() > 1 {
+                                a.cfg.chips.rotate_left(1);
+                            } else {
+                                const ORDER: [MetricChip; 7] = [
+                                    MetricChip::Net,
+                                    MetricChip::Cpu,
+                                    MetricChip::Ram,
+                                    MetricChip::Gpu,
+                                    MetricChip::Ping,
+                                    MetricChip::Disk,
+                                    MetricChip::Battery,
+                                ];
+                                let cur = a.cfg.chips.first().copied().unwrap_or(MetricChip::Net);
+                                let next = ORDER
+                                    .iter()
+                                    .position(|&c| c == cur)
+                                    .map_or(MetricChip::Net, |i| ORDER[(i + 1) % ORDER.len()]);
+                                a.cfg.chips = vec![next];
+                            }
+                            if let Ok(saved) = config::save_changes(&original, &a.cfg) {
+                                a.cfg = saved;
+                            }
+                            a.render_all();
+                        }
+                    }
+                }),
                 widget::EV_RIGHT_CLICK => {
                     show_context_menu(hwnd, None);
                     Some(())
@@ -1153,6 +1312,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_TEST_ALERT => {
             with(|a| {
+                a.last_alert_target = Some((StudioPage::Settings, Some("monitoring")));
                 let sample = a.last_sample;
                 let msg = format!(
                     "CPU {:.0}% ({:.0}°C) · GPU {:.0}% · Ping {:.0} ms to {}",
@@ -1174,6 +1334,18 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            with(|a| a.render_all());
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize || wp.0 == PBT_APMPOWERSTATUSCHANGE as usize => {
+            with(|a| {
+                a.sampler.refresh = true;
+                a.last_alert_at = None;
+                a.render_all();
+            });
+            LRESULT(1)
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             with(|a| {
@@ -1210,7 +1382,7 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
 
         add_to(menu, 2, "Command Palette", None);
         if cfg.palette_shortcut != PaletteShortcut::Off && !shortcut_registered {
-            add_to(menu, 15, "Shortcut unavailable", None);
+            add_to(menu, 17, "Shortcut unavailable", None);
         }
         add_to(menu, 1, "Open Studio", None);
         add_to(menu, 14, "Customize Pill", None);
@@ -1298,6 +1470,9 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             }
             15 => {
                 with(|a| a.open_studio(StudioPage::Settings, false));
+            }
+            17 => {
+                with(|a| a.open_studio_target(StudioPage::Settings, false, None, Some("general")));
             }
             id @ 20..=26 => {
                 let chip = match id {
@@ -1456,13 +1631,24 @@ fn main() {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RELOAD, WPARAM(history_changed as usize), LPARAM(0));
                 ControlReply::ok("reloading")
             }
-            ControlCommand::OpenStudio { page, hud } => {
+            ControlCommand::OpenStudio {
+                page,
+                hud,
+                filter_pid,
+                section,
+            } => {
                 let studio = sys::studio_exe_path();
                 let mut p = std::process::Command::new(studio);
                 if hud {
                     p.arg("--hud");
                 } else {
                     p.args(["--page", &page]);
+                    if let Some(pid) = filter_pid {
+                        p.args(["--pid", &pid.to_string()]);
+                    }
+                    if let Some(sec) = section {
+                        p.args(["--section", &sec]);
+                    }
                 }
                 match p.spawn() {
                     Ok(_) => ControlReply::ok("Studio launch requested"),
@@ -1471,9 +1657,10 @@ fn main() {
             }
             ControlCommand::TrimStandbyRam => {
                 let reclaimed = memory::trim_working_sets();
+                let dec = config::load().limits.decimal_gb;
                 ControlReply {
                     ok: true,
-                    message: format!("Available memory change after trim: {}", format::bytes(reclaimed)),
+                    message: format!("Available memory change after trim: {}", format::bytes_with_unit(reclaimed, dec)),
                     reclaimed_bytes: reclaimed,
                 }
             }

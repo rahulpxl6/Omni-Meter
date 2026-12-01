@@ -2,20 +2,28 @@
 //! paired with auto-hide reveal detection and UI Automation geometry caching.
 
 use omnimeter_core::config::Placement;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    CUIAutomation, IUIAutomation, SetWinEventHook, TreeScope_Descendants, UnhookWinEvent,
+    HWINEVENTHOOK, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetClassNameW, GetWindowRect, IsWindowVisible,
+    DispatchMessageW, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetWindowRect,
+    IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, GA_ROOT, MSG, MWMO_ALERTABLE, PM_REMOVE, QS_ALLINPUT,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 #[derive(Clone, Debug)]
@@ -265,23 +273,136 @@ fn query_taskbar(
     Some(info)
 }
 
-pub fn spawn_layout_watcher() -> SharedTaskbars {
+static WIN_EVENT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn is_taskbar_class_slice(slice: &[u16]) -> bool {
+    const SHELL_TRAY: [u16; 13] = [
+        b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'T' as u16,
+        b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16,
+    ];
+    const SEC_TRAY: [u16; 22] = [
+        b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'S' as u16,
+        b'e' as u16, b'c' as u16, b'o' as u16, b'n' as u16, b'd' as u16, b'a' as u16, b'r' as u16,
+        b'y' as u16, b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16,
+        b'd' as u16,
+    ];
+    slice == SHELL_TRAY || slice == SEC_TRAY
+}
+
+fn is_taskbar_window_class(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut cls) };
+    if n <= 0 {
+        return false;
+    }
+    is_taskbar_class_slice(&cls[..n as usize])
+}
+
+fn is_taskbar_win_event(event: u32) -> bool {
+    matches!(
+        event,
+        EVENT_OBJECT_CREATE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_REORDER
+            | EVENT_OBJECT_LOCATIONCHANGE
+    )
+}
+
+unsafe extern "system" fn taskbar_win_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() || !is_taskbar_win_event(event) {
+        return;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    let target = if root.0.is_null() { hwnd } else { root };
+    if is_taskbar_window_class(target) {
+        WIN_EVENT_DIRTY.store(true, Ordering::Release);
+    }
+}
+
+unsafe fn pump_sta_messages() {
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+unsafe fn wait_for_taskbar_events(timeout_ms: u32) {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    loop {
+        pump_sta_messages();
+        if WIN_EVENT_DIRTY.load(Ordering::Acquire) {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let ms = rem.as_millis().min(u128::from(timeout_ms)) as u32;
+        let r = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_ALERTABLE);
+        if r != WAIT_OBJECT_0 {
+            break;
+        }
+    }
+}
+
+pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
     let shared: SharedTaskbars = Arc::new(Mutex::new(Vec::new()));
     let out = shared.clone();
     let _ = std::thread::Builder::new()
         .name("omnimeter-taskbar-uia".into())
         .spawn(move || unsafe {
-            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
                 return;
             }
             let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
                 return;
             };
+            let mut hook: Option<HWINEVENTHOOK> = None;
             let mut last_uia = Instant::now() - Duration::from_secs(10);
             let mut prev_list: Vec<TaskbarInfo> = Vec::new();
             let mut settle_rescan_at: Option<Instant> = None;
 
             loop {
+                if !docked_active.load(Ordering::Acquire) {
+                    if let Some(h) = hook.take() {
+                        let _ = UnhookWinEvent(h);
+                    }
+                    if !prev_list.is_empty() {
+                        prev_list.clear();
+                        if let Ok(mut g) = out.lock() {
+                            g.clear();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                if hook.is_none() {
+                    let h = SetWinEventHook(
+                        EVENT_OBJECT_CREATE,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        None,
+                        Some(taskbar_win_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    );
+                    if !h.is_invalid() {
+                        hook = Some(h);
+                    }
+                }
+                pump_sta_messages();
+                let win_dirty = WIN_EVENT_DIRTY.swap(false, Ordering::AcqRel);
                 let hwnds = enumerate_taskbars();
                 let now = Instant::now();
                 let rect_or_vis_changed = hwnds.len() != prev_list.len()
@@ -310,7 +431,8 @@ pub fn spawn_layout_watcher() -> SharedTaskbars {
 
                 let run_uia = rect_or_vis_changed
                     || due_settle
-                    || now.duration_since(last_uia) >= Duration::from_millis(1600);
+                    || win_dirty
+                    || now.duration_since(last_uia) >= Duration::from_millis(2400);
                 if run_uia {
                     last_uia = now;
                 }
@@ -326,7 +448,8 @@ pub fn spawn_layout_watcher() -> SharedTaskbars {
                 if let Ok(mut g) = out.lock() {
                     *g = list;
                 }
-                std::thread::sleep(Duration::from_millis(220));
+                let wait_ms = if settle_rescan_at.is_some() { 240 } else { 1200 };
+                wait_for_taskbar_events(wait_ms);
             }
         });
     shared
@@ -353,5 +476,20 @@ mod tests {
         }
         tb.buttons.clear();
         assert!(tb.slot(Placement::TaskbarRight, 120, 0).is_none());
+    }
+
+    #[test]
+    fn win_event_filter_matches_taskbar_classes_and_events() {
+        use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_NAMECHANGE;
+        let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_taskbar_class_slice(&to_u16("Shell_TrayWnd")));
+        assert!(is_taskbar_class_slice(&to_u16("Shell_SecondaryTrayWnd")));
+        assert!(!is_taskbar_class_slice(&to_u16("CabinetWClass")));
+        assert!(!is_taskbar_class_slice(&[]));
+
+        assert!(is_taskbar_win_event(EVENT_OBJECT_CREATE));
+        assert!(is_taskbar_win_event(EVENT_OBJECT_LOCATIONCHANGE));
+        assert!(is_taskbar_win_event(EVENT_OBJECT_REORDER));
+        assert!(!is_taskbar_win_event(EVENT_OBJECT_NAMECHANGE));
     }
 }
