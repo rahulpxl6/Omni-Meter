@@ -123,7 +123,7 @@ pub fn usages(cfg: &Limits, today: NaiveDate, day: (u64, u64), week: (u64, u64),
         (Period::Week, cfg.weekly, week),
         (Period::Month, cfg.monthly, month),
     ] {
-        if let Some(bytes) = limit.bytes() {
+        if let Some(bytes) = limit.bytes_with_unit(cfg.decimal_gb) {
             out.push(Usage {
                 period,
                 used: counted(cfg, used),

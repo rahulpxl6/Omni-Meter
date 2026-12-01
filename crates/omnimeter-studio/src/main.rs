@@ -639,6 +639,9 @@ pub(crate) struct OmniStudio {
     pub(crate) svc_installed: bool,
     pub(crate) svc_running: bool,
     pub(crate) service_busy: bool,
+    display_cpu: f32,
+    display_ram: f32,
+    display_gpu: f32,
     pub(crate) proc_mon: Option<ProcessMonitor>,
     diagnostics_busy: bool,
     pub(crate) proc_snapshot: Vec<ProcessEntry>,
@@ -840,6 +843,9 @@ impl OmniStudio {
             svc_installed,
             svc_running,
             service_busy: false,
+            display_cpu: 0.0,
+            display_ram: 0.0,
+            display_gpu: 0.0,
             proc_mon: Some(ProcessMonitor::default()),
             diagnostics_busy: false,
             proc_snapshot: Vec::new(),
@@ -1480,7 +1486,7 @@ impl OmniStudio {
         let apps = self.snap.apps.clone();
         cx.spawn(async move |this, cx| {
             let (sockets, adapters, names) = cx.background_spawn(async move {
-                let sockets = sockets::list_tcp_v4();
+                let sockets = sockets::list_all_sockets();
                 let adapters = network::list_adapters();
                 let mut names = HashMap::new();
                 for a in &apps {
@@ -1758,8 +1764,23 @@ impl OmniStudio {
             )
     }
 
-    fn render_overview(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
+    fn render_overview(&mut self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
         let latest = self.snap.latest().unwrap_or_default();
+        let ram_target = if latest.memory_valid() && latest.ram_total_bytes > 0 {
+            (latest.ram_used_bytes as f64 / latest.ram_total_bytes as f64 * 100.0) as f32
+        } else {
+            f32::NAN
+        };
+        let ease_val = |cur: &mut f32, target: f32| {
+            if !self.cfg.animations || !target.is_finite() || !cur.is_finite() {
+                *cur = target;
+            } else {
+                *cur += (target - *cur) * 0.25;
+            }
+        };
+        ease_val(&mut self.display_cpu, if (latest.valid_mask & omnimeter_ipc::shm::VALID_CPU) != 0 { latest.cpu_pct } else { f32::NAN });
+        ease_val(&mut self.display_ram, ram_target);
+        ease_val(&mut self.display_gpu, if (latest.valid_mask & omnimeter_ipc::shm::VALID_GPU) != 0 { latest.gpu_pct } else { f32::NAN });
         let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds);
         let unit = self.cfg.unit;
         let decimals = self.cfg.decimals;
@@ -1808,6 +1829,11 @@ impl OmniStudio {
                 .child(latency_cell)
         };
 
+        let cpu_pct_disp = if self.cfg.animations && self.display_cpu.is_finite() {
+            self.display_cpu
+        } else {
+            cpu_pct_disp
+        };
         let cpu_cell = self.radial_cell(
             "ov-cpu-ring",
             "CPU COMPUTE",
@@ -1826,10 +1852,15 @@ impl OmniStudio {
 
         let ram_used_gb = latest.ram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let ram_total_gb = latest.ram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let ram_pct_disp = if self.cfg.animations && self.display_ram.is_finite() {
+            self.display_ram
+        } else {
+            ram_pct
+        };
         let ram_cell = self.radial_cell(
             "ov-ram-ring",
             "MEMORY",
-            ram_pct,
+            ram_pct_disp,
             if latest.memory_valid() { format!("{ram_used_gb:.1} / {ram_total_gb:.1} GiB") } else { "Unavailable".into() },
             if latest.memory_valid() { format!("{} available", format::bytes(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes))) } else { "Waiting for memory reading".into() },
             if self.snap.ram_speed_mts > 0 { format!("{} MT/s", self.snap.ram_speed_mts) } else { "Memory speed unavailable".into() },
@@ -1857,6 +1888,11 @@ impl OmniStudio {
             (true, false) => format!("Thermal {}", format::temp_c(latest.gpu_temp_c)),
             (false, true) => format!("{} MHz", latest.gpu_core_mhz),
             (false, false) => "Graphics Pipeline".into(),
+        };
+        let gpu_pct_disp = if self.cfg.animations && self.display_gpu.is_finite() {
+            self.display_gpu
+        } else {
+            gpu_pct_disp
         };
         let gpu_cell = self.radial_cell(
             "ov-gpu-ring",
@@ -1935,7 +1971,22 @@ impl OmniStudio {
                             .when(has_traffic, |row| row
                                 .child(meta_chip(&format!("Peak ↓ {:.1}", peak_dn_disp), Some(cx.theme().chart_1), cx))
                                 .child(meta_chip(&format!("Peak ↑ {:.1}", peak_up_disp), Some(cx.theme().chart_2), cx)))
-                            .when(!has_traffic, |row| row.child(meta_chip("No samples in this window", None, cx))),
+                            .when(!has_traffic, |row| row.child(meta_chip("No samples in this window", None, cx)))
+                            .child(
+                                Button::new("ov-inspect-history")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::CalendarDays)
+                                    .label("Inspect in History")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.page = StudioPage::History;
+                                        this.hist_scale = HistScale::Day;
+                                        this.hist_anchor = Local::now().date_naive();
+                                        this.scroll.reset();
+                                        this.reload_history();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(

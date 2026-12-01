@@ -210,6 +210,11 @@ struct Agent {
     limit_bar: Option<f32>,
     last_alert_at: Option<Instant>,
     high_cpu_secs: u32,
+    battery_high_latched: bool,
+    battery_low_latched: bool,
+    app_hour_key: i64,
+    app_hour_totals: std::collections::HashMap<String, u64>,
+    app_hour_alerted: std::collections::HashSet<String>,
     palette_shortcut_registered: bool,
     ticks: u64,
     label: (String, String),
@@ -268,6 +273,11 @@ impl Agent {
             limit_bar: None,
             last_alert_at: None,
             high_cpu_secs: 0,
+            battery_high_latched: false,
+            battery_low_latched: false,
+            app_hour_key: 0,
+            app_hour_totals: std::collections::HashMap::new(),
+            app_hour_alerted: std::collections::HashSet::new(),
             palette_shortcut_registered: false,
             ticks: 0,
             label: (String::new(), String::new()),
@@ -519,6 +529,67 @@ impl Agent {
                 if let Some((title, msg)) = alert {
                     self.last_alert_at = Some(Instant::now());
                     self.tray.notify(title, &msg, true);
+                }
+            }
+            if self.cfg.alerts.battery_charge_alerts
+                && (sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0
+            {
+                if sample.battery_ac_online != 0
+                    && sample.battery_charging != 0
+                    && sample.battery_pct >= 80.0
+                    && !self.battery_high_latched
+                {
+                    self.battery_high_latched = true;
+                    self.tray.notify(
+                        "Battery at 80% on AC",
+                        "Unplug charger to reduce Li-Ion wear if you don't use an OEM charge limit.",
+                        false,
+                    );
+                } else if sample.battery_pct <= 75.0 || sample.battery_ac_online == 0 {
+                    self.battery_high_latched = false;
+                }
+
+                if sample.battery_ac_online == 0
+                    && sample.battery_pct <= 20.0
+                    && !self.battery_low_latched
+                {
+                    self.battery_low_latched = true;
+                    self.tray.notify(
+                        "Low Battery (20%)",
+                        "Plug in charger soon to avoid deep discharge cycles.",
+                        false,
+                    );
+                } else if sample.battery_pct >= 25.0 || sample.battery_ac_online != 0 {
+                    self.battery_low_latched = false;
+                }
+            }
+            if self.cfg.alerts.app_hourly_gb_limit > 0.0 {
+                let hour_key = (sample.timestamp_ms / 1000).div_euclid(3600);
+                if hour_key != self.app_hour_key {
+                    self.app_hour_key = hour_key;
+                    self.app_hour_totals.clear();
+                    self.app_hour_alerted.clear();
+                }
+                let limit_bytes = (self.cfg.alerts.app_hourly_gb_limit * 1_000_000_000.0) as u64;
+                for app in &traffic.history {
+                    let bytes = app.rx.saturating_add(app.tx);
+                    if bytes == 0 {
+                        continue;
+                    }
+                    let total = self.app_hour_totals.entry(app.key.clone()).or_insert(0);
+                    *total = total.saturating_add(bytes);
+                    if *total >= limit_bytes && self.app_hour_alerted.insert(app.key.clone()) {
+                        let name = app.key.rsplit(['\\', '/']).next().unwrap_or(&app.key);
+                        self.tray.notify(
+                            "High Per-App Bandwidth",
+                            &format!(
+                                "{name} used {} this hour (limit {:.1} GB).",
+                                omnimeter_core::format::bytes(*total),
+                                self.cfg.alerts.app_hourly_gb_limit
+                            ),
+                            true,
+                        );
+                    }
                 }
             }
         }

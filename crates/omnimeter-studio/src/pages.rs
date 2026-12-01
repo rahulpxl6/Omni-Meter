@@ -1114,7 +1114,7 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Active TCPv4 Connections"))
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Active Network Connections"))
                                     .child(meta_chip(&format!("{} of {} matches", filtered_sockets.len(), matched_sockets), None, cx)),
                             )
                             .child(
@@ -3111,6 +3111,40 @@ impl OmniStudio {
                                             }))),
                                     )
                                     .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Battery 80% / 20% alerts",
+                                "Notify when battery reaches 80% on AC or drops to 20% on battery.",
+                                studio_switch("al-bat-charge", self.cfg.alerts.battery_charge_alerts, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.alerts.battery_charge_alerts = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Per-app hourly alert",
+                                "Warn if any single application exceeds this hourly transfer.",
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .children([(0.0_f64, "Off"), (1.0, "1 GB"), (2.0, "2 GB"), (5.0, "5 GB"), (10.0, "10 GB")].into_iter().map(|(gb, lbl)| {
+                                        let active = (self.cfg.alerts.app_hourly_gb_limit - gb).abs() < 0.05;
+                                        Button::new(format!("al-app-{lbl}"))
+                                            .small()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.outline())
+                                            .label(lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.cfg.alerts.app_hourly_gb_limit = gb;
+                                                this.save_and_apply(window, cx);
+                                            }))
+                                    }))
+                                    .into_any_element(),
                                 None,
                                 cx,
                             )),
@@ -3224,6 +3258,36 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)), cx,
                             ))
                             .child(settings_row(
+                                "Quota unit (GB vs GiB)",
+                                "Use decimal GB (1000³ bytes, matching ISP data plans) instead of binary GiB (1024³).",
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("lim-unit-gib")
+                                            .small()
+                                            .when(!self.cfg.limits.decimal_gb, |b| b.primary())
+                                            .when(self.cfg.limits.decimal_gb, |b| b.outline())
+                                            .label("GiB (1024³)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cfg.limits.decimal_gb = false;
+                                                this.save_and_apply(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("lim-unit-gb")
+                                            .small()
+                                            .when(self.cfg.limits.decimal_gb, |b| b.primary())
+                                            .when(!self.cfg.limits.decimal_gb, |b| b.outline())
+                                            .label("GB (1000³)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cfg.limits.decimal_gb = true;
+                                                this.save_and_apply(window, cx);
+                                            })),
+                                    )
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)), cx,
+                            ))
+                            .child(settings_row(
                                 "Detailed history retention",
                                 "Number of days to keep minute-by-minute traffic readings.",
                                 h_flex()
@@ -3245,6 +3309,7 @@ impl OmniStudio {
                                 None,
                                 cx,
                             ))
+                        )
                             .children(self.quota_usage.iter().map(|u| {
                                 let q_pct = (u.fraction() as f32 * 100.0).clamp(0.0, 100.0);
                                 v_flex()
@@ -3263,7 +3328,7 @@ impl OmniStudio {
                                     .child(Progress::new(format!("quota-prog-{:?}", u.period)).xsmall().color(usage_accent(q_pct, cx)).value(q_pct))
                             })),
                     ),
-            ))
+            )
             // Section 4: Backup, Restore & Maintenance
             .when(self.settings_section == SettingsSection::Maintenance, |page| page.child(
                 v_flex()
@@ -3345,6 +3410,48 @@ impl OmniStudio {
                                         h_flex()
                                             .gap_2()
                                             .flex_wrap()
+                                            .child(
+                                                Button::new("cfg-export-diag")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::FileText)
+                                                    .label("Export Diagnostics")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let out = omnimeter_core::config::data_dir().join("omnimeter-diagnostics.txt");
+                                                        let mut report = format!(
+                                                            "OmniMeter Diagnostics v{}\nService installed: {}, running: {}\nSystem: {} {}\nOS: {}\nCPU: {} ({}C/{}T)\nRAM: {}\nGPUs:\n",
+                                                            env!("CARGO_PKG_VERSION"),
+                                                            this.svc_installed,
+                                                            this.svc_running,
+                                                            this.snap.specs.system_manufacturer,
+                                                            this.snap.specs.system_model,
+                                                            this.snap.specs.os_version,
+                                                            this.snap.specs.cpu_brand,
+                                                            this.snap.specs.cpu_phys_cores,
+                                                            this.snap.specs.cpu_threads,
+                                                            this.snap.specs.ram_summary,
+                                                        );
+                                                        for g in &this.snap.gpus {
+                                                            report.push_str(&format!("  - {} | {:.1}C | {} MHz | {} bytes\n", g.name, g.temp_c, g.mem_mhz, g.vram_total_bytes));
+                                                        }
+                                                        report.push_str("Disks:\n");
+                                                        for d in &this.snap.disks {
+                                                            report.push_str(&format!("  - {} ({}) | {:.1}C | {} bytes\n", d.mount, d.model, d.temp_c, d.total_bytes));
+                                                        }
+                                                        match std::fs::write(&out, report) {
+                                                            Ok(()) => {
+                                                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(out.to_string_lossy().to_string()));
+                                                                this.status_is_err = false;
+                                                                this.status_toast = Some(format!("Diagnostics saved & path copied: {}", out.display()));
+                                                            }
+                                                            Err(e) => {
+                                                                this.status_is_err = true;
+                                                                this.status_toast = Some(format!("Diagnostics export failed: {e}"));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
                                             .child(
                                                 Button::new("cfg-reset")
                                                     .outline()

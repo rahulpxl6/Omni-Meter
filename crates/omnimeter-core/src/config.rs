@@ -226,7 +226,16 @@ impl Default for Limit {
 
 impl Limit {
     pub fn bytes(&self) -> Option<u64> {
-        (self.on && self.gb > 0.0).then_some((self.gb * 1024.0 * 1024.0 * 1024.0) as u64)
+        self.bytes_with_unit(false)
+    }
+
+    pub fn bytes_with_unit(&self, decimal_gb: bool) -> Option<u64> {
+        let scale = if decimal_gb {
+            1_000_000_000.0
+        } else {
+            1024.0 * 1024.0 * 1024.0
+        };
+        (self.on && self.gb > 0.0).then_some((self.gb * scale) as u64)
     }
 }
 
@@ -247,6 +256,7 @@ pub struct Limits {
     pub monthly: Limit,
     pub month_starts: u32,
     pub download_only: bool,
+    pub decimal_gb: bool,
     pub bar: bool,
     pub bar_shows: BarShows,
     pub notify: bool,
@@ -268,6 +278,7 @@ impl Default for Limits {
             },
             month_starts: 1,
             download_only: false,
+            decimal_gb: false,
             bar: true,
             bar_shows: BarShows::Closest,
             notify: true,
@@ -294,6 +305,8 @@ pub struct AlertRules {
     pub high_ping_ms: f32,
     pub cpu_sustained_pct: f32,
     pub sustained_secs: u32,
+    pub battery_charge_alerts: bool,
+    pub app_hourly_gb_limit: f64,
 }
 
 impl Default for AlertRules {
@@ -306,6 +319,8 @@ impl Default for AlertRules {
             high_ping_ms: 150.0,
             cpu_sustained_pct: 95.0,
             sustained_secs: 30,
+            battery_charge_alerts: true,
+            app_hourly_gb_limit: 0.0,
         }
     }
 }
