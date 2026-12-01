@@ -15,6 +15,7 @@ pub struct MemoryReading {
     pub total_bytes: u64,
     pub used_bytes: u64,
     pub avail_bytes: u64,
+    pub standby_bytes: u64,
     pub commit_bytes: u64,
     pub commit_limit_bytes: u64,
     pub kernel_paged_bytes: u64,
@@ -38,21 +39,23 @@ pub fn sample(cached_speed_mts: Option<u32>) -> MemoryReading {
     let avail_bytes = if ok { ms.ullAvailPhys } else { 0 };
     let used_bytes = total_bytes.saturating_sub(avail_bytes);
     let page = if pi_ok { pi.PageSize as u64 } else { 4096 };
-    let (commit_bytes, commit_limit_bytes, kernel_paged_bytes, kernel_nonpaged_bytes) = if pi_ok {
+    let (standby_bytes, commit_bytes, commit_limit_bytes, kernel_paged_bytes, kernel_nonpaged_bytes) = if pi_ok {
         (
+            (pi.SystemCache as u64 * page).min(avail_bytes),
             pi.CommitTotal as u64 * page,
             pi.CommitLimit as u64 * page,
             pi.KernelPaged as u64 * page,
             pi.KernelNonpaged as u64 * page,
         )
     } else {
-        (0, 0, 0, 0)
+        (0, 0, 0, 0, 0)
     };
 
     MemoryReading {
         total_bytes,
         used_bytes,
         avail_bytes,
+        standby_bytes,
         commit_bytes,
         commit_limit_bytes,
         kernel_paged_bytes,

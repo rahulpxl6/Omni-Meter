@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::IpHelper::{
     Icmp6CreateFile, Icmp6ParseReplies, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile,
-    IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY,
+    IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
 };
 use windows::Win32::NetworkManagement::WiFi::{
     WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
-    wlan_intf_opcode_current_connection, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+    wlan_intf_opcode_channel_number, wlan_intf_opcode_current_connection, wlan_intf_opcode_rssi,
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6, SOCKADDR_IN6_0,
@@ -20,6 +21,8 @@ use windows::Win32::Networking::WinSock::{
 #[derive(Clone, Debug, Default)]
 pub struct ProbeStatus {
     pub target: String,
+    pub gateway_ip: String,
+    pub gateway_rtt_ms: f32,
     pub attempt: u64,
     pub timestamp_ms: i64,
     pub completed: Option<std::time::Instant>,
@@ -30,6 +33,18 @@ pub struct ProbeStatus {
     pub wifi_ssid: String,
     pub wifi_rssi_dbm: i32,
     pub wifi_link_mbps: u32,
+    pub wifi_tx_mbps: u32,
+    pub wifi_channel: u16,
+    pub wifi_band_ghz: u8,
+    pub wifi_phy: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TracerouteHop {
+    pub ttl: u8,
+    pub addr: String,
+    pub rtt_ms: f32,
+    pub timed_out: bool,
 }
 
 /// Mean absolute RTT change for consecutive answered attempts in the window.
@@ -46,7 +61,18 @@ pub fn reply_jitter(attempts: &[f32]) -> Option<f32> {
 }
 
 pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
-    let status = Arc::new(Mutex::new(ProbeStatus::default()));
+    spawn_probe_with_gateway(target, Arc::new(Mutex::new(String::new())))
+}
+
+pub fn spawn_probe_with_gateway(
+    target: Arc<Mutex<String>>,
+    gateway: Arc<Mutex<String>>,
+) -> Arc<Mutex<ProbeStatus>> {
+    let status = Arc::new(Mutex::new(ProbeStatus {
+        rtt_ms: f32::NAN,
+        gateway_rtt_ms: f32::NAN,
+        ..Default::default()
+    }));
     let out = status.clone();
     let _ = std::thread::Builder::new()
         .name("omnimeter-net-probe".into())
@@ -57,9 +83,14 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
             let mut cached_ip: Option<IpAddr> = None;
             let mut resolved_at: Option<Instant> = None;
             let mut consecutive_miss = 0u32;
+            let mut wifi_miss_streak = 0u32;
+            let mut icmp4 = unsafe { IcmpCreateFile().ok() };
+            let mut icmp6 = unsafe { Icmp6CreateFile().ok() };
             loop {
+                let cycle_start = Instant::now();
                 tick += 1;
                 let host = target.lock().map(|s| s.trim().to_owned()).unwrap_or_default();
+                let gw_str = gateway.lock().map(|s| s.trim().to_owned()).unwrap_or_default();
                 if host != last_target {
                     rtts.clear();
                     last_target.clone_from(&host);
@@ -76,7 +107,18 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
                         cached_ip = None;
                     }
                 }
-                let ping = cached_ip.and_then(|addr| icmp_ping_ip(addr, 900));
+                if icmp4.is_none() {
+                    icmp4 = unsafe { IcmpCreateFile().ok() };
+                }
+                if icmp6.is_none() {
+                    icmp6 = unsafe { Icmp6CreateFile().ok() };
+                }
+                let ping = cached_ip.and_then(|addr| ping_with_handles(addr, 900, icmp4, icmp6));
+                let gw_ip = (!gw_str.is_empty()).then(|| gw_str.parse::<IpAddr>().ok()).flatten();
+                let gw_ping = gw_ip
+                    .filter(|ip| Some(*ip) != cached_ip)
+                    .and_then(|ip| ping_with_handles(ip, 500, icmp4, icmp6))
+                    .or_else(|| if gw_ip.is_some() && gw_ip == cached_ip { ping } else { None });
                 if ping.is_some() {
                     consecutive_miss = 0;
                 } else {
@@ -87,10 +129,12 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
                 let jitter = reply_jitter(rtts.make_contiguous()).unwrap_or(f32::NAN);
                 let losses = rtts.iter().filter(|rtt| !rtt.is_finite()).count();
                 let loss_pct = losses as f32 * 100.0 / rtts.len() as f32;
-                let wifi = if tick % 3 == 1 { query_wifi() } else { None };
+                let wifi = if tick % 3 == 1 { query_wifi_detailed() } else { None };
                 if let Ok(mut st) = out.lock() {
                     st.replied = ping.is_some();
-                    st.rtt_ms = ping.unwrap_or(0.0);
+                    st.rtt_ms = ping.unwrap_or(f32::NAN);
+                    st.gateway_ip = gw_str;
+                    st.gateway_rtt_ms = gw_ping.unwrap_or(f32::NAN);
                     st.target = host;
                     st.attempt = tick;
                     st.timestamp_ms = chrono::Utc::now().timestamp_millis();
@@ -98,16 +142,170 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
                     st.jitter_ms = jitter;
                     st.loss_pct = loss_pct;
                     if tick % 3 == 1 {
-                        let (ssid, rssi, mbps) = wifi.unwrap_or_default();
-                        st.wifi_ssid = ssid;
-                        st.wifi_rssi_dbm = rssi;
-                        st.wifi_link_mbps = mbps;
+                        if let Some(w) = wifi {
+                            wifi_miss_streak = 0;
+                            st.wifi_ssid = w.ssid;
+                            st.wifi_rssi_dbm = w.rssi_dbm;
+                            st.wifi_link_mbps = w.rx_mbps;
+                            st.wifi_tx_mbps = w.tx_mbps;
+                            st.wifi_channel = w.channel;
+                            st.wifi_band_ghz = w.band_ghz;
+                            st.wifi_phy = w.phy;
+                        } else {
+                            wifi_miss_streak = wifi_miss_streak.saturating_add(1);
+                            if wifi_miss_streak >= 2 {
+                                st.wifi_ssid.clear();
+                                st.wifi_rssi_dbm = 0;
+                                st.wifi_link_mbps = 0;
+                                st.wifi_tx_mbps = 0;
+                                st.wifi_channel = 0;
+                                st.wifi_band_ghz = 0;
+                                st.wifi_phy.clear();
+                            }
+                        }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                let sleep_for = Duration::from_secs(2).saturating_sub(cycle_start.elapsed());
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
             }
         });
     status
+}
+
+fn ping_with_handles(addr: IpAddr, timeout_ms: u32, h4: Option<HANDLE>, h6: Option<HANDLE>) -> Option<f32> {
+    match addr {
+        IpAddr::V4(v4) => h4.and_then(|h| icmp_ping_handle(h, v4, timeout_ms, None)).or_else(|| icmp_ping(v4, timeout_ms)),
+        IpAddr::V6(v6) => h6.and_then(|h| icmp6_ping_handle(h, v6, timeout_ms)).or_else(|| icmp6_ping(v6, timeout_ms)),
+    }
+}
+
+pub fn traceroute(host: &str, max_hops: u8) -> Result<Vec<TracerouteHop>, String> {
+    let target_ip = resolve_host(host.trim()).ok_or_else(|| format!("Cannot resolve host: {host}"))?;
+    let IpAddr::V4(v4) = target_ip else {
+        return Err("Traceroute currently supports IPv4 targets".into());
+    };
+    let h = unsafe { IcmpCreateFile().map_err(|e| format!("ICMP init failed: {e}"))? };
+    let mut hops = Vec::new();
+    for ttl in 1..=max_hops.clamp(1, 30) {
+        let opt = IP_OPTION_INFORMATION {
+            Ttl: ttl,
+            ..Default::default()
+        };
+        let res = icmp_ping_hop(h, v4, 900, Some(&opt));
+        match res {
+            Some((hop_ip, rtt, reached)) => {
+                hops.push(TracerouteHop {
+                    ttl,
+                    addr: hop_ip.to_string(),
+                    rtt_ms: rtt,
+                    timed_out: false,
+                });
+                if reached || hop_ip == v4 {
+                    break;
+                }
+            }
+            None => hops.push(TracerouteHop {
+                ttl,
+                addr: "*".into(),
+                rtt_ms: f32::NAN,
+                timed_out: true,
+            }),
+        }
+    }
+    unsafe { let _ = IcmpCloseHandle(h); }
+    Ok(hops)
+}
+
+fn icmp_ping_hop(
+    h: HANDLE,
+    addr: Ipv4Addr,
+    timeout_ms: u32,
+    opt: Option<&IP_OPTION_INFORMATION>,
+) -> Option<(Ipv4Addr, f32, bool)> {
+    unsafe {
+        let data = [0x4Fu8; 32];
+        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMP_ECHO_REPLY>() + data.len() + 32];
+        let dest = u32::from_ne_bytes(addr.octets());
+        let count = IcmpSendEcho(
+            h,
+            dest,
+            data.as_ptr() as *const _,
+            data.len() as u16,
+            opt.map(|o| o as *const IP_OPTION_INFORMATION),
+            reply_buf.as_mut_ptr() as *mut _,
+            reply_buf.len() as u32,
+            timeout_ms,
+        );
+        if count == 0 {
+            return None;
+        }
+        let reply = &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
+        // 0 = IP_SUCCESS, 11013 = IP_TTL_EXPIRED_TRANSIT
+        if reply.Status == 0 || reply.Status == 11013 {
+            let hop_ip = Ipv4Addr::from(reply.Address.to_ne_bytes());
+            Some((hop_ip, reply.RoundTripTime as f32, reply.Status == 0))
+        } else {
+            None
+        }
+    }
+}
+
+fn icmp_ping_handle(
+    h: HANDLE,
+    addr: Ipv4Addr,
+    timeout_ms: u32,
+    opt: Option<&IP_OPTION_INFORMATION>,
+) -> Option<f32> {
+    icmp_ping_hop(h, addr, timeout_ms, opt)
+        .filter(|(_, _, reached)| *reached)
+        .map(|(_, rtt, _)| rtt)
+}
+
+fn icmp6_ping_handle(h: HANDLE, addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
+    unsafe {
+        let data = [0x4Fu8; 32];
+        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + data.len() + 32];
+        let src = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: [0; 16] } },
+            Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+        };
+        let dst = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: addr.octets() } },
+            Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+        };
+        let count = Icmp6SendEcho2(
+            h,
+            None,
+            None,
+            None,
+            &src,
+            &dst,
+            data.as_ptr() as *const _,
+            data.len() as u16,
+            None,
+            reply_buf.as_mut_ptr() as *mut _,
+            reply_buf.len() as u32,
+            timeout_ms,
+        );
+        if count == 0 {
+            return None;
+        }
+        let parsed = Icmp6ParseReplies(reply_buf.as_mut_ptr() as *mut _, reply_buf.len() as u32);
+        if parsed > 0 {
+            let reply = &*(reply_buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
+            (reply.Status == 0).then_some(reply.RoundTripTime as f32)
+        } else {
+            None
+        }
+    }
 }
 
 fn resolve_host(host: &str) -> Option<IpAddr> {
@@ -212,7 +410,21 @@ pub fn icmp6_ping(addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
     }
 }
 
+pub struct WifiDetails {
+    pub ssid: String,
+    pub rssi_dbm: i32,
+    pub rx_mbps: u32,
+    pub tx_mbps: u32,
+    pub channel: u16,
+    pub band_ghz: u8,
+    pub phy: String,
+}
+
 pub fn query_wifi() -> Option<(String, i32, u32)> {
+    query_wifi_detailed().map(|w| (w.ssid, w.rssi_dbm, w.rx_mbps))
+}
+
+pub fn query_wifi_detailed() -> Option<WifiDetails> {
     unsafe {
         let mut negotiated = 0u32;
         let mut client = HANDLE::default();
@@ -243,10 +455,83 @@ pub fn query_wifi() -> Option<(String, i32, u32)> {
                     let len = (ssid_raw.uSSIDLength as usize).min(ssid_raw.ucSSID.len());
                     let ssid = String::from_utf8_lossy(&ssid_raw.ucSSID[..len]).into_owned();
                     let quality = conn.wlanAssociationAttributes.wlanSignalQuality as i32;
-                    let rssi = (quality / 2) - 100;
-                    let mbps = conn.wlanAssociationAttributes.ulRxRate / 1000;
+                    let mut rssi_dbm = (quality / 2) - 100;
+                    let rx_mbps = conn.wlanAssociationAttributes.ulRxRate / 1000;
+                    let tx_mbps = conn.wlanAssociationAttributes.ulTxRate / 1000;
+                    let phy = match conn.wlanAssociationAttributes.dot11PhyType.0 {
+                        4 => "802.11a",
+                        5 => "802.11b",
+                        6 => "802.11g",
+                        7 => "Wi-Fi 4",
+                        8 => "Wi-Fi 5",
+                        9 => "WiGig",
+                        10 => "Wi-Fi 6",
+                        11 => "Wi-Fi 7",
+                        _ => "WLAN",
+                    }
+                    .to_string();
                     WlanFreeMemory(data);
-                    out = Some((ssid, rssi, mbps));
+
+                    let mut rssi_sz = 0u32;
+                    let mut rssi_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if WlanQueryInterface(
+                        client,
+                        &info.InterfaceGuid,
+                        wlan_intf_opcode_rssi,
+                        None,
+                        &mut rssi_sz,
+                        &mut rssi_ptr,
+                        None,
+                    ) == 0
+                        && !rssi_ptr.is_null()
+                    {
+                        if rssi_sz as usize >= std::mem::size_of::<i32>() {
+                            let exact = *(rssi_ptr as *const i32);
+                            if (-120..=-5).contains(&exact) {
+                                rssi_dbm = exact;
+                            }
+                        }
+                        WlanFreeMemory(rssi_ptr);
+                    }
+
+                    let mut ch_sz = 0u32;
+                    let mut ch_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                    let mut channel = 0u16;
+                    let mut band_ghz = 0u8;
+                    if WlanQueryInterface(
+                        client,
+                        &info.InterfaceGuid,
+                        wlan_intf_opcode_channel_number,
+                        None,
+                        &mut ch_sz,
+                        &mut ch_ptr,
+                        None,
+                    ) == 0
+                        && !ch_ptr.is_null()
+                    {
+                        if ch_sz as usize >= std::mem::size_of::<u32>() {
+                            let ch = *(ch_ptr as *const u32);
+                            channel = ch.min(u16::MAX as u32) as u16;
+                            band_ghz = match ch {
+                                1..=14 => 2,
+                                32..=177 => 5,
+                                178.. => 6,
+                                0 => 0,
+                                _ => 5,
+                            };
+                        }
+                        WlanFreeMemory(ch_ptr);
+                    }
+
+                    out = Some(WifiDetails {
+                        ssid,
+                        rssi_dbm,
+                        rx_mbps,
+                        tx_mbps,
+                        channel,
+                        band_ghz,
+                        phy,
+                    });
                     break;
                 }
             }

@@ -233,7 +233,7 @@ pub fn analyze_battery_health(
     let wear_per_100 = (has_health && cycles >= 10)
         .then(|| (wear_pct / cycles as f32) * 100.0);
 
-    let cap_status = if let Some(cap) = env.oem_charge_limit_pct.filter(|&c| (50..=90).contains(&c)) {
+    let cap_status = if let Some(cap) = env.oem_charge_limit_pct.filter(|&c| (50..=95).contains(&c)) {
         ChargeCapStatus::ConfirmedCap(cap)
     } else if ac_online && (58.0..=83.0).contains(&soc) && !charging && sample.battery_watts.abs() < 0.6 {
         ChargeCapStatus::SuspectedCap80
@@ -357,13 +357,7 @@ pub fn analyze_battery_health(
 
     // 3. Thermal stress check (Heat + SoC multiplier)
     if sample.battery_temp_c >= 36.0 {
-        let hot_label = if sample.battery_temp_c >= 36.0 {
-            format!("Pack {:.0}°C", sample.battery_temp_c)
-        } else if sample.board_temp_c >= 55.0 {
-            format!("ACPI zone {:.0}°C", sample.board_temp_c)
-        } else {
-            format!("CPU {:.0}°C", sample.cpu_temp_c)
-        };
+        let hot_label = format!("Pack {:.0}°C", sample.battery_temp_c);
         let is_balanced = specs.power_plan.eq_ignore_ascii_case("Balanced")
             || env.active_plan_guid == Some(GUID_BALANCED);
         findings.push(BatteryFinding {

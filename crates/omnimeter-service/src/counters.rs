@@ -43,6 +43,10 @@ pub enum RawEvent {
         pid: u32,
         created: u64,
     },
+    Present {
+        pid: u32,
+        timestamp_us: i64,
+    },
 }
 
 struct Proc {
@@ -56,6 +60,9 @@ struct Proc {
 struct Flow {
     total: ByteCounters,
     internet: ByteCounters,
+    present_count: u32,
+    present_last_us: u32,
+    last_present_ts_us: i64,
     last: Option<Instant>,
 }
 
@@ -243,6 +250,32 @@ impl Counters {
         match ev {
             RawEvent::ProcSeen { pid, created, session, image } => {
                 self.procs.insert(pid, Proc { created, session, image, ended: None });
+                if created != 0 {
+                    let orphan_keys: Vec<_> = self
+                        .flows
+                        .keys()
+                        .copied()
+                        .filter(|&(fp, fc, _)| fp == pid && fc == 0)
+                        .collect();
+                    for (_, _, luid) in orphan_keys {
+                        if let Some(orphan) = self.flows.remove(&(pid, 0, luid)) {
+                            let target = self.flows.entry((pid, created, luid)).or_default();
+                            target.total.rx += orphan.total.rx;
+                            target.total.tx += orphan.total.tx;
+                            target.internet.rx += orphan.internet.rx;
+                            target.internet.tx += orphan.internet.tx;
+                            target.present_count = target.present_count.saturating_add(orphan.present_count);
+                            if orphan.present_last_us > 0 {
+                                target.present_last_us = orphan.present_last_us;
+                            }
+                            target.last_present_ts_us = target.last_present_ts_us.max(orphan.last_present_ts_us);
+                            target.last = match (target.last, orphan.last) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                        }
+                    }
+                }
             }
             RawEvent::ProcEnd { pid, created } => {
                 if let Some(p) = self.procs.get_mut(&pid) {
@@ -250,6 +283,31 @@ impl Counters {
                         p.ended = Some(Instant::now());
                     }
                 }
+            }
+            RawEvent::Present { pid, timestamp_us } => {
+                if !self.procs.contains_key(&pid) {
+                    self.learn_names(pid);
+                }
+                let created = self.procs.get(&pid).map_or(0, |p| p.created);
+                let luid = self
+                    .flows
+                    .keys()
+                    .find(|&&(fp, fc, _)| fp == pid && fc == created)
+                    .map_or(0, |&(_, _, luid)| luid);
+                let f = self.flows.entry((pid, created, luid)).or_default();
+                f.present_count = f.present_count.saturating_add(1);
+                if f.last_present_ts_us > 0 && timestamp_us > f.last_present_ts_us {
+                    let delta = (timestamp_us - f.last_present_ts_us).min(2_000_000) as u32;
+                    if delta > 0 {
+                        f.present_last_us = if f.present_last_us == 0 {
+                            delta
+                        } else {
+                            ((f.present_last_us as u64 * 3 + delta as u64) / 4) as u32
+                        };
+                    }
+                }
+                f.last_present_ts_us = timestamp_us;
+                f.last = Some(Instant::now());
             }
             RawEvent::Net { pid, bytes, received, local_len, local, remote_len, remote } => {
                 let (Some(l), r) = (
@@ -338,6 +396,8 @@ impl Counters {
                 luid: *luid,
                 total: f.total,
                 internet: f.internet,
+                present_count: f.present_count,
+                present_last_us: f.present_last_us,
                 ..Default::default()
             };
             match proc_ {
@@ -357,6 +417,7 @@ impl Counters {
             *slot = AdapterCounters { luid, internet };
         }
         table.header.error = u32::from(!health.active.load(Ordering::Acquire));
+        omnimeter_ipc::set_wide(&mut table.header.error_text, &health.error());
         table.header.events_lost = health.latest_lost.load(Ordering::Relaxed);
         table.header.counted = health.counted.load(Ordering::Relaxed);
         table.header.flow_count = flows.len() as u32;

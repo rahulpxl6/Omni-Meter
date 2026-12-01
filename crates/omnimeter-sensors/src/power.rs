@@ -190,8 +190,8 @@ impl PowerSampler {
                     )
                     .is_ok()
                 };
-                self.cache.reset_metadata(tag);
                 if ok_bi {
+                    self.cache.reset_metadata(tag);
                     self.cache.absolute_units = bi.Capabilities & windows::Win32::System::Power::BATTERY_CAPACITY_RELATIVE == 0;
                     self.cache.design_mwh = if bi.DesignedCapacity == u32::MAX { 0 } else { bi.DesignedCapacity };
                     self.cache.full_mwh = if bi.FullChargedCapacity == u32::MAX { 0 } else { bi.FullChargedCapacity };

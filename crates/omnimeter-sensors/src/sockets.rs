@@ -4,12 +4,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
-    TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+    MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::Networking::WinSock::{
-    GetNameInfoW, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
-    NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA, socklen_t,
+    GetNameInfoW, WSACleanup, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR,
+    IN_ADDR_0, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA,
+    socklen_t,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,11 +165,73 @@ pub fn list_udp_v4() -> Vec<TcpSocketRow> {
     Vec::new()
 }
 
+pub fn list_udp_v6() -> Vec<TcpSocketRow> {
+    let mut size = 16 * 1024u32;
+    for _ in 0..4 {
+        let mut buf = vec![0u8; size as usize];
+        let ret = unsafe {
+            GetExtendedUdpTable(
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut size,
+                false,
+                AF_INET6.0 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+            continue;
+        }
+        if ret != NO_ERROR.0 {
+            break;
+        }
+        let table = unsafe { &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID) };
+        let count = table.dwNumEntries as usize;
+        let max_rows = buf
+            .len()
+            .saturating_sub(std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table))
+            / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+        let count = count.min(max_rows);
+        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
+        return rows
+            .iter()
+            .map(|r: &MIB_UDP6ROW_OWNER_PID| TcpSocketRow {
+                pid: r.dwOwningPid,
+                proto: "UDPv6",
+                local_addr: Ipv6Addr::from(r.ucLocalAddr).to_string(),
+                local_port: u16::from_be(r.dwLocalPort as u16),
+                remote_addr: "*".into(),
+                remote_port: 0,
+                state: "UDP",
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
 pub fn list_all_sockets() -> Vec<TcpSocketRow> {
     let mut all = list_tcp_v4();
     all.extend(list_tcp_v6());
     all.extend(list_udp_v4());
+    all.extend(list_udp_v6());
     all
+}
+
+pub fn dns_lookup_timed(host: &str) -> Result<(Vec<String>, f32), String> {
+    use std::net::ToSocketAddrs;
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("Empty host".into());
+    }
+    let started = std::time::Instant::now();
+    let addrs = (host, 0)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed: {e}"))?;
+    let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+    let mut ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
+    ips.sort();
+    ips.dedup();
+    Ok((ips, elapsed_ms))
 }
 
 /// Resolves a numeric IPv4/IPv6 string to its PTR hostname using WinSock `GetNameInfoW`.
@@ -227,11 +290,12 @@ pub fn reverse_dns(ip: &str) -> Option<String> {
                 )
             }
         };
+        let end = host.iter().position(|&c| c == 0).unwrap_or(host.len());
+        let name = String::from_utf16_lossy(&host[..end]).trim().to_string();
+        let _ = WSACleanup();
         if rc != 0 {
             return None;
         }
-        let end = host.iter().position(|&c| c == 0).unwrap_or(host.len());
-        let name = String::from_utf16_lossy(&host[..end]).trim().to_string();
         (!name.is_empty()).then_some(name)
     }
 }

@@ -298,9 +298,11 @@ impl NetSampler {
         self.selection = Some(sel.clone());
         self.active = match sel {
             Connection::All => {
-                let usable: Vec<_> = self.adapters.iter().filter(|a| a.up && a.kind != AdapterKind::Virtual).collect();
-                let has_physical = usable.iter().any(|a| matches!(a.kind, AdapterKind::WiFi | AdapterKind::Ethernet));
-                usable.into_iter().filter(|a| !has_physical || a.kind != AdapterKind::VpnTunnel).map(|a| a.luid).collect()
+                self.adapters
+                    .iter()
+                    .filter(|a| a.up && a.kind != AdapterKind::Virtual)
+                    .map(|a| a.luid)
+                    .collect()
             },
             Connection::Adapter { id, .. } => self
                 .adapters
@@ -360,7 +362,7 @@ impl NetSampler {
             }
             self.prev.insert(luid, (r, t, now));
         }
-        reading.measured = observed > 0 && observed == self.active.len();
+        reading.measured = observed > 0;
         reading
     }
 }

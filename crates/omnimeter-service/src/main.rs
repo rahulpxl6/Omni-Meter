@@ -74,13 +74,21 @@ pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>) {
         let mut session = match etw::Session::start() {
             Ok(s) => s,
             Err((code, text)) => {
-                note(&format!("{text} ({code})"));
+                let err = format!("{text} ({code})");
+                shared.set_error(&err);
+                note(&err);
                 wait(30);
                 continue;
             }
         };
+        shared.set_error("");
+        shared.dropped.store(0, Ordering::Relaxed);
         note("OmniMeter ETW trace started");
-        let consumer = std::thread::spawn(move || etw::consume(shared));
+        let consumer = std::thread::spawn(move || {
+            if let Err(err) = etw::consume(shared) {
+                shared.set_error(&err);
+            }
+        });
         std::thread::sleep(Duration::from_millis(400));
         session.request_rundown();
 

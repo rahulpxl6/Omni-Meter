@@ -20,7 +20,6 @@ use windows::Win32::System::Services::{
     SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS,
     SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32, StartServiceW,
 };
-use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
@@ -94,11 +93,7 @@ fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
 }
 
 fn logical_cpu_count() -> f64 {
-    unsafe {
-        let mut si = SYSTEM_INFO::default();
-        GetSystemInfo(&mut si);
-        (si.dwNumberOfProcessors.max(1)) as f64
-    }
+    crate::cpu::logical_processor_count().max(1) as f64
 }
 
 #[derive(Clone, Debug, Default)]
@@ -297,7 +292,7 @@ impl ProcessMonitor {
                     path,
                     threads: entry.number_of_threads,
                     ram_bytes: entry.working_set_size as u64,
-                    private_bytes: entry.private_page_count as u64,
+                    private_bytes: (entry.private_page_count as u64).saturating_mul(4096),
                     cpu_pct,
                     down_bps: etw.map_or(0.0, |a| a.down_bps),
                     up_bps: etw.map_or(0.0, |a| a.up_bps),
@@ -815,10 +810,165 @@ pub fn open_file_location(path: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let clean = trimmed.split(" -").next().unwrap_or(trimmed).trim();
+    let clean = if std::path::Path::new(trimmed).exists() {
+        trimmed
+    } else if let Some(ix) = trimmed.to_ascii_lowercase().find(".exe") {
+        trimmed[..ix + 4].trim()
+    } else {
+        trimmed
+    };
     let _ = std::process::Command::new("explorer.exe")
         .arg(format!("/select,{clean}"))
         .spawn();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupEntry {
+    pub name: String,
+    pub command: String,
+    pub scope: &'static str,
+    pub enabled: bool,
+    pub reg_path: String,
+}
+
+fn is_startup_approved_enabled(root: windows::Win32::System::Registry::HKEY, subkey: &str, name: &str) -> bool {
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ};
+    unsafe {
+        let mut h = HKEY::default();
+        let sub = HSTRING::from(subkey);
+        if RegOpenKeyExW(root, &sub, 0, KEY_READ, &mut h).is_err() {
+            return true;
+        }
+        let val_name = HSTRING::from(name);
+        let mut data = [0u8; 32];
+        let mut len = data.len() as u32;
+        let ok = RegQueryValueExW(h, &val_name, None, None, Some(data.as_mut_ptr()), Some(&mut len)).is_ok();
+        let _ = RegCloseKey(h);
+        if ok && len >= 1 {
+            matches!(data[0], 0x02 | 0x06 | 0x00)
+        } else {
+            true
+        }
+    }
+}
+
+fn read_run_registry_scope(
+    root: windows::Win32::System::Registry::HKEY,
+    run_key: &str,
+    approved_key: &str,
+    scope: &'static str,
+    out: &mut Vec<StartupEntry>,
+) {
+    use windows::Win32::System::Registry::{RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, KEY_READ};
+    unsafe {
+        let mut h = HKEY::default();
+        let sub = HSTRING::from(run_key);
+        if RegOpenKeyExW(root, &sub, 0, KEY_READ, &mut h).is_err() {
+            return;
+        }
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut val_type = 0u32;
+            let mut data_buf = [0u8; 2048];
+            let mut data_len = data_buf.len() as u32;
+            let err = RegEnumValueW(
+                h,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                Some(&mut val_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            );
+            index += 1;
+            if err.is_err() {
+                break;
+            }
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let wide_len = (data_len as usize) / 2;
+            let words: Vec<u16> = data_buf[..wide_len * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&w| w != 0)
+                .collect();
+            let command = String::from_utf16_lossy(&words);
+            let enabled = is_startup_approved_enabled(root, approved_key, &name);
+            out.push(StartupEntry {
+                name,
+                command,
+                scope,
+                enabled,
+                reg_path: approved_key.to_string(),
+            });
+        }
+        let _ = RegCloseKey(h);
+    }
+}
+
+pub fn list_startup_items() -> Vec<StartupEntry> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let mut out = Vec::new();
+    read_run_registry_scope(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        "Current User",
+        &mut out,
+    );
+    read_run_registry_scope(
+        HKEY_LOCAL_MACHINE,
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        "Local Machine",
+        &mut out,
+    );
+    read_run_registry_scope(
+        HKEY_LOCAL_MACHINE,
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+        "Machine (32-bit)",
+        &mut out,
+    );
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+pub fn set_startup_enabled(item: &StartupEntry, enable: bool) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE,
+    };
+    let root = if item.scope == "Current User" {
+        HKEY_CURRENT_USER
+    } else {
+        HKEY_LOCAL_MACHINE
+    };
+    unsafe {
+        let mut h = HKEY::default();
+        let sub = HSTRING::from(&item.reg_path);
+        RegCreateKeyExW(
+            root,
+            &sub,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut h,
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("Cannot open startup approval key (try running as Administrator for system items): {e}"))?;
+        let mut data = [0u8; 12];
+        data[0] = if enable { 0x02 } else { 0x03 };
+        let val_name = HSTRING::from(&item.name);
+        let res = RegSetValueExW(h, &val_name, 0, REG_BINARY, Some(&data));
+        let _ = RegCloseKey(h);
+        res.ok().map_err(|e| format!("Failed updating startup state: {e}"))
+    }
 }
 
 /// Summarizes OmniMeter's own CPU and working-set footprint from sampled process entries.

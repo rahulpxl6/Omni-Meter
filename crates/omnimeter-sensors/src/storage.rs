@@ -23,6 +23,9 @@ const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 struct PrevPerf {
     read: u64,
     write: u64,
+    idle_100ns: i64,
+    rw_100ns: i64,
+    rw_ops: u32,
     at: Instant,
 }
 
@@ -54,26 +57,28 @@ impl DiskSampler {
         let now = Instant::now();
         // Refresh volume geometry, hardware names, & temperature every 6 ticks (6s).
         if self.tick.is_multiple_of(6) || self.cached.is_empty() {
-            let prev_rates: HashMap<String, (f32, f32)> = self
+            let prev_rates: HashMap<String, (f32, f32, f32, f32)> = self
                 .cached
                 .iter()
-                .map(|d| (d.mount.clone(), (d.read_bps, d.write_bps)))
+                .map(|d| (d.mount.clone(), (d.read_bps, d.write_bps, d.active_pct, d.latency_ms)))
                 .collect();
             self.cached = sample_volume_geometry();
             self.temperature_timestamp_ms = chrono::Utc::now().timestamp_millis();
             for d in &mut self.cached {
-                if let Some(&(r, w)) = prev_rates.get(&d.mount) {
+                if let Some(&(r, w, a, l)) = prev_rates.get(&d.mount) {
                     d.read_bps = r;
                     d.write_bps = w;
+                    d.active_pct = a;
+                    d.latency_ms = l;
                 }
             }
         }
         self.tick += 1;
 
         for disk in &mut self.cached {
-            disk.read_bps = f32::NAN;
-            disk.write_bps = f32::NAN;
-            if let Some((read_bytes, write_bytes)) = volume_io_counters(&disk.mount) {
+            if let Some((read_bytes, write_bytes, idle_100ns, rw_100ns, rw_ops)) =
+                volume_io_counters(&disk.mount)
+            {
                 if let Some(prev) = self.prev.get_mut(&disk.mount) {
                     let dt = now.duration_since(prev.at).as_secs_f64();
                     if dt > 0.05 {
@@ -84,9 +89,25 @@ impl DiskSampler {
                             let (read, write) = (dr as f64 / dt, dw as f64 / dt);
                             disk.read_bps = read as f32;
                             disk.write_bps = write as f32;
+                            let d_idle = (idle_100ns - prev.idle_100ns).max(0) as f64 / 10_000_000.0;
+                            let busy = ((dt - d_idle) / dt * 100.0).clamp(0.0, 100.0);
+                            disk.active_pct = busy as f32;
+                            let d_ops = rw_ops.saturating_sub(prev.rw_ops);
+                            let d_rw = (rw_100ns - prev.rw_100ns).max(0) as f64 / 10_000.0;
+                            disk.latency_ms = if d_ops > 0 {
+                                (d_rw / d_ops as f64).clamp(0.0, 999.9) as f32
+                            } else {
+                                0.0
+                            };
+                        } else {
+                            disk.read_bps = f32::NAN;
+                            disk.write_bps = f32::NAN;
                         }
                         prev.read = read_bytes;
                         prev.write = write_bytes;
+                        prev.idle_100ns = idle_100ns;
+                        prev.rw_100ns = rw_100ns;
+                        prev.rw_ops = rw_ops;
                         prev.at = now;
                     }
                 } else {
@@ -94,10 +115,19 @@ impl DiskSampler {
                     disk.write_bps = f32::NAN;
                     self.prev.insert(
                         disk.mount.clone(),
-                        PrevPerf { read: read_bytes, write: write_bytes, at: now },
+                        PrevPerf {
+                            read: read_bytes,
+                            write: write_bytes,
+                            idle_100ns,
+                            rw_100ns,
+                            rw_ops,
+                            at: now,
+                        },
                     );
                 }
             } else {
+                disk.read_bps = f32::NAN;
+                disk.write_bps = f32::NAN;
                 self.prev.remove(&disk.mount);
             }
         }
@@ -118,7 +148,7 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let slice = &buf[..n.min(buf.len())];
-    let mut phys_cache: HashMap<u32, (String, Option<f32>)> = HashMap::new();
+    let mut phys_cache: HashMap<u32, (String, String, Option<f32>, f32)> = HashMap::new();
 
     while start < slice.len() {
         let Some(rel_end) = slice[start..].iter().position(|&c| c == 0) else { break };
@@ -139,28 +169,37 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
         };
         if ok && total > 0 {
             let mut model = mount.clone();
+            let mut bus_type = String::new();
             let mut temp_c = 0.0_f32;
+            let mut wear_pct = 0.0_f32;
             let mut physical_index = u32::MAX;
             if let Some(disk_idx) = volume_physical_disk(&mount) {
                 physical_index = disk_idx;
-                let (hw_name, hw_temp) = phys_cache
+                let (hw_name, hw_bus, hw_temp, hw_wear) = phys_cache
                     .entry(disk_idx)
                     .or_insert_with(|| {
-                        let desc = physical_drive_model(disk_idx).unwrap_or_default();
+                        let (desc, bus) = physical_drive_model_and_bus(disk_idx).unwrap_or_default();
                         let temp = physical_drive_temp(disk_idx);
-                        (desc, temp)
+                        let wear = physical_drive_wear(disk_idx).unwrap_or(0.0);
+                        (desc, bus, temp, wear)
                     });
                 if !hw_name.is_empty() {
                     model = hw_name.clone();
                 }
+                if !hw_bus.is_empty() {
+                    bus_type = hw_bus.clone();
+                }
                 if let Some(t) = *hw_temp {
                     temp_c = t;
                 }
+                wear_pct = *hw_wear;
             }
             out.push(LiveDisk {
                 model,
                 mount,
+                bus_type,
                 temp_c,
+                wear_pct,
                 free_bytes: free,
                 total_bytes: total,
                 physical_index,
@@ -215,7 +254,7 @@ fn volume_physical_disk(mount: &str) -> Option<u32> {
     }
 }
 
-fn physical_drive_model(index: u32) -> Option<String> {
+fn physical_drive_model_and_bus(index: u32) -> Option<(String, String)> {
     let path = HSTRING::from(format!(r"\\.\PhysicalDrive{index}"));
     let h = unsafe {
         CreateFileW(
@@ -280,21 +319,23 @@ fn physical_drive_model(index: u32) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    let bus = if desc.BusType == BusTypeNvme {
-        "NVMe · "
+    let (bus, bus_short) = if desc.BusType == BusTypeNvme {
+        ("NVMe · ", "NVMe")
     } else if desc.BusType == BusTypeSata {
-        "SATA · "
+        ("SATA · ", "SATA")
     } else if desc.BusType == BusTypeUsb {
-        "USB · "
+        ("USB · ", "USB")
     } else if desc.BusType.0 == 8 {
-        "RAID · "
+        ("RAID · ", "RAID")
+    } else if desc.BusType.0 == 14 {
+        ("Virtual · ", "Virtual")
     } else {
-        ""
+        ("", "Disk")
     };
-    Some(format!("{bus}{name}"))
+    Some((format!("{bus}{name}"), bus_short.to_string()))
 }
 
-fn volume_io_counters(mount: &str) -> Option<(u64, u64)> {
+fn volume_io_counters(mount: &str) -> Option<(u64, u64, i64, i64, u32)> {
     let dev = format!(r"\\.\{}", mount.trim_end_matches('\\'));
     let path = HSTRING::from(dev);
     let h = unsafe {
@@ -331,10 +372,84 @@ fn volume_io_counters(mount: &str) -> Option<(u64, u64)> {
         let _ = CloseHandle(h);
     }
     if ok && (bytes as usize) >= std::mem::size_of::<DISK_PERFORMANCE>() {
-        Some((u64::try_from(perf.BytesRead).ok()?, u64::try_from(perf.BytesWritten).ok()?))
+        Some((
+            u64::try_from(perf.BytesRead).ok()?,
+            u64::try_from(perf.BytesWritten).ok()?,
+            perf.IdleTime,
+            perf.ReadTime.saturating_add(perf.WriteTime),
+            perf.ReadCount.saturating_add(perf.WriteCount),
+        ))
     } else {
         None
     }
+}
+
+/// Queries NVMe SMART Health Log (`0x02`) PercentageUsed (0..=100+ %) via Windows native IOCTL.
+pub fn physical_drive_wear(index: u32) -> Option<f32> {
+    use windows::Win32::System::Ioctl::{
+        ProtocolTypeNvme, StorageDeviceProtocolSpecificProperty, STORAGE_PROTOCOL_DATA_DESCRIPTOR,
+        STORAGE_PROTOCOL_SPECIFIC_DATA,
+    };
+    let path = HSTRING::from(format!(r"\\.\PhysicalDrive{index}"));
+    let h = unsafe {
+        CreateFileW(
+            &path,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    }
+    .ok()?;
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    #[repr(C)]
+    struct NvmeHealthQuery {
+        query: STORAGE_PROPERTY_QUERY,
+        protocol: STORAGE_PROTOCOL_SPECIFIC_DATA,
+        data: [u8; 512],
+    }
+    let mut buf = vec![0u8; std::mem::size_of::<NvmeHealthQuery>()];
+    unsafe {
+        let q = &mut *(buf.as_mut_ptr() as *mut STORAGE_PROPERTY_QUERY);
+        q.PropertyId = StorageDeviceProtocolSpecificProperty;
+        q.QueryType = PropertyStandardQuery;
+        let p = &mut *(q.AdditionalParameters.as_mut_ptr() as *mut STORAGE_PROTOCOL_SPECIFIC_DATA);
+        p.ProtocolType = ProtocolTypeNvme;
+        p.DataType = 2; // NVMeDataTypeLogPage
+        p.ProtocolDataRequestValue = 2; // SMART / Health Information Log
+        p.ProtocolDataRequestSubValue = 0;
+        p.ProtocolDataOffset = std::mem::size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32;
+        p.ProtocolDataLength = 512;
+    }
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(buf.as_ptr() as *const _),
+            buf.len() as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            buf.len() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if !ok || (bytes as usize) < std::mem::size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() + 8 {
+        return None;
+    }
+    let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_PROTOCOL_DATA_DESCRIPTOR) };
+    let data_off = desc.ProtocolSpecificData.ProtocolDataOffset as usize
+        + std::mem::offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
+    let smart_byte_5 = buf.get(data_off + 5).copied()?;
+    Some((smart_byte_5 as f32).clamp(0.0, 255.0))
 }
 
 pub fn physical_drive_temp(index: u32) -> Option<f32> {
@@ -375,13 +490,21 @@ pub fn physical_drive_temp(index: u32) -> Option<f32> {
         return None;
     }
     let desc = unsafe { &*(out_buf.as_ptr() as *const STORAGE_TEMPERATURE_DATA_DESCRIPTOR) };
-    if desc.InfoCount > 0 {
-        let temp = desc.TemperatureInfo[0].Temperature;
-        if (1..130).contains(&temp) {
-            return Some(temp as f32);
+    let count = (desc.InfoCount as usize).min(
+        (out_buf.len() - std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo))
+            / std::mem::size_of::<windows::Win32::System::Ioctl::STORAGE_TEMPERATURE_INFO>(),
+    );
+    let mut best: Option<f32> = None;
+    for i in 0..count {
+        let t = unsafe {
+            let base = desc.TemperatureInfo.as_ptr().add(i);
+            (*base).Temperature
+        };
+        if (1..130).contains(&t) {
+            best = Some(best.map_or(t as f32, |m| m.max(t as f32)));
         }
     }
-    None
+    best
 }
 
 #[cfg(test)]

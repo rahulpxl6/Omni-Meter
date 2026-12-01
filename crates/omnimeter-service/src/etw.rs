@@ -2,6 +2,7 @@
 //! Kernel-Network, Kernel-Process, and Kernel-DiskIo.
 
 use super::counters::RawEvent;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc::SyncSender, Mutex};
@@ -11,10 +12,12 @@ use windows::Win32::System::Diagnostics::Etw::*;
 
 pub const NETWORK: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
 pub const PROCESS: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+pub const DXGI: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
 const SESSION: PCWSTR = w!("OmniMeter-KernelTelemetry");
 const SESSION_NAME: &str = "OmniMeter-KernelTelemetry";
 const NETWORK_KEYWORDS: u64 = 0x10 | 0x20;
 const PROCESS_KEYWORDS: u64 = 0x10;
+const DXGI_EVENTS_KEYWORD: u64 = 0x2;
 
 #[derive(Clone, Copy, Debug)]
 struct NetLayout {
@@ -25,9 +28,13 @@ struct NetLayout {
     remote: (usize, usize),
 }
 
+thread_local! {
+    static NET_LAYOUTS: RefCell<HashMap<(u16, u8), Option<NetLayout>>> = RefCell::new(HashMap::new());
+}
+
 pub struct Shared {
     tx: SyncSender<RawEvent>,
-    layouts: Mutex<HashMap<(u16, u8), Option<NetLayout>>>,
+    pub last_error: Mutex<String>,
     pub active: std::sync::atomic::AtomicBool,
     pub counted: AtomicU32,
     pub dropped: AtomicU64,
@@ -38,12 +45,23 @@ impl Shared {
     pub fn new(tx: SyncSender<RawEvent>) -> Self {
         Self {
             tx,
-            layouts: Mutex::new(HashMap::new()),
+            last_error: Mutex::new(String::new()),
             active: std::sync::atomic::AtomicBool::new(false),
             counted: AtomicU32::new(0),
             dropped: AtomicU64::new(0),
             latest_lost: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_error(&self, msg: &str) {
+        if let Ok(mut g) = self.last_error.lock() {
+            g.clear();
+            g.push_str(msg);
+        }
+    }
+
+    pub fn error(&self) -> String {
+        self.last_error.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     fn send(&self, ev: RawEvent) {
@@ -123,6 +141,7 @@ impl Session {
                 EnableTraceEx2(s.handle, &PROCESS, enable, level, PROCESS_KEYWORDS, 0, 0, None),
                 "Enabling process events",
             )?;
+            let _ = EnableTraceEx2(s.handle, &DXGI, enable, level, DXGI_EVENTS_KEYWORD, 0, 0, None);
             Ok(s)
         }
     }
@@ -200,6 +219,14 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
         network_event(shared, rec);
     } else if provider == PROCESS {
         process_event(shared, rec);
+    } else if provider == DXGI && rec.EventHeader.EventDescriptor.Id == 42 {
+        let pid = rec.EventHeader.ProcessId;
+        if pid > 4 {
+            shared.send(RawEvent::Present {
+                pid,
+                timestamp_us: rec.EventHeader.TimeStamp / 10,
+            });
+        }
     }
 }
 
@@ -217,12 +244,12 @@ fn read_u32(data: &[u8], at: usize) -> Option<u32> {
 
 unsafe fn network_event(shared: &Shared, rec: &EVENT_RECORD) {
     let d = &rec.EventHeader.EventDescriptor;
-    let layout = {
-        let Ok(mut layouts) = shared.layouts.lock() else { return };
+    let layout = NET_LAYOUTS.with(|cell| {
+        let mut layouts = cell.borrow_mut();
         *layouts
             .entry((d.Id, d.Version))
             .or_insert_with(|| network_layout(rec))
-    };
+    });
     let Some(l) = layout else { return };
     let data = payload(rec);
     let (Some(pid), Some(size)) = (read_u32(data, l.pid), read_u32(data, l.size)) else { return };
@@ -249,8 +276,10 @@ unsafe fn network_event(shared: &Shared, rec: &EVENT_RECORD) {
 
 fn direction(opcode: u8) -> Option<bool> {
     match opcode {
-        10 | 42 => Some(false),
-        11 | 43 => Some(true),
+        // TCPv4 Send (10), TCPv6 Send (26), UDPv4 Send (42), UDPv6 Send (58)
+        10 | 26 | 42 | 58 => Some(false),
+        // TCPv4 Recv (11), TCPv6 Recv (27), UDPv4 Recv (43), UDPv6 Recv (59)
+        11 | 27 | 43 | 59 => Some(true),
         _ => None,
     }
 }

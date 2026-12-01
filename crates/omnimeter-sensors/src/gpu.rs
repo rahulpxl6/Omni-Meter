@@ -308,9 +308,16 @@ impl AdlApi {
             }
             let (gpu, aux) = self.read_adapter(*index, name);
             if let Some(gpu) = gpu { gpus.push(gpu); }
-            if aux.cpu_temp_c.is_some() { processor_sources.push(aux); }
+            if aux.cpu_temp_c.is_some() || aux.package_power_w.is_some() || aux.soc_temp_c.is_some() {
+                processor_sources.push(aux);
+            }
         }
-        let aux = if processor_sources.len() == 1 { processor_sources[0] } else { AdlAuxSensors::default() };
+        let aux = processor_sources
+            .iter()
+            .copied()
+            .find(|a| a.cpu_temp_c.is_some())
+            .or_else(|| processor_sources.first().copied())
+            .unwrap_or_default();
         (gpus, aux)
     }
 
@@ -441,8 +448,8 @@ impl PdhGpuUtil {
     }
 
     /// Returns total utilization grouped by adapter LUID string (e.g. `0x0000c556`) and overall peak.
-    fn sample_by_luid(&self) -> HashMap<String, f32> {
-        let mut map: HashMap<String, f32> = HashMap::new();
+    fn sample_by_luid(&self) -> HashMap<String, PdhGpuBreakdown> {
+        let mut map: HashMap<String, PdhGpuBreakdown> = HashMap::new();
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
                 return map;
@@ -472,7 +479,7 @@ impl PdhGpuUtil {
                 return map;
             }
             let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
-            // Sum per (luid, engine) first, then take max across engine types for each LUID.
+            // Sum per (luid, engine) first, then collect max 3D/overall + Copy/Encode/Decode per LUID.
             let mut eng_sums: HashMap<(String, String), f32> = HashMap::new();
             for item in items {
                 if item.FmtValue.CStatus > 1 || item.szName.is_null() {
@@ -489,14 +496,30 @@ impl PdhGpuUtil {
                 let eng = eng.to_string();
                 *eng_sums.entry((luid, eng)).or_insert(0.0) += val;
             }
-            for ((luid, _), sum) in eng_sums {
+            for ((luid, eng), sum) in eng_sums {
                 let capped = sum.clamp(0.0, 100.0);
-                let cur = map.entry(luid).or_insert(0.0);
-                *cur = cur.max(capped);
+                let cur = map.entry(luid).or_default();
+                cur.max_any = cur.max_any.max(capped);
+                let eng_kind = eng.rsplit('_').next().unwrap_or("");
+                if eng_kind.starts_with("Copy") {
+                    cur.copy = cur.copy.max(capped);
+                } else if eng_kind.contains("Encode") {
+                    cur.encode = cur.encode.max(capped);
+                } else if eng_kind.contains("Decode") {
+                    cur.decode = cur.decode.max(capped);
+                }
             }
         }
         map
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PdhGpuBreakdown {
+    max_any: f32,
+    copy: f32,
+    encode: f32,
+    decode: f32,
 }
 
 impl Drop for PdhGpuUtil {
@@ -618,10 +641,13 @@ impl GpuSampler {
 
         if let Some(map) = pdh_map {
             for (g, luid) in &mut gpus_with_luid {
-                if g.util_3d_pct < 0.0 {
-                    if let Some(&u) = map.get(luid) {
-                        g.util_3d_pct = u;
+                if let Some(&u) = map.get(luid) {
+                    if g.util_3d_pct < 0.0 {
+                        g.util_3d_pct = u.max_any;
                     }
+                    g.util_copy_pct = u.copy;
+                    g.util_encode_pct = u.encode;
+                    g.util_decode_pct = u.decode;
                 }
             }
         }
