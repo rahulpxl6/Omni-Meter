@@ -19,11 +19,14 @@ use omnimeter_sensors::{
     storage::DiskSampler,
     thermal::ThermalSampler,
 };
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex, mpsc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::PostMessageW,
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, PostMessageW},
 };
 
 pub(super) struct Frame {
@@ -64,7 +67,7 @@ pub(super) struct Sampler {
     pub refresh: bool,
 }
 
-fn spawn_hw_worker() -> (Arc<Mutex<HwSnapshot>>, mpsc::SyncSender<()>) {
+fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc::SyncSender<()>) {
     let shared = Arc::new(Mutex::new(HwSnapshot::default()));
     let state = Arc::clone(&shared);
     let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
@@ -121,7 +124,8 @@ fn spawn_hw_worker() -> (Arc<Mutex<HwSnapshot>>, mpsc::SyncSender<()>) {
                     };
                 }
 
-                match wake_rx.recv_timeout(Duration::from_millis(2200)) {
+                let sleep_ms = if throttled.load(Ordering::Relaxed) { 6500 } else { 2200 };
+                match wake_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -131,7 +135,13 @@ fn spawn_hw_worker() -> (Arc<Mutex<HwSnapshot>>, mpsc::SyncSender<()>) {
 }
 
 impl Sampler {
-    pub fn new(hwnd: HWND, probe_state: Arc<Mutex<probe::ProbeStatus>>, demo: bool) -> Self {
+    pub fn new(
+        hwnd: HWND,
+        probe_state: Arc<Mutex<probe::ProbeStatus>>,
+        gateway_state: Arc<Mutex<String>>,
+        throttled: Arc<AtomicBool>,
+        demo: bool,
+    ) -> Self {
         let window = hwnd.0 as isize;
         let (requests, queue) = mpsc::sync_channel::<(Config, bool)>(1);
         let (output, frames) = mpsc::sync_channel(1);
@@ -143,7 +153,7 @@ impl Sampler {
                 let mut apps = AppTracker::new();
                 let mut disk_io = ProcessIoSampler::default();
                 let ram_speed = memory::sample(None).speed_mts;
-                let (hw_shared, wake_hw) = spawn_hw_worker();
+                let (hw_shared, wake_hw) = spawn_hw_worker(throttled);
                 let mut tick = 0u64;
 
                 while let Ok((cfg, refresh)) = queue.recv() {
@@ -158,6 +168,22 @@ impl Sampler {
                     } else {
                         net.sample(&cfg.connection)
                     };
+                    let gw_ip = if cfg.ping_gateway {
+                        net.active()
+                            .iter()
+                            .flat_map(|a| a.gateways.iter())
+                            .find(|g| g.parse::<std::net::Ipv4Addr>().is_ok())
+                            .or_else(|| net.active().iter().flat_map(|a| a.gateways.iter()).next())
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if let Ok(mut g) = gateway_state.lock() {
+                        if *g != gw_ip {
+                            *g = gw_ip;
+                        }
+                    }
                     let mut cpu_r = cpu.sample();
                     let cpu_timestamp_ms = chrono::Utc::now().timestamp_millis();
                     let mut mem_r = memory::sample(Some(ram_speed));
@@ -214,9 +240,34 @@ impl Sampler {
                     }
 
                     let wan_opt = traffic.wan_rates;
+                    let (fps, frametime_ms) = if demo {
+                        (118.4, 8.4)
+                    } else {
+                        let fg_pid = unsafe {
+                            let fg = GetForegroundWindow();
+                            let mut pid = 0u32;
+                            if !fg.is_invalid() {
+                                GetWindowThreadProcessId(fg, Some(&mut pid));
+                            }
+                            pid
+                        };
+                        traffic
+                            .fps_by_pid
+                            .get(&fg_pid)
+                            .copied()
+                            .unwrap_or((f32::NAN, f32::NAN))
+                    };
                     let selected_gpu = gpu::select_gpu(&hw.gpus, &cfg.preferred_gpu)
                         .map(|(_, g)| g.clone())
                         .unwrap_or_default();
+
+                    let any_disk_io = hw
+                        .disks
+                        .iter()
+                        .any(|d| d.read_bps.is_finite() && d.write_bps.is_finite());
+                    let target_trimmed = cfg.ping_target.trim();
+                    let probe_fresh =
+                        probe.completed.is_some_and(|at| at.elapsed() < Duration::from_secs(6));
 
                     let mut valid_mask = 0u32;
                     if cpu_r.total_pct.is_finite() {
@@ -225,9 +276,7 @@ impl Sampler {
                     if mem_r.total_bytes > 0 {
                         valid_mask |= VALID_MEMORY;
                     }
-                    if !hw.disks.is_empty()
-                        && hw.disks.iter().all(|d| d.read_bps.is_finite() && d.write_bps.is_finite())
-                    {
+                    if any_disk_io {
                         valid_mask |= VALID_DISK_IO;
                     }
                     if !net_r.measured {
@@ -236,11 +285,15 @@ impl Sampler {
                     if wan_opt.is_some() {
                         valid_mask |= VALID_INTERNET;
                     }
-                    if probe.replied
-                        && probe.target == cfg.ping_target
-                        && probe.completed.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
-                    {
+                    if probe.replied && probe.target == target_trimmed && probe_fresh {
                         valid_mask |= VALID_PING;
+                    }
+                    if cfg.ping_gateway
+                        && !probe.gateway_ip.is_empty()
+                        && probe.gateway_rtt_ms.is_finite()
+                        && probe_fresh
+                    {
+                        valid_mask |= VALID_GATEWAY_PING;
                     }
                     if selected_gpu.util_3d_pct >= 0.0 {
                         valid_mask |= VALID_GPU;
@@ -267,23 +320,37 @@ impl Sampler {
                         valid_mask |= VALID_THERMAL;
                     }
 
-                    let disk_read_bps: f32 = if valid_mask & VALID_DISK_IO != 0 {
-                        hw.disks.iter().map(|d| d.read_bps).sum()
+                    let (disk_read_bps, disk_write_bps) = if valid_mask & VALID_DISK_IO != 0 {
+                        (
+                            hw.disks
+                                .iter()
+                                .filter(|d| d.read_bps.is_finite())
+                                .map(|d| d.read_bps)
+                                .sum(),
+                            hw.disks
+                                .iter()
+                                .filter(|d| d.write_bps.is_finite())
+                                .map(|d| d.write_bps)
+                                .sum(),
+                        )
                     } else {
-                        f32::NAN
-                    };
-                    let disk_write_bps: f32 = if valid_mask & VALID_DISK_IO != 0 {
-                        hw.disks.iter().map(|d| d.write_bps).sum()
-                    } else {
-                        f32::NAN
+                        (f32::NAN, f32::NAN)
                     };
                     let sample = TelemetrySample {
                         timestamp_ms: now,
                         cpu_timestamp_ms: if cpu_r.total_pct.is_finite() { cpu_timestamp_ms } else { 0 },
                         memory_timestamp_ms: if mem_r.total_bytes > 0 { memory_timestamp_ms } else { 0 },
-                        gpu_timestamp_ms: hw.gpu_timestamp_ms,
-                        thermal_timestamp_ms: hw.package_timestamp_ms,
-                        disk_timestamp_ms: hw.disk_timestamp_ms,
+                        gpu_timestamp_ms: if !hw.gpus.is_empty() && selected_gpu.util_3d_pct >= 0.0 {
+                            hw.gpu_timestamp_ms
+                        } else {
+                            0
+                        },
+                        thermal_timestamp_ms: if valid_mask & VALID_THERMAL != 0 {
+                            hw.package_timestamp_ms
+                        } else {
+                            0
+                        },
+                        disk_timestamp_ms: if any_disk_io { hw.disk_timestamp_ms } else { 0 },
                         disk_temperature_timestamp_ms: hw.disk_temp_timestamp_ms,
                         probe_timestamp_ms: probe.timestamp_ms,
                         probe_attempt: probe.attempt,
@@ -314,9 +381,20 @@ impl Sampler {
                         vram_total_bytes: selected_gpu.vram_total_bytes,
                         disk_read_bps,
                         disk_write_bps,
-                        ping_ms: if valid_mask & VALID_PING != 0 { probe.rtt_ms } else { 0.0 },
+                        ping_ms: if valid_mask & VALID_PING != 0 {
+                            probe.rtt_ms
+                        } else {
+                            f32::NAN
+                        },
+                        gateway_ping_ms: if valid_mask & VALID_GATEWAY_PING != 0 {
+                            probe.gateway_rtt_ms
+                        } else {
+                            f32::NAN
+                        },
                         jitter_ms: probe.jitter_ms,
                         packet_loss_pct: probe.loss_pct,
+                        fps,
+                        frametime_ms,
                         battery_pct: hw.power.percent,
                         battery_watts: hw.power.watts,
                         battery_health_pct: hw.power.health_pct,

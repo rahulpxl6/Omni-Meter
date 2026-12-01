@@ -25,6 +25,7 @@ pub const EV_RIGHT_CLICK: usize = 4;
 pub const EV_MOVED: usize = 5;
 pub const EV_DESTROYED: usize = 6;
 pub const EV_SINGLE_CLICK: usize = 7;
+pub const EV_DPI_CHANGED: usize = 8;
 
 const CLASS: PCWSTR = w!("OmniMeter.TaskbarBar");
 const CLICK_TIMER: usize = 1;
@@ -38,6 +39,7 @@ thread_local! {
     static PENDING_CLICK: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static TRACKING: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static DRAGGING: Cell<bool> = const { Cell::new(false) };
+    static DRAGGING_HWND: Cell<isize> = const { Cell::new(0) };
     static PRESSED: Cell<Option<(isize, POINT)>> = const { Cell::new(None) };
 }
 
@@ -67,6 +69,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     {
                         PRESSED.set(None);
                         DRAGGING.set(true);
+                        DRAGGING_HWND.set(key);
                         cancel_click(hwnd);
                         let mut before = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut before);
@@ -74,6 +77,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let coordinates = (cursor.x as u16 as u32) | ((cursor.y as u16 as u32) << 16);
                         SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(coordinates as isize));
                         DRAGGING.set(false);
+                        DRAGGING_HWND.set(0);
                         let mut after = RECT::default();
                         if GetWindowRect(hwnd, &mut after).is_ok() && (after.left, after.top) != (before.left, before.top) {
                             post(hwnd, EV_MOVED);
@@ -124,10 +128,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_LBUTTONDBLCLK => {
+            if !WAIT_DOUBLE_CLICK.load(Ordering::Acquire) {
+                let mut cursor = POINT::default();
+                if GetCursorPos(&mut cursor).is_ok() {
+                    PRESSED.set(Some((key, cursor)));
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
             PRESSED.set(None);
             cancel_click(hwnd);
             let _ = ReleaseCapture();
             post(hwnd, EV_DOUBLE_CLICK);
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            post(hwnd, EV_DPI_CHANGED);
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == CLICK_TIMER => {
@@ -233,6 +249,14 @@ impl Widget {
         }
     }
 
+    pub fn create_flyout() -> Option<Self> {
+        Self::create(true, true, None, None)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        DRAGGING_HWND.get() == self.hwnd.0 as isize
+    }
+
     pub fn alive(&self) -> bool {
         unsafe {
             if !IsWindow(self.hwnd).as_bool() {
@@ -281,6 +305,9 @@ impl Widget {
     }
 
     pub fn place_floating(&mut self, x: i32, y: i32, w: i32, h: i32, topmost: bool) {
+        if self.is_dragging() {
+            return;
+        }
         let (x, y) = Self::clamp_to_work_area(x, y, w, h);
         let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
         let stacking_changed = self.topmost != topmost;
@@ -298,16 +325,63 @@ impl Widget {
         }
     }
 
-    pub fn resize_floating(&mut self, w: i32, h: i32, topmost: bool) {
-        let cur = self.screen_rect();
-        self.place_floating(cur.left, cur.top, w, h, topmost);
-    }
-
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             if IsWindowVisible(self.hwnd).as_bool() != visible {
                 let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
+        }
+    }
+
+    /// Returns a sensible bottom-right primary work-area anchor when `floating_pos` is unset.
+    pub fn default_floating_origin(w: i32, h: i32) -> (i32, i32) {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(mon, &mut mi).as_bool()
+        };
+        if !ok {
+            return (80, 80);
+        }
+        let work = mi.rcWork;
+        (
+            (work.right - w - 16).max(work.left),
+            (work.bottom - h - 16).max(work.top),
+        )
+    }
+
+    /// Returns the work area (`rcWork`) of the monitor closest to `(x, y)`.
+    pub fn work_area_for(x: i32, y: i32, w: i32, h: i32) -> Option<RECT> {
+        let pt = POINT { x: x + w / 2, y: y + h / 2 };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(mon, &mut mi).as_bool()
+        };
+        ok.then_some(mi.rcWork)
+    }
+
+    /// Re-asserts topmost Z-order (for example above borderless fullscreen windows).
+    pub fn reassert_topmost(&self) {
+        if !self.topmost || !self.floating {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 

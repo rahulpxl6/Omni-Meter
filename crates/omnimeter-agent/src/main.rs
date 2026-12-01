@@ -30,8 +30,8 @@ fn hourly_app_archive_starts_at_local_midnight() {
 }
 use omnimeter_core::anim::{RowState, Track};
 use omnimeter_core::config::{
-    self, Config, MetricChip, MultiMonitorMode, OsdCorner, PaletteShortcut, PillClickAction,
-    PillGrouping, Placement,
+    self, Config, MetricChip, MultiMonitorMode, OsdCorner, OsdShortcut, PaletteShortcut,
+    PillClickAction, PillGrouping, Placement,
 };
 use omnimeter_core::limits;
 use omnimeter_core::sys::{self, APP_USER_MODEL_ID};
@@ -39,16 +39,15 @@ use omnimeter_core::{format, i18n};
 use omnimeter_ipc::control::{self, ControlCommand, ControlReply};
 use omnimeter_ipc::instance_suffix;
 use omnimeter_ipc::shm::{
-    BusWriter, PublishPayload, StudioPage, TelemetrySample,
-    VALID_PING,
+    BusWriter, LiveApp, PublishPayload, StudioPage, TelemetrySample, VALID_PING,
 };
 use omnimeter_sensors::memory;
 use omnimeter_sensors::network::NetReading;
 use omnimeter_sensors::probe;
-use omnimeter_storage::{self as tsdb, MinuteRecord, WriteMsg};
-use render::{PillRenderer, PillScene};
+use omnimeter_storage::{self as tsdb, AlertEventRow, MinuteRecord, WriteMsg};
+use render::{FlyoutAppRow, FlyoutScene, OsdScene, PillRenderer, PillScene};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,15 +55,25 @@ use taskbar::SharedTaskbars;
 use tray::Tray;
 use widget::Widget;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SPACE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SPACE,
+};
 use windows::Win32::UI::Shell::{
     SetCurrentProcessExplicitAppUserModelID, SHQueryUserNotificationState, QUNS_BUSY,
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -82,6 +91,11 @@ const WM_APP_SAMPLE: u32 = WM_APP + 7;
 const TIMER_TICK: usize = 1;
 const TIMER_ANIM: usize = 2;
 const HOTKEY_HUD_ID: i32 = 1001;
+const HOTKEY_OSD_ID: i32 = 1002;
+const WM_WTSSESSION_CHANGE_U: u32 = 0x02B1;
+const WTS_SESSION_LOCK_U: usize = 0x7;
+const WTS_SESSION_UNLOCK_U: usize = 0x8;
+const PBT_APMSUSPEND_U: usize = 0x0004;
 const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
 const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
@@ -131,6 +145,7 @@ fn build_scene<'a>(
     ping_ms: f32,
     down: RowState,
     up: RowState,
+    alert_active: bool,
     limit_fraction: Option<f32>,
     spark_down: &'a VecDeque<f32>,
     dark: bool,
@@ -155,10 +170,14 @@ fn build_scene<'a>(
         cpu_temp_c: sample.cpu_temp_c,
         ram_used_gb,
         ram_total_gb,
+        ram_used_bytes: sample.ram_used_bytes,
+        ram_total_bytes: sample.ram_total_bytes,
         gpu_pct: if sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { sample.gpu_pct } else { f32::NAN },
         gpu_temp_c: sample.gpu_temp_c,
         disk_bps: sample.disk_read_bps + sample.disk_write_bps,
         battery_pct: sample.measured_battery_pct(),
+        fps: sample.fps,
+        alert_active,
         limit_fraction,
         spark_down,
         dark,
@@ -192,6 +211,7 @@ struct Agent {
     cfg_mtime: Option<std::time::SystemTime>,
     sampler: sampling::Sampler,
     probe_target: Arc<Mutex<String>>,
+    throttled: Arc<AtomicBool>,
     writer: tsdb::HistoryWriter,
     bus: Option<BusWriter>,
     renderer: Option<PillRenderer>,
@@ -200,6 +220,9 @@ struct Agent {
     oem_charge_limit_pct: u32,
     widgets: Vec<Widget>,
     osd: Option<Widget>,
+    flyout: Option<Widget>,
+    flyout_hover_since: Option<Instant>,
+    flyout_anchor: Option<HWND>,
     tray: Tray,
     hover: bool,
     hover_t: f32,
@@ -211,6 +234,9 @@ struct Agent {
     up: Track,
     spark_down: VecDeque<f32>,
     last_sample: TelemetrySample,
+    last_probe: probe::ProbeStatus,
+    last_live_apps: Vec<LiveApp>,
+    dock_no_space: bool,
     bucket: MinuteRecord,
     minute_apps: std::collections::HashMap<String, tsdb::AppDelta>,
     ping_samples: Vec<f32>,
@@ -221,7 +247,8 @@ struct Agent {
     totals: Totals,
     notified: limits::Notified,
     limit_bar: Option<f32>,
-    last_alert_at: Option<Instant>,
+    alert_cooldowns: HashMap<&'static str, Instant>,
+    alert_active_until: Option<Instant>,
     high_cpu_secs: u32,
     battery_high_latched: bool,
     battery_low_latched: bool,
@@ -229,7 +256,10 @@ struct Agent {
     app_hour_totals: std::collections::HashMap<String, u64>,
     app_hour_alerted: std::collections::HashSet<String>,
     palette_shortcut_registered: bool,
+    osd_shortcut_registered: bool,
     last_alert_target: Option<(StudioPage, Option<&'static str>)>,
+    session_locked: bool,
+    battery_saver: bool,
     ticks: u64,
     label: (String, String),
     demo: bool,
@@ -239,7 +269,9 @@ impl Agent {
     fn new(hwnd: HWND, mut cfg: Config) -> Self {
         i18n::configure(&mut cfg.language);
         let probe_target = Arc::new(Mutex::new(cfg.ping_target.clone()));
-        let probe_state = probe::spawn_probe(probe_target.clone());
+        let gateway_ip = Arc::new(Mutex::new(String::new()));
+        let throttled = Arc::new(AtomicBool::new(false));
+        let probe_state = probe::spawn_probe_with_gateway(probe_target.clone(), gateway_ip.clone());
         let writer = tsdb::spawn_writer(config::db_path());
         let _ = writer.send(WriteMsg::Prune { keep_days: cfg.keep_minutes_days });
         let now = Local::now();
@@ -248,8 +280,9 @@ impl Agent {
         widget::set_wait_double_click(cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble);
         let mut agent = Self {
             hwnd,
-            sampler: sampling::Sampler::new(hwnd, probe_state, demo),
+            sampler: sampling::Sampler::new(hwnd, probe_state, gateway_ip, throttled.clone(), demo),
             probe_target,
+            throttled,
             writer,
             bus: BusWriter::create(),
             renderer: PillRenderer::new().ok(),
@@ -258,6 +291,9 @@ impl Agent {
             oem_charge_limit_pct: 0,
             widgets: Vec::new(),
             osd: None,
+            flyout: None,
+            flyout_hover_since: None,
+            flyout_anchor: None,
             tray: Tray::new(hwnd),
             hover: false,
             hover_t: 0.0,
@@ -269,6 +305,9 @@ impl Agent {
             up: Track::default(),
             spark_down: VecDeque::with_capacity(24),
             last_sample: TelemetrySample::default(),
+            last_probe: probe::ProbeStatus::default(),
+            last_live_apps: Vec::new(),
+            dock_no_space: false,
             bucket: MinuteRecord {
                 ts: now.timestamp() / 60 * 60,
                 day: now.format("%Y-%m-%d").to_string(),
@@ -290,7 +329,8 @@ impl Agent {
             },
             notified: limits::Notified::load(),
             limit_bar: None,
-            last_alert_at: None,
+            alert_cooldowns: HashMap::new(),
+            alert_active_until: None,
             high_cpu_secs: 0,
             battery_high_latched: false,
             battery_low_latched: false,
@@ -298,18 +338,22 @@ impl Agent {
             app_hour_totals: std::collections::HashMap::new(),
             app_hour_alerted: std::collections::HashSet::new(),
             palette_shortcut_registered: false,
+            osd_shortcut_registered: false,
             last_alert_target: None,
+            session_locked: false,
+            battery_saver: read_battery_saver(),
             ticks: 0,
             label: (String::new(), String::new()),
             demo,
             cfg_mtime: std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok()),
             cfg,
         };
+        agent.update_throttle();
         let (ready, ack) = mpsc::channel();
         if agent.writer.send(WriteMsg::Flush(ready)).is_ok() {
             let _ = ack.recv_timeout(Duration::from_secs(5));
         }
-        agent.register_palette_shortcut();
+        agent.register_shortcuts();
         agent.load_totals();
         agent.tray.set_visible(agent.cfg.show_tray_icon);
         sys::set_menu_theme(sys::apps_are_dark());
@@ -352,21 +396,66 @@ impl Agent {
         }
     }
 
-    fn register_palette_shortcut(&mut self) {
+    fn update_throttle(&self) {
+        self.throttled.store(
+            self.session_locked || self.battery_saver,
+            Ordering::Release,
+        );
+    }
+
+    fn record_alert(
+        &mut self,
+        kind: &'static str,
+        severity: &'static str,
+        title: &str,
+        detail: &str,
+        pid: u32,
+        app: String,
+    ) {
+        self.alert_active_until = Some(Instant::now() + Duration::from_secs(60));
+        self.writer.try_send(WriteMsg::Alert(AlertEventRow {
+            id: 0,
+            ts: chrono::Utc::now().timestamp(),
+            kind: kind.into(),
+            severity: severity.into(),
+            title: title.into(),
+            detail: detail.into(),
+            pid,
+            app,
+        }));
+    }
+
+    fn register_shortcuts(&mut self) {
         if self.palette_shortcut_registered {
             unsafe { let _ = UnregisterHotKey(self.hwnd, HOTKEY_HUD_ID); }
             self.palette_shortcut_registered = false;
         }
+        if self.osd_shortcut_registered {
+            unsafe { let _ = UnregisterHotKey(self.hwnd, HOTKEY_OSD_ID); }
+            self.osd_shortcut_registered = false;
+        }
         if config::is_isolated_instance() { return; }
         let modifiers = match self.cfg.palette_shortcut {
-            PaletteShortcut::CtrlAltSpace => MOD_CONTROL | MOD_ALT,
-            PaletteShortcut::CtrlShiftSpace => MOD_CONTROL | MOD_SHIFT,
-            PaletteShortcut::AltSpace => MOD_ALT,
-            PaletteShortcut::Off => return,
+            PaletteShortcut::CtrlAltSpace => Some(MOD_CONTROL | MOD_ALT),
+            PaletteShortcut::CtrlShiftSpace => Some(MOD_CONTROL | MOD_SHIFT),
+            PaletteShortcut::AltSpace => Some(MOD_ALT),
+            PaletteShortcut::Off => None,
         };
-        match unsafe { RegisterHotKey(self.hwnd, HOTKEY_HUD_ID, modifiers | MOD_NOREPEAT, VK_SPACE.0 as u32) } {
-            Ok(()) => self.palette_shortcut_registered = true,
-            Err(error) => sys::log(&format!("Command Palette shortcut {} unavailable: {error}", self.cfg.palette_shortcut.label())),
+        if let Some(m) = modifiers {
+            match unsafe { RegisterHotKey(self.hwnd, HOTKEY_HUD_ID, m | MOD_NOREPEAT, VK_SPACE.0 as u32) } {
+                Ok(()) => self.palette_shortcut_registered = true,
+                Err(error) => sys::log(&format!("Command Palette shortcut {} unavailable: {error}", self.cfg.palette_shortcut.label())),
+            }
+        }
+        let osd_mod = match self.cfg.osd_shortcut {
+            OsdShortcut::CtrlAltO => Some(MOD_CONTROL | MOD_ALT),
+            OsdShortcut::CtrlShiftO => Some(MOD_CONTROL | MOD_SHIFT),
+            OsdShortcut::Off => None,
+        };
+        if let Some(m) = osd_mod {
+            if unsafe { RegisterHotKey(self.hwnd, HOTKEY_OSD_ID, m | MOD_NOREPEAT, b'O' as u32) }.is_ok() {
+                self.osd_shortcut_registered = true;
+            }
         }
     }
 
@@ -375,8 +464,11 @@ impl Agent {
         let prev_retention = self.cfg.keep_minutes_days;
         let previous_scope = self.cfg.exclude_lan_from_live_speeds;
         let previous_shortcut = self.cfg.palette_shortcut;
+        let prev_osd_shortcut = self.cfg.osd_shortcut;
         self.cfg = config::load();
-        if previous_shortcut != self.cfg.palette_shortcut { self.register_palette_shortcut(); }
+        if previous_shortcut != self.cfg.palette_shortcut || prev_osd_shortcut != self.cfg.osd_shortcut {
+            self.register_shortcuts();
+        }
         if self.cfg.keep_minutes_days != prev_retention {
             let _ = self.writer.send(WriteMsg::Prune { keep_days: self.cfg.keep_minutes_days });
         }
@@ -399,7 +491,11 @@ impl Agent {
         if history_changed || prev_billing_day != self.cfg.limits.month_starts { self.load_totals(); }
         self.dark = sys::taskbar_is_dark();
         self.sampler.refresh = true;
-        self.docked_active.store(self.cfg.placement != Placement::Floating, Ordering::Release);
+        let next_docked = self.cfg.placement != Placement::Floating;
+        let prev_docked = self.docked_active.swap(next_docked, Ordering::Release);
+        if next_docked && !prev_docked {
+            taskbar::wake_layout_watcher();
+        }
         widget::set_wait_double_click(
             self.cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble,
         );
@@ -430,7 +526,7 @@ impl Agent {
         self.sampler.pending = false;
         let mut sample = frame.sample;
         sample.storage_status = self.writer.status();
-        sample.pill_dock_no_space = self.last_sample.pill_dock_no_space;
+        sample.pill_dock_no_space = u32::from(self.dock_no_space);
         let probe = frame.probe;
         let traffic = frame.traffic;
         let net_r = frame.net;
@@ -446,6 +542,8 @@ impl Agent {
             self.recent_ping = None;
         }
         self.last_sample = sample;
+        self.last_probe = probe.clone();
+        self.last_live_apps.clone_from(&traffic.live);
         if !self.demo && self.writer.status() != 2 {
             self.account_minute(&net_r, &sample, &traffic, probe.attempt);
         }
@@ -457,6 +555,7 @@ impl Agent {
             self.spark_down.pop_front();
         }
 
+        let alert_active_count = u32::from(self.alert_active_until.is_some_and(|u| u > Instant::now()));
         if let Some(bus) = self.bus.as_mut() {
             bus.publish(&PublishPayload {
                 sample,
@@ -469,11 +568,17 @@ impl Agent {
                 wifi_ssid: &probe.wifi_ssid,
                 wifi_rssi_dbm: probe.wifi_rssi_dbm,
                 wifi_link_mbps: probe.wifi_link_mbps,
+                wifi_tx_mbps: probe.wifi_tx_mbps,
+                wifi_channel: probe.wifi_channel,
+                wifi_band_ghz: probe.wifi_band_ghz,
+                wifi_phy: &probe.wifi_phy,
+                gateway_ip: &probe.gateway_ip,
                 oem_charge_limit_pct: self.oem_charge_limit_pct,
+                alert_active_count,
                 apps_state: frame.state,
                 apps_exclude_lan: self.cfg.exclude_lan_from_live_speeds,
                 etw_events_lost: frame.lost,
-                ram_standby_bytes: mem_r.avail_bytes,
+                ram_standby_bytes: mem_r.standby_bytes,
                 ram_commit_bytes: mem_r.commit_bytes,
                 ram_commit_limit_bytes: mem_r.commit_limit_bytes,
                 ram_speed_mts: mem_r.speed_mts,
@@ -502,16 +607,18 @@ impl Agent {
         let tip_rates = sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
         let tip_down = format::speed_short_with_base(tip_rates[0] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
         let tip_up = format::speed_short_with_base(tip_rates[1] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
+        let cpu_lbl = i18n::tr("CPU");
         let tip = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c.is_finite() {
-            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · CPU {:.0}% ({:.0}°C)", sample.cpu_pct.max(0.0), sample.cpu_temp_c)
+            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}% ({:.0}°C)", sample.cpu_pct.max(0.0), sample.cpu_temp_c)
         } else {
-            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · CPU {:.0}%", sample.cpu_pct.max(0.0))
+            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}%", sample.cpu_pct.max(0.0))
         };
         self.tray.update_tooltip(&tip);
         if self.cfg.limits.notify {
             for (u, lvl) in self.notified.due(&usage) {
                 let (title, msg) = limits::message_with_unit(&u, lvl, self.cfg.limits.decimal_gb);
                 self.last_alert_target = Some((StudioPage::Settings, Some("quotas")));
+                self.record_alert("quota", if lvl >= 100 { "crit" } else { "warn" }, &title, &msg, 0, String::new());
                 self.tray.notify(&title, &msg, lvl >= 100);
             }
         }
@@ -522,64 +629,100 @@ impl Agent {
             } else {
                 self.high_cpu_secs = 0;
             }
-            let cooldown_ok = self
-                .last_alert_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
-            if cooldown_ok {
-                let nvme_max = frame.disks.iter().map(|d| d.temp_c).fold(0.0f32, f32::max);
-                let alert: Option<(&'static str, String, (StudioPage, Option<&'static str>))> = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c >= self.cfg.alerts.cpu_temp_c {
-                    Some((
-                        "CPU Thermal Alert",
-                        format!(
-                            "Package reached {:.0}°C (limit {:.0}°C). Consider closing heavy background tasks.",
-                            sample.cpu_temp_c, self.cfg.alerts.cpu_temp_c
-                        ),
-                        (StudioPage::Hardware, None),
-                    ))
-                } else if sample.gpu_temp_c > 0.0 && sample.gpu_temp_c >= self.cfg.alerts.gpu_temp_c {
-                    Some((
-                        "GPU Thermal Alert",
-                        format!(
-                            "Graphics core reached {:.0}°C (limit {:.0}°C).",
-                            sample.gpu_temp_c, self.cfg.alerts.gpu_temp_c
-                        ),
-                        (StudioPage::Hardware, None),
-                    ))
-                } else if nvme_max > 0.0 && nvme_max >= self.cfg.alerts.nvme_temp_c {
-                    Some((
-                        "Storage Thermal Alert",
-                        format!(
-                            "Storage device reached {:.0}°C (limit {:.0}°C).",
-                            nvme_max, self.cfg.alerts.nvme_temp_c
-                        ),
-                        (StudioPage::Hardware, None),
-                    ))
-                } else if sample.ping_ms >= self.cfg.alerts.high_ping_ms {
-                    Some((
-                        "Network Latency Spike",
-                        format!(
-                            "ICMP latency to {} hit {:.0} ms (threshold {:.0} ms).",
-                            self.cfg.ping_target, sample.ping_ms, self.cfg.alerts.high_ping_ms
-                        ),
-                        (StudioPage::Diagnostics, None),
-                    ))
-                } else if self.high_cpu_secs >= self.cfg.alerts.sustained_secs {
-                    Some((
-                        "Sustained CPU Utilization",
-                        format!(
-                            "Processor load stayed >= {:.0}% for {} seconds.",
-                            self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
-                        ),
-                        (StudioPage::Activity, None),
-                    ))
+            let cooldown_ready = |map: &HashMap<&'static str, Instant>, key: &'static str| {
+                map.get(key).is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
+            };
+            let nvme_max = frame.disks.iter().map(|d| d.temp_c).fold(0.0f32, f32::max);
+            let mut candidates: Vec<(&'static str, &'static str, String, String, (StudioPage, Option<&'static str>), u32, String)> = Vec::new();
+            if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c >= self.cfg.alerts.cpu_temp_c && cooldown_ready(&self.alert_cooldowns, "cpu_temp") {
+                candidates.push((
+                    "cpu_temp",
+                    "crit",
+                    i18n::tr("CPU Thermal Alert"),
+                    format!(
+                        "Package {:.0}°C >= {:.0}°C",
+                        sample.cpu_temp_c, self.cfg.alerts.cpu_temp_c
+                    ),
+                    (StudioPage::Hardware, None),
+                    0,
+                    String::new(),
+                ));
+            }
+            if sample.gpu_temp_c > 0.0 && sample.gpu_temp_c >= self.cfg.alerts.gpu_temp_c && cooldown_ready(&self.alert_cooldowns, "gpu_temp") {
+                candidates.push((
+                    "gpu_temp",
+                    "crit",
+                    i18n::tr("GPU Thermal Alert"),
+                    format!(
+                        "Graphics core {:.0}°C >= {:.0}°C",
+                        sample.gpu_temp_c, self.cfg.alerts.gpu_temp_c
+                    ),
+                    (StudioPage::Hardware, None),
+                    0,
+                    String::new(),
+                ));
+            }
+            if nvme_max > 0.0 && nvme_max >= self.cfg.alerts.nvme_temp_c && cooldown_ready(&self.alert_cooldowns, "nvme_temp") {
+                candidates.push((
+                    "nvme_temp",
+                    "warn",
+                    i18n::tr("Storage Thermal Alert"),
+                    format!(
+                        "Drive {:.0}°C >= {:.0}°C",
+                        nvme_max, self.cfg.alerts.nvme_temp_c
+                    ),
+                    (StudioPage::Hardware, None),
+                    0,
+                    String::new(),
+                ));
+            }
+            if sample.ping_ms.is_finite() && sample.ping_ms >= self.cfg.alerts.high_ping_ms && cooldown_ready(&self.alert_cooldowns, "high_ping") {
+                candidates.push((
+                    "high_ping",
+                    "warn",
+                    i18n::tr("Network Latency Spike"),
+                    format!(
+                        "{}: {:.0} ms (>= {:.0} ms)",
+                        self.cfg.ping_target, sample.ping_ms, self.cfg.alerts.high_ping_ms
+                    ),
+                    (StudioPage::Diagnostics, None),
+                    0,
+                    String::new(),
+                ));
+            }
+            if self.high_cpu_secs >= self.cfg.alerts.sustained_secs && cooldown_ready(&self.alert_cooldowns, "cpu_sustained") {
+                let top = traffic.live.iter().max_by(|a, b| {
+                    (a.disk_bps + a.down_bps + a.up_bps).total_cmp(&(b.disk_bps + b.down_bps + b.up_bps))
+                });
+                let (hog_pid, hog_name) = top
+                    .map(|a| (a.pid, a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key).to_string()))
+                    .unwrap_or((0, String::new()));
+                let detail = if !hog_name.is_empty() {
+                    format!(
+                        "CPU >= {:.0}% for {}s · {hog_name} (PID {hog_pid})",
+                        self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
+                    )
                 } else {
-                    None
+                    format!(
+                        "CPU >= {:.0}% for {}s",
+                        self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
+                    )
                 };
-                if let Some((title, msg, target)) = alert {
-                    self.last_alert_at = Some(Instant::now());
-                    self.last_alert_target = Some(target);
-                    self.tray.notify(title, &msg, true);
-                }
+                candidates.push((
+                    "cpu_sustained",
+                    "warn",
+                    i18n::tr("Sustained CPU Utilization"),
+                    detail,
+                    (StudioPage::Activity, None),
+                    hog_pid,
+                    hog_name,
+                ));
+            }
+            for (key, sev, title, msg, target, pid, app) in candidates {
+                self.alert_cooldowns.insert(key, Instant::now());
+                self.last_alert_target = Some(target);
+                self.record_alert(key, sev, &title, &msg, pid, app);
+                self.tray.notify(&title, &msg, true);
             }
             if self.cfg.alerts.battery_charge_alerts
                 && (sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0
@@ -592,11 +735,10 @@ impl Agent {
                 {
                     self.battery_high_latched = true;
                     self.last_alert_target = Some((StudioPage::Hardware, None));
-                    self.tray.notify(
-                        "Battery at 80% on AC",
-                        "Unplug charger to reduce Li-Ion wear if you don't use an OEM charge limit.",
-                        false,
-                    );
+                    let title = i18n::tr("Battery at 80% on AC");
+                    let body = i18n::tr("Unplug charger to reduce Li-Ion wear if you don't use an OEM charge limit.");
+                    self.record_alert("battery_high", "info", &title, &body, 0, String::new());
+                    self.tray.notify(&title, &body, false);
                 } else if sample.battery_pct <= 75.0 || sample.battery_ac_online == 0 {
                     self.battery_high_latched = false;
                 }
@@ -607,17 +749,16 @@ impl Agent {
                 {
                     self.battery_low_latched = true;
                     self.last_alert_target = Some((StudioPage::Hardware, None));
-                    self.tray.notify(
-                        "Low Battery (20%)",
-                        "Plug in charger soon to avoid deep discharge cycles.",
-                        false,
-                    );
+                    let title = i18n::tr("Low Battery (20%)");
+                    let body = i18n::tr("Plug in charger soon to avoid deep discharge cycles.");
+                    self.record_alert("battery_low", "warn", &title, &body, 0, String::new());
+                    self.tray.notify(&title, &body, false);
                 } else if sample.battery_pct >= 25.0 || sample.battery_ac_online != 0 {
                     self.battery_low_latched = false;
                 }
             }
             if self.cfg.alerts.app_hourly_gb_limit > 0.0 {
-                let hour_key = (sample.timestamp_ms / 1000).div_euclid(3600);
+                let hour_key = local_hour_start(Local::now());
                 if hour_key != self.app_hour_key {
                     self.app_hour_key = hour_key;
                     self.app_hour_totals.clear();
@@ -635,16 +776,15 @@ impl Agent {
                     if *total >= limit_bytes && self.app_hour_alerted.insert(app.key.clone()) {
                         let name = app.key.rsplit(['\\', '/']).next().unwrap_or(&app.key);
                         self.last_alert_target = Some((StudioPage::Activity, None));
-                        self.tray.notify(
-                            "High Per-App Bandwidth",
-                            &format!(
-                                "{name} used {} this hour (limit {:.1} {}).",
-                                omnimeter_core::format::bytes_with_unit(*total, self.cfg.limits.decimal_gb),
-                                self.cfg.alerts.app_hourly_gb_limit,
-                                omnimeter_core::format::gigabytes_unit(self.cfg.limits.decimal_gb),
-                            ),
-                            true,
+                        let title = i18n::tr("High Per-App Bandwidth");
+                        let msg = format!(
+                            "{name} · {} ({:.1} {} limit)",
+                            omnimeter_core::format::bytes_with_unit(*total, self.cfg.limits.decimal_gb),
+                            self.cfg.alerts.app_hourly_gb_limit,
+                            omnimeter_core::format::gigabytes_unit(self.cfg.limits.decimal_gb),
                         );
+                        self.record_alert("app_hourly", "warn", &title, &msg, 0, name.to_string());
+                        self.tray.notify(&title, &msg, true);
                     }
                 }
             }
@@ -768,11 +908,25 @@ impl Agent {
     }
 
     fn render_all(&mut self) {
+        if self.session_locked {
+            for w in &self.widgets {
+                w.set_visible(false);
+            }
+            if let Some(f) = &self.flyout {
+                f.set_visible(false);
+            }
+            if let Some(o) = &self.osd {
+                o.set_visible(false);
+            }
+            return;
+        }
         let Some(mut renderer) = self.renderer.take() else { return };
         let floating = self.cfg.placement == Placement::Floating;
         let floating_topmost = self.cfg.floating_always_on_top;
         let separate = self.cfg.pill_grouping == PillGrouping::Separate;
         let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
+        let alert_active = self.alert_active_until.is_some_and(|u| u > Instant::now());
+        let fs_mon = active_fullscreen_monitor();
         let tbs = self.taskbars.lock().map(|g| g.clone()).unwrap_or_default();
         let target_tbs: Vec<_> = if floating {
             Vec::new()
@@ -789,6 +943,7 @@ impl Agent {
         };
 
         let mut dock_no_space = false;
+        let mut hovered_anchor_rect: Option<(RECT, f32)> = None;
         if floating {
             if separate {
                 let need_rebuild = self.widgets.len() != chips_list.len()
@@ -805,19 +960,36 @@ impl Agent {
                         }
                     }
                 }
-                let (mut cascade_x, cascade_y) = self.cfg.floating_pos.unwrap_or((72, 72));
+                let origin = self.cfg.floating_pos.unwrap_or_else(|| Widget::default_floating_origin(360, 40));
+                let mut cascade_x = origin.0;
+                let mut cascade_y = origin.1;
+                let mut row_max_h = 0i32;
                 for (w, &chip) in self.widgets.iter_mut().zip(&chips_list) {
                     let dpi = unsafe { GetDpiForWindow(w.hwnd) }.max(96);
                     let scale = dpi as f32 / 96.0;
                     let slice = [chip];
                     if let Ok((pw, ph)) = renderer.measure(&self.cfg, &slice, true, scale, None) {
+                        let gap_px = (omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * scale).round() as i32;
                         if let Some(&(fx, fy)) = self.cfg.separate_positions.get(chip.key()) {
                             w.place_floating(fx, fy, pw, ph, floating_topmost);
                         } else {
+                            if let Some(work) = Widget::work_area_for(cascade_x, cascade_y, pw, ph) {
+                                if cascade_x > origin.0 && cascade_x + pw > work.right - 12 {
+                                    cascade_x = origin.0;
+                                    cascade_y += row_max_h + gap_px;
+                                    row_max_h = 0;
+                                }
+                            }
                             w.place_floating(cascade_x, cascade_y, pw, ph, floating_topmost);
                         }
-                        cascade_x += pw + (omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * scale).round() as i32;
-                        w.set_visible(!fullscreen_blocked());
+                        row_max_h = row_max_h.max(ph);
+                        cascade_x += pw + gap_px;
+                        let r = w.screen_rect();
+                        let fs_hidden = fs_mon.is_some_and(|m| rect_on_monitor(r, m));
+                        w.set_visible(!fs_hidden);
+                        if !fs_hidden && self.flyout_anchor == Some(w.hwnd) {
+                            hovered_anchor_rect = Some((w.screen_rect(), scale));
+                        }
                         let scene = build_scene(
                             &self.cfg,
                             &slice,
@@ -825,10 +997,11 @@ impl Agent {
                             pill_ping,
                             self.down.row,
                             self.up.row,
+                            alert_active && chip == MetricChip::Net,
                             if chip == MetricChip::Net { self.limit_bar } else { None },
                             &self.spark_down,
                             self.dark,
-                            w.hover_t.max(self.hover_t),
+                            w.hover_t,
                             true,
                             scale,
                         );
@@ -855,9 +1028,15 @@ impl Agent {
                         if let Some((fx, fy)) = self.cfg.floating_pos {
                             w.place_floating(fx, fy, pw, ph, floating_topmost);
                         } else {
-                            w.resize_floating(pw, ph, floating_topmost);
+                            let (dx, dy) = Widget::default_floating_origin(pw, ph);
+                            w.place_floating(dx, dy, pw, ph, floating_topmost);
                         }
-                        w.set_visible(!fullscreen_blocked());
+                        let r = w.screen_rect();
+                        let fs_hidden = fs_mon.is_some_and(|m| rect_on_monitor(r, m));
+                        w.set_visible(!fs_hidden);
+                        if !fs_hidden && (w.hover || self.flyout_anchor == Some(w.hwnd)) {
+                            hovered_anchor_rect = Some((w.screen_rect(), scale));
+                        }
                         let scene = build_scene(
                             &self.cfg,
                             &chips_list,
@@ -865,10 +1044,11 @@ impl Agent {
                             pill_ping,
                             self.down.row,
                             self.up.row,
+                            alert_active,
                             self.limit_bar,
                             &self.spark_down,
                             self.dark,
-                            w.hover_t.max(self.hover_t),
+                            w.hover_t,
                             true,
                             scale,
                         );
@@ -897,12 +1077,12 @@ impl Agent {
                     }
                 }
             }
-            let blocked = fullscreen_blocked();
             let per_tb = chips_list.len().max(1);
             for (tb_idx, tb) in target_tbs.iter().enumerate() {
                 let start = tb_idx * per_tb;
                 let end = (start + per_tb).min(self.widgets.len());
                 let Some(slice_w) = self.widgets.get_mut(start..end) else { continue };
+                let blocked = fs_mon.is_some_and(|m| rect_on_monitor(tb.rect, m));
                 if !tb.visible || blocked {
                     for w in slice_w {
                         w.set_visible(false);
@@ -920,7 +1100,7 @@ impl Agent {
                 let slot = tb.slot(self.cfg.placement, width, self.cfg.offset);
                 let measured = dims.len() == chips_list.len();
                 let Some(base) = slot.filter(|_| measured && slice_w.len() == dims.len()) else {
-                    dock_no_space |= !tb.buttons.is_empty() && measured && slot.is_none();
+                    dock_no_space |= (tb.primary && !tb.buttons.is_empty() || !tb.primary) && measured && slot.is_none();
                     for w in slice_w { w.set_visible(false); }
                     continue;
                 };
@@ -935,6 +1115,9 @@ impl Agent {
                     x += pw + gap_px;
                     w.place_docked(slot);
                     w.set_visible(true);
+                    if self.flyout_anchor == Some(w.hwnd) {
+                        hovered_anchor_rect = Some((w.screen_rect(), scale));
+                    }
                     let chip_arr = [chip];
                     let scene = build_scene(
                         &self.cfg,
@@ -943,6 +1126,7 @@ impl Agent {
                         pill_ping,
                         self.down.row,
                         self.up.row,
+                        alert_active && chip == MetricChip::Net,
                         if chip == MetricChip::Net { self.limit_bar } else { None },
                         &self.spark_down,
                         self.dark,
@@ -970,8 +1154,8 @@ impl Agent {
                     }
                 }
             }
-            let blocked = fullscreen_blocked();
             for (w, tb) in self.widgets.iter_mut().zip(&target_tbs) {
+                let blocked = fs_mon.is_some_and(|m| rect_on_monitor(tb.rect, m));
                 if !tb.visible || blocked {
                     w.set_visible(false);
                     continue;
@@ -979,12 +1163,15 @@ impl Agent {
                 let scale = tb.scale();
                 if let Ok((pw, ph)) = renderer.measure(&self.cfg, &chips_list, false, scale, Some(tb.height())) {
                     let Some(slot) = tb.slot(self.cfg.placement, pw, self.cfg.offset) else {
-                        dock_no_space |= !tb.buttons.is_empty();
+                        dock_no_space |= tb.primary && !tb.buttons.is_empty() || !tb.primary;
                         w.set_visible(false);
                         continue;
                     };
                     w.place_docked(slot);
                     w.set_visible(true);
+                    if self.flyout_anchor == Some(w.hwnd) {
+                        hovered_anchor_rect = Some((w.screen_rect(), scale));
+                    }
                     let scene = build_scene(
                         &self.cfg,
                         &chips_list,
@@ -992,10 +1179,11 @@ impl Agent {
                         pill_ping,
                         self.down.row,
                         self.up.row,
+                        alert_active,
                         self.limit_bar,
                         &self.spark_down,
                         self.dark,
-                        w.hover_t.max(self.hover_t),
+                        w.hover_t,
                         false,
                         scale,
                     );
@@ -1006,43 +1194,128 @@ impl Agent {
             }
         }
 
-        // Optional click-through Gaming OSD overlay (independent of taskbar fullscreen block + dedicated metrics & corner)
+        // Hover Pill Flyout Card (appears cleanly above or below hovered pill after 220ms)
+        let dragging_any = self.widgets.iter().any(|w| w.is_dragging());
+        let show_flyout = self.cfg.show_pill_flyout
+            && !dragging_any
+            && self.hover
+            && self.flyout_hover_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(220))
+            && hovered_anchor_rect.is_some();
+        if show_flyout {
+            if let Some((anchor_r, scale)) = hovered_anchor_rect {
+                if self.flyout.as_ref().is_none_or(|f| !f.alive()) {
+                    self.flyout = Widget::create_flyout();
+                }
+                if let Some(fly) = self.flyout.as_mut() {
+                    let app_rows: Vec<FlyoutAppRow> = self
+                        .last_live_apps
+                        .iter()
+                        .filter(|a| a.down_bps > 0.0 || a.up_bps > 0.0)
+                        .take(3)
+                        .map(|a| FlyoutAppRow {
+                            name: a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key),
+                            down_bps: a.down_bps,
+                            up_bps: a.up_bps,
+                        })
+                        .collect();
+                    let speeds = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+                    let fscene = FlyoutScene {
+                        cfg: &self.cfg,
+                        adapter_label: if self.label.0.is_empty() { "Network" } else { &self.label.0 },
+                        down_bps: speeds[0] as f64,
+                        up_bps: speeds[1] as f64,
+                        ping_ms: pill_ping,
+                        gateway_ping_ms: self.last_sample.gateway_ping_ms,
+                        wifi_rssi_dbm: self.last_probe.wifi_rssi_dbm,
+                        wifi_band_ghz: self.last_probe.wifi_band_ghz,
+                        cpu_pct: self.last_sample.cpu_pct,
+                        cpu_temp_c: self.last_sample.cpu_temp_c,
+                        gpu_pct: if self.last_sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 {
+                            self.last_sample.gpu_pct
+                        } else {
+                            0.0
+                        },
+                        gpu_temp_c: self.last_sample.gpu_temp_c,
+                        ram_used_bytes: self.last_sample.ram_used_bytes,
+                        ram_total_bytes: self.last_sample.ram_total_bytes,
+                        today_bytes: self.totals.today.0.saturating_add(self.totals.today.1),
+                        month_bytes: self.totals.this_month.0.saturating_add(self.totals.this_month.1),
+                        limit_fraction: self.limit_bar,
+                        apps: &app_rows,
+                        dark: self.dark,
+                    };
+                    if let Ok((dc, fw, fh)) = renderer.draw_flyout(&fscene, scale) {
+                        let work = Widget::work_area_for(
+                            (anchor_r.left + anchor_r.right) / 2,
+                            (anchor_r.top + anchor_r.bottom) / 2,
+                            fw,
+                            fh,
+                        )
+                        .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+                        let fx = ((anchor_r.left + anchor_r.right - fw) / 2)
+                            .clamp(work.left + 8, (work.right - fw - 8).max(work.left + 8));
+                        let fy = if anchor_r.top - fh - 8 >= work.top {
+                            anchor_r.top - fh - 8
+                        } else {
+                            (anchor_r.bottom + 8).min((work.bottom - fh - 8).max(work.top))
+                        };
+                        fly.place_floating(fx, fy, fw, fh, true);
+                        fly.set_visible(true);
+                        let _ = fly.present(dc, fw, fh);
+                    }
+                }
+            }
+        } else if let Some(fly) = &self.flyout {
+            fly.set_visible(false);
+        }
+
+        // Gaming HUD / Performance OSD v2 (click-through, foreground-monitor anchored, DPI-scaled, custom opacity + FPS)
         if self.cfg.show_osd {
             if self.osd.as_ref().is_none_or(|o| !o.alive()) {
                 self.osd = Widget::create(true, true, None, None);
             }
             if let Some(osd) = self.osd.as_mut() {
-                let scale = unsafe { GetDpiForWindow(osd.hwnd) }.max(96) as f32 / 96.0;
-                let osd_chips = if self.cfg.osd_chips.is_empty() {
-                    vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram]
-                } else {
-                    self.cfg.osd_chips.clone()
+                let target_mon = active_osd_monitor_rect(fs_mon.is_some());
+                let scale = monitor_scale_for_rect(target_mon).unwrap_or_else(|| {
+                    unsafe { GetDpiForWindow(osd.hwnd) }.max(96) as f32 / 96.0
+                });
+                let speeds = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+                let oscene = OsdScene {
+                    cfg: &self.cfg,
+                    fps: self.last_sample.fps,
+                    frametime_ms: self.last_sample.frametime_ms,
+                    cpu_pct: self.last_sample.cpu_pct,
+                    cpu_temp_c: self.last_sample.cpu_temp_c,
+                    gpu_pct: if self.last_sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 {
+                        self.last_sample.gpu_pct
+                    } else {
+                        0.0
+                    },
+                    gpu_temp_c: self.last_sample.gpu_temp_c,
+                    gpu_power_w: self.last_sample.gpu_power_w,
+                    ram_used_bytes: self.last_sample.ram_used_bytes,
+                    ram_total_bytes: self.last_sample.ram_total_bytes,
+                    disk_bps: self.last_sample.disk_read_bps + self.last_sample.disk_write_bps,
+                    battery_pct: self.last_sample.measured_battery_pct(),
+                    down_bps: speeds[0] as f64,
+                    up_bps: speeds[1] as f64,
+                    ping_ms: pill_ping,
+                    dark: true,
                 };
-                if let Ok((ow, oh)) = renderer.measure(&self.cfg, &osd_chips, true, scale, None) {
-                    let (ox, oy) = osd_corner_coords(osd.hwnd, self.cfg.osd_corner, ow, oh);
+                if let Ok((dc, ow, oh)) = renderer.draw_osd(&oscene, scale) {
+                    let (ox, oy) = osd_corner_coords(target_mon, self.cfg.osd_corner, ow, oh, scale);
                     osd.place_floating(ox, oy, ow, oh, true);
-                    let scene = build_scene(
-                        &self.cfg,
-                        &osd_chips,
-                        &self.last_sample,
-                        pill_ping,
-                        self.down.row,
-                        self.up.row,
-                        None,
-                        &self.spark_down,
-                        self.dark,
-                        0.0,
-                        true,
-                        scale,
-                    );
-                    if let Ok(dc) = renderer.draw(&scene, ow, oh) {
-                        let _ = osd.present(dc, ow, oh);
+                    osd.set_visible(true);
+                    if fs_mon.is_some() {
+                        osd.reassert_topmost();
                     }
+                    let _ = osd.present(dc, ow, oh);
                 }
             }
         } else {
             self.osd = None;
         }
+        self.dock_no_space = dock_no_space;
         self.last_sample.pill_dock_no_space = u32::from(dock_no_space);
         self.renderer = Some(renderer);
     }
@@ -1067,6 +1340,16 @@ impl Agent {
                     }
                 }
             }
+        }
+        if !hud
+            && control::request_studio_target(&control::StudioNavRequest {
+                page,
+                filter_pid,
+                section: section.map(ToString::to_string),
+            })
+            .is_ok()
+        {
+            return;
         }
         let studio = sys::studio_exe_path();
         let mut cmd = std::process::Command::new(studio);
@@ -1094,6 +1377,7 @@ impl Agent {
             sys::log("History writer could not confirm the final commit before shutdown");
         }
         self.widgets.clear();
+        self.flyout = None;
         self.osd = None;
         self.tray.set_visible(false);
         if let Some(bus) = self.bus.as_mut() {
@@ -1102,28 +1386,78 @@ impl Agent {
     }
 }
 
-fn osd_corner_coords(hwnd: HWND, corner: OsdCorner, w: i32, h: i32) -> (i32, i32) {
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe {
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(mon, &mut mi).as_bool()
-    };
-    let work = if ok {
-        mi.rcWork
+fn read_battery_saver() -> bool {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut sps) }.is_ok() {
+        (sps.SystemStatusFlag & 1) != 0
     } else {
-        RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
-    };
-    let pad = 18;
+        false
+    }
+}
+
+fn active_fullscreen_monitor() -> Option<RECT> {
+    if !fullscreen_blocked() {
+        return None;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcMonitor)
+    }
+}
+
+fn rect_on_monitor(r: RECT, mon: RECT) -> bool {
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    cx >= mon.left && cx < mon.right && cy >= mon.top && cy < mon.bottom
+}
+
+fn active_osd_monitor_rect(fullscreen: bool) -> RECT {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mon = if !fg.is_invalid() {
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            if fullscreen { mi.rcMonitor } else { mi.rcWork }
+        } else {
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+        }
+    }
+}
+
+fn monitor_scale_for_rect(r: RECT) -> Option<f32> {
+    let tb = taskbar::enumerate_taskbars().into_iter().find(|&h| {
+        let mut tr = RECT::default();
+        (unsafe { GetWindowRect(h, &mut tr).is_ok() }) && rect_on_monitor(tr, r)
+    });
+    tb.map(|h| unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0)
+}
+
+fn osd_corner_coords(area: RECT, corner: OsdCorner, w: i32, h: i32, scale: f32) -> (i32, i32) {
+    let pad = (18.0 * scale).round() as i32;
     match corner {
-        OsdCorner::TopLeft => (work.left + pad, work.top + pad),
-        OsdCorner::TopRight => ((work.right - w - pad).max(work.left), work.top + pad),
-        OsdCorner::BottomLeft => (work.left + pad, (work.bottom - h - pad).max(work.top)),
+        OsdCorner::TopLeft => (area.left + pad, area.top + pad),
+        OsdCorner::TopRight => ((area.right - w - pad).max(area.left), area.top + pad),
+        OsdCorner::BottomLeft => (area.left + pad, (area.bottom - h - pad).max(area.top)),
         OsdCorner::BottomRight => (
-            (work.right - w - pad).max(work.left),
-            (work.bottom - h - pad).max(work.top),
+            (area.right - w - pad).max(area.left),
+            (area.bottom - h - pad).max(area.top),
         ),
     }
 }
@@ -1185,6 +1519,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with(|a| a.open_studio(StudioPage::Overview, true));
             LRESULT(0)
         }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_OSD_ID => {
+            let _ = PostMessageW(hwnd, WM_APP_TOGGLE_OSD, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             match (lp.0 & 0xFFFF) as u32 {
                 NIN_SELECT | NIN_KEYSELECT => {
@@ -1214,6 +1552,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         w.hover = on;
                     }
                     a.hover = a.widgets.iter().any(|w| w.hover);
+                    if on {
+                        a.flyout_anchor = Some(src_hwnd);
+                        a.flyout_hover_since.get_or_insert_with(Instant::now);
+                    } else if !a.hover {
+                        a.flyout_hover_since = None;
+                        a.flyout_anchor = None;
+                    }
                     if a.cfg.animations && a.motion_ok {
                         a.start_anim();
                     } else {
@@ -1221,6 +1566,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                     a.render_all();
                 }),
+                widget::EV_DESTROYED => with(|a| {
+                    a.widgets.retain(|w| w.hwnd != src_hwnd);
+                    a.hover = a.widgets.iter().any(|w| w.hover);
+                    if a.flyout_anchor == Some(src_hwnd) {
+                        a.flyout_anchor = None;
+                        a.flyout_hover_since = None;
+                    }
+                }),
+                widget::EV_DPI_CHANGED => with(|a| a.render_all()),
                 widget::EV_DOUBLE_CLICK => with(|a| {
                     let chip = a.widgets.iter().find(|w| w.hwnd == src_hwnd).and_then(|w| w.chip);
                     let page = match chip {
@@ -1267,6 +1621,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             }
                             if let Ok(saved) = config::save_changes(&original, &a.cfg) {
                                 a.cfg = saved;
+                                a.cfg_mtime = std::fs::metadata(config::config_path())
+                                    .ok()
+                                    .and_then(|m| m.modified().ok());
                             }
                             a.render_all();
                         }
@@ -1328,6 +1685,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_QUIT | WM_CLOSE => {
             with(|a| a.shutdown());
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1339,11 +1697,50 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with(|a| a.render_all());
             LRESULT(0)
         }
-        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize || wp.0 == PBT_APMPOWERSTATUSCHANGE as usize => {
+        WM_SETTINGCHANGE => {
             with(|a| {
-                a.sampler.refresh = true;
-                a.last_alert_at = None;
+                a.dark = sys::taskbar_is_dark();
+                a.motion_ok = sys::windows_animations_enabled();
+                sys::set_menu_theme(sys::apps_are_dark());
                 a.render_all();
+            });
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE_U => {
+            with(|a| {
+                if wp.0 == WTS_SESSION_LOCK_U {
+                    a.session_locked = true;
+                } else if wp.0 == WTS_SESSION_UNLOCK_U {
+                    a.session_locked = false;
+                    a.sampler.refresh = true;
+                }
+                a.update_throttle();
+                a.render_all();
+            });
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_APMSUSPEND_U => {
+            with(|a| {
+                a.flush_bucket();
+                a.throttled.store(true, Ordering::Release);
+            });
+            LRESULT(1)
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+            with(|a| {
+                a.spark_down.clear();
+                a.last_frame = Instant::now();
+                a.sampler.refresh = true;
+                a.battery_saver = read_battery_saver();
+                a.update_throttle();
+                a.render_all();
+            });
+            LRESULT(1)
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_APMPOWERSTATUSCHANGE as usize => {
+            with(|a| {
+                a.battery_saver = read_battery_saver();
+                a.update_throttle();
             });
             LRESULT(1)
         }
@@ -1611,6 +2008,7 @@ fn main() {
             return;
         };
         MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
         let first_run = !config::exists();
         let cfg = config::load();
@@ -1637,6 +2035,16 @@ fn main() {
                 filter_pid,
                 section,
             } => {
+                if !hud
+                    && control::request_studio_target(&control::StudioNavRequest {
+                        page: StudioPage::from_name(&page),
+                        filter_pid,
+                        section: section.clone(),
+                    })
+                    .is_ok()
+                {
+                    return ControlReply::ok("Focused running Studio");
+                }
                 let studio = sys::studio_exe_path();
                 let mut p = std::process::Command::new(studio);
                 if hud {

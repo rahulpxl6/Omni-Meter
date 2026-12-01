@@ -3,7 +3,7 @@
 
 use omnimeter_core::config::Placement;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WAIT_OBJECT_0};
@@ -12,8 +12,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, SetWinEventHook, TreeScope_Descendants, UnhookWinEvent,
-    HWINEVENTHOOK, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, SetWinEventHook, TreeScope_Descendants,
+    UnhookWinEvent, HWINEVENTHOOK, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
     UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -51,13 +51,19 @@ impl TaskbarInfo {
     }
 
     pub fn slot(&self, placement: Placement, width: i32, offset_dip: i32) -> Option<RECT> {
+        let tb_w = self.rect.right - self.rect.left;
+        let tb_h = self.rect.bottom - self.rect.top;
+        if tb_h > tb_w * 2 {
+            // Vertical taskbars cannot host horizontal wide pills without clipping.
+            return None;
+        }
         let px = |dip: i32| (dip as f32 * self.scale()).round() as i32;
         let gap = px(10);
         let left = self.rect.left + gap;
         let right = self.tray_left.or(self.tray.map(|r| r.left))
             .unwrap_or(self.rect.right - px(if self.primary { 260 } else { 120 }))
             .min(self.rect.right) - gap;
-        if width <= 0 || width > right - left || self.buttons.is_empty() {
+        if width <= 0 || width > right - left || (self.primary && self.buttons.is_empty()) {
             return None;
         }
 
@@ -139,6 +145,10 @@ fn is_taskbar_onscreen(hwnd: HWND, rect: RECT) -> bool {
 }
 
 pub fn enumerate_taskbars() -> Vec<HWND> {
+    enumerate_taskbar_entries().into_iter().map(|(h, _)| h).collect()
+}
+
+pub fn enumerate_taskbar_entries() -> Vec<(HWND, bool)> {
     struct List(Vec<(HWND, bool)>);
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let list = &mut *(lp.0 as *mut List);
@@ -159,13 +169,14 @@ pub fn enumerate_taskbars() -> Vec<HWND> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut list as *mut List as isize));
     }
     list.0.sort_by_key(|(_, primary)| !*primary);
-    list.0.into_iter().map(|(h, _)| h).collect()
+    list.0
 }
 
 pub type SharedTaskbars = Arc<Mutex<Vec<TaskbarInfo>>>;
 
 fn query_taskbar(
     uia: &IUIAutomation,
+    true_cond: Option<&IUIAutomationCondition>,
     hwnd: HWND,
     primary: bool,
     prev: Option<&TaskbarInfo>,
@@ -207,11 +218,8 @@ fn query_taskbar(
                 let _ = cache.AddProperty(UIA_AutomationIdPropertyId);
                 let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
                 let _ = cache.AddProperty(UIA_ControlTypePropertyId);
-                if let (Ok(cond), Ok(all)) = (
-                    uia.CreateTrueCondition(),
-                    root.FindAllBuildCache(TreeScope_Descendants, &uia.CreateTrueCondition().ok()?, &cache),
-                ) {
-                    let _ = cond;
+                if let Some(cond) = true_cond {
+                    if let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, cond, &cache) {
                     if let Ok(len) = all.Length() {
                         for i in 0..len {
                             let Ok(e) = all.GetElement(i) else { continue };
@@ -260,6 +268,7 @@ fn query_taskbar(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -356,6 +365,20 @@ unsafe fn wait_for_taskbar_events(timeout_ms: u32) {
     }
 }
 
+static WATCHER_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+
+fn watcher_wake_pair() -> &'static (Mutex<bool>, Condvar) {
+    WATCHER_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+pub fn wake_layout_watcher() {
+    let (m, cv) = watcher_wake_pair();
+    if let Ok(mut g) = m.lock() {
+        *g = true;
+        cv.notify_one();
+    }
+}
+
 pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
     let shared: SharedTaskbars = Arc::new(Mutex::new(Vec::new()));
     let out = shared.clone();
@@ -368,10 +391,12 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
             let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
                 return;
             };
+            let true_cond = uia.CreateTrueCondition().ok();
             let mut hook: Option<HWINEVENTHOOK> = None;
             let mut last_uia = Instant::now() - Duration::from_secs(10);
             let mut prev_list: Vec<TaskbarInfo> = Vec::new();
             let mut settle_rescan_at: Option<Instant> = None;
+            let mut pending_dirty_at: Option<Instant> = None;
 
             loop {
                 if !docked_active.load(Ordering::Acquire) {
@@ -384,7 +409,16 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
                             g.clear();
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    let (m, cv) = watcher_wake_pair();
+                    if let Ok(g) = m.lock() {
+                        if let Ok((mut woken_g, _)) =
+                            cv.wait_timeout_while(g, Duration::from_secs(5), |woken| {
+                                !*woken && !docked_active.load(Ordering::Acquire)
+                            })
+                        {
+                            *woken_g = false;
+                        }
+                    }
                     continue;
                 }
                 if hook.is_none() {
@@ -402,22 +436,28 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
                     }
                 }
                 pump_sta_messages();
-                let win_dirty = WIN_EVENT_DIRTY.swap(false, Ordering::AcqRel);
-                let hwnds = enumerate_taskbars();
                 let now = Instant::now();
-                let rect_or_vis_changed = hwnds.len() != prev_list.len()
-                    || hwnds.iter().enumerate().any(|(i, &h)| {
+                if WIN_EVENT_DIRTY.swap(false, Ordering::AcqRel) {
+                    pending_dirty_at.get_or_insert(now + Duration::from_millis(150));
+                }
+                let win_dirty = pending_dirty_at.is_some_and(|due| now >= due);
+                if win_dirty {
+                    pending_dirty_at = None;
+                }
+                let entries = enumerate_taskbar_entries();
+                let rect_or_vis_changed = entries.len() != prev_list.len()
+                    || entries.iter().any(|&(h, _)| {
                         let cur_r = rect_of(h);
                         let cur_v = cur_r.is_some_and(|r| is_taskbar_onscreen(h, r));
-                        let p = prev_list.get(i);
+                        let p = prev_list.iter().find(|p| p.hwnd == h);
                         p.is_none_or(|p| {
-                            p.hwnd != h || p.visible != cur_v || (cur_v && cur_r != Some(p.rect))
+                            p.visible != cur_v || (cur_v && cur_r != Some(p.rect))
                         })
                     });
 
-                let revealed = hwnds.iter().enumerate().any(|(i, &h)| {
+                let revealed = entries.iter().any(|&(h, _)| {
                     let cur_v = rect_of(h).is_some_and(|r| is_taskbar_onscreen(h, r));
-                    cur_v && prev_list.get(i).is_none_or(|p| !p.visible)
+                    cur_v && prev_list.iter().find(|p| p.hwnd == h).is_none_or(|p| !p.visible)
                 });
                 if revealed {
                     // Schedule a follow-up UIA scan after Windows finishes slide-in animation.
@@ -437,10 +477,10 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
                     last_uia = now;
                 }
 
-                let mut list = Vec::with_capacity(hwnds.len());
-                for (idx, h) in hwnds.into_iter().enumerate() {
+                let mut list = Vec::with_capacity(entries.len());
+                for (h, primary) in entries {
                     let prev = prev_list.iter().find(|p| p.hwnd == h);
-                    if let Some(tb) = query_taskbar(&uia, h, idx == 0, prev, run_uia) {
+                    if let Some(tb) = query_taskbar(&uia, true_cond.as_ref(), h, primary, prev, run_uia) {
                         list.push(tb);
                     }
                 }
@@ -448,7 +488,7 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
                 if let Ok(mut g) = out.lock() {
                     *g = list;
                 }
-                let wait_ms = if settle_rescan_at.is_some() { 240 } else { 1200 };
+                let wait_ms = if settle_rescan_at.is_some() || pending_dirty_at.is_some() { 150 } else { 1200 };
                 wait_for_taskbar_events(wait_ms);
             }
         });

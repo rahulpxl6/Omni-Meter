@@ -8,6 +8,7 @@ use omnimeter_core::config::{Config, MetricChip};
 use omnimeter_core::fonts;
 use omnimeter_core::format;
 use omnimeter_core::heat;
+use omnimeter_core::i18n::tr;
 use omnimeter_core::pill_layout::{
     self, build_spark_curve, chip_display, palette_for_theme, PillLiveValues, PillMetrics,
     PillPalette,
@@ -57,10 +58,14 @@ pub struct PillScene<'a> {
     pub cpu_temp_c: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
     pub gpu_pct: f32,
     pub gpu_temp_c: f32,
     pub disk_bps: f32,
     pub battery_pct: f32,
+    pub fps: f32,
+    pub alert_active: bool,
     pub limit_fraction: Option<f32>,
     pub spark_down: &'a VecDeque<f32>,
     pub dark: bool,
@@ -77,12 +82,62 @@ impl<'a> PillScene<'a> {
             cpu_temp_c: self.cpu_temp_c,
             ram_used_gb: self.ram_used_gb,
             ram_total_gb: self.ram_total_gb,
+            ram_used_bytes: self.ram_used_bytes,
+            ram_total_bytes: self.ram_total_bytes,
             gpu_pct: self.gpu_pct,
             gpu_temp_c: self.gpu_temp_c,
             disk_bps: self.disk_bps,
             battery_pct: self.battery_pct,
+            fps: self.fps,
         }
     }
+}
+
+pub struct FlyoutAppRow<'a> {
+    pub name: &'a str,
+    pub down_bps: f32,
+    pub up_bps: f32,
+}
+
+pub struct FlyoutScene<'a> {
+    pub cfg: &'a Config,
+    pub adapter_label: &'a str,
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub ping_ms: f32,
+    pub gateway_ping_ms: f32,
+    pub wifi_rssi_dbm: i32,
+    pub wifi_band_ghz: u8,
+    pub cpu_pct: f32,
+    pub cpu_temp_c: f32,
+    pub gpu_pct: f32,
+    pub gpu_temp_c: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub today_bytes: u64,
+    pub month_bytes: u64,
+    pub limit_fraction: Option<f32>,
+    pub apps: &'a [FlyoutAppRow<'a>],
+    pub dark: bool,
+}
+
+pub struct OsdScene<'a> {
+    pub cfg: &'a Config,
+    pub fps: f32,
+    pub frametime_ms: f32,
+    pub cpu_pct: f32,
+    pub cpu_temp_c: f32,
+    pub gpu_pct: f32,
+    pub gpu_temp_c: f32,
+    pub gpu_power_w: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub disk_bps: f32,
+    pub battery_pct: f32,
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub ping_ms: f32,
+    pub dark: bool,
 }
 
 struct Surface {
@@ -126,6 +181,7 @@ pub struct PillRenderer {
     round_stroke: Option<ID2D1StrokeStyle>,
     rt: Option<ID2D1DCRenderTarget>,
     surface: Option<Surface>,
+    surface_pool: Vec<Surface>,
     tnum: IDWriteTypography,
     fmts: Option<FontFormats>,
     cached_font: String,
@@ -138,6 +194,16 @@ fn rgba(rgb: [u8; 3], a: f32) -> D2D1_COLOR_F {
         g: rgb[1] as f32 / 255.0,
         b: rgb[2] as f32 / 255.0,
         a,
+    }
+}
+
+fn animated_speed_color(st: RowState, cfg: &Config, pal: &PillPalette) -> [u8; 3] {
+    if st.heat > 0.02 && st.color.iter().sum::<f32>() > 0.5 {
+        st.rgb()
+    } else if st.speed >= cfg.heat.heavy {
+        heat::text_color(st.speed, &cfg.heat, pal.effective_dark).unwrap_or(pal.ink)
+    } else {
+        pal.ink
     }
 }
 
@@ -238,6 +304,7 @@ impl PillRenderer {
                 round_stroke,
                 rt: None,
                 surface: None,
+                surface_pool: Vec::new(),
                 tnum,
                 fmts: None,
                 cached_font: String::new(),
@@ -353,7 +420,18 @@ impl PillRenderer {
                 return Ok(s.dc);
             }
         }
-        self.surface = None;
+        if let Some(prev) = self.surface.take() {
+            self.surface_pool.push(prev);
+            if self.surface_pool.len() > 12 {
+                self.surface_pool.remove(0);
+            }
+        }
+        if let Some(idx) = self.surface_pool.iter().position(|s| s.w == w && s.h == h) {
+            let s = self.surface_pool.remove(idx);
+            let dc = s.dc;
+            self.surface = Some(s);
+            return Ok(dc);
+        }
         unsafe {
             let dc = CreateCompatibleDC(None);
             let bmi = BITMAPINFO {
@@ -427,7 +505,7 @@ impl PillRenderer {
         let live = s.live_values();
 
         unsafe {
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 }));
+            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) else { return };
 
             let capsule = rrect(
@@ -437,6 +515,11 @@ impl PillRenderer {
                 m.capsule_y + m.capsule_h,
                 m.corner_radius,
             );
+
+            if !s.floating && s.hover <= 0.01 {
+                brush.SetColor(&rgba(pal.bg, 1.0 / 255.0));
+                rt.FillRoundedRectangle(&capsule, &brush);
+            }
 
             if s.floating || s.hover > 0.01 {
                 let appearance = s.cfg.pill_appearance;
@@ -541,8 +624,21 @@ impl PillRenderer {
                 }
             }
 
+            if s.alert_active {
+                let ramp = heat::ramp(pal.effective_dark);
+                brush.SetColor(&rgba(ramp.extreme, 0.95));
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(m.capsule_x + 5.0, m.capsule_y + 5.0),
+                        radiusX: 2.1,
+                        radiusY: 2.1,
+                    },
+                    &brush,
+                );
+            }
+
             if let Some(frac) = s.limit_fraction {
-                let ramp = heat::ramp(s.dark);
+                let ramp = heat::ramp(pal.effective_dark);
                 let col = if frac >= 1.0 {
                     ramp.extreme
                 } else if frac >= 0.8 {
@@ -611,15 +707,13 @@ impl PillRenderer {
         for (idx, (is_up, sp, st)) in rows.iter().enumerate() {
             let y = top_y + idx as f32 * row_h;
             let arrow_col = if *is_up { pal.up_accent } else { pal.down_accent };
-            let heavy_heat = (st.speed >= s.cfg.heat.heavy)
-                .then(|| heat::text_color(st.speed, &s.cfg.heat, pal.effective_dark))
-                .flatten();
+            let text_rgb = animated_speed_color(*st, s.cfg, pal);
             if s.cfg.show_arrows {
                 self.paint_arrow(rt, brush, slot.x + 3.5, y + row_h * 0.5, *is_up, arrow_col);
             }
             let vx = slot.x + m.arrow_w;
             if let Ok(l) = self.layout(&sp.value, &fmts.val, slot.net_val_w, row_h) {
-                brush.SetColor(&rgba(heavy_heat.unwrap_or(pal.ink), 0.98));
+                brush.SetColor(&rgba(text_rgb, 0.98));
                 rt.DrawTextLayout(pt(vx, y), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
             if let Ok(l) = self.layout(sp.unit, &fmts.unit, slot.net_unit_w, row_h) {
@@ -663,16 +757,14 @@ impl PillRenderer {
         let mut cx = slot.x;
         for (i, (is_up, sp, st)) in pairs.iter().enumerate() {
             let arrow_col = if *is_up { pal.up_accent } else { pal.down_accent };
-            let heavy_heat = (st.speed >= s.cfg.heat.heavy)
-                .then(|| heat::text_color(st.speed, &s.cfg.heat, pal.effective_dark))
-                .flatten();
+            let text_rgb = animated_speed_color(*st, s.cfg, pal);
             if s.cfg.show_arrows {
                 self.paint_arrow(rt, brush, cx + 3.5, mid_y + mid_h * 0.5, *is_up, arrow_col);
                 cx += m.arrow_w;
             }
             if let Ok(l) = self.layout(&sp.value, &fmts.inline_val, slot.net_val_w, mid_h) {
                 let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                brush.SetColor(&rgba(heavy_heat.unwrap_or(pal.ink), 0.98));
+                brush.SetColor(&rgba(text_rgb, 0.98));
                 rt.DrawTextLayout(pt(cx, mid_y), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
             cx += slot.net_val_w + pill_layout::INLINE_VAL_UNIT_GAP;
@@ -889,6 +981,278 @@ impl PillRenderer {
             }
         }
     }
+
+    pub fn measure_flyout(&self, s: &FlyoutScene, scale: f32) -> (i32, i32) {
+        let app_rows = s.apps.len().min(3) as f32;
+        let dip_w = 312.0f32;
+        let dip_h = 138.0 + app_rows * 20.0 + if s.limit_fraction.is_some() { 26.0 } else { 0.0 };
+        ((dip_w * scale).ceil() as i32, (dip_h * scale).ceil() as i32)
+    }
+
+    /// Renders the interactive Hover Flyout Card on hover over a taskbar or floating pill.
+    pub fn draw_flyout(&mut self, s: &FlyoutScene, scale: f32) -> Result<(HDC, i32, i32)> {
+        self.ensure_fonts(s.cfg)?;
+        let (w, h) = self.measure_flyout(s, scale);
+        let dc = self.ensure_surface(w, h)?;
+        let rt = self.ensure_target()?;
+        let Some(fmts) = self.fmts.as_ref() else {
+            return Ok((dc, w, h));
+        };
+        let pal = palette_for_theme(s.cfg.theme, s.dark, 1.0, true);
+        let dip_w = w as f32 / scale;
+        let dip_h = h as f32 / scale;
+        let res = unsafe {
+            rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            rt.SetDpi(96.0 * scale, 96.0 * scale);
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) {
+                let card = rrect(4.0, 4.0, dip_w - 4.0, dip_h - 4.0, 12.0);
+                brush.SetColor(&rgba([0; 3], 0.24));
+                rt.FillRoundedRectangle(
+                    &rrect(2.0, 3.0, dip_w - 2.0, dip_h - 2.0, 14.0),
+                    &brush,
+                );
+                brush.SetColor(&rgba(pal.bg, 0.96));
+                rt.FillRoundedRectangle(&card, &brush);
+                brush.SetColor(&rgba(pal.border, 0.9));
+                rt.DrawRoundedRectangle(&card, &brush, 1.0, None);
+
+                let px = 14.0;
+                let iw = dip_w - 28.0;
+                let mut y = 12.0;
+                if let Ok(l) = self.layout(s.adapter_label, &fmts.tag, iw * 0.55, 16.0) {
+                    brush.SetColor(&rgba(pal.ink, 0.96));
+                    rt.DrawTextLayout(pt(px, y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                let net_meta = if s.wifi_band_ghz > 0 && s.wifi_rssi_dbm < 0 {
+                    format!("{}GHz {}dBm", s.wifi_band_ghz, s.wifi_rssi_dbm)
+                } else if s.gateway_ping_ms.is_finite() {
+                    format!("GW {:.0}ms · {:.0}ms", s.gateway_ping_ms, s.ping_ms.max(0.0))
+                } else if s.ping_ms.is_finite() {
+                    format!("{:.0} ms", s.ping_ms)
+                } else {
+                    tr("Offline")
+                };
+                if let Ok(l) = self.layout(&net_meta, &fmts.temp, iw, 16.0) {
+                    brush.SetColor(&rgba(pal.muted, 0.92));
+                    rt.DrawTextLayout(pt(px, y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                y += 22.0;
+
+                let dn = format::speed_with_base(s.down_bps, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
+                let up = format::speed_with_base(s.up_bps, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
+                let speed_line = format!("↓ {} {}   ↑ {} {}", dn.value, dn.unit, up.value, up.unit);
+                if let Ok(l) = self.layout(&speed_line, &fmts.chip_val, iw, 20.0) {
+                    brush.SetColor(&rgba(pal.ink, 0.98));
+                    rt.DrawTextLayout(pt(px, y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                y += 24.0;
+
+                brush.SetColor(&rgba(pal.divider, 0.65));
+                rt.DrawLine(pt(px, y), pt(px + iw, y), &brush, 0.75, None);
+                y += 7.0;
+
+                let ram_str = if s.ram_total_bytes > 0 {
+                    let g = if s.cfg.limits.decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+                    format!(
+                        "{:.1}/{:.0}{}",
+                        s.ram_used_bytes as f64 / g,
+                        s.ram_total_bytes as f64 / g,
+                        if s.cfg.limits.decimal_gb { "G" } else { "Gi" }
+                    )
+                } else {
+                    "—".into()
+                };
+                let hw_line = format!(
+                    "CPU {:.0}% {}  ·  GPU {:.0}% {}  ·  RAM {}",
+                    s.cpu_pct.max(0.0),
+                    if s.cpu_temp_c > 0.0 { format!("{:.0}°", s.cpu_temp_c) } else { String::new() },
+                    s.gpu_pct.max(0.0),
+                    if s.gpu_temp_c > 0.0 { format!("{:.0}°", s.gpu_temp_c) } else { String::new() },
+                    ram_str
+                );
+                if let Ok(l) = self.layout(&hw_line, &fmts.inline_tag, iw, 16.0) {
+                    brush.SetColor(&rgba(pal.muted, 0.94));
+                    rt.DrawTextLayout(pt(px, y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                y += 22.0;
+
+                if !s.apps.is_empty() {
+                    brush.SetColor(&rgba(pal.divider, 0.55));
+                    rt.DrawLine(pt(px, y), pt(px + iw, y), &brush, 0.75, None);
+                    y += 6.0;
+                    for app in s.apps.iter().take(3) {
+                        let a_dn = format::speed_with_base(app.down_bps as f64, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
+                        let a_up = format::speed_with_base(app.up_bps as f64, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
+                        let name: String = app.name.chars().take(20).collect();
+                        if let Ok(l) = self.layout(&name, &fmts.inline_tag, iw * 0.48, 16.0) {
+                            brush.SetColor(&rgba(pal.ink, 0.92));
+                            rt.DrawTextLayout(pt(px, y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        }
+                        let row_rate = format!("↓{}{}/s  ↑{}{}/s", a_dn.value, a_dn.unit.trim_end_matches("/s"), a_up.value, a_up.unit.trim_end_matches("/s"));
+                        if let Ok(l) = self.layout(&row_rate, &fmts.temp, iw, 16.0) {
+                            brush.SetColor(&rgba(pal.muted, 0.92));
+                            rt.DrawTextLayout(pt(px, y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        }
+                        y += 20.0;
+                    }
+                }
+
+                if let Some(frac) = s.limit_fraction {
+                    let dec = s.cfg.limits.decimal_gb;
+                    let q_text = format!(
+                        "{} {}  ·  {} {}",
+                        tr("Today"),
+                        format::bytes_with_unit(s.today_bytes, dec),
+                        tr("Month"),
+                        format::bytes_with_unit(s.month_bytes, dec),
+                    );
+                    if let Ok(l) = self.layout(&q_text, &fmts.inline_tag, iw, 14.0) {
+                        brush.SetColor(&rgba(pal.muted, 0.90));
+                        rt.DrawTextLayout(pt(px, y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                    let by = y + 16.0;
+                    brush.SetColor(&rgba(pal.track, pal.track_alpha));
+                    rt.FillRoundedRectangle(&rrect(px, by, px + iw, by + 3.0, 1.5), &brush);
+                    let ramp = heat::ramp(pal.effective_dark);
+                    let fill_col = if frac >= 1.0 {
+                        ramp.extreme
+                    } else if frac >= 0.8 {
+                        ramp.heavy
+                    } else {
+                        pal.down_accent
+                    };
+                    brush.SetColor(&rgba(fill_col, 0.92));
+                    rt.FillRoundedRectangle(&rrect(px, by, px + iw * frac.clamp(0.0, 1.0), by + 3.0, 1.5), &brush);
+                    y += 24.0;
+                }
+
+                let hint = tr("Double-click pill for Studio");
+                if let Ok(l) = self.layout(&hint, &fmts.unit, iw, 14.0) {
+                    brush.SetColor(&rgba(pal.muted, 0.65));
+                    rt.DrawTextLayout(pt(px, (dip_h - 22.0).max(y + 4.0)), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
+            rt.EndDraw(None, None)
+        };
+        if let Err(e) = res {
+            self.rt = None;
+            return Err(e);
+        }
+        Ok((dc, w, h))
+    }
+
+    pub fn measure_osd(&self, s: &OsdScene, scale: f32) -> (i32, i32) {
+        let mut items = s.cfg.osd_chips.len().max(1);
+        if s.cfg.osd_show_fps && s.fps.is_finite() && s.fps > 0.0 {
+            items += 1;
+        }
+        let dip_w = (items as f32 * 96.0 + 22.0).clamp(160.0, 620.0);
+        let dip_h = 30.0f32;
+        ((dip_w * scale).ceil() as i32, (dip_h * scale).ceil() as i32)
+    }
+
+    /// Renders the Gaming HUD / Performance OSD v2 overlay with optional live FPS & custom opacity.
+    pub fn draw_osd(&mut self, s: &OsdScene, scale: f32) -> Result<(HDC, i32, i32)> {
+        self.ensure_fonts(s.cfg)?;
+        let (w, h) = self.measure_osd(s, scale);
+        let dc = self.ensure_surface(w, h)?;
+        let rt = self.ensure_target()?;
+        let Some(fmts) = self.fmts.as_ref() else {
+            return Ok((dc, w, h));
+        };
+        let pal = palette_for_theme(s.cfg.theme, s.dark, 0.0, true);
+        let dip_w = w as f32 / scale;
+        let dip_h = h as f32 / scale;
+        let alpha = (f32::from(s.cfg.osd_opacity.clamp(35, 100)) / 100.0).clamp(0.35, 1.0);
+        let res = unsafe {
+            rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            rt.SetDpi(96.0 * scale, 96.0 * scale);
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) {
+                let card = rrect(1.0, 1.0, dip_w - 1.0, dip_h - 1.0, 8.0);
+                brush.SetColor(&rgba([14, 16, 22], alpha * 0.92));
+                rt.FillRoundedRectangle(&card, &brush);
+                brush.SetColor(&rgba([255, 255, 255], 0.14 * alpha));
+                rt.DrawRoundedRectangle(&card, &brush, 0.9, None);
+
+                let mut segs: Vec<(&'static str, String, [u8; 3])> = Vec::new();
+                if s.cfg.osd_show_fps && s.fps.is_finite() && s.fps > 0.0 {
+                    let fps_col = if s.fps >= 58.0 {
+                        [96, 224, 148]
+                    } else if s.fps >= 30.0 {
+                        [245, 184, 72]
+                    } else {
+                        [255, 108, 108]
+                    };
+                    let ft = if s.frametime_ms.is_finite() && s.frametime_ms > 0.0 {
+                        format!("{:.0} · {:.1}ms", s.fps, s.frametime_ms)
+                    } else {
+                        format!("{:.0}", s.fps)
+                    };
+                    segs.push(("FPS", ft, fps_col));
+                }
+                for chip in &s.cfg.osd_chips {
+                    match chip {
+                        MetricChip::Cpu => {
+                            let val = if s.cpu_temp_c > 0.0 {
+                                format!("{:.0}% {:.0}°", s.cpu_pct.max(0.0), s.cpu_temp_c)
+                            } else {
+                                format!("{:.0}%", s.cpu_pct.max(0.0))
+                            };
+                            segs.push(("CPU", val, [238, 240, 246]));
+                        }
+                        MetricChip::Gpu => {
+                            let mut val = format!("{:.0}%", s.gpu_pct.max(0.0));
+                            if s.gpu_temp_c > 0.0 {
+                                val.push_str(&format!(" {:.0}°", s.gpu_temp_c));
+                            }
+                            if s.gpu_power_w > 0.5 {
+                                val.push_str(&format!(" {:.0}W", s.gpu_power_w));
+                            }
+                            segs.push(("GPU", val, [202, 166, 255]));
+                        }
+                        MetricChip::Ram => {
+                            let g = if s.cfg.limits.decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+                            let u = if s.ram_total_bytes > 0 { s.ram_used_bytes as f64 / g } else { 0.0 };
+                            segs.push(("RAM", format!("{u:.1}{}", if s.cfg.limits.decimal_gb { "G" } else { "Gi" }), [122, 188, 255]));
+                        }
+                        MetricChip::Net => {
+                            let sp = format::speed_with_base(s.down_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
+                            let up = format::speed_with_base(s.up_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
+                            segs.push(("NET", format!("↓{}{} ↑{}{}", sp.value, sp.unit.trim_end_matches("/s"), up.value, up.unit.trim_end_matches("/s")), [118, 224, 174]));
+                        }
+                        MetricChip::Ping => {
+                            let val = if s.ping_ms.is_finite() { format!("{:.0}ms", s.ping_ms) } else { "—".into() };
+                            segs.push(("PING", val, [245, 194, 102]));
+                        }
+                        MetricChip::Disk => {
+                            let sp = format::speed_with_base(s.disk_bps as f64, format::UnitMode::Bytes, format::Decimals::One, s.cfg.limits.decimal_gb);
+                            segs.push(("DSK", format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")), [122, 188, 255]));
+                        }
+                        MetricChip::Battery => {
+                            let val = if s.battery_pct.is_finite() { format!("{:.0}%", s.battery_pct) } else { "—".into() };
+                            segs.push(("BAT", val, [118, 224, 174]));
+                        }
+                    }
+                }
+                let mut x = 11.0;
+                let step_w = ((dip_w - 22.0) / segs.len().max(1) as f32).max(60.0);
+                for (tag, val, col) in segs {
+                    self.paint_inline_tag(&rt, &brush, fmts, x, 4.0, step_w - 4.0, dip_h - 8.0, tag, &val, &pal, col, None);
+                    x += step_w;
+                }
+            }
+            rt.EndDraw(None, None)
+        };
+        if let Err(e) = res {
+            self.rt = None;
+            return Err(e);
+        }
+        Ok((dc, w, h))
+    }
 }
 
 #[cfg(test)]
@@ -939,10 +1303,14 @@ mod tests {
                     cpu_temp_c: 52.0,
                     ram_used_gb: 6.4,
                     ram_total_gb: 16.0,
+                    ram_used_bytes: 0,
+                    ram_total_bytes: 0,
                     gpu_pct: 22.0,
                     gpu_temp_c: 48.0,
                     disk_bps: 3_200_000.0,
                     battery_pct: 92.0,
+                    fps: f32::NAN,
+                    alert_active: false,
                     limit_fraction: Some(0.35),
                     spark_down: &spark,
                     dark: true,
@@ -1023,10 +1391,14 @@ mod tests {
                 cpu_temp_c: 70.0,
                 ram_used_gb: 15.9,
                 ram_total_gb: 32.0,
+                ram_used_bytes: 0,
+                ram_total_bytes: 0,
                 gpu_pct: 55.0,
                 gpu_temp_c: 62.0,
                 disk_bps: 88_800_000.0,
                 battery_pct: 80.0,
+                fps: f32::NAN,
+                alert_active: false,
                 limit_fraction: None,
                 spark_down: &spark,
                 dark: true,

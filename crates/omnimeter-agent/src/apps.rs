@@ -39,6 +39,7 @@ pub struct AppTraffic {
     pub wan_bytes: ByteCounters,
     pub live: Vec<LiveApp>,
     pub history: Vec<omnimeter_storage::AppDelta>,
+    pub fps_by_pid: HashMap<u32, (f32, f32)>,
 }
 
 pub struct AppTracker {
@@ -47,11 +48,13 @@ pub struct AppTracker {
     snap: ServiceSnapshot,
     generation: Option<u64>,
     prev: HashMap<(u32, u64, u64), PrevFlow>,
+    prev_presents: HashMap<(u32, u64, u64), (u32, Instant)>,
     prev_adapters: HashMap<u64, ByteCounters>,
     prev_sample_ms: Option<i64>,
     live_scope: Option<(Connection, Vec<u64>, bool)>,
     last_live: Vec<LiveApp>,
     last_wan_rates: Option<[f32; 2]>,
+    last_fps_by_pid: HashMap<u32, (f32, f32)>,
     own_session: u32,
     stale_since: Option<Instant>,
     pub state: AppsServiceState,
@@ -76,11 +79,13 @@ impl AppTracker {
             snap: ServiceSnapshot::default(),
             generation: None,
             prev: HashMap::new(),
+            prev_presents: HashMap::new(),
             prev_adapters: HashMap::new(),
             prev_sample_ms: None,
             live_scope: None,
             last_live: Vec::new(),
             last_wan_rates: None,
+            last_fps_by_pid: HashMap::new(),
             own_session,
             stale_since: None,
             state: AppsServiceState::Off,
@@ -134,11 +139,13 @@ impl AppTracker {
             return AppTraffic {
                 wan_rates: self.last_wan_rates,
                 live: self.last_live.clone(),
+                fps_by_pid: self.last_fps_by_pid.clone(),
                 ..AppTraffic::default()
             };
         }
         if !same_generation {
             self.prev.clear();
+            self.prev_presents.clear();
             self.prev_adapters.clear();
         }
         self.generation = Some(self.snap.generation);
@@ -175,8 +182,22 @@ impl AppTracker {
 
         let mut by_pid: HashMap<u32, LiveApp> = HashMap::new();
         let mut history = Vec::new();
+        let mut presents_by_pid: HashMap<u32, (u32, u32)> = HashMap::new();
         for f in &self.snap.flows {
             let id = (f.pid, f.created, f.luid);
+            let prev_p = self.prev_presents.insert(id, (f.present_count, now));
+            if counting && f.pid > 4 {
+                if let Some((pp, _)) = prev_p {
+                    let dp = f.present_count.saturating_sub(pp);
+                    if dp > 0 {
+                        let pe = presents_by_pid.entry(f.pid).or_insert((0, 0));
+                        pe.0 = pe.0.saturating_add(dp);
+                        if f.present_last_us > 0 {
+                            pe.1 = f.present_last_us;
+                        }
+                    }
+                }
+            }
             let prior = self.prev.insert(
                 id,
                 PrevFlow {
@@ -234,12 +255,28 @@ impl AppTracker {
         }
         self.prev
             .retain(|_, v| v.seen.elapsed() < Duration::from_secs(600));
+        self.prev_presents
+            .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(600));
+
+        let mut fps_by_pid: HashMap<u32, (f32, f32)> = HashMap::with_capacity(presents_by_pid.len());
+        for (pid, (dp, last_us)) in presents_by_pid {
+            let fps = (dp as f64 / dt) as f32;
+            let ft_ms = if last_us > 0 {
+                last_us as f32 / 1000.0
+            } else if fps > 0.1 {
+                1000.0 / fps
+            } else {
+                f32::NAN
+            };
+            fps_by_pid.insert(pid, (fps, ft_ms));
+        }
 
         let mut apps: Vec<LiveApp> = by_pid.into_values().collect();
         apps.sort_by(|a, b| (b.down_bps + b.up_bps).total_cmp(&(a.down_bps + a.up_bps)));
         apps.truncate(omnimeter_ipc::shm::LIVE_APPS_CAP);
         self.last_live.clone_from(&apps);
         self.last_wan_rates = wan_speeds;
+        self.last_fps_by_pid.clone_from(&fps_by_pid);
         AppTraffic {
             wan_rates: wan_speeds,
             wan_bytes: ByteCounters {
@@ -248,6 +285,7 @@ impl AppTracker {
             },
             live: apps,
             history,
+            fps_by_pid,
         }
     }
 }
@@ -267,6 +305,9 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
             app.disk_read_bps = d.read_bps;
             app.disk_write_bps = d.write_bps;
             app.disk_bps = d.read_bps + d.write_bps;
+            if d.ram_bytes > 0 {
+                app.ram_bytes = d.ram_bytes;
+            }
         }
     }
 
@@ -339,8 +380,9 @@ fn resolve_key(f: &FlowEntry) -> String {
         return "system".into();
     }
     let img = get_wide(&f.image);
-    if !img.is_empty() {
-        return img.to_lowercase();
+    let low = img.to_lowercase();
+    if !low.is_empty() && !low.starts_with(r"\device\") && !low.starts_with(r"\??\") {
+        return low;
     }
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, f.pid) {
@@ -354,10 +396,16 @@ fn resolve_key(f: &FlowEntry) -> String {
             )
             .is_ok();
             let _ = CloseHandle(h);
-            if ok {
+            if ok && len > 0 {
                 return String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
             }
         }
+    }
+    if let Some(stripped) = low.strip_prefix(r"\??\") {
+        return stripped.to_string();
+    }
+    if !low.is_empty() {
+        return low;
     }
     format!("pid:{}", f.pid)
 }
