@@ -73,11 +73,24 @@ pub fn period_start(period: Period, d: NaiveDate, start_day: u32) -> NaiveDate {
 }
 
 pub fn limit_text(bytes: u64) -> String {
-    const GB: u64 = 1024 * 1024 * 1024;
-    if bytes.is_multiple_of(GB) {
-        format!("{} GiB", bytes / GB)
+    limit_text_with_unit(bytes, false)
+}
+
+pub fn limit_text_with_unit(bytes: u64, decimal_gb: bool) -> String {
+    if decimal_gb {
+        const GB: u64 = 1_000_000_000;
+        if bytes.is_multiple_of(GB) {
+            format!("{} GB", bytes / GB)
+        } else {
+            format::bytes_decimal(bytes)
+        }
     } else {
-        format::bytes(bytes)
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if bytes.is_multiple_of(GIB) {
+            format!("{} GiB", bytes / GIB)
+        } else {
+            format::bytes(bytes)
+        }
     }
 }
 
@@ -104,7 +117,16 @@ impl Usage {
     }
 
     pub fn summary(&self) -> String {
-        format!("{} of {} ({}%)", format::bytes(self.used), limit_text(self.limit), self.percent())
+        self.summary_with_unit(false)
+    }
+
+    pub fn summary_with_unit(&self, decimal_gb: bool) -> String {
+        format!(
+            "{} of {} ({}%)",
+            format::bytes_with_unit(self.used, decimal_gb),
+            limit_text_with_unit(self.limit, decimal_gb),
+            self.percent()
+        )
     }
 
     pub fn resets_text(&self) -> String {
@@ -163,25 +185,29 @@ pub fn level(fraction: f64) -> u32 {
 }
 
 pub fn message(u: &Usage, level: u32) -> (String, String) {
+    message_with_unit(u, level, false)
+}
+
+pub fn message_with_unit(u: &Usage, level: u32, decimal_gb: bool) -> (String, String) {
     let name = u.period.name().to_lowercase();
     let resets = u.resets_text();
     let resets = format!("{}{}.", resets[..1].to_uppercase(), &resets[1..]);
+    let used_text = format::bytes_with_unit(u.used, decimal_gb);
+    let limit_str = limit_text_with_unit(u.limit, decimal_gb);
     match level {
         80 => (
             format!("{}% of {} data used", u.percent(), u.period.noun()),
-            format!("{} of your {} {} limit. {resets}", format::bytes(u.used), limit_text(u.limit), name),
+            format!("{used_text} of your {limit_str} {name} limit. {resets}"),
         ),
         100 => (
             format!("{} data limit reached", u.period.name()),
-            format!("You've used {} of {}. {resets}", format::bytes(u.used), limit_text(u.limit)),
+            format!("You've used {used_text} of {limit_str}. {resets}"),
         ),
         _ => (
             format!("{} data limit: {}% used", u.period.name(), u.percent()),
             format!(
-                "{} of {}, {} over. {resets}",
-                format::bytes(u.used),
-                limit_text(u.limit),
-                format::bytes(u.used.saturating_sub(u.limit))
+                "{used_text} of {limit_str}, {} over. {resets}",
+                format::bytes_with_unit(u.used.saturating_sub(u.limit), decimal_gb)
             ),
         ),
     }
@@ -251,5 +277,20 @@ mod tests {
         let list = usages(&cfg, d, (gb, 0), (0, 0), (105 * gb, 0));
         assert_eq!(level(list[0].fraction()), 100);
         assert_eq!(month_start(d, 28), NaiveDate::from_ymd_opt(2026, 10, 28).unwrap());
+    }
+
+    #[test]
+    fn decimal_gb_formats_consistently() {
+        let dec_cfg = Limits {
+            decimal_gb: true,
+            monthly: Limit { on: true, gb: 100.0 },
+            ..Default::default()
+        };
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let list = usages(&dec_cfg, d, (0, 0), (0, 0), (45_000_000_000, 0));
+        assert_eq!(limit_text_with_unit(list[0].limit, true), "100 GB");
+        assert_eq!(list[0].summary_with_unit(true), "45.00 GB of 100 GB (45%)");
+        let (_, body) = message_with_unit(&list[0], 80, true);
+        assert!(body.contains("100 GB"), "expected decimal GB in message: {body}");
     }
 }

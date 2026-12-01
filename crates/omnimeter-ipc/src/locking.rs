@@ -10,7 +10,44 @@ use windows::Win32::System::Threading::{
     CreateMutexW, MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
     WaitForSingleObject,
 };
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
+
+/// RAII wrapper around a Win32 SDDL security descriptor for kernel objects & pipes.
+pub struct SddlAttributes {
+    descriptor: PSECURITY_DESCRIPTOR,
+    pub attrs: SECURITY_ATTRIBUTES,
+}
+
+impl SddlAttributes {
+    pub fn from_sddl(sddl: PCWSTR) -> Option<Self> {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+            .ok()?;
+        }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        Some(Self { descriptor, attrs })
+    }
+}
+
+impl Drop for SddlAttributes {
+    fn drop(&mut self) {
+        if !self.descriptor.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.descriptor.0));
+            }
+        }
+    }
+}
 
 pub struct SharedLock(HANDLE);
 unsafe impl Send for SharedLock {}
@@ -18,28 +55,17 @@ unsafe impl Send for SharedLock {}
 impl SharedLock {
     pub fn new(name: &str) -> Option<Self> {
         unsafe {
-            let mut descriptor = PSECURITY_DESCRIPTOR::default();
             // Authenticated readers need synchronization and release rights, not mapping write access.
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;0x00100001;;;AU)"),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                None,
-            )
-            .ok()?;
-            let attributes = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor.0,
-                bInheritHandle: false.into(),
-            };
+            let sec = SddlAttributes::from_sddl(w!(
+                "D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;0x00100001;;;AU)"
+            ))?;
             let name = HSTRING::from(name);
             let handle = OpenMutexW(
                 MUTEX_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
                 false,
                 &name,
             )
-            .or_else(|_| CreateMutexW(Some(&attributes), false, &name));
-            let _ = LocalFree(HLOCAL(descriptor.0));
+            .or_else(|_| CreateMutexW(Some(&sec.attrs), false, &name));
             handle.ok().map(Self)
         }
     }

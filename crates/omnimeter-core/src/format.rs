@@ -19,6 +19,7 @@ pub enum Decimals {
 }
 
 pub const BYTE_UNITS: [&str; 4] = ["KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+pub const DECIMAL_BYTE_UNITS: [&str; 4] = ["KB/s", "MB/s", "GB/s", "TB/s"];
 pub const BIT_UNITS: [&str; 4] = ["Kbps", "Mbps", "Gbps", "Tbps"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,11 +51,16 @@ fn number(v: f64, decimals: Decimals) -> String {
 }
 
 pub fn speed(bytes_per_sec: f64, mode: UnitMode, decimals: Decimals) -> Speed {
+    speed_with_base(bytes_per_sec, mode, decimals, false)
+}
+
+pub fn speed_with_base(bytes_per_sec: f64, mode: UnitMode, decimals: Decimals, decimal_gb: bool) -> Speed {
     if !bytes_per_sec.is_finite() {
         return Speed { value: "—".into(), unit: "" };
     }
     let bps = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 { bytes_per_sec } else { 0.0 };
     let (mut v, base, units) = match mode {
+        UnitMode::Bytes if decimal_gb => (bps / 1000.0, 1000.0, &DECIMAL_BYTE_UNITS),
         UnitMode::Bytes => (bps / 1024.0, 1024.0, &BYTE_UNITS),
         UnitMode::Bits => (bps * 8.0 / 1000.0, 1000.0, &BIT_UNITS),
     };
@@ -84,12 +90,11 @@ pub fn units(mode: UnitMode) -> &'static [&'static str] {
     }
 }
 
-pub fn bytes_parts(n: u64) -> (String, &'static str) {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+fn bytes_parts_with_base(n: u64, base: f64, units: [&'static str; 6]) -> (String, &'static str) {
     let mut v = n as f64;
     let mut i = 0;
-    while i < UNITS.len() - 1 && v >= 999.95 {
-        v /= 1024.0;
+    while i < units.len() - 1 && v >= 999.95 {
+        v /= base;
         i += 1;
     }
     let s = if i == 0 {
@@ -99,7 +104,15 @@ pub fn bytes_parts(n: u64) -> (String, &'static str) {
     } else {
         format!("{v:.1}")
     };
-    (s, UNITS[i])
+    (s, units[i])
+}
+
+pub fn bytes_parts(n: u64) -> (String, &'static str) {
+    bytes_parts_with_base(n, 1024.0, ["B", "KiB", "MiB", "GiB", "TiB", "PiB"])
+}
+
+pub fn bytes_parts_decimal(n: u64) -> (String, &'static str) {
+    bytes_parts_with_base(n, 1000.0, ["B", "KB", "MB", "GB", "TB", "PB"])
 }
 
 pub fn sensor_bytes(n: u64) -> String {
@@ -111,8 +124,57 @@ pub fn bytes(n: u64) -> String {
     format!("{v} {u}")
 }
 
+pub fn bytes_decimal(n: u64) -> String {
+    let (v, u) = bytes_parts_decimal(n);
+    format!("{v} {u}")
+}
+
+pub fn bytes_with_unit(n: u64, decimal_gb: bool) -> String {
+    if decimal_gb { bytes_decimal(n) } else { bytes(n) }
+}
+
+pub fn sensor_bytes_with_unit(n: u64, decimal_gb: bool) -> String {
+    if n == u64::MAX { "—".into() } else { bytes_with_unit(n, decimal_gb) }
+}
+
+pub fn gigabytes_value(bytes: u64, decimal_gb: bool) -> f64 {
+    let base = if decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+    bytes as f64 / base
+}
+
+pub fn gigabytes_unit(decimal_gb: bool) -> &'static str {
+    if decimal_gb { "GB" } else { "GiB" }
+}
+
+pub fn ram_pair_text(used_bytes: u64, total_bytes: u64, decimal_gb: bool) -> String {
+    let used = gigabytes_value(used_bytes, decimal_gb);
+    let total = gigabytes_value(total_bytes, decimal_gb);
+    format!("{used:.1} / {total:.1} {}", gigabytes_unit(decimal_gb))
+}
+
+/// Converts a binary-formatted SMBIOS RAM summary (e.g. `"16.00 GiB DDR4-3200 ..."`)
+/// into decimal GB when `decimal_gb` is active.
+pub fn ram_summary_with_unit(summary: &str, decimal_gb: bool) -> String {
+    if !decimal_gb || summary.is_empty() {
+        return summary.to_owned();
+    }
+    for (suffix, mult) in [(" TiB ", 1024.0_f64.powi(4)), (" GiB ", 1024.0_f64.powi(3)), (" MiB ", 1024.0_f64.powi(2))] {
+        if let Some((num, rest)) = summary.split_once(suffix) {
+            if let Ok(val) = num.trim().parse::<f64>() {
+                let raw = (val * mult).round() as u64;
+                return format!("{} {}", bytes_decimal(raw), rest);
+            }
+        }
+    }
+    summary.to_owned()
+}
+
 pub fn speed_short(bytes_per_sec: f64, mode: UnitMode) -> String {
-    let s = speed(bytes_per_sec, mode, Decimals::Auto);
+    speed_short_with_base(bytes_per_sec, mode, false)
+}
+
+pub fn speed_short_with_base(bytes_per_sec: f64, mode: UnitMode, decimal_gb: bool) -> String {
+    let s = speed_with_base(bytes_per_sec, mode, Decimals::Auto, decimal_gb);
     let Ok(v) = s.value.parse::<f64>() else { return s.value; };
     let value = if v >= 10.0 || v == v.trunc() { format!("{v:.0}") } else { format!("{v:.1}") };
     format!("{value} {}", s.unit)
@@ -158,7 +220,14 @@ mod tests {
     #[test]
     fn formats_speeds_and_hardware() {
         assert_eq!(speed(12_500_000.0, UnitMode::Bits, Decimals::Auto).to_string(), "100 Mbps");
+        assert_eq!(speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, false).to_string(), "977 KiB/s");
+        assert_eq!(speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, true).to_string(), "1.00 MB/s");
         assert_eq!(bytes(4_520_000_000), "4.21 GiB");
+        assert_eq!(bytes_decimal(4_520_000_000), "4.52 GB");
+        assert_eq!(bytes_with_unit(100_000_000_000, true), "100.0 GB");
+        assert_eq!(ram_pair_text(8_589_934_592, 17_179_869_184, false), "8.0 / 16.0 GiB");
+        assert_eq!(ram_pair_text(8_589_934_592, 17_179_869_184, true), "8.6 / 17.2 GB");
+        assert_eq!(ram_summary_with_unit("16.00 GiB DDR4-3200 SODIMM · 2/2 slots", true), "17.18 GB DDR4-3200 SODIMM · 2/2 slots");
         assert_eq!(ghz(4850.0), "4.85 GHz");
         assert_eq!(temp_c(62.4), "62°C");
     }

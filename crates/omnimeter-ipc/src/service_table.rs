@@ -15,6 +15,7 @@ pub const SERVICE_MAPPING: PCWSTR = w!("Global\\OmniMeter.Service.v2");
 pub const SERVICE_MAGIC: u32 = 0x4F4D_5331; // "OMS1"
 pub const SERVICE_VERSION: u32 = 2;
 pub const SERVICE_NAME: PCWSTR = w!("OmniMeterTelemetry");
+pub const SERVICE_NAME_STR: &str = "OmniMeterTelemetry";
 pub const SERVICE_EXE: &str = "omnimeter-service.exe";
 pub const SERVICE_CAPACITY: usize = 4096;
 pub const ADAPTER_CAPACITY: usize = 128;

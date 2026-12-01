@@ -2,21 +2,25 @@
 //! Eliminates config.json mtime polling races between Agent and Studio.
 
 use crate::instance_suffix;
+use crate::locking::SddlAttributes;
 use crate::shm::StudioPage;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, FlushFileBuffers,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
+use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows::core::HSTRING;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::core::{HSTRING, w};
 
 pub fn pipe_name() -> String {
     format!(r"\\.\pipe\OmniMeter.Control.v1{}", instance_suffix())
@@ -28,12 +32,26 @@ pub enum ControlCommand {
     Ping,
     ReloadConfig { history_changed: bool },
     HistoryImported,
-    OpenStudio { page: String, hud: bool },
+    OpenStudio {
+        page: String,
+        hud: bool,
+        #[serde(default)]
+        filter_pid: Option<u32>,
+        #[serde(default)]
+        section: Option<String>,
+    },
     TrimStandbyRam,
     ToggleOsd,
     ForceAdapterRefresh,
     TestAlert,
     QuitAll,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StudioNavRequest {
+    pub page: StudioPage,
+    pub filter_pid: Option<u32>,
+    pub section: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -66,11 +84,33 @@ pub fn send_command(cmd: &ControlCommand) -> Result<ControlReply, String> {
 }
 
 pub fn request_studio(page: StudioPage) -> Result<ControlReply, String> {
-    request_studio_named(&format!("{}.Studio", pipe_name()), page)
+    request_studio_target(&StudioNavRequest {
+        page,
+        filter_pid: None,
+        section: None,
+    })
 }
 
-fn request_studio_named(pipe: &str, page: StudioPage) -> Result<ControlReply, String> {
-    send_to(pipe, &open_studio_cmd(page, false))
+pub fn request_studio_target(req: &StudioNavRequest) -> Result<ControlReply, String> {
+    send_to(
+        &format!("{}.Studio", pipe_name()),
+        &open_studio_target_cmd(
+            req.page,
+            false,
+            req.filter_pid,
+            req.section.as_deref(),
+        ),
+    )
+}
+
+#[cfg(test)]
+fn request_studio_named(
+    pipe: &str,
+    page: StudioPage,
+    filter_pid: Option<u32>,
+    section: Option<&str>,
+) -> Result<ControlReply, String> {
+    send_to(pipe, &open_studio_target_cmd(page, false, filter_pid, section))
 }
 
 fn send_to(pipe: &str, cmd: &ControlCommand) -> Result<ControlReply, String> {
@@ -142,17 +182,84 @@ pub fn spawn_server(handler: impl Fn(ControlCommand) -> ControlReply + Send + Sy
 }
 
 pub fn spawn_studio_server(handler: impl Fn(StudioPage) -> ControlReply + Send + Sync + 'static) {
-    spawn_studio_server_named(format!("{}.Studio", pipe_name()), handler)
+    spawn_studio_target_server(move |req| handler(req.page));
+}
+
+pub fn spawn_studio_target_server(
+    handler: impl Fn(StudioNavRequest) -> ControlReply + Send + Sync + 'static,
+) {
+    spawn_studio_server_named(format!("{}.Studio", pipe_name()), handler);
 }
 
 fn spawn_studio_server_named(
     pipe: String,
-    handler: impl Fn(StudioPage) -> ControlReply + Send + Sync + 'static,
+    handler: impl Fn(StudioNavRequest) -> ControlReply + Send + Sync + 'static,
 ) {
     spawn_named_server(pipe, move |cmd| match cmd {
-        ControlCommand::OpenStudio { page, .. } => handler(StudioPage::from_name(&page)),
+        ControlCommand::OpenStudio {
+            page,
+            filter_pid,
+            section,
+            ..
+        } => handler(StudioNavRequest {
+            page: StudioPage::from_name(&page),
+            filter_pid,
+            section,
+        }),
         _ => ControlReply::err("Expected Studio navigation"),
     });
+}
+
+fn overlapped_read(pipe: HANDLE, event: HANDLE, buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
+    unsafe {
+        let _ = ResetEvent(event);
+        let mut ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut read = 0u32;
+        if ReadFile(pipe, Some(buf), Some(&mut read), Some(&mut ov)).is_ok() {
+            return Some(read as usize);
+        }
+        if GetLastError() != ERROR_IO_PENDING {
+            return None;
+        }
+        if WaitForSingleObject(event, timeout_ms) != WAIT_OBJECT_0 {
+            let _ = CancelIo(pipe);
+            return None;
+        }
+        GetOverlappedResult(pipe, &ov, &mut read, false)
+            .ok()
+            .map(|()| read as usize)
+    }
+}
+
+fn overlapped_write(pipe: HANDLE, event: HANDLE, bytes: &[u8], timeout_ms: u32) -> bool {
+    unsafe {
+        let _ = ResetEvent(event);
+        let mut ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        if WriteFile(pipe, Some(bytes), Some(&mut written), Some(&mut ov)).is_ok() {
+            let _ = FlushFileBuffers(pipe);
+            return true;
+        }
+        if GetLastError() != ERROR_IO_PENDING {
+            return false;
+        }
+        if WaitForSingleObject(event, timeout_ms) != WAIT_OBJECT_0 {
+            let _ = CancelIo(pipe);
+            return false;
+        }
+        if GetOverlappedResult(pipe, &ov, &mut written, false).is_ok() {
+            let _ = FlushFileBuffers(pipe);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn spawn_named_server(
@@ -163,22 +270,25 @@ fn spawn_named_server(
     std::thread::Builder::new()
         .name("omnimeter-control-pipe".into())
         .spawn(move || {
+            let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                return;
+            };
+            // Allow SYSTEM, Admins, owner, and authenticated local user processes (e.g. elevated Studio).
+            let sec = SddlAttributes::from_sddl(w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)(A;;GRGW;;;AU)"));
+            let sa_ptr = sec.as_ref().map(|s| &s.attrs as *const _);
             let mut pipe = INVALID_HANDLE_VALUE;
             loop {
                 if pipe == INVALID_HANDLE_VALUE {
                     pipe = unsafe {
                         CreateNamedPipeW(
                             &name,
-                            PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE
-                                | PIPE_READMODE_BYTE
-                                | PIPE_WAIT
-                                | windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                             8,
                             4096,
                             4096,
-                            0,
-                            None,
+                            1500,
+                            sa_ptr,
                         )
                     };
                     if pipe == INVALID_HANDLE_VALUE {
@@ -187,15 +297,29 @@ fn spawn_named_server(
                     }
                 }
                 let connected = unsafe {
-                    ConnectNamedPipe(pipe, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED
+                    let _ = ResetEvent(event);
+                    let mut ov = OVERLAPPED {
+                        hEvent: event,
+                        ..Default::default()
+                    };
+                    if ConnectNamedPipe(pipe, Some(&mut ov)).is_ok() {
+                        true
+                    } else {
+                        match GetLastError() {
+                            ERROR_PIPE_CONNECTED => true,
+                            ERROR_IO_PENDING => {
+                                let mut dummy = 0u32;
+                                WaitForSingleObject(event, u32::MAX) == WAIT_OBJECT_0
+                                    && GetOverlappedResult(pipe, &ov, &mut dummy, false).is_ok()
+                            }
+                            _ => false,
+                        }
+                    }
                 };
                 if connected {
                     let mut buf = [0u8; 4096];
-                    let mut read = 0u32;
-                    let ok =
-                        unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_ok();
-                    let reply = if ok {
-                        let line = std::str::from_utf8(&buf[..read as usize])
+                    let reply = if let Some(n) = overlapped_read(pipe, event, &mut buf, 1500) {
+                        let line = std::str::from_utf8(&buf[..n])
                             .unwrap_or("")
                             .trim()
                             .trim_start_matches('\u{feff}');
@@ -204,15 +328,11 @@ fn spawn_named_server(
                             Err(e) => ControlReply::err(format!("bad command: {e}")),
                         }
                     } else {
-                        ControlReply::err("read error")
+                        ControlReply::err("read error or timeout")
                     };
                     if let Ok(mut bytes) = serde_json::to_vec(&reply) {
                         bytes.push(b'\n');
-                        let mut written = 0u32;
-                        unsafe {
-                            let _ = WriteFile(pipe, Some(&bytes), Some(&mut written), None);
-                            let _ = FlushFileBuffers(pipe);
-                        }
+                        let _ = overlapped_write(pipe, event, &bytes, 1500);
                     }
                     unsafe {
                         let _ = DisconnectNamedPipe(pipe);
@@ -229,9 +349,20 @@ fn spawn_named_server(
 }
 
 pub fn open_studio_cmd(page: StudioPage, hud: bool) -> ControlCommand {
+    open_studio_target_cmd(page, hud, None, None)
+}
+
+pub fn open_studio_target_cmd(
+    page: StudioPage,
+    hud: bool,
+    filter_pid: Option<u32>,
+    section: Option<&str>,
+) -> ControlCommand {
     ControlCommand::OpenStudio {
         page: page.as_str().to_string(),
         hud,
+        filter_pid,
+        section: section.map(ToString::to_string),
     }
 }
 
@@ -265,13 +396,13 @@ mod tests {
     fn studio_navigation_uses_a_separate_control_route() {
         let (send, receive) = std::sync::mpsc::channel();
         let pipe = format!(r"\\.\pipe\OmniMeter.Test.Studio.{}", std::process::id());
-        spawn_studio_server_named(pipe.clone(), move |page| {
-            send.send(page).unwrap();
+        spawn_studio_server_named(pipe.clone(), move |req| {
+            send.send(req).unwrap();
             ControlReply::ok("accepted")
         });
         let mut reply = None;
         for _ in 0..20 {
-            if let Ok(value) = request_studio_named(&pipe, StudioPage::Designer) {
+            if let Ok(value) = request_studio_named(&pipe, StudioPage::Designer, Some(4242), Some("themes")) {
                 reply = Some(value);
                 break;
             }
@@ -282,7 +413,11 @@ mod tests {
             receive
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap(),
-            StudioPage::Designer
+            StudioNavRequest {
+                page: StudioPage::Designer,
+                filter_pid: Some(4242),
+                section: Some("themes".into()),
+            }
         );
     }
 }

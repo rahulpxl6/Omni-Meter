@@ -131,6 +131,36 @@ pub fn share_color(t: f64, dark: bool) -> Rgb {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Evaluates warning/critical severity against configurable thresholds.
+pub fn severity(value: f32, warn: f32, crit: f32) -> Severity {
+    if !value.is_finite() {
+        return Severity::Normal;
+    }
+    if value >= crit {
+        Severity::Critical
+    } else if value >= warn {
+        Severity::Warning
+    } else {
+        Severity::Normal
+    }
+}
+
+pub fn severity_color(sev: Severity, default: Rgb, dark: bool) -> Rgb {
+    let r = ramp(dark);
+    match sev {
+        Severity::Normal => default,
+        Severity::Warning => r.heavy,
+        Severity::Critical => r.extreme,
+    }
+}
+
 pub fn lerp_rgb(a: [f32; 3], b: Rgb, t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
     [

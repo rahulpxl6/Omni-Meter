@@ -22,7 +22,7 @@ pub const MAX_DISKS: usize = 8;
 pub const MAX_CORES: usize = 128;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 3;
+const BUS_VERSION: u32 = 4;
 
 pub const VALID_BATTERY_REMAINING: u32 = 1 << 13;
 pub const VALID_BATTERY_POWER: u32 = 1 << 12;
@@ -158,6 +158,7 @@ pub struct TelemetrySample {
     pub battery_life_secs: u32,
     pub battery_ac_online: u32,
     pub battery_charging: u32,
+    pub _pad_tail: u32,
 }
 
 pub fn ping_target_id(target: &str) -> u64 {
@@ -192,6 +193,34 @@ impl TelemetrySample {
         (self.valid_mask & VALID_PING != 0 && self.probe_attempt != 0
             && self.probe_target_id == ping_target_id(target)
             && self.ping_ms.is_finite() && self.ping_ms >= 0.0).then_some(self.ping_ms)
+    }
+
+    /// Returns `(last_rtt_ms, missed_attempts_since_reply)` across up to `max_missed` recent probe attempts.
+    pub fn recent_ping_for_target(
+        samples: &[TelemetrySample],
+        target: &str,
+        max_missed: usize,
+    ) -> Option<(f32, usize)> {
+        let tid = ping_target_id(target);
+        let mut last_attempt = None;
+        let mut missed = 0usize;
+        for s in samples
+            .iter()
+            .rev()
+            .filter(|s| s.probe_attempt != 0 && s.probe_target_id == tid)
+        {
+            if let Some(rtt) = s.ping_for_target(target) {
+                return (missed <= max_missed).then_some((rtt, missed));
+            }
+            if last_attempt != Some(s.probe_attempt) {
+                last_attempt = Some(s.probe_attempt);
+                missed += 1;
+                if missed > max_missed {
+                    return None;
+                }
+            }
+        }
+        None
     }
 
 
@@ -276,9 +305,12 @@ pub struct PodAppMetric {
     pub down_bps: f32,
     pub up_bps: f32,
     pub cpu_pct: f32,
+    pub _pad2: u32,
     pub ram_bytes: u64,
     pub gpu_pct: f32,
     pub disk_bps: f32,
+    pub disk_read_bps: f32,
+    pub disk_write_bps: f32,
 }
 
 impl Default for PodAppMetric {
@@ -290,9 +322,12 @@ impl Default for PodAppMetric {
             down_bps: 0.0,
             up_bps: 0.0,
             cpu_pct: 0.0,
+            _pad2: 0,
             ram_bytes: 0,
             gpu_pct: 0.0,
             disk_bps: 0.0,
+            disk_read_bps: 0.0,
+            disk_write_bps: 0.0,
         }
     }
 }
@@ -350,6 +385,8 @@ pub struct PodDiskInfo {
     pub wear_pct: f32,
     pub free_bytes: u64,
     pub total_bytes: u64,
+    pub physical_index: u32,
+    pub _pad: u32,
 }
 
 impl Default for PodDiskInfo {
@@ -365,6 +402,8 @@ impl Default for PodDiskInfo {
             wear_pct: 0.0,
             free_bytes: 0,
             total_bytes: 0,
+            physical_index: u32::MAX,
+            _pad: 0,
         }
     }
 }
@@ -381,6 +420,7 @@ pub struct PodSystemSpecs {
     pub ram_summary: [u16; 64],
     pub battery_name: [u16; 64],
     pub power_plan: [u16; 48],
+    pub acpi_zone: [u16; 64],
     pub cpu_phys_cores: u32,
     pub cpu_threads: u32,
     pub cpu_p_cores: u32,
@@ -404,6 +444,7 @@ impl Default for PodSystemSpecs {
             ram_summary: [0; 64],
             battery_name: [0; 64],
             power_plan: [0; 48],
+            acpi_zone: [0; 64],
             cpu_phys_cores: 0,
             cpu_threads: 0,
             cpu_p_cores: 0,
@@ -441,6 +482,7 @@ struct LiveBusLayout {
     ram_speed_mts: u32,
     wifi_rssi_dbm: i32,
     wifi_link_mbps: u32,
+    oem_charge_limit_pct: u32,
     etw_events_lost: u64,
     iface_name: [u16; 64],
     iface_desc: [u16; 128],
@@ -464,6 +506,7 @@ pub struct SystemSpecs {
     pub ram_summary: String,
     pub battery_name: String,
     pub power_plan: String,
+    pub acpi_zone: String,
     pub cpu_phys_cores: u32,
     pub cpu_threads: u32,
     pub cpu_p_cores: u32,
@@ -485,6 +528,8 @@ pub struct LiveApp {
     pub ram_bytes: u64,
     pub gpu_pct: f32,
     pub disk_bps: f32,
+    pub disk_read_bps: f32,
+    pub disk_write_bps: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -505,7 +550,7 @@ pub struct LiveGpu {
     pub shared_used_bytes: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LiveDisk {
     pub model: String,
     pub mount: String,
@@ -517,6 +562,25 @@ pub struct LiveDisk {
     pub wear_pct: f32,
     pub free_bytes: u64,
     pub total_bytes: u64,
+    pub physical_index: u32,
+}
+
+impl Default for LiveDisk {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            mount: String::new(),
+            read_bps: 0.0,
+            write_bps: 0.0,
+            active_pct: 0.0,
+            latency_ms: 0.0,
+            temp_c: 0.0,
+            wear_pct: 0.0,
+            free_bytes: 0,
+            total_bytes: 0,
+            physical_index: u32::MAX,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -532,6 +596,7 @@ pub struct BusSnapshot {
     pub wifi_ssid: String,
     pub wifi_rssi_dbm: i32,
     pub wifi_link_mbps: u32,
+    pub oem_charge_limit_pct: u32,
     pub apps_state: AppsServiceState,
     pub apps_exclude_lan: bool,
     pub shutting_down: bool,
@@ -575,6 +640,7 @@ pub struct PublishPayload<'a> {
     pub wifi_ssid: &'a str,
     pub wifi_rssi_dbm: i32,
     pub wifi_link_mbps: u32,
+    pub oem_charge_limit_pct: u32,
     pub apps_state: AppsServiceState,
     pub apps_exclude_lan: bool,
     pub etw_events_lost: u64,
@@ -590,7 +656,7 @@ pub struct PublishPayload<'a> {
 }
 
 fn mapping_name() -> HSTRING {
-    HSTRING::from(format!("Local\\OmniMeter.Bus.v3{}", instance_suffix()))
+    HSTRING::from(format!("Local\\OmniMeter.Bus.v4{}", instance_suffix()))
 }
 
 struct Mapping {
@@ -707,6 +773,7 @@ impl BusWriter {
         bus.ram_speed_mts = p.ram_speed_mts;
         bus.wifi_rssi_dbm = p.wifi_rssi_dbm;
         bus.wifi_link_mbps = p.wifi_link_mbps;
+        bus.oem_charge_limit_pct = p.oem_charge_limit_pct;
 
         set_wide(&mut bus.iface_name, p.iface_name);
         set_wide(&mut bus.iface_desc, p.iface_desc);
@@ -724,6 +791,7 @@ impl BusWriter {
         set_wide(&mut bus.specs.ram_summary, &p.specs.ram_summary);
         set_wide(&mut bus.specs.battery_name, &p.specs.battery_name);
         set_wide(&mut bus.specs.power_plan, &p.specs.power_plan);
+        set_wide(&mut bus.specs.acpi_zone, &p.specs.acpi_zone);
         bus.specs.cpu_phys_cores = p.specs.cpu_phys_cores;
         bus.specs.cpu_threads = p.specs.cpu_threads;
         bus.specs.cpu_p_cores = p.specs.cpu_p_cores;
@@ -769,6 +837,7 @@ impl BusWriter {
             dst.wear_pct = src.wear_pct;
             dst.free_bytes = src.free_bytes;
             dst.total_bytes = src.total_bytes;
+            dst.physical_index = src.physical_index;
         }
         bus.disk_count = nd as u32;
 
@@ -782,6 +851,8 @@ impl BusWriter {
             dst.ram_bytes = src.ram_bytes;
             dst.gpu_pct = src.gpu_pct;
             dst.disk_bps = src.disk_bps;
+            dst.disk_read_bps = src.disk_read_bps;
+            dst.disk_write_bps = src.disk_write_bps;
         }
         bus.apps_count = na as u32;
 
@@ -882,6 +953,7 @@ impl BusReader {
                 candidate.wifi_ssid = get_wide(&std::ptr::read_volatile(&bus.wifi_ssid));
                 candidate.wifi_rssi_dbm = std::ptr::read_volatile(&bus.wifi_rssi_dbm);
                 candidate.wifi_link_mbps = std::ptr::read_volatile(&bus.wifi_link_mbps);
+                candidate.oem_charge_limit_pct = std::ptr::read_volatile(&bus.oem_charge_limit_pct);
                 candidate.apps_state = match std::ptr::read_volatile(&bus.apps_state) {
                     1 => AppsServiceState::Counting,
                     2 => AppsServiceState::Error,
@@ -906,6 +978,7 @@ impl BusReader {
                     ram_summary: get_wide(&sp.ram_summary),
                     battery_name: get_wide(&sp.battery_name),
                     power_plan: get_wide(&sp.power_plan),
+                    acpi_zone: get_wide(&sp.acpi_zone),
                     cpu_phys_cores: sp.cpu_phys_cores,
                     cpu_threads: sp.cpu_threads,
                     cpu_p_cores: sp.cpu_p_cores,
@@ -960,6 +1033,7 @@ impl BusReader {
                         wear_pct: d.wear_pct,
                         free_bytes: d.free_bytes,
                         total_bytes: d.total_bytes,
+                        physical_index: d.physical_index,
                     });
                 }
 
@@ -976,6 +1050,8 @@ impl BusReader {
                         ram_bytes: a.ram_bytes,
                         gpu_pct: a.gpu_pct,
                         disk_bps: a.disk_bps,
+                        disk_read_bps: a.disk_read_bps,
+                        disk_write_bps: a.disk_write_bps,
                     });
                 }
             }
@@ -1040,6 +1116,7 @@ mod tests {
             wifi_ssid: "",
             wifi_rssi_dbm: 0,
             wifi_link_mbps: 2500,
+            oem_charge_limit_pct: 80,
             apps_state: AppsServiceState::Counting,
             apps_exclude_lan: true,
             etw_events_lost: 0,
@@ -1059,12 +1136,16 @@ mod tests {
                 model: "Samsung 990 PRO".into(),
                 mount: "C:".into(),
                 temp_c: 41.0,
+                physical_index: 0,
                 ..Default::default()
             }],
             apps: &[LiveApp {
                 key: "firefox.exe".into(),
                 pid: 4242,
                 down_bps: 900.0,
+                disk_bps: 300.0,
+                disk_read_bps: 200.0,
+                disk_write_bps: 100.0,
                 ..Default::default()
             }],
         };
@@ -1074,9 +1155,13 @@ mod tests {
         assert_eq!(reader.read_if_changed(None, &mut snap), Ok(true));
         assert_eq!(snap.samples.len(), 1);
         assert_eq!(snap.samples[0].display_net_speeds(true), [900.0, 400.0]);
+        assert_eq!(snap.oem_charge_limit_pct, 80);
         assert_eq!(snap.gpus[0].name, "RTX 4080");
         assert_eq!(snap.disks[0].mount, "C:");
+        assert_eq!(snap.disks[0].physical_index, 0);
         assert_eq!(snap.apps[0].pid, 4242);
+        assert_eq!(snap.apps[0].disk_read_bps, 200.0);
+        assert_eq!(snap.apps[0].disk_write_bps, 100.0);
 
         // Unchanged cursor returns Ok(false) without copying.
         assert_eq!(
@@ -1105,6 +1190,11 @@ mod tests {
             ..a
         };
         assert_eq!(probe_readings(&[a, a, b, other], "a", 60), vec![10., 30.]);
+        let miss1 = TelemetrySample { probe_attempt: 4, valid_mask: 0, ..a };
+        let miss2 = TelemetrySample { probe_attempt: 5, valid_mask: 0, ..a };
+        let miss3 = TelemetrySample { probe_attempt: 6, valid_mask: 0, ..a };
+        assert_eq!(TelemetrySample::recent_ping_for_target(&[a, b, miss1], "a", 2), Some((30., 1)));
+        assert_eq!(TelemetrySample::recent_ping_for_target(&[a, b, miss1, miss2, miss3], "a", 2), None);
     }
 
     #[test]

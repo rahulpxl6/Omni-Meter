@@ -77,6 +77,26 @@ pub enum PillShadow {
     Medium,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdCorner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillClickAction {
+    #[default]
+    HudOnSingleStudioOnDouble,
+    InstantHud,
+    InstantStudio,
+    CycleMetric,
+}
+
 impl PillShadow {
     pub fn style(self) -> (u8, f32) {
         match self {
@@ -122,6 +142,32 @@ impl PaletteShortcut {
             Self::CtrlShiftSpace => "Ctrl+Shift+Space",
             Self::AltSpace => "Alt+Space",
             Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteSizeMode {
+    #[default]
+    Compact,
+    Classic,
+    Custom,
+}
+impl PaletteSizeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Classic => "Classic",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Classic,
+            Self::Classic => Self::Custom,
+            Self::Custom => Self::Compact,
         }
     }
 }
@@ -331,11 +377,13 @@ pub struct Config {
     pub connection: Connection,
     pub exclude_lan_from_live_speeds: bool,
     pub exclude_lan_from_app_history: bool,
+    pub lan_private_ranges: bool,
     pub placement: Placement,
     pub multi_monitor: MultiMonitorMode,
     pub offset: i32,
     pub floating_pos: Option<(i32, i32)>,
     pub floating_always_on_top: bool,
+    pub pill_click_action: PillClickAction,
     pub layout: MeterLayout,
     pub pill_grouping: PillGrouping,
     pub pill_appearance: PillAppearance,
@@ -356,14 +404,22 @@ pub struct Config {
     pub show_tray_icon: bool,
     pub keep_background_on_close: bool,
     pub show_osd: bool,
+    pub osd_corner: OsdCorner,
+    pub osd_chips: Vec<MetricChip>,
     pub palette_shortcut: PaletteShortcut,
+    pub palette_size: PaletteSizeMode,
+    pub palette_custom_width: u32,
+    pub palette_custom_height: u32,
     pub ping_target: String,
+    pub preferred_gpu: String,
     pub enable_pawnio_sensors: bool,
     pub theme: ThemePreset,
     pub language: String,
     pub keep_minutes_days: u32,
     pub auto_update: bool,
     pub migrated_from_speedmeter: bool,
+    pub studio_bounds: Option<(i32, i32, i32, i32)>,
+    pub studio_sidebar_collapsed: bool,
     pub limits: Limits,
     pub alerts: AlertRules,
 }
@@ -374,11 +430,13 @@ impl Default for Config {
             connection: Connection::Auto,
             exclude_lan_from_live_speeds: false,
             exclude_lan_from_app_history: false,
+            lan_private_ranges: true,
             placement: Placement::Floating,
             multi_monitor: MultiMonitorMode::AllTaskbars,
             offset: 0,
             floating_pos: None,
             floating_always_on_top: true,
+            pill_click_action: PillClickAction::default(),
             layout: MeterLayout::Stacked,
             pill_grouping: PillGrouping::Unified,
             pill_appearance: PillAppearance::default(),
@@ -399,16 +457,49 @@ impl Default for Config {
             show_tray_icon: true,
             keep_background_on_close: true,
             show_osd: false,
+            osd_corner: OsdCorner::default(),
+            osd_chips: vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram],
             palette_shortcut: PaletteShortcut::default(),
+            palette_size: PaletteSizeMode::default(),
+            palette_custom_width: 620,
+            palette_custom_height: 550,
             ping_target: "1.1.1.1".into(),
+            preferred_gpu: String::new(),
             enable_pawnio_sensors: true,
             theme: ThemePreset::ObsidianDither,
             language: String::new(),
             keep_minutes_days: 90,
             auto_update: true,
             migrated_from_speedmeter: false,
+            studio_bounds: None,
+            studio_sidebar_collapsed: false,
             limits: Limits::default(),
             alerts: AlertRules::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn palette_dimensions(&self, in_studio_modal: bool) -> (f32, f32) {
+        match self.palette_size {
+            PaletteSizeMode::Compact => {
+                if in_studio_modal {
+                    (560.0, 540.0)
+                } else {
+                    (548.0, 528.0)
+                }
+            }
+            PaletteSizeMode::Classic => {
+                if in_studio_modal {
+                    (760.0, 620.0)
+                } else {
+                    (710.0, 580.0)
+                }
+            }
+            PaletteSizeMode::Custom => (
+                self.palette_custom_width.clamp(420, 1080) as f32,
+                self.palette_custom_height.clamp(360, 860) as f32,
+            ),
         }
     }
 }
@@ -469,6 +560,21 @@ pub fn load() -> Config {
         .unwrap_or_default()
 }
 
+fn dedup_chips(chips: &mut Vec<MetricChip>, fallback: &[MetricChip]) {
+    let mut seen = Vec::with_capacity(chips.len());
+    chips.retain(|chip| {
+        if seen.contains(chip) {
+            false
+        } else {
+            seen.push(*chip);
+            true
+        }
+    });
+    if chips.is_empty() {
+        chips.extend_from_slice(fallback);
+    }
+}
+
 fn sanitize(mut c: Config) -> Config {
     c.pill_appearance.radius = c.pill_appearance.radius.min(25);
     c.pill_appearance.opacity = c.pill_appearance.opacity.clamp(25, 100);
@@ -492,18 +598,13 @@ fn sanitize(mut c: Config) -> Config {
         "Consolas" => "Inter + Mono".into(),
         other => other.to_string(),
     };
-    let mut seen_chips = Vec::with_capacity(c.chips.len());
-    c.chips.retain(|chip| {
-        if seen_chips.contains(chip) {
-            false
-        } else {
-            seen_chips.push(*chip);
-            true
-        }
-    });
-    if c.chips.is_empty() {
-        c.chips.push(MetricChip::Net);
+    dedup_chips(&mut c.chips, &[MetricChip::Net]);
+    dedup_chips(&mut c.osd_chips, &[MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram]);
+    if let Some((x, y, w, h)) = c.studio_bounds {
+        c.studio_bounds = Some((x, y, w.clamp(640, 7680), h.clamp(520, 4320)));
     }
+    c.palette_custom_width = c.palette_custom_width.clamp(420, 1080);
+    c.palette_custom_height = c.palette_custom_height.clamp(360, 860);
     if c.ping_target.trim().is_empty() {
         c.ping_target = "1.1.1.1".into();
     }
@@ -655,7 +756,30 @@ mod tests {
         };
         let s2 = sanitize(empty);
         assert_eq!(s2.chips, vec![MetricChip::Net]);
+        assert_eq!(s2.osd_chips, vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram]);
         assert_eq!(s2.font, "Inter");
+
+        let legacy: Config = serde_json::from_str(r#"{"ping_target":"8.8.8.8"}"#).unwrap();
+        assert!(legacy.lan_private_ranges);
+        assert_eq!(legacy.osd_corner, OsdCorner::TopLeft);
+        assert_eq!(legacy.pill_click_action, PillClickAction::HudOnSingleStudioOnDouble);
+        assert_eq!(legacy.palette_size, PaletteSizeMode::Compact);
+        assert_eq!(legacy.palette_dimensions(false), (548.0, 528.0));
+        assert_eq!(legacy.palette_dimensions(true), (560.0, 540.0));
+
+        let mut custom = legacy;
+        custom.palette_size = PaletteSizeMode::Classic;
+        assert_eq!(custom.palette_dimensions(false), (710.0, 580.0));
+        assert_eq!(custom.palette_dimensions(true), (760.0, 620.0));
+
+        custom.palette_size = PaletteSizeMode::Custom;
+        custom.palette_custom_width = 9999;
+        custom.palette_custom_height = 120;
+        let sanitized = sanitize(custom);
+        assert_eq!(sanitized.palette_custom_width, 1080);
+        assert_eq!(sanitized.palette_custom_height, 360);
+        assert_eq!(sanitized.palette_dimensions(false), (1080.0, 360.0));
+        assert_eq!(sanitized.palette_dimensions(true), (1080.0, 360.0));
     }
     #[test]
     fn stale_surfaces_merge_settings_and_nested_edits() {

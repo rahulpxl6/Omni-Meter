@@ -497,7 +497,8 @@ pub fn chip_display(
             } else {
                 pal.ok_dot
             };
-            let val_col = if live.ping_ms >= cfg.alerts.high_ping_ms { ramp.extreme } else { pal.ink };
+            let sev = heat::severity(live.ping_ms, (cfg.alerts.high_ping_ms * 0.7).max(45.0), cfg.alerts.high_ping_ms);
+            let val_col = heat::severity_color(sev, pal.ink, dark);
             let value = if live.ping_ms.is_finite() && live.ping_ms >= 0.0 { format!("{:.0}ms", live.ping_ms) } else { "—".into() };
             ChipDisplay {
                 label: "PING",
@@ -512,14 +513,11 @@ pub fn chip_display(
             }
         }
         MetricChip::Cpu => {
-            let val_col = if live.cpu_pct >= 88.0 {
-                ramp.extreme
-            } else if live.cpu_pct >= 72.0 {
-                ramp.heavy
-            } else {
-                pal.ink
-            };
-            let bar_col = if live.cpu_pct >= 75.0 { val_col } else { pal.cpu_accent };
+            let load_sev = heat::severity(live.cpu_pct, 72.0, 88.0);
+            let temp_sev = heat::severity(live.cpu_temp_c, cfg.alerts.cpu_temp_c * 0.88, cfg.alerts.cpu_temp_c);
+            let sev = load_sev.max(temp_sev);
+            let val_col = heat::severity_color(sev, pal.ink, dark);
+            let bar_col = heat::severity_color(sev, pal.cpu_accent, dark);
             let show_temp = cfg.show_temps_in_pill && live.cpu_temp_c > 0.0;
             ChipDisplay {
                 label: "CPU",
@@ -539,8 +537,9 @@ pub fn chip_display(
             } else {
                 0.0
             };
-            let val_col = if pct >= 90.0 { ramp.extreme } else { pal.ink };
-            let bar_col = if pct >= 90.0 { ramp.extreme } else { pal.ram_accent };
+            let sev = heat::severity(pct, 82.0, 92.0);
+            let val_col = heat::severity_color(sev, pal.ink, dark);
+            let bar_col = heat::severity_color(sev, pal.ram_accent, dark);
             ChipDisplay {
                 label: "RAM",
                 inline_label: "RAM",
@@ -554,16 +553,11 @@ pub fn chip_display(
             }
         }
         MetricChip::Gpu => {
-            let val_col = if live.gpu_temp_c >= cfg.alerts.gpu_temp_c {
-                ramp.extreme
-            } else {
-                pal.ink
-            };
-            let bar_col = if live.gpu_temp_c >= cfg.alerts.gpu_temp_c {
-                ramp.extreme
-            } else {
-                pal.gpu_accent
-            };
+            let temp_sev = heat::severity(live.gpu_temp_c, cfg.alerts.gpu_temp_c * 0.88, cfg.alerts.gpu_temp_c);
+            let load_sev = if live.gpu_pct >= 92.0 { heat::Severity::Warning } else { heat::Severity::Normal };
+            let sev = temp_sev.max(load_sev);
+            let val_col = heat::severity_color(sev, pal.ink, dark);
+            let bar_col = heat::severity_color(sev, pal.gpu_accent, dark);
             let show_temp = cfg.show_temps_in_pill && live.gpu_temp_c > 0.0;
             ChipDisplay {
                 label: "GPU",
@@ -578,7 +572,7 @@ pub fn chip_display(
             }
         }
         MetricChip::Disk => {
-            let sp = format::speed(live.disk_bps as f64, cfg.unit, cfg.decimals);
+            let sp = format::speed_with_base(live.disk_bps as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
             let frac = (live.disk_bps / (100.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0);
             ChipDisplay {
                 label: "DISK",
