@@ -1,0 +1,944 @@
+use crate::brand::{tabular_nums, usage_accent};
+use crate::charts::{ChartSeries, TelemetryAreaChart};
+use crate::{
+    hairline_panel, meta_chip, page_header, page_spacing, AppSortCol, ChartPoint, HistScale,
+    OmniStudio, STUDIO_CONTENT_MAX,
+};
+use chrono::Local;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled};
+use omnimeter_core::config::MB;
+use omnimeter_core::format;
+use omnimeter_ipc::shm::StudioPage;
+
+impl OmniStudio {
+    pub(crate) fn render_overview(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
+        let latest = self.snap.latest().unwrap_or_default();
+        let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds);
+        let unit = self.cfg.unit;
+        let decimals = self.cfg.decimals;
+        let dec = self.cfg.limits.decimal_gb;
+        let rate_label = |i: usize| rates.map(|r| format::speed_with_base(r[i] as f64, unit, decimals, dec).to_string()).unwrap_or_else(|| "Unavailable".into());
+        let ram_pct = latest.memory_percent();
+        let cpu_pct_disp = latest.cpu_pct;
+        let gpu_pct_disp = if latest.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { latest.gpu_pct } else { f32::NAN };
+        let data: Vec<_> = self.points.iter().cloned().collect();
+        let has_traffic = self.points.iter().any(|point| point.down_mb.is_finite());
+        let peak_dn = self.points.iter().map(|d| d.down_mb).fold(0.0f64, f64::max);
+        let peak_up = self.points.iter().map(|d| d.up_mb).fold(0.0f64, f64::max);
+
+        let ranges = [(60usize, "1m"), (300, "5m"), (900, "15m"), (3600, "1h")];
+        let resolution = match self.live_window_secs {
+            0..=60 => "1 s buckets",
+            61..=300 => "5 s averages",
+            301..=900 => "15 s averages",
+            _ => "1 min averages",
+        };
+        let range_ix = ranges.iter().position(|(s, _)| *s == self.live_window_secs).unwrap_or(0);
+
+        let cores = &self.snap.core_pcts;
+        let core_cols = if vw >= 840.0 {
+            6
+        } else if vw >= 460.0 {
+            4
+        } else {
+            3
+        };
+        let core_rows: Vec<&[f32]> = cores.chunks(core_cols).take(12).collect();
+        let (pad, gap) = page_spacing(vw);
+        let hairline = cx.theme().border.opacity(0.70);
+
+        let hover_bg = cx.theme().secondary_hover;
+        let scope = if self.cfg.exclude_lan_from_live_speeds { "Internet traffic" } else { "Interface traffic" };
+        let down = self
+            .kpi_cell("Download", rate_label(0), format!("Interface today · {}", format::bytes_with_unit(self.snap.today_rx, dec)), cx.theme().chart_1, IconName::Download, cx)
+            .id("ov-kpi-down")
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = StudioPage::History;
+                this.hist_scale = HistScale::Day;
+                this.hist_anchor = Local::now().date_naive();
+                this.hist_pinned_hour = None;
+                this.pending_svc_check = true;
+                this.reload_history();
+                cx.notify();
+            }));
+        let up = self
+            .kpi_cell("Upload", rate_label(1), format!("Interface today · {}", format::bytes_with_unit(self.snap.today_tx, dec)), cx.theme().chart_2, IconName::Upload, cx)
+            .id("ov-kpi-up")
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = StudioPage::History;
+                this.hist_scale = HistScale::Day;
+                this.hist_anchor = Local::now().date_naive();
+                this.hist_pinned_hour = None;
+                this.pending_svc_check = true;
+                this.reload_history();
+                cx.notify();
+            }));
+        let (latency, ping_missed) = self.recent_ping_headline();
+        let latency_sub = if ping_missed {
+            format!("{} · transient miss", self.cfg.ping_target)
+        } else {
+            self.cfg.ping_target.clone()
+        };
+        let latency_cell = self
+            .kpi_cell("Round trip", latency, latency_sub, cx.theme().chart_3, IconName::Activity, cx)
+            .id("ov-kpi-ping")
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = StudioPage::Diagnostics;
+                this.refresh_diagnostics(cx);
+                cx.notify();
+            }));
+        let network_header = if vw >= 640.0 {
+            h_flex()
+                .w_full()
+                .items_stretch()
+                .child(down.border_r_1().border_color(hairline))
+                .child(up.border_r_1().border_color(hairline))
+                .child(latency_cell)
+        } else {
+            v_flex()
+                .w_full()
+                .items_stretch()
+                .child(down.border_b_1().border_color(hairline))
+                .child(up.border_b_1().border_color(hairline))
+                .child(latency_cell)
+        };
+
+        let cpu_pct_disp = if self.cfg.animations && self.display_cpu.is_finite() {
+            self.display_cpu
+        } else {
+            cpu_pct_disp
+        };
+        let cpu_cell = self.radial_cell(
+            "ov-cpu-ring",
+            "CPU COMPUTE",
+            cpu_pct_disp,
+            format::ghz(latest.cpu_mhz),
+            if self.snap.specs.cpu_threads > 0 { format!("{} logical threads", self.snap.specs.cpu_threads) } else { "Thread count unavailable".into() },
+            if latest.cpu_temp_c > 0.0 {
+                format!("{} · {}", format::temp_c(latest.cpu_temp_c), latest.cpu_temperature_label())
+            } else {
+                "Processor Load".into()
+            },
+            cx.theme().chart_3,
+            IconName::Cpu,
+            cx,
+        )
+        .id("ov-kpi-cpu")
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_activity_sorted(AppSortCol::Cpu, cx);
+        }));
+
+        let ram_pct_disp = if self.cfg.animations && self.display_ram.is_finite() {
+            self.display_ram
+        } else {
+            ram_pct
+        };
+        let ram_cell = self.radial_cell(
+            "ov-ram-ring",
+            "MEMORY",
+            ram_pct_disp,
+            if latest.memory_valid() { format::ram_pair_text(latest.ram_used_bytes, latest.ram_total_bytes, dec) } else { "Unavailable".into() },
+            if latest.memory_valid() { format!("{} available", format::bytes_with_unit(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes), dec)) } else { "Waiting for memory reading".into() },
+            if self.snap.ram_speed_mts > 0 { format!("{} MT/s", self.snap.ram_speed_mts) } else { "Memory speed unavailable".into() },
+            cx.theme().chart_2,
+            IconName::MemoryStick,
+            cx,
+        )
+        .id("ov-kpi-ram")
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_activity_sorted(AppSortCol::Ram, cx);
+        }));
+
+        let selected_gpu = omnimeter_sensors::gpu::select_gpu(&self.snap.gpus, &self.cfg.preferred_gpu);
+        let gpu_headline = selected_gpu
+            .map(|(_, g)| {
+                g.name
+                    .replace("(TM)", "")
+                    .replace("(R)", "")
+                    .replace("  ", " ")
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "DXGI Adapter".into());
+        let gpu_temp_val = selected_gpu.map(|(_, g)| g.temp_c).filter(|&t| t > 0.0).unwrap_or(latest.gpu_temp_c);
+        let gpu_mhz_val = selected_gpu.map(|(_, g)| g.core_mhz).filter(|&m| m > 0).unwrap_or(latest.gpu_core_mhz);
+        let gpu_vram_used = selected_gpu
+            .map(|(_, g)| g.vram_used_bytes)
+            .filter(|&u| u != u64::MAX)
+            .unwrap_or(latest.vram_used_bytes);
+        let gpu_vram_total = selected_gpu
+            .map(|(_, g)| g.vram_total_bytes)
+            .filter(|&t| t > 0)
+            .unwrap_or(latest.vram_total_bytes);
+        let gpu_util_raw = selected_gpu
+            .map(|(_, g)| g.util_3d_pct)
+            .filter(|&u| u >= 0.0)
+            .unwrap_or(gpu_pct_disp);
+        let gpu_sub2 = match (gpu_temp_val > 0.0, gpu_mhz_val > 0) {
+            (true, true) => format!("{} · {} MHz", format::temp_c(gpu_temp_val), gpu_mhz_val),
+            (true, false) => format!("Thermal {}", format::temp_c(gpu_temp_val)),
+            (false, true) => format!("{} MHz", gpu_mhz_val),
+            (false, false) => "Graphics Pipeline".into(),
+        };
+        let gpu_pct_disp = if selected_gpu.is_some_and(|(idx, _)| idx > 0) && gpu_util_raw.is_finite() {
+            gpu_util_raw
+        } else if self.cfg.animations && self.display_gpu.is_finite() {
+            self.display_gpu
+        } else {
+            gpu_util_raw
+        };
+        let gpu_title = if self.snap.gpus.len() > 1 {
+            format!("GPU ENGINE ({}/{})", selected_gpu.map(|(i, _)| i + 1).unwrap_or(1), self.snap.gpus.len())
+        } else {
+            "GPU ENGINE".into()
+        };
+        let gpu_cell = self.radial_cell(
+            "ov-gpu-ring",
+            &gpu_title,
+            gpu_pct_disp,
+            gpu_headline,
+            format!("VRAM {} / {}", format::sensor_bytes_with_unit(gpu_vram_used, dec), format::bytes_with_unit(gpu_vram_total, dec)),
+            gpu_sub2,
+            cx.theme().chart_4,
+            IconName::Flame,
+            cx,
+        )
+        .id("ov-kpi-gpu")
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.page = StudioPage::Hardware;
+            cx.notify();
+        }));
+
+        let kpi_band = hairline_panel(cx).w_full().overflow_hidden().child(if vw >= 780.0 {
+            h_flex()
+                .items_stretch()
+                .child(cpu_cell.border_r_1().border_color(hairline))
+                .child(ram_cell.border_r_1().border_color(hairline))
+                .child(gpu_cell)
+                .into_any_element()
+        } else {
+            v_flex()
+                .items_stretch()
+                .child(cpu_cell.border_b_1().border_color(hairline))
+                .child(ram_cell.border_b_1().border_color(hairline))
+                .child(gpu_cell)
+                .into_any_element()
+        });
+
+        let is_bits = unit == format::UnitMode::Bits;
+        let peak_dn_bytes = peak_dn * MB;
+        let peak_up_bytes = peak_up * MB;
+        let peak_raw = peak_dn_bytes.max(peak_up_bytes) * if is_bits { 8.0 } else { 1.0 };
+        let use_kb = peak_raw < 1_000_000.0;
+        let divisor = if is_bits {
+            if use_kb { 1_000.0 } else { 1_000_000.0 }
+        } else if use_kb {
+            if dec { 1_000.0 } else { 1024.0 }
+        } else if dec {
+            1_000_000.0
+        } else {
+            MB
+        };
+        let scale_factor = MB * (if is_bits { 8.0 } else { 1.0 }) / divisor;
+        let net_unit_lbl = match (is_bits, dec, use_kb) {
+            (false, false, false) => "MiB/s",
+            (false, false, true) => "KiB/s",
+            (false, true, false) => "MB/s",
+            (false, true, true) => "KB/s",
+            (true, _, false) => "Mbps",
+            (true, _, true) => "Kbps",
+        };
+        let peak_dn_disp = peak_dn * scale_factor;
+        let peak_up_disp = peak_up * scale_factor;
+        let min_net_ceil = 1.0;
+        let net_y_ceil = (peak_dn_disp.max(peak_up_disp) * 1.12).max(min_net_ceil);
+        let plot_h = (vw * 0.23).clamp(170.0, 270.0);
+
+        let pinned_ix = self.pinned_spike.as_ref().and_then(|pin| {
+            self.points
+                .iter()
+                .position(|p| p.ts_ms == pin.ts_ms)
+                .or(Some(pin.index).filter(|&i| i < data.len()))
+        });
+        let peak_ix = self
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
+            .max_by(|(_, a), (_, b)| {
+                let ta = a.down_mb.max(0.0) + a.up_mb.max(0.0);
+                let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
+                ta.total_cmp(&tb)
+            })
+            .map(|(i, _)| i);
+        let chart_pts_len = data.len();
+        let net_chart = v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .min_w_0()
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(scope))
+                            .child(meta_chip(net_unit_lbl, None, cx))
+                            .when(self.live_paused, |header| header.child(meta_chip("Paused · Space", Some(cx.theme().yellow), cx)))
+                            .when(vw >= 440.0 && !self.live_paused, |header| header.child(meta_chip(resolution, None, cx))),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when(has_traffic, |row| row
+                                .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx))
+                                .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx)))
+                            .when(!has_traffic, |row| row.child(meta_chip("No samples in this window", None, cx)))
+                            .when_some(peak_ix, |row, ix| {
+                                row.child(
+                                    Button::new("ov-pin-peak")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::Crosshair)
+                                        .label("Pin Peak")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pin_chart_index(ix);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("ov-inspect-history")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::CalendarDays)
+                                    .label("Inspect in History")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_pinned_spike_in_history();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(self.pinned_spike.clone(), |col, spike| {
+                col.child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .bg(cx.theme().primary.opacity(0.08))
+                        .border_1()
+                        .border_color(cx.theme().primary.opacity(0.32))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .text_xs()
+                                .child(Icon::new(IconName::Crosshair).xsmall().text_color(cx.theme().primary))
+                                .child(div().font_semibold().text_color(cx.theme().foreground).child(format!("Pinned {}", spike.label)))
+                                .child(meta_chip(&format!("↓ {}", format::speed_with_base(spike.down_bps, unit, decimals, dec)), Some(cx.theme().chart_1), cx))
+                                .child(meta_chip(&format!("↑ {}", format::speed_with_base(spike.up_bps, unit, decimals, dec)), Some(cx.theme().chart_2), cx))
+                                .child(div().text_color(cx.theme().muted_foreground).child(format!("{} · {}", spike.scope, spike.adapter))),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Button::new("pin-open-hist")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Open in History")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_pinned_spike_in_history();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pin-clear")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pinned_spike = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("ov-net-chart-hit")
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(plot_h))
+                    .pt_1()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
+                        let plot_left = bounds.left().as_f32() + y_gap;
+                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
+                        let rel_x = ev.position.x.as_f32() - plot_left;
+                        if rel_x >= 0.0 && rel_x <= plot_w && chart_pts_len > 0 {
+                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
+                            let ix = (frac * chart_pts_len.saturating_sub(1) as f32).round() as usize;
+                            this.pin_chart_index(ix);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        TelemetryAreaChart::new("ov-net-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
+                            .interactive(!self.palette_open && self.palette_t <= 0.01)
+                            .pinned_index(pinned_ix)
+                            .track_layout(self.net_chart_hit.clone())
+                            .series(
+                                ChartSeries::new("Download", cx.theme().chart_1, 2.25, move |d: &ChartPoint| d.down_mb * scale_factor)
+                                    .fill_alpha(0.28, 0.01),
+                            )
+                            .series(
+                                ChartSeries::new("Upload", cx.theme().chart_2, 1.85, move |d: &ChartPoint| d.up_mb * scale_factor)
+                                    .fill_alpha(0.18, 0.01),
+                            )
+                            .y_domain(0.0, net_y_ceil)
+                            .min_y_ceil(min_net_ceil)
+                            .y_tick_count(4)
+                            .y_tick_format(|v| {
+                                if v < 0.05 {
+                                    "0".to_string()
+                                } else if v < 10.0 {
+                                    format!("{v:.1}")
+                                } else {
+                                    format!("{v:.0}")
+                                }
+                            })
+                            .x_tick_count(if vw >= 740.0 { 5 } else { 3 })
+                            .tooltip_value(move |d: &ChartPoint, i, _| {
+                                let bps = if i == 0 { d.down_mb } else { d.up_mb } * MB;
+                                format::speed_with_base(bps, unit, decimals, dec).to_string()
+                            }),
+                    ),
+            );
+
+        let compute_cpu_chip = if latest.cpu_pct.is_finite() {
+            format!("CPU {:.0}%", latest.cpu_pct)
+        } else {
+            "CPU —".into()
+        };
+        let compute_gpu_chip = if gpu_util_raw.is_finite() {
+            format!("GPU {:.0}%", gpu_util_raw)
+        } else {
+            "GPU —".into()
+        };
+        let compute_chart = v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Compute Utilization"))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(meta_chip(&compute_cpu_chip, Some(cx.theme().chart_3), cx))
+                            .child(meta_chip(&compute_gpu_chip, Some(cx.theme().chart_4), cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(plot_h))
+                    .pt_1()
+                    .child(
+                        TelemetryAreaChart::new("ov-compute-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
+                            .interactive(!self.palette_open && self.palette_t <= 0.01)
+                            .series(
+                                ChartSeries::new("CPU", cx.theme().chart_3, 2.25, |d: &ChartPoint| d.cpu_pct)
+                                    .fill_alpha(0.26, 0.01),
+                            )
+                            .series(
+                                ChartSeries::new("GPU", cx.theme().chart_4, 1.85, |d: &ChartPoint| d.gpu_pct)
+                                    .fill_alpha(0.18, 0.01),
+                            )
+                            .y_domain(0.0, 100.0)
+                            .y_tick_count(5)
+                            .y_tick_format(|v| format!("{:.0}%", v.round()))
+                            .x_tick_count(if vw >= 740.0 { 5 } else { 3 })
+                            .reference_lines(vec![50.0, 100.0])
+                            .tooltip_value(|_, _, v| format!("{v:.1}%")),
+                    ),
+            );
+
+        let network_panel = hairline_panel(cx).overflow_hidden()
+            .child(network_header)
+            .child(net_chart.w_full().p_4().border_t_1().border_color(hairline));
+        let compute_panel = hairline_panel(cx).w_full().p_4().child(compute_chart.w_full());
+
+        // Upgraded Logical Core Execution observatory with peak/average summary & crisp core cells
+        let (peak_idx, peak_val) = cores
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, &v)| (i, v))
+            .unwrap_or((0, 0.0));
+        let avg_core = if cores.is_empty() {
+            0.0
+        } else {
+            cores.iter().sum::<f32>() / cores.len() as f32
+        };
+        let core_section = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_3()
+            .child(
+                h_flex()
+                    .id("ov-core-head")
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px_1()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_activity_sorted(AppSortCol::Cpu, cx);
+                    }))
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Logical Core Execution"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when(!cores.is_empty(), |r| r.child(meta_chip(&format!("Peak C{peak_idx:02} · {peak_val:.0}%"), Some(usage_accent(peak_val, cx)), cx)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_features(tabular_nums())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if cores.is_empty() { "Per-core readings unavailable".to_owned() } else { format!("Avg {avg_core:.0}% · {} threads", cores.len()) }),
+                            ),
+                    ),
+            )
+            .children(core_rows.into_iter().enumerate().map(|(row_i, slice)| {
+                let mut padded_row: Vec<Option<(usize, f32)>> = slice
+                    .iter()
+                    .enumerate()
+                    .map(|(c_i, &p)| Some((row_i * core_cols + c_i, p)))
+                    .collect();
+                while padded_row.len() < core_cols {
+                    padded_row.push(None);
+                }
+                h_flex().gap_2p5().children(padded_row.into_iter().map(|slot| match slot {
+                    Some((idx, p)) => {
+                        let clamped = p.clamp(0.0, 100.0);
+                        let accent = usage_accent(clamped, cx);
+                        let active = clamped >= 15.0;
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .gap_1p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if clamped >= 65.0 { accent.opacity(0.45) } else { cx.theme().border.opacity(0.55) })
+                            .bg(if active { cx.theme().muted } else { cx.theme().secondary.opacity(0.65) })
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(px(5.))
+                                                    .h(px(5.))
+                                                    .rounded_full()
+                                                    .bg(if active { accent } else { cx.theme().muted_foreground.opacity(0.35) }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!("C{idx:02}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_features(tabular_nums())
+                                            .font_semibold()
+                                            .text_color(if clamped >= 65.0 { accent } else { cx.theme().foreground })
+                                            .child(format!("{:.0}%", clamped)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(5.))
+                                    .rounded_full()
+                                    .bg(cx.theme().background.opacity(0.65))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(gpui_kit::relative(clamped / 100.0))
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(accent),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    None => div().flex_1().into_any_element(),
+                }))
+            }));
+
+        // Clean hairline Storage & Power ledger (NO stacked nested boxes!)
+        let storage_section = v_flex()
+            .map(|c| if vw >= 920.0 { c.w(px(360.)).flex_shrink_0() } else { c.w_full().min_w_0() })
+            .gap_3()
+            .child(
+                h_flex()
+                    .id("ov-stor-head")
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px_1()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = StudioPage::Hardware;
+                        cx.notify();
+                    }))
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Storage & Power"))
+                    .child(meta_chip(
+                        &format!("I/O {}", format::speed_with_base((latest.disk_read_bps + latest.disk_write_bps) as f64, self.cfg.unit, self.cfg.decimals, dec)),
+                        None,
+                        cx,
+                    )),
+            )
+            .children(self.snap.disks.iter().take(4).enumerate().map(|(i, d)| {
+                let used = d.total_bytes.saturating_sub(d.free_bytes);
+                let pct = if d.total_bytes > 0 { (used as f64 / d.total_bytes as f64 * 100.0) as f32 } else { 0.0 };
+                let rw = format::speed_with_base((d.read_bps + d.write_bps) as f64, self.cfg.unit, self.cfg.decimals, dec);
+                v_flex()
+                    .py_1p5()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(hairline.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(Icon::new(IconName::HardDrive).small().flex_shrink_0().text_color(cx.theme().muted_foreground))
+                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child(d.mount.clone()))
+                                    .child(meta_chip("NVMe", None, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format!("{rw} · {} free", format::bytes_with_unit(d.free_bytes, dec))))
+                                    .when(d.temp_c > 0.0, |t| t.child(meta_chip(&format::temp_c(d.temp_c), Some(crate::brand::temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))),
+                            ),
+                    )
+                    .child(Progress::new(format!("ov-disk-{i}")).xsmall().color(usage_accent(pct, cx)).value(pct))
+            }))
+            .when((latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0, |v| {
+                let has_health = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0;
+                let health_col = if latest.battery_health_pct >= 80.0 {
+                    cx.theme().green
+                } else if latest.battery_health_pct >= 60.0 {
+                    cx.theme().yellow
+                } else {
+                    cx.theme().red
+                };
+                let pwr_state = if latest.battery_charging != 0 {
+                    format!("{:.0}% · +{:.1}W Charging", latest.battery_pct, latest.battery_watts.abs())
+                } else if latest.battery_ac_online != 0 {
+                    format!("{:.0}% · AC Online", latest.battery_pct)
+                } else if latest.battery_watts.abs() > 0.1 {
+                    format!("{:.0}% · -{:.1}W", latest.battery_pct, latest.battery_watts.abs())
+                } else {
+                    format!("{:.0}% · On Battery", latest.battery_pct)
+                };
+                v.child(
+                    v_flex()
+                        .pt_1()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Icon::new(IconName::BatteryCharging).small().text_color(cx.theme().green))
+                                        .child(div().text_xs().font_medium().text_color(cx.theme().foreground).child("Battery Charge")),
+                                )
+                                .child(meta_chip(&pwr_state, Some(cx.theme().green), cx)),
+                        )
+                        .when(has_health, |b| {
+                            b.child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Battery Health"))
+                                    .child(meta_chip(
+                                        &format!(
+                                            "{:.1}% · {:.1}/{:.1}Wh · {}",
+                                            latest.battery_health_pct,
+                                            latest.battery_full_mwh as f32 / 1000.0,
+                                            latest.battery_design_mwh as f32 / 1000.0,
+                                            format::battery_cycles(latest.battery_cycles)
+                                        ),
+                                        Some(health_col),
+                                        cx,
+                                    )),
+                            )
+                        }),
+                )
+            });
+
+        let specs = &self.snap.specs;
+        let has_bat = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0;
+        let has_health = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0;
+        let health_col = if latest.battery_health_pct >= 80.0 {
+            cx.theme().green
+        } else if latest.battery_health_pct >= 60.0 {
+            cx.theme().yellow
+        } else {
+            cx.theme().red
+        };
+        let sys_uptime = {
+            let s = specs.uptime_secs;
+            let days = s / 86_400;
+            let hrs = (s % 86_400) / 3600;
+            let mins = (s % 3600) / 60;
+            if days > 0 { format!("{days}d {hrs}h") } else if hrs > 0 { format!("{hrs}h {mins}m") } else { format!("{mins}m") }
+        };
+        let short_cpu = specs
+            .cpu_brand
+            .replace("(TM)", "")
+            .replace("(R)", "")
+            .replace("with Radeon Graphics", "")
+            .replace("Processor", "")
+            .trim()
+            .to_string();
+        let short_model = specs
+            .system_model
+            .replace("VivoBook_ASUSLaptop ", "")
+            .replace("ASUSLaptop ", "")
+            .trim()
+            .to_string();
+        let summary_tag = [
+            short_model.as_str(),
+            short_cpu.as_str(),
+            specs.power_plan.as_str(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+        let health_strip = hairline_panel(cx)
+            .w_full()
+            .px_4()
+            .py_2p5()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .min_w_0()
+                            .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("System & Health"))
+                            .when(latest.cpu_temp_c > 0.0, |r| {
+                                let col = crate::brand::temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx);
+                                r.child(meta_chip(
+                                    &if latest.cpu_power_w > 0.0 {
+                                        format!("CPU {:.0}°C · {:.0}W", latest.cpu_temp_c, latest.cpu_power_w)
+                                    } else {
+                                        format!("CPU {:.0}°C", latest.cpu_temp_c)
+                                    },
+                                    Some(col),
+                                    cx,
+                                ))
+                            })
+                            .when(latest.soc_temp_c > 0.0 || latest.board_temp_c > 0.0, |r| {
+                                let t = if latest.soc_temp_c > 0.0 { latest.soc_temp_c } else { latest.board_temp_c };
+                                let lbl = if latest.soc_temp_c > 0.0 { "SoC" } else { "ACPI" };
+                                r.child(meta_chip(&format!("{lbl} {:.0}°C", t), Some(crate::brand::temp_accent(t, self.cfg.alerts.cpu_temp_c, cx)), cx))
+                            })
+                            .when(latest.gpu_temp_c > 0.0, |r| {
+                                r.child(meta_chip(&format!("GPU {:.0}°C", latest.gpu_temp_c), Some(crate::brand::temp_accent(latest.gpu_temp_c, self.cfg.alerts.gpu_temp_c, cx)), cx))
+                            })
+                            .when(has_health, |r| {
+                                r.child(meta_chip(
+                                    &format!("Bat Health {:.1}% · {}", latest.battery_health_pct, format::battery_cycles(latest.battery_cycles)),
+                                    Some(health_col),
+                                    cx,
+                                ))
+                            })
+                            .when(has_bat && latest.battery_voltage_v > 0.1, |r| {
+                                r.child(meta_chip(
+                                    &latest.battery_electrical_text(),
+                                    None,
+                                    cx,
+                                ))
+                            })
+                            .when(specs.uptime_secs > 0, |r| r.child(meta_chip(&format!("Up {sys_uptime}"), None, cx))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_shrink_0()
+                            .when(!summary_tag.is_empty() && vw >= 920.0, |r| {
+                                r.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().max_w(px(340.)).child(summary_tag))
+                            })
+                            .child(
+                                Button::new("ov-to-hardware")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ChevronRight)
+                                    .label("Details")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.page = StudioPage::Hardware;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+
+        v_flex()
+            .w_full()
+            .max_w(px(STUDIO_CONTENT_MAX))
+            .mx_auto()
+            .p(pad)
+            .gap(gap)
+            // Clean Editorial Header Strip (no box wrapper)
+            .child(page_header(
+                "Throughput, latency and system load",
+                IconName::Activity,
+                "Live Monitor",
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        Button::new("ov-pause")
+                            .small()
+                            .when(self.live_paused, |b| b.primary().icon(IconName::Play).label("Resume"))
+                            .when(!self.live_paused, |b| b.outline().icon(IconName::Pause).label("Pause"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_live_pause(cx);
+                            })),
+                    )
+                    .child(
+                        TabBar::new("live-range")
+                            .segmented()
+                            .small()
+                            .selected_index(range_ix)
+                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                                if let Some(&(sec, _)) = ranges.get(*ix) {
+                                    this.live_window_secs = sec;
+                                    this.live_paused = false;
+                                    this.cursor = None;
+                                    this.maybe_reload_recent_minutes(true);
+                                    this.poll_bus(cx);
+                                    this.rebuild_live_points();
+
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Tab::new().label("1m"))
+                            .child(Tab::new().label("5m"))
+                            .child(Tab::new().label("15m"))
+                            .child(Tab::new().label("1h")),
+                    )
+                    .into_any_element(),
+                cx,
+            ))
+            .when_some(self.quota_banner(cx), |col, banner| col.child(banner))
+            .child(network_panel)
+            .child(kpi_band)
+            .child(compute_panel)
+            .child(health_strip)
+            .child(if vw >= 920.0 {
+                h_flex()
+                    .gap(px(28.))
+                    .pt_2()
+                    .items_start()
+                    .child(core_section)
+                    .child(storage_section)
+                    .into_any_element()
+            } else {
+                v_flex().gap(gap).pt_2().child(core_section).child(storage_section).into_any_element()
+            })
+    }
+}

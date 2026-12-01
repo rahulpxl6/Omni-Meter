@@ -1,0 +1,801 @@
+use crate::brand::{rssi_accent, tabular_nums};
+use crate::charts::smooth_sparkline;
+use crate::{
+    hairline_panel, inset_well, meta_chip, page_header, page_spacing, OmniStudio, SocketFilter,
+    STUDIO_CONTENT_MAX,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, ClipboardItem, Context, IntoElement, ParentElement, Styled};
+use omnimeter_core::config::Connection;
+use omnimeter_core::format;
+use omnimeter_sensors::network::AdapterKind;
+
+impl OmniStudio {
+    pub(crate) fn render_diagnostics(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
+        let (pad, gap) = page_spacing(vw);
+        let hairline = cx.theme().border.opacity(0.70);
+        let latest = self.snap.latest().unwrap_or_default();
+        let ping_targets = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
+        let rssi_bars = if !self.snap.is_fresh() || self.snap.wifi_ssid.is_empty() {
+            0
+        } else if self.snap.wifi_rssi_dbm >= -55 {
+            4
+        } else if self.snap.wifi_rssi_dbm >= -67 {
+            3
+        } else if self.snap.wifi_rssi_dbm >= -78 {
+            2
+        } else {
+            1
+        };
+
+        let sock_q = self.socket_search.read(cx).value().trim().to_ascii_lowercase();
+        let sock_filter = self.socket_filter;
+        let mut filtered_sockets: Vec<_> = self
+            .sockets
+            .iter()
+            .filter(|s| match sock_filter {
+                SocketFilter::All => true,
+                SocketFilter::TcpV4 => s.proto == "TCPv4",
+                SocketFilter::TcpV6 => s.proto == "TCPv6",
+                SocketFilter::Udp => s.proto == "UDPv4",
+                SocketFilter::Established => s.state == "ESTABLISHED",
+                SocketFilter::Listening => s.state == "LISTEN",
+            })
+            .filter(|s| {
+                if sock_q.is_empty() {
+                    return true;
+                }
+                let pname = self
+                    .pid_names
+                    .get(&s.pid)
+                    .map(|n| n.to_ascii_lowercase())
+                    .unwrap_or_default();
+                s.pid.to_string().contains(&sock_q)
+                    || pname.contains(&sock_q)
+                    || s.proto.to_ascii_lowercase().contains(&sock_q)
+                    || s.local_addr.to_ascii_lowercase().contains(&sock_q)
+                    || s.remote_addr.to_ascii_lowercase().contains(&sock_q)
+                    || s.local_port.to_string().contains(&sock_q)
+                    || s.remote_port.to_string().contains(&sock_q)
+                    || s.state.to_ascii_lowercase().contains(&sock_q)
+            })
+            .collect();
+        let matched_sockets = filtered_sockets.len();
+        filtered_sockets.truncate(self.socket_limit);
+
+        let fresh = self.snap.is_fresh();
+        let (ping_headline, ping_missed) = self.recent_ping_headline();
+        let recent_rtt = omnimeter_ipc::shm::TelemetrySample::recent_ping_for_target(&self.snap.samples, &self.cfg.ping_target, 2);
+        let reply = fresh && recent_rtt.is_some();
+        let ping_history = omnimeter_ipc::shm::probe_readings(&self.snap.samples, &self.cfg.ping_target, 60);
+        let measured: Vec<_> = ping_history.iter().copied().filter(|v| v.is_finite()).collect();
+        let ping_quality = if ping_history.is_empty() {
+            "Waiting for probes".to_string()
+        } else {
+            let unanswered = ping_history.len() - measured.len();
+            let loss = unanswered as f32 * 100.0 / ping_history.len() as f32;
+            let jitter = omnimeter_sensors::probe::reply_jitter(&ping_history)
+                .map(|ms| format!("Jitter {ms:.1} ms · "))
+                .unwrap_or_default();
+            format!("{jitter}Loss {loss:.1}% · {unanswered}/{} unanswered", ping_history.len())
+        };
+        let ping_max = measured.iter().copied().fold(0.0_f32, f32::max);
+        let stats = if measured.is_empty() { "No replies in this window".to_string() } else {
+            let min = measured.iter().copied().fold(f32::MAX, f32::min);
+            let avg = measured.iter().sum::<f32>() / measured.len() as f32;
+            format!("Min {} · Avg {} · Max {}", format::latency(min), format::latency(avg), format::latency(ping_max))
+        };
+        let ping_y_hi = (ping_max * 1.25).max(55.0);
+        let rtt_for_col = recent_rtt.map(|(ms, _)| ms).unwrap_or(latest.ping_ms);
+        let ping_line_col = if !reply {
+            cx.theme().muted_foreground
+        } else if ping_missed || rtt_for_col >= 50.0 && rtt_for_col < self.cfg.alerts.high_ping_ms {
+            cx.theme().yellow
+        } else if rtt_for_col >= self.cfg.alerts.high_ping_ms {
+            cx.theme().red
+        } else {
+            cx.theme().green
+        };
+
+        let ping_cell = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(IconName::Activity).small().text_color(ping_line_col))
+                            .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("ICMP LATENCY & JITTER")),
+                    )
+                    .child(meta_chip(
+                        &self.cfg.ping_target,
+                        Some(ping_line_col),
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_baseline()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_features(tabular_nums())
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(ping_headline),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_features(tabular_nums())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(ping_quality),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_features(tabular_nums())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(meta_chip(&stats, None, cx)),
+                    ),
+            )
+            .child(
+                inset_well(cx)
+                    .h(px(62.))
+                    .p_2()
+                    .child(smooth_sparkline(
+                        ping_history,
+                        ping_line_col,
+                        1.85,
+                        0.22,
+                        Some((0.0, ping_y_hi)),
+                        vec![
+                            (20.0, cx.theme().green.opacity(0.26)),
+                            (50.0, cx.theme().yellow.opacity(0.32)),
+                        ],
+                        true,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .children(ping_targets.into_iter().map(|t| {
+                        let active = self.cfg.ping_target == t;
+                        Button::new(format!("ping-t-{t}"))
+                            .small()
+                            .when(active, |b| b.primary())
+                            .when(!active, |b| b.outline())
+                            .label(t)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_ping_target(t, window, cx);
+                            }))
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(185.))
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().flex_1().min_w(px(110.)).child(Input::new(&self.ping_input).small()))
+                            .child(
+                                Button::new("ping-apply")
+                                    .small()
+                                    .outline()
+                                    .label("Apply")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let t = this.ping_input.read(cx).value().to_string();
+                                        this.apply_ping_target(&t, window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+
+        let wifi_col = rssi_accent(self.snap.wifi_rssi_dbm, cx);
+        let wifi_cell = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(IconName::Wifi).small().text_color(if rssi_bars == 0 { cx.theme().muted_foreground } else { wifi_col }))
+                            .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("WI-FI PHY & SIGNAL")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_end()
+                            .children((1..=4).map(|b| {
+                                div()
+                                    .w(px(4.))
+                                    .h(px(4. + b as f32 * 3.5))
+                                    .rounded_sm()
+                                    .bg(if b <= rssi_bars { wifi_col } else { cx.theme().muted })
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_2xl()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .truncate()
+                    .child(if rssi_bars == 0 {
+                        "Wi-Fi unavailable".into()
+                    } else {
+                        self.snap.wifi_ssid.clone()
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_features(tabular_nums())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if rssi_bars == 0 { "No current Wi-Fi reading from Windows.".to_string() } else {
+                        let rate = if self.snap.wifi_link_mbps > 0 { format!("{} Mbps", self.snap.wifi_link_mbps) } else { "unavailable".into() };
+                        format!("Estimated signal {} dBm · Receive link rate {rate}", self.snap.wifi_rssi_dbm)
+                    }),
+            );
+
+        let is_auto_conn = self.cfg.connection == Connection::Auto;
+
+        v_flex()
+            .w_full()
+            .max_w(px(STUDIO_CONTENT_MAX))
+            .mx_auto()
+            .p(pad)
+            .gap(gap)
+            .child(page_header(
+                "Inspect adapters, response times and connections",
+                IconName::Network,
+                "Network & Ping",
+                if is_auto_conn {
+                    meta_chip("Auto Primary · Active", Some(cx.theme().green), cx).into_any_element()
+                } else {
+                    Button::new("bind-auto-wan")
+                        .small()
+                        .outline()
+                        .label("Switch to Auto Primary")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cfg.connection = Connection::Auto;
+                            this.save_and_apply(window, cx);
+                        }))
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // Unified Latency + Wi-Fi Hairline Band
+            .child(
+                hairline_panel(cx)
+                    .w_full()
+                    .overflow_hidden()
+                    .child(if vw >= 860.0 {
+                        h_flex()
+                            .w_full()
+                            .items_stretch()
+                            .child(ping_cell.border_r_1().border_color(hairline))
+                            .child(wifi_cell)
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .w_full()
+                            .child(ping_cell.border_b_1().border_color(hairline))
+                            .child(wifi_cell)
+                            .into_any_element()
+                    }),
+            )
+            // Adapters hairline ledger (Active & physical/VPN interfaces first, disconnected virtual toggleable)
+            .child({
+                let mut sorted: Vec<_> = self.adapters.iter().collect();
+                sorted.sort_by_key(|a| (
+                    !a.up,
+                    matches!(a.kind, AdapterKind::Virtual),
+                    a.ipv4.as_deref().is_none_or(|ip| ip.starts_with("169.254.")),
+                    a.name.to_lowercase(),
+                ));
+                let hidden_virtual = sorted
+                    .iter()
+                    .filter(|a| !a.up && matches!(a.kind, AdapterKind::Virtual))
+                    .count();
+                let visible_adapters: Vec<_> = if self.show_all_adapters || hidden_virtual == sorted.len() {
+                    sorted
+                } else {
+                    sorted
+                        .into_iter()
+                        .filter(|a| a.up || !matches!(a.kind, AdapterKind::Virtual))
+                        .collect()
+                };
+                let count = visible_adapters.len();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Network Adapters & VPN Tunnels"))
+                            .when(hidden_virtual > 0, |row| {
+                                row.child(
+                                    Button::new("toggle-virtual-adapters")
+                                        .xsmall()
+                                        .outline()
+                                        .label(if self.show_all_adapters {
+                                            "Hide inactive virtual".to_string()
+                                        } else {
+                                            format!("Show inactive virtual ({hidden_virtual})")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_all_adapters = !this.show_all_adapters;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(hairline_panel(cx).overflow_hidden().children(
+                        visible_adapters.into_iter().enumerate().map(move |(i, a)| {
+                            let is_selected = matches!(&self.cfg.connection, Connection::Adapter { id, .. } if id == &a.id);
+                            let id = a.id.clone();
+                            let name = a.name.clone();
+                            let kind_tag = match a.kind {
+                                AdapterKind::WiFi => "Wi-Fi",
+                                AdapterKind::Ethernet => "Ethernet",
+                                AdapterKind::VpnTunnel => "Tunnel / VPN",
+                                AdapterKind::Virtual => "Virtual",
+                            };
+                            let speed_lbl = if a.link_speed > 0 && a.link_speed < 1_000_000_000_000_000 {
+                                if a.link_speed >= 1_000_000_000 {
+                                    Some(format!("{:.1} Gbps", a.link_speed as f64 / 1_000_000_000.0))
+                                } else if a.link_speed >= 1_000_000 {
+                                    Some(format!("{} Mbps", a.link_speed / 1_000_000))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let ip_copy = a.ipv4.clone();
+                            let compact_list = |items: &[String]| -> Option<(String, String)> {
+                                if items.is_empty() {
+                                    return None;
+                                }
+                                let mut ordered: Vec<&str> = items.iter().filter(|s| !s.contains(':')).map(String::as_str).collect();
+                                if ordered.is_empty() {
+                                    ordered = items.iter().map(String::as_str).collect();
+                                }
+                                let shown = ordered.first().copied().unwrap_or("");
+                                let extra = if items.len() > 1 {
+                                    format!(" (+{})", items.len() - 1)
+                                } else {
+                                    String::new()
+                                };
+                                Some((format!("{shown}{extra}"), items.join(", ")))
+                            };
+                            let gw_info = compact_list(&a.gateways);
+                            let dns_info = compact_list(&a.dns_servers);
+                            let full_tip = {
+                                let mut t = vec![a.description.clone()];
+                                t.push(format!("IPv4: {}", a.ipv4.as_deref().unwrap_or("offline")));
+                                if let Some((_, all_gw)) = &gw_info { t.push(format!("GW: {all_gw}")); }
+                                if let Some((_, all_dns)) = &dns_info { t.push(format!("DNS: {all_dns}")); }
+                                t.join(" · ")
+                            };
+                            let mut sub_parts = vec![a.description.clone()];
+                            sub_parts.push(a.ipv4.as_deref().unwrap_or("offline").to_string());
+                            if let Some((gw_short, _)) = &gw_info {
+                                sub_parts.push(format!("GW {gw_short}"));
+                            }
+                            if let Some((dns_short, _)) = &dns_info {
+                                sub_parts.push(format!("DNS {dns_short}"));
+                            }
+                            let sub_line = sub_parts.join("  ·  ");
+                            let hover_bg = cx.theme().secondary_hover;
+                            v_flex()
+                                .id(format!("ad-row-{i}"))
+                                .gap_1p5()
+                                .px_4()
+                                .py_3()
+                                .when(is_selected, |r| r.bg(cx.theme().primary.opacity(0.08)))
+                                .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.65)))
+                                .hover(move |s| s.bg(hover_bg))
+                                .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(if a.up { cx.theme().green } else { cx.theme().muted_foreground }))
+                                                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(a.name.clone()))
+                                                .child(meta_chip(kind_tag, None, cx))
+                                                .when_some(speed_lbl, |row, spd| row.child(meta_chip(&spd, None, cx))),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .when_some(ip_copy, |row, ip| {
+                                                    row.child(
+                                                        Button::new(format!("copy-ad-ip-{i}"))
+                                                            .xsmall()
+                                                            .outline()
+                                                            .icon(IconName::Copy)
+                                                            .label("Copy IP")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(ip.clone()));
+                                                                this.status_is_err = false;
+                                                                this.status_toast = Some(format!("Copied IPv4 address {ip}"));
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(format!("bind-ad-{i}"))
+                                                        .small()
+                                                        .when(is_selected, |b| b.primary().label("Active"))
+                                                        .when(!is_selected, |b| b.outline().label("Bind"))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.cfg.connection = Connection::Adapter { id: id.clone(), name: name.clone() };
+                                                            this.save_and_apply(window, cx);
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pl(px(14.))
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(sub_line),
+                                )
+                        }),
+                    ))
+            })
+            // Sockets table (Protocol/State filters + Process Name + PID + Selected Inspector + Jump-to-PID)
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Active Network Connections"))
+                                    .child(meta_chip(&format!("{} of {} matches", filtered_sockets.len(), matched_sockets), None, cx))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Click any row for Host Lookup, Copy, or Jump to PID")),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(180.)).max_w(px(260.)).child(
+                                    Input::new(&self.socket_search)
+                                        .small()
+                                        .cleanable(!sock_q.is_empty())
+                                        .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .items_center()
+                            .children([
+                                (SocketFilter::All, "All", "sf-all"),
+                                (SocketFilter::TcpV4, "TCPv4", "sf-tcp4"),
+                                (SocketFilter::TcpV6, "TCPv6", "sf-tcp6"),
+                                (SocketFilter::Udp, "UDP", "sf-udp"),
+                                (SocketFilter::Established, "Established", "sf-est"),
+                                (SocketFilter::Listening, "Listening", "sf-lst"),
+                            ].into_iter().map(|(flt, lbl, id)| {
+                                let on = self.socket_filter == flt;
+                                Button::new(id)
+                                    .xsmall()
+                                    .when(on, |b| b.primary())
+                                    .when(!on, |b| b.outline())
+                                    .label(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.socket_filter = flt;
+                                        this.socket_limit = 64;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .when_some(self.selected_socket.clone(), |col, sel| {
+                        let proc_label = self
+                            .pid_names
+                            .get(&sel.pid)
+                            .cloned()
+                            .unwrap_or_else(|| "Service / Protected".into());
+                        let has_remote = sel.remote_addr != "*"
+                            && sel.remote_addr != "0.0.0.0"
+                            && sel.remote_addr != "::";
+                        let remote_disp = if !has_remote && sel.remote_port == 0 {
+                            "Unbound / Any".to_string()
+                        } else {
+                            format!("{}:{}", sel.remote_addr, sel.remote_port)
+                        };
+                        let rdns = self.rdns_cache.get(&sel.remote_addr).cloned();
+                        let remote_ip = sel.remote_addr.clone();
+                        let pid_jump = sel.pid;
+                        let copy_txt = format!(
+                            "{} (PID {}) · {} · Local {}:{} -> Remote {}",
+                            proc_label, sel.pid, sel.proto, sel.local_addr, sel.local_port, remote_disp
+                        );
+                        col.child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2p5()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .rounded_lg()
+                                .bg(cx.theme().primary.opacity(0.08))
+                                .border_1()
+                                .border_color(cx.theme().primary.opacity(0.35))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .text_xs()
+                                        .child(meta_chip(sel.proto, Some(cx.theme().primary), cx))
+                                        .child(div().font_semibold().text_color(cx.theme().foreground).child(format!("{proc_label} · PID {}", sel.pid)))
+                                        .child(div().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(format!("{}:{} → {}", sel.local_addr, sel.local_port, remote_disp)))
+                                        .when_some(rdns, |r, host| r.child(meta_chip(&host, Some(cx.theme().chart_2), cx))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .when(has_remote && !self.rdns_cache.contains_key(&remote_ip), |r| {
+                                            let ip = remote_ip.clone();
+                                            r.child(
+                                                Button::new("sock-rdns")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .disabled(self.rdns_busy)
+                                                    .label(if self.rdns_busy { "Resolving…" } else { "Resolve Host" })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.resolve_socket_host(ip.clone(), cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("sock-copy")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Copy)
+                                                .label("Copy")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
+                                                    this.status_is_err = false;
+                                                    this.status_toast = Some("Copied socket endpoint details".into());
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .when(pid_jump > 0, |r| {
+                                            r.child(
+                                                Button::new("sock-jump-pid")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .icon(IconName::Layers)
+                                                    .label("Inspect in Apps")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.jump_to_pid(pid_jump, window, cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("sock-deselect")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Close")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_socket = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child({
+                        let compact_sockets = vw < 580.0;
+                        hairline_panel(cx)
+                            .overflow_hidden()
+                            .when(!compact_sockets, |panel| {
+                                panel.child(
+                                    h_flex()
+                                        .py_2()
+                                        .px_4()
+                                        .gap_2()
+                                        .bg(cx.theme().muted)
+                                        .border_b_1()
+                                        .border_color(hairline)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(div().w(px(168.)).flex_shrink_0().whitespace_nowrap().child("PROCESS · PID"))
+                                        .child(div().w(px(62.)).flex_shrink_0().whitespace_nowrap().child("PROTO"))
+                                        .child(div().flex_1().min_w(px(96.)).whitespace_nowrap().truncate().child("LOCAL ENDPOINT"))
+                                        .child(div().flex_1().min_w(px(96.)).whitespace_nowrap().truncate().child("REMOTE ENDPOINT"))
+                                        .child(div().w(px(108.)).flex_shrink_0().whitespace_nowrap().text_right().child("STATE")),
+                                )
+                            })
+                            .children(filtered_sockets.into_iter().enumerate().map(|(i, s)| {
+                                let proc_name = self
+                                    .pid_names
+                                    .get(&s.pid)
+                                    .cloned()
+                                    .unwrap_or_else(|| "Service / Protected".into());
+                                let st_dot = match s.state {
+                                    "ESTABLISHED" => Some(cx.theme().green),
+                                    "LISTEN" => Some(cx.theme().blue),
+                                    "UDP" => Some(cx.theme().chart_2),
+                                    _ => Some(cx.theme().yellow),
+                                };
+                                let local_disp = format!("{}:{}", s.local_addr, s.local_port);
+                                let remote = if (s.remote_addr == "0.0.0.0" || s.remote_addr == "*" || s.remote_addr == "::") && s.remote_port == 0 {
+                                    "—".to_string()
+                                } else {
+                                    format!("{}:{}", s.remote_addr, s.remote_port)
+                                };
+                                let is_sel = self.selected_socket.as_ref() == Some(s);
+                                let row_clone = s.clone();
+                                let hover_bg = cx.theme().secondary_hover;
+                                if compact_sockets {
+                                    v_flex()
+                                        .id(("sock-row", i))
+                                        .cursor_pointer()
+                                        .py_2()
+                                        .px_3()
+                                        .gap_1()
+                                        .text_xs()
+                                        .when(is_sel, |r| r.bg(cx.theme().primary.opacity(0.10)))
+                                        .hover(move |r| r.bg(hover_bg))
+                                        .border_b_1()
+                                        .border_color(hairline.opacity(0.45))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_socket = Some(row_clone.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(div().font_medium().text_color(cx.theme().foreground).truncate().child(proc_name))
+                                                        .child(div().font_features(tabular_nums()).flex_shrink_0().text_color(cx.theme().muted_foreground).child(format!("{}", s.pid)))
+                                                        .child(meta_chip(s.proto, None, cx)),
+                                                )
+                                                .child(div().flex_shrink_0().child(meta_chip(s.state, st_dot, cx))),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("{local_disp} → {remote}")),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    h_flex()
+                                        .id(("sock-row", i))
+                                        .cursor_pointer()
+                                        .py_2()
+                                        .px_4()
+                                        .gap_2()
+                                        .items_center()
+                                        .text_xs()
+                                        .when(is_sel, |r| r.bg(cx.theme().primary.opacity(0.10)))
+                                        .hover(move |r| r.bg(hover_bg))
+                                        .border_b_1()
+                                        .border_color(hairline.opacity(0.45))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_socket = Some(row_clone.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .w(px(168.))
+                                                .flex_shrink_0()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .min_w_0()
+                                                .child(div().font_medium().text_color(cx.theme().foreground).truncate().child(proc_name))
+                                                .child(
+                                                    div()
+                                                        .font_features(tabular_nums())
+                                                        .flex_shrink_0()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("{}", s.pid)),
+                                                ),
+                                        )
+                                        .child(div().w(px(62.)).flex_shrink_0().child(meta_chip(s.proto, None, cx)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(96.))
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().foreground)
+                                                .child(local_disp),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(96.))
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(if remote == "—" { cx.theme().muted_foreground } else { cx.theme().foreground })
+                                                .child(remote),
+                                        )
+                                        .child(div().w(px(108.)).flex_shrink_0().flex().justify_end().child(meta_chip(s.state, st_dot, cx)))
+                                        .into_any_element()
+                                }
+                            }))
+                    }),
+            )
+            .when(matched_sockets > self.socket_limit, |page| page.child(
+                Button::new("sockets-more").outline().small().label("Show 64 more connections")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.socket_limit = this.socket_limit.saturating_add(64);
+                        cx.notify();
+                    }))
+            ))
+    }
+}

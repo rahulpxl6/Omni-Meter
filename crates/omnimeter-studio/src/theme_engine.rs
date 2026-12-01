@@ -20,10 +20,6 @@ pub fn card_shadow(is_dark: bool) -> Vec<BoxShadow> {
             BoxShadow::new(px(0.), px(8.), hsla(0., 0., 0., 0.48))
                 .blur_radius(px(14.))
                 .spread_radius(px(-5.)),
-            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 1., 0.09))
-                .inset()
-                .blur_radius(px(0.))
-                .spread_radius(px(0.)),
         ]
     } else {
         vec![
@@ -89,8 +85,8 @@ fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
         c.sidebar_accent_foreground = hsla(0., 0., 0.98, 1.0);
         c.button_foreground = hsla(0., 0., 0.95, 1.0);
         c.button_secondary_foreground = hsla(0., 0., 0.95, 1.0);
-        c.tab_foreground = hsla(240. / 360., 0.04, 0.62, 1.0);
-        c.tab_active_foreground = hsla(0., 0., 0.99, 1.0);
+        c.tab_foreground = hsla(240. / 360., 0.05, 0.56, 1.0);
+        c.tab_active_foreground = hsla(0., 0., 1.0, 1.0);
         c.table_head_foreground = hsla(240. / 360., 0.06, 0.66, 1.0);
         // Raycast semantic chart & telemetry spectrum (warm coral, sage mint, amber, amethyst)
         c.blue = hsla(214. / 360., 0.86, 0.66, 1.0);
@@ -113,8 +109,8 @@ fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
         c.sidebar_accent_foreground = hsla(240. / 360., 0.08, 0.09, 1.0);
         c.button_foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
         c.button_secondary_foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
-        c.tab_foreground = hsla(240. / 360., 0.06, 0.38, 1.0);
-        c.tab_active_foreground = hsla(240. / 360., 0.08, 0.09, 1.0);
+        c.tab_foreground = hsla(240. / 360., 0.06, 0.42, 1.0);
+        c.tab_active_foreground = hsla(240. / 360., 0.10, 0.06, 1.0);
         c.table_head_foreground = hsla(240. / 360., 0.06, 0.38, 1.0);
         c.blue = hsla(212. / 360., 0.90, 0.48, 1.0);
         c.cyan = hsla(164. / 360., 0.68, 0.36, 1.0);
@@ -156,8 +152,8 @@ fn apply_dark_surfaces(
     c.popover = hsla(hue, sat, card_l + 0.012, 0.98);
     c.group_box = hsla(hue, sat, card_l, 1.0);
     c.tab_bar = hsla(hue, sat, well_l, 1.0);
-    c.tab_bar_segmented = hsla(hue, sat, well_l, 1.0);
-    c.tab_active = hsla(hue, sat, btn_l + 0.015, 1.0);
+    c.tab_bar_segmented = hsla(hue, sat, (btn_l + 0.032).min(0.24), 1.0);
+    c.tab_active = hsla(hue, sat, btn_l + 0.06, 1.0);
     c.border = hsla(hue, sat, border_l, 1.0);
     c.input = hsla(hue, sat, border_l + 0.04, 1.0);
     c.sidebar_border = hsla(hue, sat, border_l - 0.02, 1.0);
@@ -291,7 +287,7 @@ pub fn apply_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut A
                 c.muted = hsla(240. / 360., 0.07, 0.92, 1.0);
                 c.popover = hsla(0., 0., 1.0, 0.99);
                 c.tab_bar = hsla(240. / 360., 0.06, 0.915, 1.0);
-                c.tab_bar_segmented = hsla(240. / 360., 0.06, 0.905, 1.0);
+                c.tab_bar_segmented = hsla(240. / 360., 0.08, 0.845, 1.0);
                 c.tab_active = hsla(0., 0., 1.0, 1.0);
                 c.border = hsla(240. / 360., 0.07, 0.84, 1.0);
                 c.input = hsla(240. / 360., 0.07, 0.80, 1.0);

@@ -30,8 +30,12 @@ fn rgb_hsla(rgb: [u8; 3], a: f32) -> Hsla {
 }
 
 fn live_values_from_sample(latest: &TelemetrySample, cfg: &Config) -> PillLiveValues {
-    let ram_used_gb = latest.memory_used_gib();
-    let ram_total_gb = latest.ram_total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+    let ram_used_gb = if latest.memory_valid() {
+        format::gigabytes_value(latest.ram_used_bytes, cfg.limits.decimal_gb) as f32
+    } else {
+        f32::NAN
+    };
+    let ram_total_gb = format::gigabytes_value(latest.ram_total_bytes, cfg.limits.decimal_gb) as f32;
     PillLiveValues {
         ping_ms: latest.ping_for_target(&cfg.ping_target).unwrap_or(f32::NAN),
         cpu_pct: latest.cpu_pct,
@@ -137,6 +141,17 @@ struct CapsuleFlags {
     floating: bool,
 }
 
+fn pill_limit_bar_rgb(frac: f32, pal: &PillPalette, dark: bool) -> [u8; 3] {
+    let ramp = omnimeter_core::heat::ramp(dark);
+    if frac >= 1.0 {
+        ramp.extreme
+    } else if frac >= 0.8 {
+        ramp.heavy
+    } else {
+        pal.muted
+    }
+}
+
 fn render_capsule(
     cfg: &Config,
     chips: &[MetricChip],
@@ -144,14 +159,17 @@ fn render_capsule(
     latest: &TelemetrySample,
     pal: &PillPalette,
     flags: CapsuleFlags,
+    zoom: f32,
+    limit_fraction: Option<f32>,
 ) -> AnyElement {
     let sim_dark = flags.dark;
     let is_floating = flags.floating;
+    let z = zoom.clamp(1.0, 2.0);
     let m: PillMetrics = PillMetrics::compute(cfg, chips, is_floating, None);
     let live = live_values_from_sample(latest, cfg);
     let [dn, up] = latest.display_net_speeds(cfg.exclude_lan_from_live_speeds);
-    let dn_fmt = format::speed(dn as f64, cfg.unit, cfg.decimals);
-    let up_fmt = format::speed(up as f64, cfg.unit, cfg.decimals);
+    let dn_fmt = format::speed_with_base(dn as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
+    let up_fmt = format::speed_with_base(up as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
     let spark_samples = if snap.is_fresh() { preview_spark_samples(snap, cfg.exclude_lan_from_live_speeds) } else { Vec::new() };
 
     let appearance = cfg.pill_appearance;
@@ -168,12 +186,12 @@ fn render_capsule(
     let render_slot = |slot: &ChipSlot| -> AnyElement {
         let chip = slot.chip;
         let disp = pill_layout::chip_display(chip, cfg, &live, pal, sim_dark);
-        let cw = slot.width;
+        let cw = slot.width * z;
 
         if m.inline {
-            let v_sz = px(m.inline_val_pt);
-            let l_sz = px(m.inline_label_pt);
-            let u_sz = px(m.inline_unit_pt);
+            let v_sz = px(m.inline_val_pt * z);
+            let l_sz = px(m.inline_label_pt * z);
+            let u_sz = px(m.inline_unit_pt * z);
             match chip {
                 MetricChip::Net => {
                     let dn_pair = h_flex()
@@ -193,30 +211,30 @@ fn render_capsule(
                         .child(div().text_size(v_sz).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(up_fmt.value.clone()))
                         .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(up_fmt.unit.trim_end_matches("/s").to_string()));
                     let speeds = if cfg.upload_first {
-                        h_flex().gap_1p5().items_baseline().child(up_pair).child(dn_pair)
+                        h_flex().gap(px(6.0 * z)).items_baseline().child(up_pair).child(dn_pair)
                     } else {
-                        h_flex().gap_1p5().items_baseline().child(dn_pair).child(up_pair)
+                        h_flex().gap(px(6.0 * z)).items_baseline().child(dn_pair).child(up_pair)
                     };
 
                     h_flex()
                         .min_w(px(cw))
                         .h_full()
-                        .gap_1p5()
+                        .gap(px(6.0 * z))
                         .items_center()
                         .justify_between()
                         .child(speeds)
                         .when(cfg.show_sparkline_in_taskbar, |r| {
-                            r.child(paint_pill_spark(spark_samples.clone(), dn_col, m.spark_w, m.spark_h))
+                            r.child(paint_pill_spark(spark_samples.clone(), dn_col, m.spark_w * z, m.spark_h * z))
                         })
                         .into_any_element()
                 }
                 _ => h_flex()
                     .min_w(px(cw))
                     .h_full()
-                    .gap_1()
+                    .gap(px(4.0 * z))
                     .items_center()
                     .when_some(disp.status_dot_rgb, |r, dot| {
-                        r.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(rgb_hsla(dot, 1.0)))
+                        r.child(div().w(px(5. * z)).h(px(5. * z)).rounded_full().bg(rgb_hsla(dot, 1.0)))
                     })
                     .child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(muted_col).child(disp.inline_label))
                     .child(
@@ -231,26 +249,26 @@ fn render_capsule(
                     .into_any_element(),
             }
         } else {
-            let v_sz = px(m.val_pt);
-            let l_sz = px(m.label_pt);
-            let u_sz = px(m.unit_pt);
+            let v_sz = px(m.val_pt * z);
+            let l_sz = px(m.label_pt * z);
+            let u_sz = px(m.unit_pt * z);
             match chip {
                 MetricChip::Net => {
                     let row_dn = h_flex()
-                        .gap_1()
+                        .gap(px(4.0 * z))
                         .items_baseline()
                         .when(cfg.show_arrows, |r| {
-                            r.child(div().w(px(m.arrow_w * 0.7)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(dn_col).child("↓"))
+                            r.child(div().w(px(m.arrow_w * 0.7 * z)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(dn_col).child("↓"))
                         })
-                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(dn_fmt.value.clone()))
+                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08 * z)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(dn_fmt.value.clone()))
                         .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(dn_fmt.unit));
                     let row_up = h_flex()
-                        .gap_1()
+                        .gap(px(4.0 * z))
                         .items_baseline()
                         .when(cfg.show_arrows, |r| {
-                            r.child(div().w(px(m.arrow_w * 0.7)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(up_col).child("↑"))
+                            r.child(div().w(px(m.arrow_w * 0.7 * z)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(up_col).child("↑"))
                         })
-                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(up_fmt.value.clone()))
+                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08 * z)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(up_fmt.value.clone()))
                         .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(up_fmt.unit));
 
                     h_flex()
@@ -258,32 +276,13 @@ fn render_capsule(
                         .h_full()
                         .justify_between()
                         .items_center()
-                        .child(
-                            v_flex()
-                                .gap_0()
-                                .when(cfg.upload_first, |col| col.child(row_up).child(row_dn))
-                                .when(!cfg.upload_first, |col| {
-                                    let r_dn = h_flex()
-                                        .gap_1()
-                                        .items_baseline()
-                                        .when(cfg.show_arrows, |r| {
-                                            r.child(div().w(px(m.arrow_w * 0.7)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(dn_col).child("↓"))
-                                        })
-                                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(dn_fmt.value.clone()))
-                                        .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(dn_fmt.unit));
-                                    let r_up = h_flex()
-                                        .gap_1()
-                                        .items_baseline()
-                                        .when(cfg.show_arrows, |r| {
-                                            r.child(div().w(px(m.arrow_w * 0.7)).text_size(l_sz).font_family(m.label_family).font_semibold().text_color(up_col).child("↑"))
-                                        })
-                                        .child(div().text_size(v_sz).line_height(px(m.val_pt * 1.08)).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(ink_col).child(up_fmt.value.clone()))
-                                        .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(up_fmt.unit));
-                                    col.child(r_dn).child(r_up)
-                                }),
-                        )
+                        .child(if cfg.upload_first {
+                            v_flex().gap_0().child(row_up).child(row_dn)
+                        } else {
+                            v_flex().gap_0().child(row_dn).child(row_up)
+                        })
                         .when(cfg.show_sparkline_in_taskbar, |r| {
-                            r.child(paint_pill_spark(spark_samples.clone(), dn_col, m.spark_w, m.spark_h))
+                            r.child(paint_pill_spark(spark_samples.clone(), dn_col, m.spark_w * z, m.spark_h * z))
                         })
                         .into_any_element()
                 }
@@ -297,10 +296,10 @@ fn render_capsule(
                             .items_center()
                             .child(
                                 h_flex()
-                                    .gap_1()
+                                    .gap(px(4.0 * z))
                                     .items_center()
                                     .when_some(disp.status_dot_rgb, |r, dot| {
-                                        r.child(div().w(px(4.5)).h(px(4.5)).rounded_full().bg(rgb_hsla(dot, 1.0)))
+                                        r.child(div().w(px(4.5 * z)).h(px(4.5 * z)).rounded_full().bg(rgb_hsla(dot, 1.0)))
                                     })
                                     .child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(muted_col).child(disp.label)),
                             )
@@ -312,7 +311,7 @@ fn render_capsule(
                     .child(
                         div()
                             .text_size(v_sz)
-                            .line_height(px(m.val_pt * 1.08))
+                            .line_height(px(m.val_pt * 1.08 * z))
                             .font_family(m.value_family)
                             .font_features(tabular_nums())
                             .font_semibold()
@@ -323,7 +322,7 @@ fn render_capsule(
                         col.child(
                             div()
                                 .w_full()
-                                .h(px(2.5))
+                                .h(px(2.5 * z))
                                 .rounded_full()
                                 .bg(track_col)
                                 .child(
@@ -340,14 +339,15 @@ fn render_capsule(
         }
     };
 
-    let sep_h = (m.capsule_h - m.sep_inset_v * 2.0).max(10.0);
+    let sep_h = (m.capsule_h - m.sep_inset_v * 2.0).max(10.0) * z;
     let body = h_flex()
-        .min_w(px(m.capsule_w))
-        .h(px(m.capsule_h))
-        .px(px(m.pad_h))
-        .py(px(if m.inline { 4.0 } else { 5.0 }))
+        .relative()
+        .min_w(px(m.capsule_w * z))
+        .h(px(m.capsule_h * z))
+        .px(px(m.pad_h * z))
+        .py(px((if m.inline { 4.0 } else { 5.0 }) * z))
         .items_center()
-        .rounded(px(m.corner_radius))
+        .rounded(px(m.corner_radius * z))
         .when(!is_floating || appearance.border, |body| body.border_1().border_color(border_col))
         .bg(bg_col)
         .children(m.chips.iter().enumerate().map(|(idx, slot)| {
@@ -357,7 +357,7 @@ fn render_capsule(
                 .when(idx > 0, |r| {
                     r.child(
                         div()
-                            .w(px(m.sep_w))
+                            .w(px(m.sep_w * z))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -365,11 +365,32 @@ fn render_capsule(
                     )
                 })
                 .child(render_slot(slot))
-        }));
+        }))
+        .when_some(limit_fraction, |capsule, frac| {
+            let bar_col = rgb_hsla(pill_limit_bar_rgb(frac, pal, sim_dark), 0.88);
+            let inset_x = ((m.corner_radius * 0.85).max(m.pad_h) - 1.0).max(6.0) * z;
+            capsule.child(
+                div()
+                    .absolute()
+                    .left(px(inset_x))
+                    .right(px(inset_x))
+                    .bottom(px(1.6 * z))
+                    .h(px(1.5 * z))
+                    .rounded_full()
+                    .bg(track_col)
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(frac.clamp(0.0, 1.0)))
+                            .h_full()
+                            .rounded_full()
+                            .bg(bar_col),
+                    ),
+            )
+        });
 
     let (spread, opacity) = appearance.shadow.style();
     if is_floating && spread > 0 {
-        let spread = f32::from(spread);
+        let spread = f32::from(spread) * z;
         div().p(px(spread + 1.0)).child(body.shadow(vec![
             gpui_kit::BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., opacity)).blur_radius(px(spread)),
         ])).into_any_element()
@@ -395,11 +416,14 @@ pub(crate) fn render_pill_simulation(
     sim_dark: bool,
     sim_hover: bool,
     backdrop_dark: bool,
+    zoom: f32,
+    limit_fraction: Option<f32>,
     cx: &App,
 ) -> Div {
     let is_floating = cfg.placement == Placement::Floating;
     let is_taskbar_left = cfg.placement == Placement::TaskbarLeft;
     let is_separate = cfg.pill_grouping == PillGrouping::Separate;
+    let z = zoom.clamp(1.0, 2.0);
     let hover_f = if sim_hover { 1.0 } else { 0.0 };
     let pal = pill_layout::palette_for_theme(preview_theme(cfg.theme, sim_dark), sim_dark, hover_f, is_floating);
 
@@ -414,15 +438,24 @@ pub(crate) fn render_pill_simulation(
     let pill_cluster = || -> AnyElement {
         if is_separate {
             h_flex()
-                .gap(px(pill_layout::separate_pill_gap(cfg)))
+                .gap(px(pill_layout::separate_pill_gap(cfg) * z))
                 .items_center()
                 .flex_wrap()
-                .children(cfg.chips.iter().map(|&c| {
-                    render_capsule(cfg, &[c], snap, latest, &pal, flags)
+                .children(cfg.chips.iter().enumerate().map(|(idx, &c)| {
+                    render_capsule(
+                        cfg,
+                        &[c],
+                        snap,
+                        latest,
+                        &pal,
+                        flags,
+                        z,
+                        if idx == 0 { limit_fraction } else { None },
+                    )
                 }))
                 .into_any_element()
         } else {
-            render_capsule(cfg, &cfg.chips, snap, latest, &pal, flags)
+            render_capsule(cfg, &cfg.chips, snap, latest, &pal, flags, z, limit_fraction)
         }
     };
 
@@ -441,9 +474,10 @@ pub(crate) fn render_pill_simulation(
     if is_floating {
         return div()
             .w_full()
-            .min_h(px(92.))
-            .px_5()
-            .py_4()
+            .min_h(px(64. * z))
+            .overflow_hidden()
+            .px_4()
+            .py(px(if z > 1.2 { 14. } else { 10. }))
             .rounded_xl()
             .border_1()
             .border_color(cx.theme().border)
@@ -455,6 +489,8 @@ pub(crate) fn render_pill_simulation(
     }
 
     let dock_apps = h_flex()
+        .min_w(px(0.))
+        .overflow_hidden()
         .gap_2()
         .items_center()
         .child(
@@ -505,7 +541,8 @@ pub(crate) fn render_pill_simulation(
 
     h_flex()
         .w_full()
-        .min_h(px(68.))
+        .min_h(px(64. * z))
+        .overflow_hidden()
         .px_4()
         .py_2()
         .justify_between()
@@ -517,22 +554,24 @@ pub(crate) fn render_pill_simulation(
         .bg(stage_bg)
         .child(if is_taskbar_left {
             h_flex()
+                .min_w_0()
                 .gap_3()
                 .items_center()
-                .child(pill_cluster())
+                .child(div().flex_shrink_0().child(pill_cluster()))
                 .child(dock_apps)
                 .into_any_element()
         } else {
             dock_apps.into_any_element()
         })
         .child(if is_taskbar_left {
-            system_tray.into_any_element()
+            div().flex_shrink_0().child(system_tray).into_any_element()
         } else {
             h_flex()
+                .min_w_0()
                 .gap_3()
                 .items_center()
-                .child(pill_cluster())
-                .child(system_tray)
+                .child(div().flex_shrink_0().child(pill_cluster()))
+                .child(div().flex_shrink_0().child(system_tray))
                 .into_any_element()
         })
 }
@@ -569,5 +608,14 @@ mod tests {
         assert_eq!(sep_cpu.val_pt, cfg.font_size);
         assert_eq!(unified.corner_radius, 9.0);
         assert_eq!(sep_cpu.corner_radius, 11.0);
+    }
+
+    #[test]
+    fn preview_quota_bar_uses_agent_severity_colors() {
+        let pal = pill_layout::palette_for_theme(ThemePreset::ObsidianDither, true, 0.0, false);
+        let ramp = omnimeter_core::heat::ramp(true);
+        assert_eq!(pill_limit_bar_rgb(0.40, &pal, true), pal.muted);
+        assert_eq!(pill_limit_bar_rgb(0.85, &pal, true), ramp.heavy);
+        assert_eq!(pill_limit_bar_rgb(1.05, &pal, true), ramp.extreme);
     }
 }

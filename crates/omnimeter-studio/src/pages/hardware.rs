@@ -1,0 +1,1224 @@
+use crate::brand::{tabular_nums, temp_accent};
+use crate::{hairline_panel, meta_chip, page_header, page_spacing, OmniStudio, STUDIO_CONTENT_MAX};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
+use omnimeter_core::config;
+use omnimeter_core::format;
+use omnimeter_sensors::battery_advisor::{
+    analyze_battery_health, execute_battery_fix, BatteryFixAction, BatteryHealthSeverity,
+    ChargeCapStatus,
+};
+
+impl OmniStudio {
+    pub(crate) fn render_hardware(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
+        let (pad, gap) = page_spacing(vw);
+        let hairline = cx.theme().border.opacity(0.70);
+        let fresh = self.snap.is_fresh();
+        let dec = self.cfg.limits.decimal_gb;
+        let latest = self.snap.latest().unwrap_or_default();
+        let specs = &self.snap.specs;
+        let selected_gpu = omnimeter_sensors::gpu::select_gpu(&self.snap.gpus, &self.cfg.preferred_gpu);
+        let gpu0 = selected_gpu
+            .map(|(_, g)| g.clone())
+            .or_else(|| self.snap.gpus.first().cloned())
+            .unwrap_or_default();
+
+        let uptime_fmt = {
+            let s = specs.uptime_secs;
+            let days = s / 86_400;
+            let hrs = (s % 86_400) / 3600;
+            let mins = (s % 3600) / 60;
+            if days > 0 {
+                format!("{days}d {hrs}h {mins}m")
+            } else if hrs > 0 {
+                format!("{hrs}h {mins}m")
+            } else {
+                format!("{mins}m")
+            }
+        };
+
+        let has_bat = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0;
+        let has_health = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0;
+        let bat_health_col = if latest.battery_health_pct >= 80.0 {
+            cx.theme().green
+        } else if latest.battery_health_pct >= 60.0 {
+            cx.theme().yellow
+        } else {
+            cx.theme().red
+        };
+
+        let cpu_temp_headline = if latest.cpu_temp_c > 0.0 {
+            format::temp_c(latest.cpu_temp_c)
+        } else {
+            "—".into()
+        };
+        let cpu_temp_col = if latest.cpu_temp_c > 0.0 {
+            temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx)
+        } else {
+            cx.theme().chart_3
+        };
+
+        let c_cpu = self.kpi_cell(
+            "CPU TEMPERATURE",
+            cpu_temp_headline,
+            if latest.cpu_power_w > 0.0 {
+                format!("CPU · {:.1} W · {}", latest.cpu_power_w, latest.sensor_age(latest.thermal_timestamp_ms))
+            } else {
+                format!("{} · {}", latest.cpu_temperature_label(), latest.sensor_age(latest.thermal_timestamp_ms))
+            },
+            cpu_temp_col,
+            IconName::Cpu,
+            cx,
+        );
+        let gpu_kpi_temp = if gpu0.temp_c > 0.0 { gpu0.temp_c } else { latest.gpu_temp_c };
+        let gpu_kpi_mhz = if gpu0.core_mhz > 0 { gpu0.core_mhz } else { latest.gpu_core_mhz };
+        let gpu_kpi_vram = if gpu0.vram_used_bytes != u64::MAX { gpu0.vram_used_bytes } else { latest.vram_used_bytes };
+        let gpu_temp_headline = if gpu_kpi_temp > 0.0 { format::temp_c(gpu_kpi_temp) } else { "Unavailable".into() };
+        let gpu_temp_col = if gpu_kpi_temp > 0.0 {
+            temp_accent(gpu_kpi_temp, self.cfg.alerts.gpu_temp_c, cx)
+        } else {
+            cx.theme().chart_4
+        };
+        let c_gpu = self.kpi_cell(
+            "GPU THERMAL",
+            gpu_temp_headline,
+            if gpu_kpi_mhz > 0 {
+                format!("{} · {} MHz · VRAM {}", latest.sensor_age(latest.gpu_timestamp_ms), gpu_kpi_mhz, format::sensor_bytes_with_unit(gpu_kpi_vram, dec))
+            } else {
+                format!("{} · VRAM {}", latest.sensor_age(latest.gpu_timestamp_ms), format::sensor_bytes_with_unit(gpu_kpi_vram, dec))
+            },
+            gpu_temp_col,
+            IconName::Flame,
+            cx,
+        );
+        let c_bat = self.kpi_cell(
+            "BATTERY HEALTH",
+            if has_health {
+                format!("{:.1}%", latest.battery_health_pct)
+            } else if has_bat {
+                format!("{:.0}%", latest.battery_pct)
+            } else {
+                "AC".into()
+            },
+            if has_health {
+                let wear = (100.0 - latest.battery_health_pct).max(0.0);
+                format!("{:.1}/{:.1} Wh · {} cyc · {:.0}% wear", latest.battery_full_mwh as f32 / 1000.0, latest.battery_design_mwh as f32 / 1000.0, latest.battery_cycles, wear)
+            } else if has_bat {
+                if latest.battery_ac_online != 0 { "AC Connected".into() } else { "On Battery".into() }
+            } else {
+                "Desktop / Direct AC".into()
+            },
+            if has_health { bat_health_col } else { cx.theme().green },
+            IconName::BatteryCharging,
+            cx,
+        );
+        let eff_title = if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0 {
+            latest.battery_power_text()
+        } else if latest.cpu_power_w > 0.0 {
+            format!("{:.1} W", latest.cpu_power_w)
+        } else {
+            "Unavailable".into()
+        };
+        let eff_sub = if has_bat && latest.battery_voltage_v > 0.1 {
+            format!("{:.2}V · {} · {}", latest.battery_voltage_v, if latest.battery_ac_online != 0 { "AC" } else { "Bat" }, specs.power_plan)
+        } else {
+            specs.power_plan.clone()
+        };
+        let c_eff = self.kpi_cell(
+            if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER == 0 && latest.cpu_power_w > 0.0 { "CPU POWER" } else { "BATTERY POWER" },
+            eff_title,
+            eff_sub,
+            cx.theme().primary,
+            IconName::Zap,
+            cx,
+        );
+
+        let kpi_band = hairline_panel(cx)
+            .w_full()
+            .overflow_hidden()
+            .child(if vw >= 910.0 {
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .child(c_cpu.border_r_1().border_color(hairline))
+                    .child(c_gpu.border_r_1().border_color(hairline))
+                    .child(c_bat.border_r_1().border_color(hairline))
+                    .child(c_eff)
+                    .into_any_element()
+            } else if vw >= 640.0 {
+                v_flex()
+                    .w_full()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .border_b_1()
+                            .border_color(hairline)
+                            .child(c_cpu.border_r_1().border_color(hairline))
+                            .child(c_gpu),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .child(c_bat.border_r_1().border_color(hairline))
+                            .child(c_eff),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .child(c_cpu.border_b_1().border_color(hairline))
+                    .child(c_gpu.border_b_1().border_color(hairline))
+                    .child(c_bat.border_b_1().border_color(hairline))
+                    .child(c_eff)
+                    .into_any_element()
+            });
+
+        let compact_hw = |s: &str| -> String {
+            s.replace("COMPUTER INC.", "")
+                .replace("Single Language ", "")
+                .replace("Windows 11 ", "Win 11 ")
+                .replace("Windows 10 ", "Win 10 ")
+                .replace("(TM)", "")
+                .replace("(R)", "")
+                .replace("  ", " ")
+                .trim()
+                .to_string()
+        };
+
+        // Compact Thermal sensor bars (with eased progress fill when animations are active)
+        let mut thermal_rows: Vec<(String, String, f32, f32, gpui_kit::Hsla)> = Vec::new();
+        if latest.cpu_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_cpu_temp > 0.0 { self.display_cpu_temp } else { latest.cpu_temp_c };
+            thermal_rows.push((
+                "CPU sensor".into(),
+                latest.cpu_temperature_label().into(),
+                latest.cpu_temp_c,
+                disp,
+                temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx),
+            ));
+        }
+        if latest.soc_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_soc_temp > 0.0 { self.display_soc_temp } else { latest.soc_temp_c };
+            thermal_rows.push((
+                "SoC Fabric".into(),
+                "Uncore".into(),
+                latest.soc_temp_c,
+                disp,
+                temp_accent(latest.soc_temp_c, self.cfg.alerts.cpu_temp_c, cx),
+            ));
+        }
+        if gpu_kpi_temp > 0.0 {
+            let disp = if selected_gpu.is_none_or(|(idx, _)| idx == 0) && self.cfg.animations && self.display_gpu_temp > 0.0 {
+                self.display_gpu_temp
+            } else {
+                gpu_kpi_temp
+            };
+            thermal_rows.push((
+                "GPU temperature".into(),
+                compact_hw(&gpu0.name),
+                gpu_kpi_temp,
+                disp,
+                temp_accent(gpu_kpi_temp, self.cfg.alerts.gpu_temp_c, cx),
+            ));
+        }
+        if latest.gpu_hotspot_c > 0.0 {
+            thermal_rows.push((
+                "GPU Hotspot".into(),
+                "Junction".into(),
+                latest.gpu_hotspot_c,
+                latest.gpu_hotspot_c,
+                temp_accent(latest.gpu_hotspot_c, self.cfg.alerts.gpu_temp_c + 10.0, cx),
+            ));
+        }
+        if latest.board_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_board_temp > 0.0 { self.display_board_temp } else { latest.board_temp_c };
+            let acpi_sub = if specs.acpi_zone.is_empty() {
+                "Hottest reported zone".to_string()
+            } else {
+                specs.acpi_zone.clone()
+            };
+            thermal_rows.push((
+                "ACPI thermal zone".into(),
+                acpi_sub,
+                latest.board_temp_c,
+                disp,
+                temp_accent(latest.board_temp_c, self.cfg.alerts.cpu_temp_c, cx),
+            ));
+        }
+        for d in group_disk_thermals(&self.snap.disks) {
+            thermal_rows.push((
+                d.label,
+                d.model,
+                d.temp_c,
+                d.temp_c,
+                temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx),
+            ));
+        }
+        if latest.battery_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_bat_temp > 0.0 { self.display_bat_temp } else { latest.battery_temp_c };
+            thermal_rows.push((
+                "Battery".into(),
+                specs.battery_name.clone(),
+                latest.battery_temp_c,
+                disp,
+                temp_accent(latest.battery_temp_c, 45.0, cx),
+            ));
+        }
+
+        let hw_tip_badge = |id: &'static str, title: &'static str, body: String, col: gpui_kit::Hsla, cx: &Context<Self>| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .p_0p5()
+                .rounded_sm()
+                .text_color(cx.theme().muted_foreground)
+                .hover(move |s| s.text_color(col).bg(col.opacity(0.12)))
+                .tooltip(move |window, cx| {
+                    let body_txt = body.clone();
+                    Tooltip::element(move |_, cx| {
+                        v_flex()
+                            .max_w(px(290.))
+                            .py_1()
+                            .gap_1()
+                            .child(div().text_xs().font_semibold().text_color(cx.theme().popover_foreground).child(title))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(body_txt.clone()))
+                    })
+                    .build(window, cx)
+                })
+                .child(Icon::new(IconName::Info).xsmall())
+        };
+
+        let sensor_tip = |label: &str, temp_c: f32| -> String {
+            match label {
+                "CPU sensor" => format!("{} reports {temp_c:.0}°C. Sensor scope and thermal limits depend on the processor and firmware.", latest.cpu_temperature_label()),
+                "SoC Fabric" => format!("AMD driver-reported SoC temperature ({temp_c:.0}°C)."),
+                "GPU temperature" => format!("Graphics temperature reported by the driver ({temp_c:.0}°C)."),
+                "GPU Hotspot" => format!("Peak junction temperature inside the GPU silicon ({temp_c:.0}°C). Can run 10–15°C warmer than Edge under load."),
+                "ACPI thermal zone" => {
+                    if specs.acpi_zone.is_empty() {
+                        format!("Hottest ACPI thermal zone reported by firmware ({temp_c:.0}°C). Firmware has not identified its physical location.")
+                    } else {
+                        format!("Firmware ACPI zone {} reported {temp_c:.0}°C.", specs.acpi_zone)
+                    }
+                }
+                "Battery" => format!("Internal battery BMS thermistor ({temp_c:.0}°C). Li-Ion longevity degrades fastest above 35°C, especially while at 100% SoC."),
+                _ => format!("Drive temperature reported by the storage controller ({temp_c:.0}°C). Volumes on the same device may share this sensor."),
+            }
+        };
+
+        let thermal_section = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_3p5()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Thermals"))
+                            .child(hw_tip_badge(
+                                "hw-tip-thermals",
+                                "Hardware Thermal Telemetry",
+                                "Available readings depend on your hardware and drivers. CPU package readings can also come from a running LibreHardwareMonitor provider. ACPI zones are listed separately.".into(),
+                                cx.theme().primary,
+                                cx,
+                            )),
+                    )
+                    .child(meta_chip(&format!("{} readings", thermal_rows.len()), None, cx)),
+            )
+            .when(thermal_rows.is_empty(), |col| {
+                col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No thermal sensors exposed."))
+            })
+            .children(thermal_rows.into_iter().enumerate().map(|(i, (label, sub, temp_c, disp_c, col))| {
+                let norm = ((disp_c - 20.0) / 80.0 * 100.0).clamp(0.0, 100.0);
+                let tip_body = sensor_tip(&label, temp_c);
+                let tip_title = label.clone();
+                v_flex()
+                    .id(format!("hw-therm-row-{i}"))
+                    .gap_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .tooltip(move |window, cx| {
+                        let t_title = tip_title.clone();
+                        let t_body = tip_body.clone();
+                        Tooltip::element(move |_, cx| {
+                            v_flex()
+                                .max_w(px(280.))
+                                .py_1()
+                                .gap_1()
+                                .child(div().text_xs().font_semibold().text_color(cx.theme().popover_foreground).child(t_title.clone()))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(t_body.clone()))
+                        })
+                        .build(window, cx)
+                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child(label))
+                                    .when(!sub.is_empty(), |r| {
+                                        r.child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).truncate().child(format!("· {sub}")))
+                                    }),
+                            )
+                            .child(meta_chip(&format::temp_c(temp_c), Some(col), cx)),
+                    )
+                    .child(Progress::new(format!("hw-temp-{i}")).xsmall().color(col).value(norm))
+            }));
+
+        let bat_eta = if has_bat && latest.battery_life_secs < 86_400 * 4 && latest.battery_life_secs > 0 {
+            let h = latest.battery_life_secs / 3600;
+            let m = (latest.battery_life_secs % 3600) / 60;
+            format!("{h}h {m}m left")
+        } else if latest.battery_charging != 0 {
+            "Charging".into()
+        } else if latest.battery_ac_online != 0 {
+            "Plugged in · Not charging".into()
+        } else {
+            "—".into()
+        };
+
+        let wear_pct_val = (100.0 - latest.battery_health_pct).max(0.0);
+        let lost_wh_val = ((latest.battery_design_mwh.saturating_sub(latest.battery_full_mwh)) as f32) / 1000.0;
+
+        let battery_section = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_3p5()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Battery Health"))
+                            .child(hw_tip_badge(
+                                "hw-tip-bat",
+                                "BMS Capacity & Longevity",
+                                "Measured directly from ACPI Battery Management System via IOCTL_BATTERY_QUERY_INFORMATION. Hover any metric below for exact health & care details.".into(),
+                                bat_health_col,
+                                cx,
+                            )),
+                    )
+                    .child(meta_chip(
+                        if has_bat { &specs.battery_name } else { "AC Desktop" },
+                        Some(if has_health { bat_health_col } else { cx.theme().green }),
+                        cx,
+                    )),
+            )
+            .when(!has_bat, |col| {
+                col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No internal battery · Direct AC power."))
+            })
+            .when(has_bat, |col| {
+                let row = |id: &'static str, k: &'static str, v: String, tip_title: &'static str, tip_body: String| {
+                    h_flex()
+                        .id(id)
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(hairline.opacity(0.5))
+                        .tooltip(move |window, cx| {
+                            let body = tip_body.clone();
+                            Tooltip::element(move |_, cx| {
+                                v_flex()
+                                    .max_w(px(280.))
+                                    .py_1()
+                                    .gap_1()
+                                    .child(div().text_xs().font_semibold().text_color(cx.theme().popover_foreground).child(tip_title))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(body.clone()))
+                            })
+                            .build(window, cx)
+                        })
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child(k))
+                        .child(div().text_xs().font_features(tabular_nums()).font_medium().text_color(cx.theme().foreground).truncate().child(v))
+                };
+                col.when(has_health, |b| {
+                    let ret_tip = format!(
+                        "FullChargedCapacity ({:.2} Wh) ÷ DesignedCapacity ({:.2} Wh) = {:.1}%.\nReported shortfall from design: {:.2} Wh ({:.1}%).",
+                        latest.battery_full_mwh as f32 / 1000.0,
+                        latest.battery_design_mwh as f32 / 1000.0,
+                        latest.battery_health_pct,
+                        lost_wh_val,
+                        wear_pct_val,
+                    );
+                    b.child(
+                        v_flex()
+                            .id("hw-bat-ret-row")
+                            .gap_1()
+                            .pb_1()
+                            .tooltip(move |window, cx| {
+                                let body = ret_tip.clone();
+                                Tooltip::element(move |_, cx| {
+                                    v_flex()
+                                        .max_w(px(290.))
+                                        .py_1()
+                                        .gap_1()
+                                        .child(div().text_xs().font_semibold().text_color(cx.theme().popover_foreground).child("Capacity Retention Formula"))
+                                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(body.clone()))
+                                })
+                                .build(window, cx)
+                            })
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_xs().font_medium().text_color(cx.theme().foreground).child("Retention"))
+                                    .child(meta_chip(
+                                        &format!("{:.1}% · {:.1}% wear", latest.battery_health_pct, wear_pct_val),
+                                        Some(bat_health_col),
+                                        cx,
+                                    )),
+                            )
+                            .child(Progress::new("hw-bat-health").xsmall().color(bat_health_col).value(
+                                (if self.cfg.animations && self.display_bat_health > 0.0 { self.display_bat_health } else { latest.battery_health_pct }).clamp(0.0, 100.0)
+                            )),
+                    )
+                })
+                .child(row(
+                    "hw-bat-chg",
+                    "Charge",
+                    format!("{:.0}% · {}", latest.battery_pct, bat_eta),
+                    "State of Charge (SoC)",
+                    "Current charge and charging state reported by Windows.".into(),
+                ))
+                .child(row(
+                    "hw-bat-cap",
+                    "Capacity",
+                    if has_health {
+                        format!(
+                            "{:.1} / {:.1} Wh",
+                            latest.battery_full_mwh as f32 / 1000.0,
+                            latest.battery_design_mwh as f32 / 1000.0
+                        )
+                    } else {
+                        "Unavailable".into()
+                    },
+                    "Full vs Factory Design",
+                    format!(
+                        "Factory design: {:.2} Wh · Current full capacity: {:.2} Wh · Capacity lost: {:.2} Wh.",
+                        latest.battery_design_mwh as f32 / 1000.0,
+                        latest.battery_full_mwh as f32 / 1000.0,
+                        lost_wh_val,
+                    ),
+                ))
+                .child(row(
+                    "hw-bat-rem",
+                    "Remaining",
+                    if latest.battery_remaining_mwh > 0 || latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_REMAINING != 0 {
+                        format!("{:.2} Wh ({} mWh)", latest.battery_remaining_mwh as f32 / 1000.0, latest.battery_remaining_mwh)
+                    } else {
+                        "Unavailable".into()
+                    },
+                    "Live Stored Energy",
+                    "Instantaneous remaining watt-hours reported by the Embedded Controller fuel gauge.".into(),
+                ))
+                .child(
+                    h_flex()
+                        .id("hw-bat-cyc-row")
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(hairline.opacity(0.5))
+                        .tooltip(move |window, cx| {
+                            let msg = if latest.battery_cycles > 0 && has_health {
+                                let per100 = (wear_pct_val / latest.battery_cycles as f32) * 100.0;
+                                format!(
+                                    "{} reported cycles. The capacity difference from design averages {:.1}% per 100 reported cycles. This single reading does not establish a cause or a trend.",
+                                    latest.battery_cycles, per100
+                                )
+                            } else {
+                                "Full charge-equivalent cycles tracked by the laptop battery Embedded Controller.".into()
+                            };
+                            Tooltip::element(move |_, cx| {
+                                v_flex()
+                                    .max_w(px(290.))
+                                    .py_1()
+                                    .gap_1()
+                                    .child(div().text_xs().font_semibold().text_color(cx.theme().popover_foreground).child("Cycle Count & Wear Rate"))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(msg.clone()))
+                            })
+                            .build(window, cx)
+                        })
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child("Cycles"))
+                        .child(meta_chip(
+                            &if latest.battery_cycles > 0 { format!("{} cycles", latest.battery_cycles) } else { "—".into() },
+                            Some(cx.theme().primary),
+                            cx,
+                        )),
+                )
+                .child(row(
+                    "hw-bat-elec",
+                    "Electrical",
+                    latest.battery_electrical_text(),
+                    "Pack voltage and power",
+                    "Windows reports voltage and charge or discharge power separately.".into(),
+                ))
+            });
+
+        let dual_health = hairline_panel(cx)
+            .w_full()
+            .overflow_hidden()
+            .child(if vw >= 880.0 {
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .child(thermal_section.border_r_1().border_color(hairline))
+                    .child(battery_section)
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .child(thermal_section.border_b_1().border_color(hairline))
+                    .child(battery_section)
+                    .into_any_element()
+            });
+
+        let spec_row = |id: &'static str, k: &'static str, v: String, highlight: bool, last: bool| {
+            let disp = if v.is_empty() { "—".into() } else { v };
+            let tip_v = disp.clone();
+            h_flex()
+                .id(id)
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .py_1p5()
+                .when(!last, |r| r.border_b_1().border_color(hairline.opacity(0.5)))
+                .child(div().w(px(74.)).text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child(k))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_xs()
+                        .truncate()
+                        .map(|d| if highlight { d.font_semibold().text_color(cx.theme().foreground) } else { d.font_medium().text_color(cx.theme().foreground.opacity(0.92)) })
+                        .child(disp),
+                )
+                .tooltip(move |window, cx| Tooltip::new(tip_v.clone()).build(window, cx))
+        };
+
+        let fmt_cache = |kb: u32| -> String {
+            if kb >= 1024 {
+                format!("{:.0} MB", kb as f32 / 1024.0)
+            } else if kb > 0 {
+                format!("{kb} KB")
+            } else {
+                "—".into()
+            }
+        };
+
+        let vendor_short = compact_hw(&specs.system_manufacturer);
+        let os_short = compact_hw(&specs.os_version).replace("(Build ", "· ").replace(')', "");
+        let dev_specs = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_4()
+            .gap_1()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Device & OS"))
+                    .when(!vendor_short.is_empty(), |r| r.child(meta_chip(&vendor_short, Some(cx.theme().primary), cx))),
+            )
+            .child(spec_row("hw-spec-model", "Model", compact_hw(&specs.system_model), true, false))
+            .child(spec_row("hw-spec-board", "Board", specs.baseboard.clone(), false, false))
+            .child(spec_row("hw-spec-bios", "BIOS", specs.bios_version.clone(), false, false))
+            .child(spec_row("hw-spec-os", "OS", os_short, true, false))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .py_1p5()
+                    .child(div().w(px(74.)).text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child("Plan · Up"))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_end()
+                            .min_w_0()
+                            .child(meta_chip(&specs.power_plan, Some(cx.theme().green), cx))
+                            .child(meta_chip(&uptime_fmt, None, cx)),
+                    ),
+            );
+
+        let topo_str = if specs.cpu_e_cores > 0 {
+            format!("{}C ({}P/{}E) · {}T", specs.cpu_phys_cores, specs.cpu_p_cores, specs.cpu_e_cores, specs.cpu_threads)
+        } else {
+            match (specs.cpu_phys_cores, specs.cpu_threads) {
+                (0, 0) => "Topology unavailable".into(),
+                (0, threads) => format!("{threads} threads"),
+                (cores, threads) => format!("{cores}C / {threads}T"),
+            }
+        };
+        let cache_str = format!("L1 {} · L2 {} · L3 {}", fmt_cache(specs.l1_cache_kb), fmt_cache(specs.l2_cache_kb), fmt_cache(specs.l3_cache_kb));
+        let clocks_str = if fresh && latest.cpu_mhz > 0.0 {
+            format!("{} base · {} live", format::ghz(specs.cpu_base_mhz as f32), format::ghz(latest.cpu_mhz))
+        } else {
+            format!("{} base", format::ghz(specs.cpu_base_mhz as f32))
+        };
+        let ram_str = format::ram_summary_with_unit(&compact_hw(&specs.ram_summary), dec);
+
+        let cpu_specs = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_4()
+            .gap_1()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Compute & Memory"))
+                    .child(meta_chip(&topo_str, Some(cx.theme().chart_3), cx)),
+            )
+            .child(spec_row("hw-spec-cpu", "Processor", compact_hw(&specs.cpu_brand), true, false))
+            .child(spec_row("hw-spec-cache", "Cache", cache_str, false, false))
+            .child(spec_row("hw-spec-clocks", "Clocks", clocks_str, true, false))
+            .child(spec_row("hw-spec-ram", "Memory", ram_str, true, true));
+
+        let gpu_col = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_4()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Graphics Adapters"))
+                    .child(meta_chip(&format!("{} GPU", self.snap.gpus.len()), Some(cx.theme().chart_4), cx)),
+            )
+            .children(self.snap.gpus.iter().enumerate().map(|(i, g)| {
+                let is_active = selected_gpu.is_some_and(|(idx, _)| idx == i);
+                let multi_gpu = self.snap.gpus.len() > 1;
+                let g_name = g.name.clone();
+                let lbl = if is_active { "Primary Display" } else { "Secondary GPU" };
+                let vram_txt = if g.vram_used_bytes != u64::MAX && g.vram_total_bytes > 0 {
+                    format!("VRAM {} / {}", format::sensor_bytes_with_unit(g.vram_used_bytes, dec), format::bytes_with_unit(g.vram_total_bytes, dec))
+                } else {
+                    format!("VRAM {}", format::bytes_with_unit(g.vram_total_bytes, dec))
+                };
+                v_flex()
+                    .gap_1p5()
+                    .py_1p5()
+                    .when(i + 1 < self.snap.gpus.len(), |r| r.border_b_1().border_color(hairline.opacity(0.5)))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).truncate().child(compact_hw(&g.name)))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .when(is_active, |row| row.child(meta_chip("Active", Some(cx.theme().green), cx)))
+                                    .when(multi_gpu && !is_active, |row| {
+                                        row.child(
+                                            Button::new(format!("gpu-pin-{i}"))
+                                                .xsmall()
+                                                .outline()
+                                                .label("Use in Monitor")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.cfg.preferred_gpu = g_name.clone();
+                                                    this.save_and_apply(window, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(lbl))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(meta_chip(&vram_txt, Some(cx.theme().chart_4), cx))
+                                    .when(fresh && g.core_mhz > 0, |r| r.child(meta_chip(&format!("{} MHz", g.core_mhz), None, cx))),
+                            ),
+                    )
+            }));
+
+        let disk_count = self.snap.disks.len();
+        let disk_col = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_4()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Storage Volumes"))
+                    .child(meta_chip(&format!("{disk_count} volumes"), Some(cx.theme().primary), cx)),
+            )
+            .children(self.snap.disks.iter().enumerate().map(|(i, d)| {
+                let model_short = d.model.trim();
+                let (cap_label, low_space_col, used_pct) = if d.total_bytes > 0 && d.free_bytes <= d.total_bytes {
+                    let free_pct = (d.free_bytes as f64 / d.total_bytes as f64) * 100.0;
+                    let used = 100.0 - free_pct as f32;
+                    (
+                        format!("{} / {} free", format::bytes_with_unit(d.free_bytes, dec), format::bytes_with_unit(d.total_bytes, dec)),
+                        (free_pct < 10.0).then_some(cx.theme().yellow),
+                        used.clamp(0.0, 100.0),
+                    )
+                } else {
+                    (format::bytes_with_unit(d.total_bytes, dec), None, 0.0)
+                };
+                let bar_col = if used_pct >= 90.0 {
+                    cx.theme().red
+                } else if used_pct >= 80.0 {
+                    cx.theme().yellow
+                } else {
+                    cx.theme().primary
+                };
+                v_flex()
+                    .gap_1p5()
+                    .py_1()
+                    .when(i + 1 < disk_count, |r| r.border_b_1().border_color(hairline.opacity(0.5)))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child(d.mount.clone()))
+                                    .when(!model_short.is_empty(), |r| {
+                                        r.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(format!("· {model_short}")))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(meta_chip(&cap_label, low_space_col, cx))
+                                    .when(fresh && d.temp_c > 0.0, |r| {
+                                        r.child(meta_chip(&format::temp_c(d.temp_c), Some(temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))
+                                    }),
+                            ),
+                    )
+                    .when(d.total_bytes > 0, |r| {
+                        r.child(Progress::new(format!("hw-disk-use-{i}")).xsmall().color(bar_col).value(used_pct))
+                    })
+            }));
+
+        let specs_pair = hairline_panel(cx)
+            .w_full()
+            .overflow_hidden()
+            .child(if vw >= 880.0 {
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .child(dev_specs.border_r_1().border_color(hairline))
+                    .child(cpu_specs)
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .child(dev_specs.border_b_1().border_color(hairline))
+                    .child(cpu_specs)
+                    .into_any_element()
+            });
+
+        let io_specs_panel = hairline_panel(cx)
+            .w_full()
+            .overflow_hidden()
+            .child(if vw >= 880.0 {
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .child(gpu_col.border_r_1().border_color(hairline))
+                    .child(disk_col)
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .child(gpu_col.border_b_1().border_color(hairline))
+                    .child(disk_col)
+                    .into_any_element()
+            });
+
+        let scan = analyze_battery_health(&latest, specs, &self.battery_env);
+        let score_col = if !has_health { cx.theme().muted_foreground } else if scan.score >= 85 {
+            cx.theme().green
+        } else if scan.score >= 70 {
+            cx.theme().yellow
+        } else {
+            cx.theme().red
+        };
+        let cap_chip_lbl = match scan.cap_status {
+            ChargeCapStatus::ConfirmedCap(cap) => Some((format!("OEM {cap}% cap active"), cx.theme().green)),
+            ChargeCapStatus::SuspectedCap80 => Some(("Possible charge limit".into(), cx.theme().green)),
+            ChargeCapStatus::UncappedFullOnAc => Some(("100% charge on AC".into(), cx.theme().yellow)),
+            ChargeCapStatus::NormalCycling | ChargeCapStatus::Unknown => None,
+        };
+        let cap_chip_lbl: Option<(String, gpui_kit::Hsla)> = cap_chip_lbl;
+        let advisor_panel = hairline_panel(cx)
+            .w_full()
+            .p_3p5()
+            .gap_2p5()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Battery Longevity Analyzer"))
+                                    .child(hw_tip_badge(
+                                        "hw-tip-advisor",
+                                        "How Battery Scanning Works",
+                                        "Analyzes BMS design vs full capacity, wear per 100 cycles, AC hold voltage near 100%, reported battery temperature, active Windows power scheme, and installed OEM charge-control utilities.".into(),
+                                        cx.theme().primary,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("bat-scan-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(IconName::RefreshCw)
+                                            .label("Scan")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.scan_battery_env();
+                                                this.status_toast = Some("Battery health & OEM power state scanned".into());
+                                                this.status_is_err = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("bat-report-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(IconName::FileText)
+                                            .label("Battery Report")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let dir = config::data_dir();
+                                                match execute_battery_fix(&BatteryFixAction::GenerateBatteryReport, &dir) {
+                                                    Ok(msg) => {
+                                                        this.status_toast = Some(msg);
+                                                        this.status_is_err = false;
+                                                    }
+                                                    Err(err) => {
+                                                        this.status_toast = Some(err);
+                                                        this.status_is_err = true;
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("bat-win-settings-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(IconName::ExternalLink)
+                                            .label("Power Settings")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let dir = config::data_dir();
+                                                let _ = execute_battery_fix(&BatteryFixAction::OpenWindowsBatterySettings, &dir);
+                                                this.status_toast = Some("Opened Windows Power & Battery Settings".into());
+                                                this.status_is_err = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_wrap()
+                            .child(meta_chip(&if has_health { format!("Estimate {}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
+                            .when_some(cap_chip_lbl, |row, (lbl, col)| row.child(meta_chip(&lbl, Some(col), cx)))
+                            .when_some(scan.oem_app_name.clone(), |row, app| row.child(meta_chip(&format!("{app} Installed"), Some(cx.theme().primary), cx))),
+                    ),
+            )
+            .children(scan.findings.into_iter().enumerate().map(|(i, finding)| {
+                let (sev_icon, sev_col) = match finding.severity {
+                    BatteryHealthSeverity::Optimal => (IconName::CircleCheck, cx.theme().green),
+                    BatteryHealthSeverity::Advisory => (IconName::Info, cx.theme().primary),
+                    BatteryHealthSeverity::Warning => (IconName::TriangleAlert, cx.theme().yellow),
+                    BatteryHealthSeverity::Critical => (IconName::CircleAlert, cx.theme().red),
+                };
+                let tip_title = finding.title.clone();
+                let tip_body = finding.tooltip.clone();
+                let fix_action = finding.action.clone();
+                let fix_label = finding.action_label;
+                h_flex()
+                    .id(format!("bat-finding-{i}"))
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(sev_col.opacity(0.28))
+                    .bg(sev_col.opacity(0.06))
+                    .tooltip(move |window, cx| {
+                        let t = tip_title.clone();
+                        let b = tip_body.clone();
+                        Tooltip::element(move |_, cx| {
+                            v_flex()
+                                .max_w(px(310.))
+                                .py_1()
+                                .gap_1()
+                                .child(div().text_xs().font_semibold().text_color(cx.theme().popover_foreground).child(t.clone()))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(b.clone()))
+                        })
+                        .build(window, cx)
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .items_start()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .child(div().pt_0p5().flex_shrink_0().child(Icon::new(sev_icon).small().text_color(sev_col)))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(finding.title))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(finding.summary)),
+                            ),
+                    )
+                    .when_some(fix_action.zip(fix_label), |row, (act, lbl)| {
+                        row.child(
+                            Button::new(format!("bat-fix-{i}"))
+                                .primary()
+                                .xsmall()
+                                .label(lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let dir = config::data_dir();
+                                    match execute_battery_fix(&act, &dir) {
+                                        Ok(msg) => {
+                                            this.status_toast = Some(msg);
+                                            this.status_is_err = false;
+                                            this.scan_battery_env();
+                                        }
+                                        Err(err) => {
+                                            this.status_toast = Some(err);
+                                            this.status_is_err = true;
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            }));
+
+        v_flex()
+            .w_full()
+            .max_w(px(STUDIO_CONTENT_MAX))
+            .mx_auto()
+            .p(pad)
+            .gap(gap)
+            .child(page_header(
+                "Temperatures, battery and device details",
+                IconName::Cpu,
+                "System & Health",
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .when(fresh, |b| b.child(meta_chip(&format!("Up {uptime_fmt}"), Some(cx.theme().green), cx)))
+                    .when(fresh && latest.nvme_max_temp_c > 0.0, |b| b.child(meta_chip(&format!("Disk temperature · {}", latest.sensor_age(latest.disk_temperature_timestamp_ms)), None, cx)))
+                    .when(!specs.power_plan.is_empty(), |b| b.child(meta_chip(&specs.power_plan, None, cx)))
+                    .into_any_element(),
+                cx,
+            ))
+            .map(|page| {
+                if fresh {
+                    page.child(kpi_band).child(dual_health).child(advisor_panel).child(specs_pair).child(io_specs_panel)
+                } else {
+                    page.child(
+                        hairline_panel(cx)
+                            .p_4()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(if self.snap.latest().is_some() {
+                                                "Live hardware sensors paused"
+                                            } else {
+                                                "Waiting for hardware readings"
+                                            }))
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                                                "Live thermals, battery draw, and clocks resume automatically when the background agent is running.",
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("hw-start-agent")
+                                            .primary()
+                                            .small()
+                                            .label("Start agent")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.launch_agent();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(!specs.cpu_brand.is_empty(), |p| p.child(specs_pair).child(io_specs_panel))
+                }
+            })
+    }
+}
+
+struct GroupedDiskThermal {
+    label: String,
+    model: String,
+    temp_c: f32,
+}
+
+fn group_disk_thermals(disks: &[omnimeter_ipc::shm::LiveDisk]) -> Vec<GroupedDiskThermal> {
+    let mut groups: Vec<(Result<u32, String>, Vec<String>, String, f32)> = Vec::new();
+    for d in disks {
+        if d.temp_c <= 0.0 {
+            continue;
+        }
+        let model = d.model.trim().to_string();
+        let key = if d.physical_index != u32::MAX {
+            Ok(d.physical_index)
+        } else {
+            Err(model.to_ascii_lowercase())
+        };
+        if let Some((_, mounts, g_model, peak_temp)) = groups.iter_mut().find(|(k, ..)| k == &key) {
+            if !d.mount.is_empty() && !mounts.contains(&d.mount) {
+                mounts.push(d.mount.clone());
+            }
+            if g_model.is_empty() && !model.is_empty() {
+                *g_model = model;
+            }
+            *peak_temp = (*peak_temp).max(d.temp_c);
+        } else {
+            let mounts = if d.mount.is_empty() { Vec::new() } else { vec![d.mount.clone()] };
+            groups.push((key, mounts, model, d.temp_c));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, mounts, model, temp_c)| {
+            let label = match mounts.as_slice() {
+                [] => "SSD".into(),
+                [single] => format!("Drive {single}"),
+                many => format!("SSD ({})", many.join(", ")),
+            };
+            GroupedDiskThermal { label, model, temp_c }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_disk_thermals;
+    use omnimeter_ipc::shm::LiveDisk;
+
+    #[test]
+    fn deduplicates_partitions_sharing_a_physical_ssd() {
+        let disks = [
+            LiveDisk { model: "Samsung NVMe".into(), mount: "C:".into(), temp_c: 31.0, physical_index: 0, ..Default::default() },
+            LiveDisk { model: "Samsung NVMe".into(), mount: "D:".into(), temp_c: 32.0, physical_index: 0, ..Default::default() },
+            LiveDisk { model: "WD Data".into(), mount: "E:".into(), temp_c: 28.0, physical_index: 1, ..Default::default() },
+        ];
+        let grouped = group_disk_thermals(&disks);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].label, "SSD (C:, D:)");
+        assert_eq!(grouped[0].temp_c, 32.0);
+        assert_eq!(grouped[1].label, "Drive E:");
+    }
+}

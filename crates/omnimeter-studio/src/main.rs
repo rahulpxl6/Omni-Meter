@@ -21,43 +21,41 @@ mod smooth_scroll;
 mod theme_engine;
 
 use app_icons::AppIconCache;
-use brand::{brand_mark, studio_app_icon, tabular_nums, usage_accent};
-use charts::{ChartSeries, TelemetryAreaChart};
+use brand::{studio_app_icon, tabular_nums};
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::CommandState;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::sidebar::SidebarToggleButton;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    actions, canvas, div, px, size, App, Bounds, ClipboardItem, Context, Div, ElementId, Entity,
-    FocusHandle, Hsla, IntoElement, KeyBinding, Keystroke, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, Stateful, Styled,
-    Subscription, Window, WindowBounds, WindowKind, WindowOptions,
+    actions, canvas, div, px, size, AnyElement, App, Bounds, ClipboardItem, Context, Div,
+    ElementId, Entity, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding, KeyDownEvent,
+    Keystroke, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, Stateful, Styled,
+    Subscription, Window, WindowBounds, WindowKind, WindowOptions, WindowVisibility,
 };
 use hud::{
     build_app_groups, build_palette_panel, next_theme_preset, AppGroupSummary, CloseHud,
-    PaletteAction, PaletteInspect, PaletteInspectCmd, PalettePanelData, RaycastHud, TogglePalette,
-    HUD_WINDOW_TITLE,
+    PaletteAction, PaletteInspect, PaletteInspectCmd, PalettePanelData, PendingKill, RaycastHud,
+    TogglePalette, HUD_WINDOW_TITLE,
 };
 use omnimeter_core::config::{self, Config, MB};
 use omnimeter_core::format;
-use omnimeter_ipc::control::{self, ControlCommand};
-use omnimeter_ipc::service_table::{SERVICE_EXE, SERVICE_NAME};
+use omnimeter_ipc::control::{self, ControlCommand, StudioNavRequest};
+use omnimeter_ipc::service_table::{SERVICE_EXE, SERVICE_NAME, SERVICE_NAME_STR};
 use omnimeter_ipc::shm::{BusReader, BusSnapshot, StudioPage};
 use omnimeter_sensors::network::{self, Adapter};
 use omnimeter_sensors::processes::{
-    self, summarize_self_cost, OmniSelfCost, ProcessEntry, ProcessMonitor, ServiceAction,
-    ServiceEntry, ServiceState,
+    self, summarize_self_cost, OmniSelfCost, ProcessEntry, ProcessMonitor, ServiceEntry,
+    ServiceState,
 };
 use omnimeter_sensors::sockets::{self, TcpSocketRow};
 use omnimeter_storage::{self as tsdb, AppHistoryRow, PeriodRow};
@@ -68,7 +66,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
@@ -78,11 +76,27 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow,
+    SW_RESTORE, WM_CLOSE,
+};
 
-static STUDIO_NAVIGATION: std::sync::Mutex<Option<StudioPage>> = std::sync::Mutex::new(None);
+static STUDIO_NAVIGATION: std::sync::Mutex<Option<StudioNavRequest>> = std::sync::Mutex::new(None);
 
-actions!(omnimeter_studio, [QuitStudio]);
+actions!(
+    omnimeter_studio,
+    [
+        QuitStudio,
+        SwitchTab1,
+        SwitchTab2,
+        SwitchTab3,
+        SwitchTab4,
+        SwitchTab5,
+        SwitchTab6,
+        SwitchTab7,
+        FocusSearch
+    ]
+);
 
 pub(crate) const STUDIO_CONTENT_MAX: f32 = 1100.0;
 
@@ -250,15 +264,18 @@ pub(crate) enum HistScale {
 pub(crate) enum ActivityTabMode {
     AllProcesses,
     NetworkActive,
+    ByApp,
     Services,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AppSortCol {
+pub(crate) enum AppSortCol {
     Name,
     Cpu,
     Down,
     Up,
+    Disk,
+    Today,
     Ram,
     Pid,
     SvcId,
@@ -267,53 +284,94 @@ enum AppSortCol {
 
 pub(crate) struct ActivityTable {
     measured_pids: std::collections::HashSet<u32>,
+    capture_live: bool,
     unit: format::UnitMode,
     decimals: format::Decimals,
+    decimal_gb: bool,
     mode: ActivityTabMode,
     all_procs: Vec<ProcessEntry>,
     procs: Vec<ProcessEntry>,
+    all_groups: Vec<AppGroupSummary>,
+    groups: Vec<AppGroupSummary>,
     all_svcs: Vec<ServiceEntry>,
     svcs: Vec<ServiceEntry>,
+    pub(crate) today_app_bytes: HashMap<String, (u64, u64)>,
     filter: String,
     columns: Vec<Column>,
+    col_widths: HashMap<String, f32>,
     sort_col: AppSortCol,
     sort_dir: ColumnSort,
     icon_cache: Rc<RefCell<AppIconCache>>,
 }
 
 impl ActivityTable {
-    fn proc_columns() -> Vec<Column> {
-        vec![
-            Column::new("app", "Application / Process").width(260.).sortable(),
-            Column::new("cpu", "CPU").width(76.).sortable(),
-            Column::new("down", "Down/s").width(105.).sortable(),
-            Column::new("up", "Up/s").width(105.).sortable(),
-            Column::new("ram", "Memory").width(105.).sortable(),
-            Column::new("pid", "PID").width(78.).sortable(),
-        ]
+    fn build_columns(mode: ActivityTabMode, saved_widths: &HashMap<String, f32>) -> Vec<Column> {
+        let specs: [(&str, &str, f32); 4] = [
+            ("svc_disp", "Service Display Name", 290.0),
+            ("svc_id", "Service ID", 205.0),
+            ("svc_state", "State", 105.0),
+            ("svc_pid", "PID", 85.0),
+        ];
+        if mode == ActivityTabMode::Services {
+            return specs
+                .into_iter()
+                .map(|(key, title, def_w)| {
+                    let w = saved_widths.get(key).copied().unwrap_or(def_w).max(40.0);
+                    Column::new(key, title).width(w).sortable()
+                })
+                .collect();
+        }
+        let grouped = mode == ActivityTabMode::ByApp;
+        let proc_specs: [(&str, &str, f32); 8] = [
+            ("app", if grouped { "Application" } else { "Application / Process" }, 172.0),
+            ("cpu", "CPU", 56.0),
+            ("down", "Down/s", 84.0),
+            ("up", "Up/s", 84.0),
+            ("disk", "Disk R/W", 84.0),
+            ("today", "Today ↓ / ↑", 164.0),
+            ("ram", "Memory", 82.0),
+            ("pid", if grouped { "Instances" } else { "PID" }, 76.0),
+        ];
+        proc_specs
+            .into_iter()
+            .map(|(key, title, def_w)| {
+                let w = saved_widths.get(key).copied().unwrap_or(def_w).max(40.0);
+                Column::new(key, title).width(w).sortable()
+            })
+            .collect()
     }
 
-    fn svc_columns() -> Vec<Column> {
-        vec![
-            Column::new("svc_disp", "Service Display Name").width(290.).sortable(),
-            Column::new("svc_id", "Service ID").width(205.).sortable(),
-            Column::new("svc_state", "State").width(105.).sortable(),
-            Column::new("svc_pid", "PID").width(85.).sortable(),
-        ]
+    fn save_column_widths(&mut self, widths: &[f32]) {
+        if widths.len() != self.columns.len() {
+            return;
+        }
+        for (col, &w) in self.columns.iter_mut().zip(widths.iter()) {
+            let clamped = w.max(40.0);
+            col.width = px(clamped);
+            self.col_widths.insert(col.key.to_string(), clamped);
+        }
     }
 
     fn new(icon_cache: Rc<RefCell<AppIconCache>>) -> Self {
+        let col_widths = HashMap::new();
+        let columns = Self::build_columns(ActivityTabMode::AllProcesses, &col_widths);
         Self {
             mode: ActivityTabMode::AllProcesses,
             measured_pids: Default::default(),
+            capture_live: false,
             unit: format::UnitMode::Bytes,
             decimals: format::Decimals::Auto,
+            decimal_gb: false,
             all_procs: Vec::new(),
             procs: Vec::new(),
+            all_groups: Vec::new(),
+            groups: Vec::new(),
             all_svcs: Vec::new(),
             svcs: Vec::new(),
+            today_app_bytes: HashMap::new(),
             filter: String::new(),
-            columns: Self::proc_columns(),
+            columns,
+            col_widths,
             sort_col: AppSortCol::Ram,
             sort_dir: ColumnSort::Descending,
             icon_cache,
@@ -325,8 +383,8 @@ impl ActivityTable {
             let was_svc = self.mode == ActivityTabMode::Services;
             let now_svc = mode == ActivityTabMode::Services;
             self.mode = mode;
-            if was_svc != now_svc {
-                self.columns = if now_svc { Self::svc_columns() } else { Self::proc_columns() };
+            self.columns = Self::build_columns(mode, &self.col_widths);
+            if was_svc != now_svc || mode == ActivityTabMode::NetworkActive {
                 self.sort_col = if now_svc {
                     AppSortCol::SvcState
                 } else if mode == ActivityTabMode::NetworkActive {
@@ -340,8 +398,15 @@ impl ActivityTable {
         }
     }
 
-    fn set_data(&mut self, procs: Vec<ProcessEntry>, svcs: Vec<ServiceEntry>) {
+    fn set_sort(&mut self, col: AppSortCol, dir: ColumnSort) {
+        self.sort_col = col;
+        self.sort_dir = dir;
+        self.rebuild();
+    }
+
+    fn set_data(&mut self, procs: Vec<ProcessEntry>, groups: Vec<AppGroupSummary>, svcs: Vec<ServiceEntry>) {
         self.all_procs = procs;
+        self.all_groups = groups;
         self.all_svcs = svcs;
         self.rebuild();
     }
@@ -352,8 +417,14 @@ impl ActivityTable {
     }
 
     fn row_process(&self, row_ix: usize) -> Option<&ProcessEntry> {
-        (self.mode != ActivityTabMode::Services)
+        matches!(self.mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive)
             .then(|| self.procs.get(row_ix))
+            .flatten()
+    }
+
+    fn row_group(&self, row_ix: usize) -> Option<&AppGroupSummary> {
+        (self.mode == ActivityTabMode::ByApp)
+            .then(|| self.groups.get(row_ix))
             .flatten()
     }
 
@@ -363,11 +434,24 @@ impl ActivityTable {
             .flatten()
     }
 
+    fn lookup_today(&self, path: &str, name: &str) -> (u64, u64) {
+        if !path.is_empty() {
+            if let Some(&tot) = self.today_app_bytes.get(&path.to_ascii_lowercase()) {
+                return tot;
+            }
+        }
+        self.today_app_bytes
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or((0, 0))
+    }
+
     fn rebuild(&mut self) {
         let q = &self.filter;
         let dir = self.sort_dir;
         if self.mode == ActivityTabMode::Services {
             self.procs.clear();
+            self.groups.clear();
             self.svcs = self
                 .all_svcs
                 .iter()
@@ -394,8 +478,55 @@ impl ActivityTable {
             return;
         }
 
+        if self.mode == ActivityTabMode::ByApp {
+            self.procs.clear();
+            self.svcs.clear();
+            let mut filtered: Vec<AppGroupSummary> = self
+                .all_groups
+                .iter()
+                .filter(|g| {
+                    q.is_empty()
+                        || g.name.to_ascii_lowercase().contains(q)
+                        || g.path.to_ascii_lowercase().contains(q)
+                })
+                .cloned()
+                .collect();
+            let today_map = &self.today_app_bytes;
+            let sort_col = self.sort_col;
+            let lookup = |g: &AppGroupSummary| -> u64 {
+                let (rx, tx) = if !g.path.is_empty() {
+                    today_map.get(&g.path.to_ascii_lowercase()).copied()
+                } else {
+                    None
+                }
+                .or_else(|| today_map.get(&g.name.to_ascii_lowercase()).copied())
+                .unwrap_or((0, 0));
+                rx.saturating_add(tx)
+            };
+            filtered.sort_by(|a, b| {
+                let ord = match sort_col {
+                    AppSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    AppSortCol::Cpu => a.cpu_pct.total_cmp(&b.cpu_pct),
+                    AppSortCol::Down => a.down_bps.total_cmp(&b.down_bps),
+                    AppSortCol::Up => a.up_bps.total_cmp(&b.up_bps),
+                    AppSortCol::Disk => a.disk_bps.total_cmp(&b.disk_bps),
+                    AppSortCol::Today => lookup(a).cmp(&lookup(b)),
+                    AppSortCol::Ram => a.total_ram.cmp(&b.total_ram),
+                    AppSortCol::Pid => a.count.cmp(&b.count),
+                    _ => a.total_ram.cmp(&b.total_ram),
+                };
+                match dir {
+                    ColumnSort::Ascending => ord,
+                    _ => ord.reverse(),
+                }
+            });
+            self.groups = filtered;
+            return;
+        }
+
         self.svcs.clear();
-        self.procs = self
+        self.groups.clear();
+        let mut filtered: Vec<ProcessEntry> = self
             .all_procs
             .iter()
             .filter(|p| {
@@ -409,12 +540,26 @@ impl ActivityTable {
             })
             .cloned()
             .collect();
-        self.procs.sort_by(|a, b| {
-            let ord = match self.sort_col {
+        let today_map = &self.today_app_bytes;
+        let sort_col = self.sort_col;
+        let lookup = |p: &ProcessEntry| -> u64 {
+            let (rx, tx) = if !p.path.is_empty() {
+                today_map.get(&p.path.to_ascii_lowercase()).copied()
+            } else {
+                None
+            }
+            .or_else(|| today_map.get(&p.name.to_ascii_lowercase()).copied())
+            .unwrap_or((0, 0));
+            rx.saturating_add(tx)
+        };
+        filtered.sort_by(|a, b| {
+            let ord = match sort_col {
                 AppSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 AppSortCol::Cpu => a.cpu_pct.total_cmp(&b.cpu_pct),
                 AppSortCol::Down => a.down_bps.total_cmp(&b.down_bps),
                 AppSortCol::Up => a.up_bps.total_cmp(&b.up_bps),
+                AppSortCol::Disk => (a.disk_read_bps + a.disk_write_bps).total_cmp(&(b.disk_read_bps + b.disk_write_bps)),
+                AppSortCol::Today => lookup(a).cmp(&lookup(b)),
                 AppSortCol::Ram => a.ram_bytes.cmp(&b.ram_bytes),
                 AppSortCol::Pid => a.pid.cmp(&b.pid),
                 _ => a.ram_bytes.cmp(&b.ram_bytes),
@@ -424,6 +569,7 @@ impl ActivityTable {
                 _ => ord.reverse(),
             }
         });
+        self.procs = filtered;
     }
 }
 
@@ -433,10 +579,10 @@ impl TableDelegate for ActivityTable {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        if self.mode == ActivityTabMode::Services {
-            self.svcs.len()
-        } else {
-            self.procs.len()
+        match self.mode {
+            ActivityTabMode::Services => self.svcs.len(),
+            ActivityTabMode::ByApp => self.groups.len(),
+            _ => self.procs.len(),
         }
     }
 
@@ -458,7 +604,9 @@ impl TableDelegate for ActivityTable {
                 1 => AppSortCol::Cpu,
                 2 => AppSortCol::Down,
                 3 => AppSortCol::Up,
-                4 => AppSortCol::Ram,
+                4 => AppSortCol::Disk,
+                5 => AppSortCol::Today,
+                6 => AppSortCol::Ram,
                 _ => AppSortCol::Pid,
             }
         };
@@ -497,47 +645,128 @@ impl TableDelegate for ActivityTable {
             };
         }
 
-        let Some(row) = self.procs.get(row_ix) else {
-            return div().into_any_element();
-        };
+        let (name, path, cpu_pct, down_bps, up_bps, disk_bps, ram_bytes, id_label, measured, count_opt) =
+            if self.mode == ActivityTabMode::ByApp {
+                let Some(g) = self.groups.get(row_ix) else {
+                    return div().into_any_element();
+                };
+                let net_ok = self.capture_live || g.down_bps + g.up_bps > 0.0;
+                (
+                    g.name.clone(),
+                    g.path.clone(),
+                    g.cpu_pct,
+                    g.down_bps,
+                    g.up_bps,
+                    g.disk_bps,
+                    g.total_ram,
+                    format!("{} proc{}", g.count, if g.count == 1 { "" } else { "s" }),
+                    net_ok,
+                    Some(g.count),
+                )
+            } else {
+                let Some(row) = self.procs.get(row_ix) else {
+                    return div().into_any_element();
+                };
+                (
+                    row.name.clone(),
+                    row.path.clone(),
+                    row.cpu_pct,
+                    row.down_bps,
+                    row.up_bps,
+                    (row.disk_read_bps + row.disk_write_bps).max(0.0),
+                    row.ram_bytes,
+                    format!("{}", row.pid),
+                    self.capture_live || self.measured_pids.contains(&row.pid),
+                    None,
+                )
+            };
+
         if col_ix == 0 {
             let icon = {
                 let mut cache = self.icon_cache.borrow_mut();
-                studio_app_icon(&mut cache, &row.path, &row.name, 18.0, cx)
+                studio_app_icon(&mut cache, &path, &name, 18.0, cx)
             };
             return h_flex()
-                .gap_2p5()
+                .gap_2()
                 .items_center()
                 .overflow_hidden()
                 .child(icon)
-                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(row.name.clone()))
+                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(name))
+                .when_some(count_opt.filter(|&c| c > 1), |row, c| {
+                    row.child(meta_chip(&format!("{c}"), None, cx))
+                })
                 .into_any_element();
         }
-        let label = match col_ix {
-            1 => format!("{:.1}%", row.cpu_pct),
-            2 | 3 if !self.measured_pids.contains(&row.pid) => "—".into(),
-            2 => format::speed(row.down_bps as f64, self.unit, self.decimals).to_string(),
-            3 => format::speed(row.up_bps as f64, self.unit, self.decimals).to_string(),
-            4 => format::bytes(row.ram_bytes),
-            _ => format!("{}", row.pid),
-        };
-        let color = match col_ix {
-            1 if row.cpu_pct >= 25.0 => cx.theme().yellow,
-            2 if row.down_bps > 16_384.0 => cx.theme().chart_1,
-            3 if row.up_bps > 16_384.0 => cx.theme().chart_2,
-            5 => cx.theme().muted_foreground,
-            _ => cx.theme().foreground,
+
+        let today = if col_ix == 5 { self.lookup_today(&path, &name) } else { (0, 0) };
+        let (label, color) = match col_ix {
+            1 => (
+                format!("{cpu_pct:.1}%"),
+                if cpu_pct >= 25.0 { cx.theme().yellow } else { cx.theme().foreground },
+            ),
+            2 => {
+                if !measured {
+                    ("—".into(), cx.theme().muted_foreground)
+                } else {
+                    let s = format::speed_with_base(down_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let col = if down_bps > 16_384.0 {
+                        cx.theme().chart_1
+                    } else if down_bps <= 1.0 {
+                        cx.theme().muted_foreground
+                    } else {
+                        cx.theme().foreground
+                    };
+                    (s, col)
+                }
+            }
+            3 => {
+                if !measured {
+                    ("—".into(), cx.theme().muted_foreground)
+                } else {
+                    let s = format::speed_with_base(up_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let col = if up_bps > 16_384.0 {
+                        cx.theme().chart_2
+                    } else if up_bps <= 1.0 {
+                        cx.theme().muted_foreground
+                    } else {
+                        cx.theme().foreground
+                    };
+                    (s, col)
+                }
+            }
+            4 => {
+                let s = format::speed_with_base(disk_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                let col = if disk_bps <= 1.0 { cx.theme().muted_foreground } else { cx.theme().foreground };
+                (s, col)
+            }
+            5 => {
+                if today.0 + today.1 == 0 {
+                    ("—".into(), cx.theme().muted_foreground)
+                } else {
+                    (
+                        format!(
+                            "↓{} ↑{}",
+                            format::bytes_with_unit(today.0, self.decimal_gb),
+                            format::bytes_with_unit(today.1, self.decimal_gb),
+                        ),
+                        cx.theme().foreground,
+                    )
+                }
+            }
+            6 => (format::bytes_with_unit(ram_bytes, self.decimal_gb), cx.theme().foreground),
+            _ => (id_label, cx.theme().muted_foreground),
         };
         div()
             .text_sm()
             .map(|d| {
-                if col_ix == 5 {
+                if col_ix == 7 && count_opt.is_none() {
                     d.font_family(cx.theme().mono_font_family.clone())
                 } else {
                     d.font_features(tabular_nums()).font_medium()
                 }
             })
             .text_color(color)
+            .truncate()
             .child(label)
             .into_any_element()
     }
@@ -633,12 +862,20 @@ pub(crate) struct OmniStudio {
     root_focus: FocusHandle,
     pending_root_focus: bool,
     pending_navigation: Option<StudioPage>,
+    pending_filter_pid: Option<u32>,
+    studio_hwnd: Option<isize>,
+    window_visible: bool,
+    live_points_dirty: bool,
+    pending_svc_check: bool,
+    bounds_dirty_at: Option<Instant>,
     pub(crate) pending_palette_focus: bool,
+    pub(crate) pending_search_focus: Option<StudioPage>,
     pub(crate) palette_cmd: Entity<CommandState>,
     pub(crate) reader: Option<BusReader>,
     pub(crate) cursor: Option<(u64, u64)>,
     pub(crate) snap: BusSnapshot,
     pub(crate) live_window_secs: usize,
+    pub(crate) live_paused: bool,
     pub(crate) points: VecDeque<ChartPoint>,
     pub(crate) db_minute_cache: Vec<tsdb::MinuteRecord>,
     pub(crate) db_minute_last: Instant,
@@ -656,12 +893,17 @@ pub(crate) struct OmniStudio {
     pub(crate) hist_scale: HistScale,
     pub(crate) hist_anchor: NaiveDate,
     pub(crate) hist_pinned_hour: Option<u32>,
+    pub(crate) hist_bar_hit: Rc<RefCell<Option<charts::BandHitTest>>>,
+    hist_last_minute_key: i64,
+    hist_last_date: NaiveDate,
+    hist_pending_refresh_at: Option<Instant>,
     pub(crate) hist_rows: Vec<PeriodRow>,
     history_icons_checked: Option<Instant>,
     pub(crate) history_day_total: Option<(u64, u64)>,
     pub(crate) hist_apps: Vec<AppHistoryRow>,
     captured_period_bytes: u64,
     pub(crate) adapters: Vec<Adapter>,
+    pub(crate) show_all_adapters: bool,
     pub(crate) sockets: Vec<TcpSocketRow>,
     pub(crate) pid_names: HashMap<u32, String>,
     pub(crate) svc_installed: bool,
@@ -686,14 +928,19 @@ pub(crate) struct OmniStudio {
     diagnostics_busy: bool,
     pub(crate) proc_snapshot: Vec<ProcessEntry>,
     pub(crate) app_groups: Vec<AppGroupSummary>,
+    pub(crate) today_app_bytes: HashMap<String, (u64, u64)>,
+    today_apps_checked: Option<Instant>,
     pub(crate) svc_snapshot: Vec<ServiceEntry>,
     pub(crate) activity_mode: ActivityTabMode,
+    pub(crate) activity_paused: bool,
     pub(crate) selected_pid: Option<u32>,
     pub(crate) selected_service: Option<String>,
+    pub(crate) pending_kill: Option<PendingKill>,
     pub(crate) palette_inspect: Option<PaletteInspect>,
     pub(crate) designer_preview_hover: bool,
     pub(crate) designer_preview_dark: bool,
     pub(crate) pill_backdrop_dark: bool,
+    pub(crate) pill_preview_zoom: f32,
     pub(crate) pill_studio_tab: usize,
     pub(crate) pill_radius_slider: Entity<SliderState>,
     applied_pill_radius: u8,
@@ -701,6 +948,7 @@ pub(crate) struct OmniStudio {
     quota_usage: Vec<omnimeter_core::limits::Usage>,
     quota_checked: Option<Instant>,
     pub(crate) confirm_clear_history: bool,
+    pub(crate) confirm_reset_defaults: bool,
     pub(crate) battery_env: omnimeter_sensors::battery_advisor::BatteryEnvProbe,
     pub(crate) icon_cache: Rc<RefCell<AppIconCache>>,
     pub(crate) scroll: smooth_scroll::SmoothScroll,
@@ -708,20 +956,28 @@ pub(crate) struct OmniStudio {
     prev_narrow: bool,
     pub(crate) status_toast: Option<String>,
     pub(crate) status_is_err: bool,
+    toast_seen_msg: Option<String>,
+    toast_expires_at: Option<Instant>,
     _subs: Vec<Subscription>,
 }
 
 impl OmniStudio {
-    fn new(initial_page: StudioPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(initial_req: StudioNavRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial_page = initial_req.page;
         let cfg = config::load();
         let cfg_mtime = config_file_mtime();
         theme_engine::apply_preset(cfg.theme, Some(window), cx);
+        let studio_hwnd = window_hwnd(window).map(|h| h.0 as isize);
 
         // Enforce unified shutdown when Studio window closes unless Keep Background is enabled.
         let view_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             let keep_bg = view_close
-                .update(cx, |this, _| this.cfg.keep_background_on_close)
+                .update(cx, |this, _| {
+                    this.capture_window_bounds(window);
+                    this.persist_studio_ui_prefs();
+                    this.cfg.keep_background_on_close
+                })
                 .unwrap_or(false);
             if !keep_bg {
                 shutdown_all_processes();
@@ -734,10 +990,37 @@ impl OmniStudio {
             }
         })
         .detach();
+        cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            let now_visible = matches!(visibility, WindowVisibility::Visible)
+                && !hwnd_is_hidden_or_minimized(this.studio_hwnd);
+            let became_visible = now_visible && !this.window_visible;
+            this.window_visible = now_visible;
+            if became_visible {
+                this.studio_hwnd = window_hwnd(window).map(|h| h.0 as isize).or(this.studio_hwnd);
+                this.refresh_on_wake(cx);
+            }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |this, window, _cx| {
+            if !this.is_ui_visible() || window.is_maximized() {
+                return;
+            }
+            if this.capture_window_bounds(window) {
+                this.bounds_dirty_at = Some(Instant::now());
+            }
+        })
+        .detach();
 
         let icon_cache = Rc::new(RefCell::new(AppIconCache::default()));
+        let init_unit = cfg.unit;
+        let init_decimals = cfg.decimals;
+        let init_decimal_gb = cfg.limits.decimal_gb;
         let activity_table = cx.new(|cx| {
-            TableState::new(ActivityTable::new(icon_cache.clone()), window, cx)
+            let mut del = ActivityTable::new(icon_cache.clone());
+            del.unit = init_unit;
+            del.decimals = init_decimals;
+            del.decimal_gb = init_decimal_gb;
+            TableState::new(del, window, cx)
                 .col_selectable(false)
                 .col_movable(false)
         });
@@ -781,14 +1064,25 @@ impl OmniStudio {
             }
         });
 
-        let sub_table = cx.subscribe_in(&activity_table, window, |this, tbl, ev: &TableEvent, _, cx| {
-            match *ev {
+        let sub_table = cx.subscribe_in(&activity_table, window, |this, tbl, ev: &TableEvent, window, cx| {
+            match ev {
                 TableEvent::SelectRow(ix) => {
+                    let ix = *ix;
+                    this.pending_kill = None;
                     tbl.read_with(cx, |t, _| {
-                        if let Some(p) = t.delegate().row_process(ix) {
+                        let d = t.delegate();
+                        if let Some(p) = d.row_process(ix) {
                             this.selected_pid = Some(p.pid);
                             this.selected_service = None;
-                        } else if let Some(s) = t.delegate().row_service(ix) {
+                        } else if let Some(g) = d.row_group(ix) {
+                            this.selected_pid = this
+                                .proc_snapshot
+                                .iter()
+                                .filter(|p| p.name.eq_ignore_ascii_case(&g.name))
+                                .max_by_key(|p| p.ram_bytes)
+                                .map(|p| p.pid);
+                            this.selected_service = None;
+                        } else if let Some(s) = d.row_service(ix) {
                             this.selected_service = Some(s.name.clone());
                             this.selected_pid = None;
                         }
@@ -796,10 +1090,28 @@ impl OmniStudio {
                     cx.notify();
                 }
                 TableEvent::DoubleClickedRow(ix) => {
+                    let ix = *ix;
+                    let group_filter = tbl.read_with(cx, |t, _| {
+                        t.delegate()
+                            .row_group(ix)
+                            .filter(|g| g.count > 1)
+                            .map(|g| g.name.clone())
+                    });
+                    if let Some(app_name) = group_filter {
+                        this.jump_to_activity_app(&app_name, window, cx);
+                        return;
+                    }
                     let target = tbl.read_with(cx, |t, _| {
-                        if let Some(p) = t.delegate().row_process(ix) {
+                        let d = t.delegate();
+                        if let Some(p) = d.row_process(ix) {
                             Some(PaletteInspect::Process(p.clone()))
-                        } else if let Some(s) = t.delegate().row_service(ix) {
+                        } else if let Some(g) = d.row_group(ix) {
+                            this.proc_snapshot
+                                .iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(&g.name))
+                                .cloned()
+                                .map(PaletteInspect::Process)
+                        } else if let Some(s) = d.row_service(ix) {
                             let bin = processes::query_service_binary(&s.name);
                             Some(PaletteInspect::Service {
                                 entry: s.clone(),
@@ -812,6 +1124,12 @@ impl OmniStudio {
                     if let Some(insp) = target {
                         this.open_palette_with(Some(insp), cx);
                     }
+                }
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    let widths_f32: Vec<f32> = widths.iter().map(|w| w.as_f32()).collect();
+                    tbl.update(cx, |t, _| {
+                        t.delegate_mut().save_column_widths(&widths_f32);
+                    });
                 }
                 _ => {}
             }
@@ -835,6 +1153,8 @@ impl OmniStudio {
         });
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
+        let is_narrow_init = f32::from(window.viewport_size().width) < 860.0;
+        let initial_collapsed = cfg.studio_sidebar_collapsed || is_narrow_init;
 
         let mut studio = Self {
             page: initial_page,
@@ -842,8 +1162,8 @@ impl OmniStudio {
             cfg,
             cfg_mtime,
             pending_ping_sync: false,
-            sidebar_collapsed: false,
-            sidebar_t: 1.0,
+            sidebar_collapsed: initial_collapsed,
+            sidebar_t: if initial_collapsed { 0.0 } else { 1.0 },
             sidebar_animating: false,
             sidebar_anim_last: Instant::now(),
             palette_open: false,
@@ -853,13 +1173,21 @@ impl OmniStudio {
             palette_last_refresh: Instant::now() - Duration::from_secs(10),
             root_focus,
             pending_navigation: None,
+            pending_filter_pid: None,
+            studio_hwnd,
+            window_visible: !hwnd_is_hidden_or_minimized(studio_hwnd),
+            live_points_dirty: false,
+            pending_svc_check: true,
+            bounds_dirty_at: None,
             pending_root_focus: false,
             pending_palette_focus: false,
+            pending_search_focus: None,
             palette_cmd,
             reader: BusReader::open(),
             cursor: None,
             snap: BusSnapshot::default(),
             live_window_secs: 60,
+            live_paused: false,
             points: VecDeque::with_capacity(300),
             db_minute_cache: Vec::new(),
             db_minute_last: Instant::now() - Duration::from_secs(60),
@@ -877,12 +1205,17 @@ impl OmniStudio {
             hist_scale: HistScale::Month,
             hist_anchor: Local::now().date_naive(),
             hist_pinned_hour: None,
+            hist_bar_hit: Rc::new(RefCell::new(None)),
+            hist_last_minute_key: Local::now().timestamp() / 60,
+            hist_last_date: Local::now().date_naive(),
+            hist_pending_refresh_at: None,
             hist_rows: Vec::new(),
             history_icons_checked: None,
             history_day_total: None,
             hist_apps: Vec::new(),
             captured_period_bytes: 0,
             adapters: omnimeter_sensors::network::list_adapters(),
+            show_all_adapters: false,
             sockets: Vec::new(),
             pid_names: HashMap::new(),
             svc_installed,
@@ -907,14 +1240,19 @@ impl OmniStudio {
             diagnostics_busy: false,
             proc_snapshot: Vec::new(),
             app_groups: Vec::new(),
+            today_app_bytes: HashMap::new(),
+            today_apps_checked: None,
             svc_snapshot: Vec::new(),
             activity_mode: ActivityTabMode::AllProcesses,
+            activity_paused: false,
             selected_pid: None,
             selected_service: None,
+            pending_kill: None,
             palette_inspect: None,
             designer_preview_hover: false,
             designer_preview_dark,
             pill_backdrop_dark: true,
+            pill_preview_zoom: 1.0,
             pill_studio_tab: 0,
             pill_radius_slider,
             applied_pill_radius,
@@ -922,15 +1260,21 @@ impl OmniStudio {
             quota_usage: Vec::new(),
             quota_checked: None,
             confirm_clear_history: false,
+            confirm_reset_defaults: false,
             battery_env: Default::default(),
             icon_cache,
             scroll: smooth_scroll::SmoothScroll::new(),
             dither_tex: shader_fx::build_bayer_dither_texture(5),
-            prev_narrow: false,
+            prev_narrow: is_narrow_init,
             status_toast: None,
             status_is_err: false,
+            toast_seen_msg: None,
+            toast_expires_at: None,
             _subs: vec![sub_act, sub_sock, sub_ping, sub_table, sub_radius],
         };
+        studio.apply_nav_section(&initial_req);
+        studio.pending_filter_pid = initial_req.filter_pid;
+        studio.pending_navigation = None;
         studio.poll_bus(cx);
         studio.scan_battery_env();
         studio.reload_history();
@@ -948,34 +1292,58 @@ impl OmniStudio {
                 let res = this.update(cx, |this, cx| {
                     if let Some(r) = &this.reader {
                         if r.is_shutting_down() {
+                            this.persist_studio_ui_prefs();
                             cx.quit();
                             return;
                         }
                     }
-                    if let Ok(mut request)=STUDIO_NAVIGATION.lock() {
-                        if let Some(page)=request.take() {
-                            this.pending_navigation=Some(page);
+                    if let Ok(mut request) = STUDIO_NAVIGATION.lock() {
+                        if let Some(req) = request.take() {
+                            this.apply_nav_request(req, cx);
+                            restore_studio_hwnd(this.studio_hwnd);
+                            this.window_visible = true;
                             cx.notify();
                         }
                     }
-                    this.poll_bus(cx);
+                    if let Some(dirty_at) = this.bounds_dirty_at {
+                        if dirty_at.elapsed() >= Duration::from_millis(700) {
+                            this.bounds_dirty_at = None;
+                            this.persist_studio_ui_prefs();
+                        }
+                    }
+                    this.tick_toast_auto_dismiss(cx);
                     this.sync_config_from_disk(cx);
+                    if !this.is_ui_visible() {
+                        this.live_points_dirty = true;
+                        this.pending_svc_check = true;
+                        return;
+                    }
+                    this.poll_bus(cx);
                     if this.page == StudioPage::History && !this.hist_apps.is_empty()
                         && this.history_icons_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
                     {
                         this.history_icons_checked = Some(Instant::now());
                         this.refresh_history_icons(cx);
                     }
-                    if ticks.is_multiple_of(4) && this.page == StudioPage::Activity && !this.palette_open {
+                    if ticks.is_multiple_of(4)
+                        && this.page == StudioPage::Activity
+                        && !this.palette_open
+                        && !this.activity_paused
+                    {
                         this.refresh_activity_snapshot(cx);
                     }
-                    if ticks.is_multiple_of(6) {
+                    if matches!(
+                        this.page,
+                        StudioPage::Activity | StudioPage::History | StudioPage::Settings
+                    ) && (ticks.is_multiple_of(6) || this.pending_svc_check)
+                    {
                         let (inst, run) = is_telemetry_service_running();
                         this.svc_installed = inst;
                         this.svc_running = run;
-                        if this.page == StudioPage::Diagnostics {
-                            this.refresh_diagnostics(cx);
-                        }
+                        this.pending_svc_check = false;
+                    }
+                    if ticks.is_multiple_of(6) && this.page == StudioPage::Diagnostics {
+                        this.refresh_diagnostics(cx);
                     }
                 });
                 if res.is_err() {
@@ -1002,13 +1370,21 @@ impl OmniStudio {
 
     fn refresh_activity_snapshot(&mut self, cx: &mut Context<Self>) {
         let Some(mut monitor) = self.proc_mon.take() else { return; };
-        let apps = if self.snap.is_fresh() && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds {
+        let capture_live = self.snap.is_fresh()
+            && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting
+            && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds;
+        let apps = if capture_live {
             self.snap.apps.clone()
-        } else { Vec::new() };
+        } else {
+            Vec::new()
+        };
         let measured_pids = apps.iter().map(|a| a.pid).collect();
         let include_services = self.activity_mode == ActivityTabMode::Services || self.palette_open || self.svc_snapshot.is_empty();
+        let refresh_today = self.today_app_bytes.is_empty()
+            || self.today_apps_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        let exclude_lan_hist = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
-            let (monitor, procs, services, groups) = cx.background_spawn(async move {
+            let (monitor, procs, services, groups, today_map) = cx.background_spawn(async move {
                 let mut procs = monitor.sample(&apps);
                 procs.sort_by(|a,b| {
                     let active = |p: &ProcessEntry| p.down_bps + p.up_bps > 128.0;
@@ -1016,20 +1392,29 @@ impl OmniStudio {
                 });
                 let groups = build_app_groups(&procs);
                 let services = include_services.then(processes::list_services);
-                (monitor, procs, services, groups)
+                let today_map = refresh_today.then(|| load_today_app_map(exclude_lan_hist));
+                (monitor, procs, services, groups, today_map)
             }).await;
             let _ = this.update(cx, |this,cx| {
                 this.proc_mon = Some(monitor);
                 if let Some(rows) = services { this.svc_snapshot = rows; }
-                this.app_groups = groups;
+                if let Some(map) = today_map {
+                    this.today_app_bytes = map;
+                    this.today_apps_checked = Some(Instant::now());
+                }
+                this.app_groups = groups.clone();
                 this.proc_snapshot = procs.clone();
                 let services = this.svc_snapshot.clone();
+                let today_bytes = this.today_app_bytes.clone();
                 this.activity_table.update(cx, |t,cx| {
                     let table = t.delegate_mut();
                     table.measured_pids = measured_pids;
+                    table.capture_live = capture_live;
                     table.unit = this.cfg.unit;
                     table.decimals = this.cfg.decimals;
-                    table.set_data(procs, services);
+                    table.decimal_gb = this.cfg.limits.decimal_gb;
+                    table.today_app_bytes = today_bytes;
+                    table.set_data(procs, groups, services);
                     cx.notify();
                 });
                 cx.notify();
@@ -1096,6 +1481,7 @@ impl OmniStudio {
 
     fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.palette_open = false;
+        self.pending_kill = None;
         self.pending_palette_focus = false;
         self.pending_root_focus = true;
         cx.notify();
@@ -1212,20 +1598,95 @@ impl OmniStudio {
                 self.status_is_err=true;
             }
             PaletteAction::Message(m) => {
+                self.sync_config_from_disk(cx);
                 self.status_toast = Some(m);
                 self.status_is_err = false;
                 self.close_palette(cx);
             }
             PaletteAction::Navigate(pg) => {
-                self.page = pg;
+                self.navigate_to_page(pg, cx);
                 self.close_palette(cx);
-                self.scroll.reset();
-                if pg == StudioPage::History {
-                    self.reload_history();
-                } else if pg == StudioPage::Diagnostics {
-                    self.refresh_diagnostics(cx);
-                } else if pg == StudioPage::Activity {
-                    self.refresh_activity_snapshot(cx);
+            }
+            PaletteAction::NavigateSection(pg, section) => {
+                self.apply_nav_section(&StudioNavRequest {
+                    page: pg,
+                    filter_pid: None,
+                    section: Some(section.to_string()),
+                });
+                self.navigate_to_page(pg, cx);
+                self.close_palette(cx);
+            }
+            PaletteAction::PinPeak => {
+                let peak_ix = self
+                    .points
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
+                    .max_by(|(_, a), (_, b)| {
+                        let ta = a.down_mb.max(0.0) + a.up_mb.max(0.0);
+                        let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
+                        ta.total_cmp(&tb)
+                    })
+                    .map(|(i, _)| i);
+                if let Some(ix) = peak_ix {
+                    self.pin_chart_index(ix);
+                    self.navigate_to_page(StudioPage::Overview, cx);
+                    self.status_toast = Some("Pinned peak traffic interval on Live Monitor".into());
+                    self.status_is_err = false;
+                } else {
+                    self.status_toast = Some("No traffic samples to pin yet".into());
+                    self.status_is_err = true;
+                }
+                self.close_palette(cx);
+            }
+            PaletteAction::ExportHistoryCsv => {
+                self.export_history_csv();
+                self.close_palette(cx);
+            }
+            PaletteAction::ExportDiagnosticsJson => {
+                self.export_diagnostics_json();
+                self.close_palette(cx);
+            }
+            PaletteAction::ToggleLanExclusion => {
+                self.cfg.exclude_lan_from_live_speeds = !self.cfg.exclude_lan_from_live_speeds;
+                self.close_palette(cx);
+                self.status_toast = Some(if self.cfg.exclude_lan_from_live_speeds {
+                    "Live speed scope set to Internet (WAN only)".into()
+                } else {
+                    "Live speed scope set to All interface traffic".into()
+                });
+                self.status_is_err = false;
+                self.save_and_apply(window, cx);
+            }
+            PaletteAction::ToggleQuotaUnit => {
+                self.cfg.limits.decimal_gb = !self.cfg.limits.decimal_gb;
+                self.close_palette(cx);
+                self.status_toast = Some(if self.cfg.limits.decimal_gb {
+                    "Data units set to decimal GB (1000³)".into()
+                } else {
+                    "Data units set to binary GiB (1024³)".into()
+                });
+                self.status_is_err = false;
+                self.save_and_apply(window, cx);
+            }
+            PaletteAction::ToggleEtwService => {
+                self.close_palette(cx);
+                if !self.svc_installed {
+                    self.trigger_service_action("install", cx);
+                } else if self.svc_running {
+                    match processes::control_service(SERVICE_NAME_STR, processes::ServiceAction::Stop) {
+                        Ok(msg) => {
+                            self.svc_running = false;
+                            self.status_toast = Some(msg);
+                            self.status_is_err = false;
+                        }
+                        Err(e) => {
+                            self.status_toast = Some(e);
+                            self.status_is_err = true;
+                        }
+                    }
+                } else {
+                    self.trigger_service_action("start", cx);
                 }
             }
             PaletteAction::CycleTheme => {
@@ -1273,6 +1734,18 @@ impl OmniStudio {
                 self.status_is_err = false;
                 self.save_and_apply(window, cx);
             }
+            PaletteAction::CyclePaletteSize => {
+                self.cfg.palette_size = self.cfg.palette_size.next();
+                let (pw, ph) = self.cfg.palette_dimensions(true);
+                self.status_toast = Some(format!(
+                    "Command Palette size: {} ({:.0}×{:.0})",
+                    self.cfg.palette_size.label(),
+                    pw,
+                    ph
+                ));
+                self.status_is_err = false;
+                self.save_and_apply(window, cx);
+            }
             PaletteAction::QuitAll => {
                 shutdown_all_processes();
                 cx.quit();
@@ -1286,21 +1759,13 @@ impl OmniStudio {
                 });
             }
             PaletteAction::KillAllByName(name) => {
-                match processes::terminate_all_by_name(&name) {
-                    Ok(msg) => {
-                        self.status_toast = Some(msg);
-                        self.status_is_err = false;
-                        self.refresh_activity_snapshot(cx);
-                    }
-                    Err(e) => {
-                        self.status_toast = Some(e);
-                        self.status_is_err = true;
-                    }
-                }
-                self.palette_cmd.update(cx, |s, cx| s.set_query("", window, cx));
+                self.pending_kill = Some(PendingKill::AllByName(name));
+                self.status_is_err = false;
             }
             PaletteAction::InspectProcess(p) => {
                 self.palette_inspect = Some(PaletteInspect::Process(p));
+                self.pending_kill = None;
+                self.pending_root_focus = true;
                 self.status_is_err = false;
             }
             PaletteAction::InspectService(s) => {
@@ -1309,6 +1774,8 @@ impl OmniStudio {
                     entry: s,
                     binary_path: bin,
                 });
+                self.pending_kill = None;
+                self.pending_root_focus = true;
                 self.status_is_err = false;
             }
         }
@@ -1319,34 +1786,40 @@ impl OmniStudio {
         match cmd {
             PaletteInspectCmd::Back => {
                 self.palette_inspect = None;
+                self.pending_kill = None;
                 self.pending_palette_focus = true;
             }
             PaletteInspectCmd::KillProcess { pid, tree } => {
-                match processes::terminate_process(pid, tree) {
+                self.pending_kill = Some(PendingKill::Process { pid, tree });
+                self.status_is_err = false;
+            }
+            PaletteInspectCmd::KillAllByName(name) => {
+                self.pending_kill = Some(PendingKill::AllByName(name));
+                self.status_is_err = false;
+            }
+            PaletteInspectCmd::CancelKill => {
+                self.pending_kill = None;
+            }
+            PaletteInspectCmd::ConfirmKill(target) => {
+                self.pending_kill = None;
+                let pid_hint = match &target {
+                    PendingKill::Process { pid, .. } => Some(*pid),
+                    PendingKill::AllByName(_) => None,
+                };
+                let res = match target {
+                    PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
+                    PendingKill::Process { pid, tree } => processes::terminate_process(pid, tree),
+                };
+                match res {
                     Ok(msg) => {
                         self.status_toast = Some(msg);
                         self.status_is_err = false;
                         self.palette_inspect = None;
-                        if self.selected_pid == Some(pid) {
+                        if pid_hint.is_none() || self.selected_pid == pid_hint {
                             self.selected_pid = None;
                         }
                         self.refresh_activity_snapshot(cx);
-                        self.pending_palette_focus = true;
-                    }
-                    Err(e) => {
-                        self.status_toast = Some(e);
-                        self.status_is_err = true;
-                    }
-                }
-            }
-            PaletteInspectCmd::KillAllByName(name) => {
-                match processes::terminate_all_by_name(&name) {
-                    Ok(msg) => {
-                        self.status_toast = Some(msg);
-                        self.status_is_err = false;
-                        self.palette_inspect = None;
-                        self.selected_pid = None;
-                        self.refresh_activity_snapshot(cx);
+                        self.palette_cmd.update(cx, |s, cx| s.set_query("", window, cx));
                         self.pending_palette_focus = true;
                     }
                     Err(e) => {
@@ -1495,6 +1968,7 @@ impl OmniStudio {
             let data=table.delegate_mut();
             data.unit=self.cfg.unit;
             data.decimals=self.cfg.decimals;
+            data.decimal_gb=self.cfg.limits.decimal_gb;
             if scope_changed { data.measured_pids.clear(); }
             cx.notify();
         });
@@ -1598,6 +2072,251 @@ impl OmniStudio {
         }).detach();
     }
 
+    pub(crate) fn jump_to_activity_app(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let q = query.trim().to_string();
+        self.page = StudioPage::Activity;
+        self.activity_mode = ActivityTabMode::AllProcesses;
+        self.selected_pid = None;
+        self.selected_service = None;
+        self.pending_kill = None;
+        self.scroll.reset();
+        self.activity_search.update(cx, |inp, cx| inp.set_value(q.clone(), window, cx));
+        self.activity_table.update(cx, |t, cx| {
+            t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
+            t.delegate_mut().set_filter(q);
+            t.refresh(cx);
+        });
+        self.refresh_activity_snapshot(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn jump_to_diagnostics_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = StudioPage::Diagnostics;
+        self.socket_filter = SocketFilter::All;
+        self.selected_socket = None;
+        self.scroll.reset();
+        self.socket_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
+        self.refresh_diagnostics(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_activity_sorted(&mut self, sort_col: AppSortCol, cx: &mut Context<Self>) {
+        self.page = StudioPage::Activity;
+        self.activity_mode = ActivityTabMode::AllProcesses;
+        self.selected_pid = None;
+        self.selected_service = None;
+        self.pending_kill = None;
+        self.scroll.reset();
+        let procs = self.proc_snapshot.clone();
+        let groups = self.app_groups.clone();
+        let svcs = self.svc_snapshot.clone();
+        self.activity_table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            d.set_mode(ActivityTabMode::AllProcesses);
+            d.set_sort(sort_col, ColumnSort::Descending);
+            d.set_data(procs, groups, svcs);
+            t.refresh(cx);
+        });
+        self.refresh_activity_snapshot(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_live_pause(&mut self, cx: &mut Context<Self>) {
+        self.live_paused = !self.live_paused;
+        if !self.live_paused {
+            if self.live_window_secs > 60 {
+                self.maybe_reload_recent_minutes(false);
+            }
+            self.rebuild_live_points();
+            self.live_points_dirty = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_activity_pause(&mut self, cx: &mut Context<Self>) {
+        self.activity_paused = !self.activity_paused;
+        if !self.activity_paused {
+            self.refresh_activity_snapshot(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_history_bar_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.hist_rows.get(ix).cloned() else {
+            return;
+        };
+        match self.hist_scale {
+            HistScale::Day => {
+                let tail = row.key.split_whitespace().last().unwrap_or(&row.key);
+                if let Ok(hr) = tail.parse::<u32>() {
+                    self.hist_pinned_hour = if self.hist_pinned_hour == Some(hr) { None } else { Some(hr) };
+                    cx.notify();
+                }
+            }
+            HistScale::Month => {
+                if let Ok(d) = NaiveDate::parse_from_str(&row.key, "%Y-%m-%d") {
+                    self.hist_anchor = d;
+                    self.hist_scale = HistScale::Day;
+                    self.hist_pinned_hour = None;
+                    self.reload_history();
+                    cx.notify();
+                }
+            }
+            HistScale::Year => {
+                if let Ok(d) = NaiveDate::parse_from_str(&format!("{}-01", row.key), "%Y-%m-%d") {
+                    self.hist_anchor = d;
+                    self.hist_scale = HistScale::Month;
+                    self.hist_pinned_hour = None;
+                    self.reload_history();
+                    cx.notify();
+                }
+            }
+            HistScale::All => {
+                if let Ok(yr) = row.key.trim().parse::<i32>() {
+                    if let Some(d) = NaiveDate::from_ymd_opt(yr, 1, 1) {
+                        self.hist_anchor = d;
+                        self.hist_scale = HistScale::Year;
+                        self.hist_pinned_hour = None;
+                        self.reload_history();
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn quota_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.cfg.limits.any() || self.quota_usage.is_empty() {
+            return None;
+        }
+        let tightest = omnimeter_core::limits::tightest(&self.quota_usage)?;
+        let pct = (tightest.fraction() as f32 * 100.0).clamp(0.0, 100.0);
+        let accent = brand::usage_accent(pct, cx);
+        let decimal = self.cfg.limits.decimal_gb;
+        let mut sorted = self.quota_usage.clone();
+        sorted.sort_by(|a, b| b.fraction().total_cmp(&a.fraction()));
+        let others: Vec<_> = sorted.into_iter().skip(1).collect();
+        Some(
+            hairline_panel(cx)
+                .px_4()
+                .py_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(meta_chip(&format!("{} Quota", tightest.period.name()), Some(accent), cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_features(tabular_nums())
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(tightest.summary_with_unit(decimal)),
+                                )
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tightest.resets_text())),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .children(others.into_iter().map(|u| {
+                                    meta_chip(&format!("{}: {}%", u.period.name(), u.percent()), None, cx)
+                                }))
+                                .child(
+                                    Button::new("quota-banner-manage")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Limits")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_section = pages::SettingsSection::Quotas;
+                                            this.navigate_to_page(StudioPage::Settings, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(Progress::new("live-quota-banner-bar").xsmall().color(accent).value(pct))
+                .into_any_element(),
+        )
+    }
+
+    fn export_history_csv(&mut self) {
+        if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
+            let out = config::data_dir().join("omnimeter-export.csv");
+            match tsdb::export_days_csv(&db, &out) {
+                Ok(n) => {
+                    self.status_is_err = false;
+                    self.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
+                }
+                Err(e) => {
+                    self.status_is_err = true;
+                    self.status_toast = Some(format!("Export error: {e}"));
+                }
+            }
+        } else {
+            self.status_is_err = true;
+            self.status_toast = Some("Telemetry database unavailable for export".into());
+        }
+    }
+
+    fn export_diagnostics_json(&mut self) {
+        let out = config::data_dir().join("omnimeter-diagnostics-export.json");
+        let adapters = if self.adapters.is_empty() {
+            network::list_adapters()
+        } else {
+            self.adapters.clone()
+        };
+        let sockets = if self.sockets.is_empty() {
+            sockets::list_all_sockets()
+        } else {
+            self.sockets.clone()
+        };
+        let payload = serde_json::json!({
+            "exported_at": Local::now().to_rfc3339(),
+            "ping_target": self.cfg.ping_target,
+            "adapters": adapters.iter().map(|a| serde_json::json!({
+                "name": a.name,
+                "description": a.description,
+                "up": a.up,
+                "ipv4": a.ipv4,
+                "gateways": a.gateways,
+                "dns_servers": a.dns_servers,
+                "link_speed_bps": a.link_speed,
+            })).collect::<Vec<_>>(),
+            "socket_count": sockets.len(),
+            "sockets": sockets.iter().take(256).map(|s| serde_json::json!({
+                "proto": format!("{:?}", s.proto),
+                "local": format!("{}:{}", s.local_addr, s.local_port),
+                "remote": format!("{}:{}", s.remote_addr, s.remote_port),
+                "state": format!("{:?}", s.state),
+                "pid": s.pid,
+                "process": self.pid_names.get(&s.pid),
+            })).collect::<Vec<_>>(),
+        });
+        match serde_json::to_string_pretty(&payload)
+            .map_err(std::io::Error::other)
+            .and_then(|s| std::fs::write(&out, s))
+        {
+            Ok(()) => {
+                self.status_is_err = false;
+                self.status_toast = Some(format!("Exported diagnostics to {}", out.display()));
+            }
+            Err(e) => {
+                self.status_is_err = true;
+                self.status_toast = Some(format!("Diagnostics export failed: {e}"));
+            }
+        }
+    }
+
     pub(crate) fn jump_to_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.page = StudioPage::Activity;
         self.activity_mode = ActivityTabMode::AllProcesses;
@@ -1691,7 +2410,168 @@ impl OmniStudio {
         self.hist_anchor = date;
         self.hist_pinned_hour = hour;
         self.scroll.reset();
+        self.pending_svc_check = true;
         self.reload_history();
+    }
+
+    pub(crate) fn is_ui_visible(&self) -> bool {
+        self.window_visible && !hwnd_is_hidden_or_minimized(self.studio_hwnd)
+    }
+
+    pub(crate) fn recent_ping_headline(&self) -> (String, bool) {
+        if !self.snap.is_fresh() {
+            return ("Live data unavailable".into(), false);
+        }
+        match omnimeter_ipc::shm::TelemetrySample::recent_ping_for_target(
+            &self.snap.samples,
+            &self.cfg.ping_target,
+            2,
+        ) {
+            Some((ms, 0)) => (format::latency(ms), false),
+            Some((ms, missed)) => (format!("{} · {missed} missed", format::latency(ms)), true),
+            None => {
+                let any_probe = !omnimeter_ipc::shm::probe_readings(
+                    &self.snap.samples,
+                    &self.cfg.ping_target,
+                    8,
+                )
+                .is_empty();
+                (
+                    if any_probe { "No recent reply" } else { "Waiting for probes" }.into(),
+                    false,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn capture_window_bounds(&mut self, window: &Window) -> bool {
+        let Some(rect) = window_restore_rect(window) else { return false };
+        if self.cfg.studio_bounds == Some(rect) {
+            return false;
+        }
+        self.cfg.studio_bounds = Some(rect);
+        true
+    }
+
+    pub(crate) fn persist_studio_ui_prefs(&mut self) {
+        if self.saved_cfg.studio_bounds == self.cfg.studio_bounds
+            && self.saved_cfg.studio_sidebar_collapsed == self.cfg.studio_sidebar_collapsed
+        {
+            return;
+        }
+        if let Ok(merged) = config::save_changes(&self.saved_cfg, &self.cfg) {
+            self.cfg = merged;
+            self.saved_cfg = self.cfg.clone();
+            self.cfg_mtime = config_file_mtime();
+        }
+    }
+
+    fn apply_nav_section(&mut self, req: &StudioNavRequest) {
+        let Some(sec) = req.section.as_deref() else { return };
+        let key = sec.trim().to_ascii_lowercase();
+        match req.page {
+            StudioPage::Settings => {
+                self.settings_section = match key.as_str() {
+                    "monitoring" | "alerts" => pages::SettingsSection::Monitoring,
+                    "quotas" | "limits" | "data_limits" => pages::SettingsSection::Quotas,
+                    "maintenance" | "service" => pages::SettingsSection::Maintenance,
+                    _ => pages::SettingsSection::General,
+                };
+            }
+            StudioPage::Designer => {
+                self.pill_studio_tab = match key.as_str() {
+                    "metrics" | "chips" | "layout" => 1,
+                    "themes" | "colors" | "presets" => 2,
+                    _ => 0,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_nav_request(&mut self, req: StudioNavRequest, cx: &mut Context<Self>) {
+        self.apply_nav_section(&req);
+        if let Some(pid) = req.filter_pid {
+            self.pending_filter_pid = Some(pid);
+        }
+        self.pending_navigation = Some(req.page);
+        let _ = cx;
+    }
+
+    pub(crate) fn navigate_to_page(&mut self, page: StudioPage, cx: &mut Context<Self>) {
+        self.page = page;
+        self.scroll.reset();
+        self.confirm_clear_history = false;
+        self.confirm_reset_defaults = false;
+        self.pending_kill = None;
+        if page == StudioPage::Overview && self.live_points_dirty {
+            if self.live_window_secs > 60 {
+                self.maybe_reload_recent_minutes(false);
+            }
+            self.rebuild_live_points();
+            self.live_points_dirty = false;
+        }
+        if matches!(page, StudioPage::Activity | StudioPage::History | StudioPage::Settings)
+            && self.pending_svc_check
+        {
+            let (inst, run) = is_telemetry_service_running();
+            self.svc_installed = inst;
+            self.svc_running = run;
+            self.pending_svc_check = false;
+        }
+        if page == StudioPage::History {
+            self.reload_history();
+            self.refresh_quota_usage();
+        } else if page == StudioPage::Diagnostics {
+            self.refresh_diagnostics(cx);
+        } else if page == StudioPage::Activity {
+            self.refresh_activity_snapshot(cx);
+        } else if matches!(page, StudioPage::Overview | StudioPage::Designer)
+            || (page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas)
+        {
+            self.refresh_quota_usage();
+        }
+    }
+
+    fn tick_toast_auto_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.status_toast != self.toast_seen_msg {
+            self.toast_seen_msg = self.status_toast.clone();
+            self.toast_expires_at = if self.status_toast.is_some() && !self.status_is_err {
+                Some(Instant::now() + Duration::from_secs(4))
+            } else {
+                None
+            };
+        } else if self.status_is_err {
+            self.toast_expires_at = None;
+        } else if self.toast_expires_at.is_some_and(|exp| Instant::now() >= exp) {
+            self.status_toast = None;
+            self.toast_seen_msg = None;
+            self.toast_expires_at = None;
+            cx.notify();
+        }
+    }
+
+    fn refresh_on_wake(&mut self, cx: &mut Context<Self>) {
+        self.poll_bus(cx);
+        if self.page == StudioPage::Overview && self.live_points_dirty {
+            if self.live_window_secs > 60 {
+                self.maybe_reload_recent_minutes(false);
+            }
+            self.rebuild_live_points();
+            self.live_points_dirty = false;
+        }
+        if matches!(self.page, StudioPage::Activity | StudioPage::History | StudioPage::Settings) {
+            let (inst, run) = is_telemetry_service_running();
+            self.svc_installed = inst;
+            self.svc_running = run;
+            self.pending_svc_check = false;
+        }
+        if self.page == StudioPage::Activity {
+            self.refresh_activity_snapshot(cx);
+        } else if self.page == StudioPage::Diagnostics {
+            self.refresh_diagnostics(cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn reload_history(&mut self) {
@@ -1782,7 +2662,28 @@ impl OmniStudio {
     }
 
     fn poll_bus(&mut self, cx: &mut Context<Self>) {
-        if self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas
+        let now_local = Local::now();
+        let now_min = now_local.timestamp() / 60;
+        let now_day = now_local.date_naive();
+        if now_min != self.hist_last_minute_key || now_day != self.hist_last_date {
+            if now_day != self.hist_last_date && self.hist_anchor == self.hist_last_date {
+                self.hist_anchor = now_day;
+            }
+            self.hist_last_minute_key = now_min;
+            self.hist_last_date = now_day;
+            self.hist_pending_refresh_at = Some(Instant::now() + Duration::from_secs(3));
+        }
+        if self.hist_pending_refresh_at.is_some_and(|at| Instant::now() >= at) {
+            self.hist_pending_refresh_at = None;
+            if self.page == StudioPage::History {
+                self.reload_history();
+                self.refresh_quota_usage();
+                cx.notify();
+            }
+        }
+        if ((self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas)
+            || (self.cfg.limits.any()
+                && matches!(self.page, StudioPage::Overview | StudioPage::History | StudioPage::Designer)))
             && self.quota_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
         {
             self.refresh_quota_usage();
@@ -1805,10 +2706,15 @@ impl OmniStudio {
         if let Ok(true) = reader.read_if_changed(self.cursor, &mut self.snap) {
             self.was_fresh = self.snap.is_fresh();
             self.cursor = Some((self.snap.generation, self.snap.head));
-            if self.live_window_secs > 60 {
-                self.maybe_reload_recent_minutes(false);
+            if self.page == StudioPage::Overview && !self.live_paused {
+                if self.live_window_secs > 60 {
+                    self.maybe_reload_recent_minutes(false);
+                }
+                self.rebuild_live_points();
+                self.live_points_dirty = false;
+            } else if self.page == StudioPage::Overview {
+                self.live_points_dirty = true;
             }
-            self.rebuild_live_points();
 
             cx.notify();
         }
@@ -1922,1348 +2828,6 @@ impl OmniStudio {
             )
     }
 
-    fn render_overview(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
-        let latest = self.snap.latest().unwrap_or_default();
-        let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds);
-        let unit = self.cfg.unit;
-        let decimals = self.cfg.decimals;
-        let rate_label = |i: usize| rates.map(|r| format::speed(r[i] as f64, unit, decimals).to_string()).unwrap_or_else(|| "Unavailable".into());
-        let ram_pct = latest.memory_percent();
-        let cpu_pct_disp = latest.cpu_pct;
-        let gpu_pct_disp = if latest.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { latest.gpu_pct } else { f32::NAN };
-        let data: Vec<_> = self.points.iter().cloned().collect();
-        let has_traffic = self.points.iter().any(|point| point.down_mb.is_finite());
-        let peak_dn = self.points.iter().map(|d| d.down_mb).fold(0.0f64, f64::max);
-        let peak_up = self.points.iter().map(|d| d.up_mb).fold(0.0f64, f64::max);
-
-        let ranges = [(60usize, "1m"), (300, "5m"), (900, "15m"), (3600, "1h")];
-        let resolution = match self.live_window_secs {
-            0..=60 => "1 s buckets",
-            61..=300 => "5 s averages",
-            301..=900 => "15 s averages",
-            _ => "1 min averages",
-        };
-        let range_ix = ranges.iter().position(|(s, _)| *s == self.live_window_secs).unwrap_or(0);
-
-        let cores = &self.snap.core_pcts;
-        let core_cols = if vw >= 840.0 { 6 } else { 4 };
-        let core_rows: Vec<&[f32]> = cores.chunks(core_cols).take(12).collect();
-        let (pad, gap) = page_spacing(vw);
-        let hairline = cx.theme().border.opacity(0.70);
-
-        let scope = if self.cfg.exclude_lan_from_live_speeds { "Internet traffic" } else { "Interface traffic" };
-        let down = self.kpi_cell("Download", rate_label(0), format!("Interface today · {}", format::bytes(self.snap.today_rx)), cx.theme().chart_1, IconName::Download, cx);
-        let up = self.kpi_cell("Upload", rate_label(1), format!("Interface today · {}", format::bytes(self.snap.today_tx)), cx.theme().chart_2, IconName::Upload, cx);
-        let latency = latest.ping_for_target(&self.cfg.ping_target).map(format::latency).unwrap_or_else(|| "No recent reply".into());
-        let latency_cell = self.kpi_cell("Round trip", latency, self.cfg.ping_target.clone(), cx.theme().chart_3, IconName::Activity, cx);
-        let network_header = if vw >= 560.0 {
-            h_flex()
-                .w_full()
-                .items_stretch()
-                .child(down.border_r_1().border_color(hairline))
-                .child(up.border_r_1().border_color(hairline))
-                .child(latency_cell)
-        } else {
-            v_flex()
-                .w_full()
-                .items_stretch()
-                .child(down.border_b_1().border_color(hairline))
-                .child(up.border_b_1().border_color(hairline))
-                .child(latency_cell)
-        };
-
-        let cpu_pct_disp = if self.cfg.animations && self.display_cpu.is_finite() {
-            self.display_cpu
-        } else {
-            cpu_pct_disp
-        };
-        let cpu_cell = self.radial_cell(
-            "ov-cpu-ring",
-            "CPU COMPUTE",
-            cpu_pct_disp,
-            format::ghz(latest.cpu_mhz),
-            if self.snap.specs.cpu_threads > 0 { format!("{} logical threads", self.snap.specs.cpu_threads) } else { "Thread count unavailable".into() },
-            if latest.cpu_temp_c > 0.0 {
-                format!("{} · {}", format::temp_c(latest.cpu_temp_c), latest.cpu_temperature_label())
-            } else {
-                "Processor Load".into()
-            },
-            cx.theme().chart_3,
-            IconName::Cpu,
-            cx,
-        );
-
-        let ram_used_gb = latest.ram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let ram_total_gb = latest.ram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let ram_pct_disp = if self.cfg.animations && self.display_ram.is_finite() {
-            self.display_ram
-        } else {
-            ram_pct
-        };
-        let ram_cell = self.radial_cell(
-            "ov-ram-ring",
-            "MEMORY",
-            ram_pct_disp,
-            if latest.memory_valid() { format!("{ram_used_gb:.1} / {ram_total_gb:.1} GiB") } else { "Unavailable".into() },
-            if latest.memory_valid() { format!("{} available", format::bytes(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes))) } else { "Waiting for memory reading".into() },
-            if self.snap.ram_speed_mts > 0 { format!("{} MT/s", self.snap.ram_speed_mts) } else { "Memory speed unavailable".into() },
-            cx.theme().chart_2,
-            IconName::MemoryStick,
-            cx,
-        );
-
-        let gpu_headline = self
-            .snap
-            .gpus
-            .first()
-            .map(|g| {
-                g.name
-                    .replace("(TM)", "")
-                    .replace("(R)", "")
-                    .replace("  ", " ")
-                    .trim()
-                    .to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "DXGI Adapter".into());
-        let gpu_sub2 = match (latest.gpu_temp_c > 0.0, latest.gpu_core_mhz > 0) {
-            (true, true) => format!("{} · {} MHz", format::temp_c(latest.gpu_temp_c), latest.gpu_core_mhz),
-            (true, false) => format!("Thermal {}", format::temp_c(latest.gpu_temp_c)),
-            (false, true) => format!("{} MHz", latest.gpu_core_mhz),
-            (false, false) => "Graphics Pipeline".into(),
-        };
-        let gpu_pct_disp = if self.cfg.animations && self.display_gpu.is_finite() {
-            self.display_gpu
-        } else {
-            gpu_pct_disp
-        };
-        let gpu_cell = self.radial_cell(
-            "ov-gpu-ring",
-            "GPU ENGINE",
-            gpu_pct_disp,
-            gpu_headline,
-            format!("VRAM {} / {}", format::sensor_bytes(latest.vram_used_bytes), format::bytes(latest.vram_total_bytes)),
-            gpu_sub2,
-            cx.theme().chart_4,
-            IconName::Flame,
-            cx,
-        );
-
-        let kpi_band = hairline_panel(cx).w_full().overflow_hidden().child(if vw >= 780.0 {
-            h_flex()
-                .items_stretch()
-                .child(cpu_cell.border_r_1().border_color(hairline))
-                .child(ram_cell.border_r_1().border_color(hairline))
-                .child(gpu_cell)
-                .into_any_element()
-        } else {
-            v_flex()
-                .items_stretch()
-                .child(cpu_cell.border_b_1().border_color(hairline))
-                .child(ram_cell.border_b_1().border_color(hairline))
-                .child(gpu_cell)
-                .into_any_element()
-        });
-
-        let is_bits = unit == format::UnitMode::Bits;
-        let peak_dn_bytes = peak_dn * MB;
-        let peak_up_bytes = peak_up * MB;
-        let peak_raw = peak_dn_bytes.max(peak_up_bytes) * if is_bits { 8.0 } else { 1.0 };
-        let use_kb = peak_raw < 1_000_000.0;
-        let divisor = if is_bits {
-            if use_kb { 1_000.0 } else { 1_000_000.0 }
-        } else if use_kb {
-            1024.0
-        } else {
-            MB
-        };
-        let scale_factor = MB * (if is_bits { 8.0 } else { 1.0 }) / divisor;
-        let net_unit_lbl = match (is_bits, use_kb) {
-            (false, false) => "MiB/s",
-            (false, true) => "KiB/s",
-            (true, false) => "Mbps",
-            (true, true) => "Kbps",
-        };
-        let peak_dn_disp = peak_dn * scale_factor;
-        let peak_up_disp = peak_up * scale_factor;
-        let min_net_ceil = 1.0;
-        let net_y_ceil = (peak_dn_disp.max(peak_up_disp) * 1.12).max(min_net_ceil);
-        let plot_h = (vw * 0.23).clamp(170.0, 270.0);
-
-        let pinned_ix = self.pinned_spike.as_ref().and_then(|pin| {
-            self.points
-                .iter()
-                .position(|p| p.ts_ms == pin.ts_ms)
-                .or(Some(pin.index).filter(|&i| i < data.len()))
-        });
-        let peak_ix = self
-            .points
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
-            .max_by(|(_, a), (_, b)| {
-                let ta = a.down_mb.max(0.0) + a.up_mb.max(0.0);
-                let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
-                ta.total_cmp(&tb)
-            })
-            .map(|(i, _)| i);
-        let chart_pts_len = data.len();
-        let net_chart = v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .min_w_0()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(scope))
-                            .child(meta_chip(net_unit_lbl, None, cx))
-                            .when(vw >= 760.0, |header| header.child(meta_chip(resolution, None, cx))),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1p5()
-                            .when(has_traffic, |row| row
-                                .child(meta_chip(&format!("Peak ↓ {:.1}", peak_dn_disp), Some(cx.theme().chart_1), cx))
-                                .child(meta_chip(&format!("Peak ↑ {:.1}", peak_up_disp), Some(cx.theme().chart_2), cx)))
-                            .when(!has_traffic, |row| row.child(meta_chip("No samples in this window", None, cx)))
-                            .when_some(peak_ix, |row, ix| {
-                                row.child(
-                                    Button::new("ov-pin-peak")
-                                        .xsmall()
-                                        .outline()
-                                        .icon(IconName::Crosshair)
-                                        .label("Pin Peak")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pin_chart_index(ix);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("ov-inspect-history")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::CalendarDays)
-                                    .label("Inspect in History")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_pinned_spike_in_history();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .when_some(self.pinned_spike.clone(), |col, spike| {
-                col.child(
-                    h_flex()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .rounded_md()
-                        .bg(cx.theme().primary.opacity(0.08))
-                        .border_1()
-                        .border_color(cx.theme().primary.opacity(0.32))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .text_xs()
-                                .child(Icon::new(IconName::Crosshair).xsmall().text_color(cx.theme().primary))
-                                .child(div().font_semibold().text_color(cx.theme().foreground).child(format!("Pinned {}", spike.label)))
-                                .child(meta_chip(&format!("↓ {}", format::speed(spike.down_bps, unit, decimals)), Some(cx.theme().chart_1), cx))
-                                .child(meta_chip(&format!("↑ {}", format::speed(spike.up_bps, unit, decimals)), Some(cx.theme().chart_2), cx))
-                                .child(div().text_color(cx.theme().muted_foreground).child(format!("{} · {}", spike.scope, spike.adapter))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    Button::new("pin-open-hist")
-                                        .xsmall()
-                                        .primary()
-                                        .label("Open in History")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_pinned_spike_in_history();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pin-clear")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pinned_spike = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("ov-net-chart-hit")
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(plot_h))
-                    .pt_1()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
-                        let plot_left = bounds.left().as_f32() + y_gap;
-                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
-                        let rel_x = ev.position.x.as_f32() - plot_left;
-                        if rel_x >= 0.0 && rel_x <= plot_w && chart_pts_len > 0 {
-                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
-                            let ix = (frac * chart_pts_len.saturating_sub(1) as f32).round() as usize;
-                            this.pin_chart_index(ix);
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        TelemetryAreaChart::new("ov-net-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
-                            .interactive(!self.palette_open && self.palette_t <= 0.01)
-                            .pinned_index(pinned_ix)
-                            .track_layout(self.net_chart_hit.clone())
-                            .series(
-                                ChartSeries::new("Download", cx.theme().chart_1, 2.25, move |d: &ChartPoint| d.down_mb * scale_factor)
-                                    .fill_alpha(0.28, 0.01),
-                            )
-                            .series(
-                                ChartSeries::new("Upload", cx.theme().chart_2, 1.85, move |d: &ChartPoint| d.up_mb * scale_factor)
-                                    .fill_alpha(0.18, 0.01),
-                            )
-                            .y_domain(0.0, net_y_ceil)
-                            .min_y_ceil(min_net_ceil)
-                            .y_tick_count(4)
-                            .y_tick_format(|v| {
-                                if v < 0.05 {
-                                    "0".to_string()
-                                } else if v < 10.0 {
-                                    format!("{v:.1}")
-                                } else {
-                                    format!("{v:.0}")
-                                }
-                            })
-                            .x_tick_count(if vw >= 740.0 { 5 } else { 3 })
-                            .tooltip_value(move |d: &ChartPoint, i, _| {
-                                let bps = if i == 0 { d.down_mb } else { d.up_mb } * MB;
-                                format::speed(bps, unit, decimals).to_string()
-                            }),
-                    ),
-            );
-
-        let compute_chart = v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child("Compute Utilization"))
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1p5()
-                            .child(meta_chip(&format!("CPU {:.0}%", latest.cpu_pct), Some(cx.theme().chart_3), cx))
-                            .child(meta_chip(&format!("GPU {:.0}%", latest.gpu_pct), Some(cx.theme().chart_4), cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(plot_h))
-                    .pt_1()
-                    .child(
-                        TelemetryAreaChart::new("ov-compute-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
-                            .interactive(!self.palette_open && self.palette_t <= 0.01)
-                            .series(
-                                ChartSeries::new("CPU", cx.theme().chart_3, 2.25, |d: &ChartPoint| d.cpu_pct)
-                                    .fill_alpha(0.26, 0.01),
-                            )
-                            .series(
-                                ChartSeries::new("GPU", cx.theme().chart_4, 1.85, |d: &ChartPoint| d.gpu_pct)
-                                    .fill_alpha(0.18, 0.01),
-                            )
-                            .y_domain(0.0, 100.0)
-                            .y_tick_count(5)
-                            .y_tick_format(|v| format!("{:.0}%", v.round()))
-                            .x_tick_count(if vw >= 740.0 { 5 } else { 3 })
-                            .reference_lines(vec![50.0, 100.0])
-                            .tooltip_value(|_, _, v| format!("{v:.1}%")),
-                    ),
-            );
-
-        let network_panel = hairline_panel(cx).overflow_hidden()
-            .child(network_header)
-            .child(net_chart.w_full().p_4().border_t_1().border_color(hairline));
-        let compute_panel = hairline_panel(cx).w_full().p_4().child(compute_chart.w_full());
-
-        // Upgraded Logical Core Execution observatory with peak/average summary & crisp core cells
-        let (peak_idx, peak_val) = cores
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, &v)| (i, v))
-            .unwrap_or((0, 0.0));
-        let avg_core = if cores.is_empty() {
-            0.0
-        } else {
-            cores.iter().sum::<f32>() / cores.len() as f32
-        };
-        let core_section = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Logical Core Execution"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .when(!cores.is_empty(), |r| r.child(meta_chip(&format!("Peak C{peak_idx:02} · {peak_val:.0}%"), Some(usage_accent(peak_val, cx)), cx)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_features(tabular_nums())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if cores.is_empty() { "Per-core readings unavailable".to_owned() } else { format!("Avg {avg_core:.0}% · {} threads", cores.len()) }),
-                            ),
-                    ),
-            )
-            .children(core_rows.into_iter().enumerate().map(|(row_i, slice)| {
-                let mut padded_row: Vec<Option<(usize, f32)>> = slice
-                    .iter()
-                    .enumerate()
-                    .map(|(c_i, &p)| Some((row_i * core_cols + c_i, p)))
-                    .collect();
-                while padded_row.len() < core_cols {
-                    padded_row.push(None);
-                }
-                h_flex().gap_2p5().children(padded_row.into_iter().map(|slot| match slot {
-                    Some((idx, p)) => {
-                        let clamped = p.clamp(0.0, 100.0);
-                        let accent = usage_accent(clamped, cx);
-                        let active = clamped >= 15.0;
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2p5()
-                            .py_2()
-                            .gap_1p5()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(if clamped >= 65.0 { accent.opacity(0.45) } else { cx.theme().border.opacity(0.55) })
-                            .bg(if active { cx.theme().muted } else { cx.theme().secondary.opacity(0.65) })
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .w(px(5.))
-                                                    .h(px(5.))
-                                                    .rounded_full()
-                                                    .bg(if active { accent } else { cx.theme().muted_foreground.opacity(0.35) }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(cx.theme().mono_font_family.clone())
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(format!("C{idx:02}")),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_features(tabular_nums())
-                                            .font_semibold()
-                                            .text_color(if clamped >= 65.0 { accent } else { cx.theme().foreground })
-                                            .child(format!("{:.0}%", clamped)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(5.))
-                                    .rounded_full()
-                                    .bg(cx.theme().background.opacity(0.65))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .w(gpui_kit::relative(clamped / 100.0))
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(accent),
-                                    ),
-                            )
-                            .into_any_element()
-                    }
-                    None => div().flex_1().into_any_element(),
-                }))
-            }));
-
-        // Clean hairline Storage & Power ledger (NO stacked nested boxes!)
-        let storage_section = v_flex()
-            .map(|c| if vw >= 920.0 { c.w(px(360.)) } else { c.w_full() })
-            .flex_shrink_0()
-            .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Storage & Power"))
-                    .child(meta_chip(
-                        &format!("I/O {}", format::speed((latest.disk_read_bps + latest.disk_write_bps) as f64, self.cfg.unit, self.cfg.decimals)),
-                        None,
-                        cx,
-                    )),
-            )
-            .children(self.snap.disks.iter().take(4).enumerate().map(|(i, d)| {
-                let used = d.total_bytes.saturating_sub(d.free_bytes);
-                let pct = if d.total_bytes > 0 { (used as f64 / d.total_bytes as f64 * 100.0) as f32 } else { 0.0 };
-                let rw = format::speed((d.read_bps + d.write_bps) as f64, self.cfg.unit, self.cfg.decimals);
-                v_flex()
-                    .py_1p5()
-                    .gap_1p5()
-                    .border_b_1()
-                    .border_color(hairline.opacity(0.6))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .min_w_0()
-                                    .child(Icon::new(IconName::HardDrive).small().flex_shrink_0().text_color(cx.theme().muted_foreground))
-                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child(d.mount.clone()))
-                                    .when(d.model != d.mount && !d.model.is_empty(), |r| {
-                                        r.child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).truncate().child(d.model.clone()))
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format!("{rw} · {} free", format::bytes(d.free_bytes))))
-                                    .when(d.temp_c > 0.0, |t| t.child(meta_chip(&format::temp_c(d.temp_c), Some(crate::brand::temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))),
-                            ),
-                    )
-                    .child(Progress::new(format!("ov-disk-{i}")).xsmall().color(usage_accent(pct, cx)).value(pct))
-            }))
-            .when((latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0, |v| {
-                let has_health = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0;
-                let health_col = if latest.battery_health_pct >= 80.0 {
-                    cx.theme().green
-                } else if latest.battery_health_pct >= 60.0 {
-                    cx.theme().yellow
-                } else {
-                    cx.theme().red
-                };
-                let pwr_state = if latest.battery_charging != 0 {
-                    format!("{:.0}% · +{:.1}W Charging", latest.battery_pct, latest.battery_watts.abs())
-                } else if latest.battery_ac_online != 0 {
-                    format!("{:.0}% · AC Online", latest.battery_pct)
-                } else if latest.battery_watts.abs() > 0.1 {
-                    format!("{:.0}% · -{:.1}W", latest.battery_pct, latest.battery_watts.abs())
-                } else {
-                    format!("{:.0}% · On Battery", latest.battery_pct)
-                };
-                v.child(
-                    v_flex()
-                        .pt_1()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(Icon::new(IconName::BatteryCharging).small().text_color(cx.theme().green))
-                                        .child(div().text_xs().font_medium().text_color(cx.theme().foreground).child("Battery Charge")),
-                                )
-                                .child(meta_chip(&pwr_state, Some(cx.theme().green), cx)),
-                        )
-                        .when(has_health, |b| {
-                            b.child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Battery Health"))
-                                    .child(meta_chip(
-                                        &format!(
-                                            "{:.1}% · {:.1}/{:.1}Wh · {}",
-                                            latest.battery_health_pct,
-                                            latest.battery_full_mwh as f32 / 1000.0,
-                                            latest.battery_design_mwh as f32 / 1000.0,
-                                            format::battery_cycles(latest.battery_cycles)
-                                        ),
-                                        Some(health_col),
-                                        cx,
-                                    )),
-                            )
-                        }),
-                )
-            });
-
-        let specs = &self.snap.specs;
-        let has_bat = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0;
-        let has_health = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0;
-        let health_col = if latest.battery_health_pct >= 80.0 {
-            cx.theme().green
-        } else if latest.battery_health_pct >= 60.0 {
-            cx.theme().yellow
-        } else {
-            cx.theme().red
-        };
-        let sys_uptime = {
-            let s = specs.uptime_secs;
-            let days = s / 86_400;
-            let hrs = (s % 86_400) / 3600;
-            let mins = (s % 3600) / 60;
-            if days > 0 { format!("{days}d {hrs}h") } else if hrs > 0 { format!("{hrs}h {mins}m") } else { format!("{mins}m") }
-        };
-        let short_cpu = specs
-            .cpu_brand
-            .replace("(TM)", "")
-            .replace("(R)", "")
-            .replace("with Radeon Graphics", "")
-            .replace("Processor", "")
-            .trim()
-            .to_string();
-        let short_model = specs
-            .system_model
-            .replace("VivoBook_ASUSLaptop ", "")
-            .replace("ASUSLaptop ", "")
-            .trim()
-            .to_string();
-        let summary_tag = [
-            short_model.as_str(),
-            short_cpu.as_str(),
-            specs.power_plan.as_str(),
-        ]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-
-        let health_strip = hairline_panel(cx)
-            .w_full()
-            .px_4()
-            .py_2p5()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .min_w_0()
-                            .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("System & Health"))
-                            .when(latest.cpu_temp_c > 0.0, |r| {
-                                let col = crate::brand::temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx);
-                                r.child(meta_chip(
-                                    &if latest.cpu_power_w > 0.0 {
-                                        format!("CPU {:.0}°C · {:.0}W", latest.cpu_temp_c, latest.cpu_power_w)
-                                    } else {
-                                        format!("CPU {:.0}°C", latest.cpu_temp_c)
-                                    },
-                                    Some(col),
-                                    cx,
-                                ))
-                            })
-                            .when(latest.soc_temp_c > 0.0 || latest.board_temp_c > 0.0, |r| {
-                                let t = if latest.soc_temp_c > 0.0 { latest.soc_temp_c } else { latest.board_temp_c };
-                                let lbl = if latest.soc_temp_c > 0.0 { "SoC" } else { "ACPI" };
-                                r.child(meta_chip(&format!("{lbl} {:.0}°C", t), Some(crate::brand::temp_accent(t, self.cfg.alerts.cpu_temp_c, cx)), cx))
-                            })
-                            .when(latest.gpu_temp_c > 0.0, |r| {
-                                r.child(meta_chip(&format!("GPU {:.0}°C", latest.gpu_temp_c), Some(crate::brand::temp_accent(latest.gpu_temp_c, self.cfg.alerts.gpu_temp_c, cx)), cx))
-                            })
-                            .when(has_health, |r| {
-                                r.child(meta_chip(
-                                    &format!("Bat Health {:.1}% · {}", latest.battery_health_pct, format::battery_cycles(latest.battery_cycles)),
-                                    Some(health_col),
-                                    cx,
-                                ))
-                            })
-                            .when(has_bat && latest.battery_voltage_v > 0.1, |r| {
-                                r.child(meta_chip(
-                                    &latest.battery_electrical_text(),
-                                    None,
-                                    cx,
-                                ))
-                            })
-                            .when(specs.uptime_secs > 0, |r| r.child(meta_chip(&format!("Up {sys_uptime}"), None, cx))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_shrink_0()
-                            .when(!summary_tag.is_empty() && vw >= 920.0, |r| {
-                                r.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().max_w(px(340.)).child(summary_tag))
-                            })
-                            .child(
-                                Button::new("ov-to-hardware")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::ChevronRight)
-                                    .label("Details")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = StudioPage::Hardware;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
-
-        v_flex()
-            .w_full()
-            .max_w(px(STUDIO_CONTENT_MAX))
-            .mx_auto()
-            .p(pad)
-            .gap(gap)
-            // Clean Editorial Header Strip (no box wrapper)
-            .child(page_header(
-                "Throughput, latency and system load",
-                IconName::Activity,
-                "Live Monitor",
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        TabBar::new("live-range")
-                            .segmented()
-                            .small()
-                            .selected_index(range_ix)
-                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                                if let Some(&(sec, _)) = ranges.get(*ix) {
-                                    this.live_window_secs = sec;
-                                    this.cursor = None;
-                                    this.maybe_reload_recent_minutes(true);
-                                    this.poll_bus(cx);
-                                    this.rebuild_live_points();
-
-                                    cx.notify();
-                                }
-                            }))
-                            .child(Tab::new().label("1m"))
-                            .child(Tab::new().label("5m"))
-                            .child(Tab::new().label("15m"))
-                            .child(Tab::new().label("1h")),
-                    )
-                    .into_any_element(),
-                cx,
-            ))
-            .child(network_panel)
-            .child(kpi_band)
-            .child(compute_panel)
-            .child(health_strip)
-            .child(if vw >= 920.0 {
-                h_flex()
-                    .gap(px(28.))
-                    .pt_2()
-                    .items_start()
-                    .child(core_section)
-                    .child(storage_section)
-                    .into_any_element()
-            } else {
-                v_flex().gap(gap).pt_2().child(core_section).child(storage_section).into_any_element()
-            })
-    }
-
-    fn render_activity(&self, vw: f32, vh: f32, cx: &Context<Self>) -> impl IntoElement {
-        let (pad, gap) = page_spacing(vw);
-        let hairline = cx.theme().border.opacity(0.70);
-        let q_len = self.activity_search.read(cx).value().len();
-        let shown = self.activity_table.read(cx).delegate().rows_count(cx);
-        let total_procs = self.proc_snapshot.len();
-        let net_procs = self.proc_snapshot.iter().filter(|p| p.down_bps + p.up_bps > 1.0).count();
-        let total_ram: u64 = self.proc_snapshot.iter().map(|p| p.ram_bytes).sum();
-        let running_svcs = self.svc_snapshot.iter().filter(|s| s.state == ServiceState::Running).count();
-        let latest = self.snap.latest().unwrap_or_default();
-        let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds).filter(|_| self.snap.is_fresh());
-        let rate = |i: usize| rates.map(|r| format::speed(r[i] as f64, self.cfg.unit, self.cfg.decimals).to_string()).unwrap_or_else(|| "—".into());
-        let mode_ix = match self.activity_mode {
-            ActivityTabMode::AllProcesses => 0,
-            ActivityTabMode::NetworkActive => 1,
-            ActivityTabMode::Services => 2,
-        };
-        let has_selection = (self.activity_mode != ActivityTabMode::Services && self.selected_pid.is_some())
-            || (self.activity_mode == ActivityTabMode::Services && self.selected_service.is_some());
-        let table_h = (vh - if has_selection { 350.0 } else { 286.0 }).max(280.0);
-
-        let selected_proc = if self.activity_mode != ActivityTabMode::Services {
-            self.selected_pid
-                .and_then(|pid| self.proc_snapshot.iter().find(|p| p.pid == pid))
-                .cloned()
-        } else {
-            None
-        };
-        let selected_svc = if self.activity_mode == ActivityTabMode::Services {
-            self.selected_service
-                .as_ref()
-                .and_then(|name| self.svc_snapshot.iter().find(|s| &s.name == name))
-                .cloned()
-        } else {
-            None
-        };
-
-        use omnimeter_ipc::shm::AppsServiceState;
-        let capture_live = self.snap.is_fresh() && self.snap.apps_state == AppsServiceState::Counting
-            && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds;
-        let capture_status = if capture_live && self.snap.etw_events_lost > 0 {
-            "Capture active · events dropped"
-        } else if capture_live {
-            "Capture active"
-        } else if !self.svc_installed {
-            "Capture service not installed"
-        } else if !self.svc_running {
-            "Capture service stopped"
-        } else if !self.snap.is_fresh() {
-            "Waiting for the agent"
-        } else if self.snap.apps_state == AppsServiceState::Error {
-            "Capture unavailable"
-        } else {
-            "Waiting for traffic counters"
-        };
-        let proc_cell = self.kpi_cell(
-            "RUNNING PROCESSES",
-            format!("{total_procs}"),
-            if capture_live { format!("{net_procs} with measured traffic") } else { "App rates unavailable".into() },
-            cx.theme().primary,
-            IconName::Layers,
-            cx,
-        );
-        let ram_cell = self.kpi_cell(
-            "PROCESS WORKING SET",
-            format::bytes(total_ram),
-            "Includes memory shared by processes".into(),
-            cx.theme().green,
-            IconName::MemoryStick,
-            cx,
-        );
-        let net_cell = self.kpi_cell(
-            if self.cfg.exclude_lan_from_live_speeds { "INTERNET TRAFFIC" } else { "INTERFACE TRAFFIC" },
-            format!("↓ {}", rate(0)),
-            format!("↑ {}", rate(1)),
-            cx.theme().chart_1,
-            IconName::ArrowDownUp,
-            cx,
-        );
-        let svc_cell = self.kpi_cell(
-            "WINDOWS SERVICES",
-            format!("{running_svcs} running"),
-            format!("{} total registered", self.svc_snapshot.len()),
-            cx.theme().chart_2,
-            IconName::Server,
-            cx,
-        );
-
-        let kpi_band = hairline_panel(cx)
-            .w_full()
-            .overflow_hidden()
-            .child(if vw >= 950.0 {
-                h_flex()
-                    .w_full()
-                    .items_stretch()
-                    .child(proc_cell.border_r_1().border_color(hairline))
-                    .child(ram_cell.border_r_1().border_color(hairline))
-                    .child(net_cell.border_r_1().border_color(hairline))
-                    .child(svc_cell)
-                    .into_any_element()
-            } else if vw >= 660.0 {
-                v_flex()
-                    .w_full()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .border_b_1()
-                            .border_color(hairline)
-                            .child(proc_cell.border_r_1().border_color(hairline))
-                            .child(ram_cell),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .child(net_cell.border_r_1().border_color(hairline))
-                            .child(svc_cell),
-                    )
-                    .into_any_element()
-            } else {
-                v_flex()
-                    .w_full()
-                    .child(proc_cell.border_b_1().border_color(hairline))
-                    .child(ram_cell.border_b_1().border_color(hairline))
-                    .child(net_cell.border_b_1().border_color(hairline))
-                    .child(svc_cell)
-                    .into_any_element()
-            });
-
-        v_flex()
-            .w_full()
-            .max_w(px(STUDIO_CONTENT_MAX))
-            .mx_auto()
-            .p(pad)
-            .gap(gap)
-            .child(page_header(
-                "Inspect running apps, services and traffic",
-                IconName::Layers,
-                "Apps & Processes",
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(meta_chip(&format!("{shown} shown · {capture_status}"),
-                        Some(if capture_live { cx.theme().green } else { cx.theme().yellow }), cx))
-                    .child(
-                        Button::new("act-open-hud")
-                            .outline()
-                            .small()
-                            .icon(IconName::Command)
-                            .label("Command Palette")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_palette(cx))),
-                    )
-                    .when(!self.svc_installed || !self.svc_running, |bar| {
-                        let action = if !self.svc_installed { "install" } else { "start" };
-                        let label = if self.service_busy {
-                            "Working..."
-                        } else if !self.svc_installed {
-                            "Install ETW Service"
-                        } else {
-                            "Start ETW Service"
-                        };
-                        bar.child(
-                            Button::new("enable-etw")
-                                .small()
-                                .primary()
-                                .icon(IconName::Shield)
-                                .label(label)
-                                .disabled(self.service_busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_service_action(action, cx);
-                                })),
-                        )
-                    })
-                    .into_any_element(),
-                cx,
-            ))
-            .child(kpi_band)
-            // Mode Segmented Switch + Search Filter
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2p5()
-                    .child(
-                        TabBar::new("act-mode")
-                            .segmented()
-                            .small()
-                            .selected_index(mode_ix)
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                let next = match *ix {
-                                    1 => ActivityTabMode::NetworkActive,
-                                    2 => ActivityTabMode::Services,
-                                    _ => ActivityTabMode::AllProcesses,
-                                };
-                                this.activity_mode = next;
-                                this.selected_pid = None;
-                                this.selected_service = None;
-                                if next == ActivityTabMode::Services && this.svc_snapshot.is_empty() {
-                                    this.refresh_activity_snapshot(cx);
-                                }
-                                let procs = this.proc_snapshot.clone();
-                                let svcs = this.svc_snapshot.clone();
-                                this.activity_table.update(cx, |t, cx| {
-                                    t.delegate_mut().set_mode(next);
-                                    t.delegate_mut().set_data(procs, svcs);
-                                    t.refresh(cx);
-                                });
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label("All Processes"))
-                            .child(Tab::new().label("Network Active"))
-                            .child(Tab::new().label("Services")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div().w(px(260.)).child(
-                                    Input::new(&self.activity_search)
-                                        .small()
-                                        .cleanable(q_len > 0)
-                                        .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground)),
-                                ),
-                            )
-                            .child(
-                                Button::new("act-refresh")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_activity_snapshot(cx);
-                                        this.refresh_activity_snapshot(cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            // Selected Process Action & Inspector Strip
-            .when_some(selected_proc, |col, p| {
-                let icon = {
-                    let mut cache = self.icon_cache.borrow_mut();
-                    studio_app_icon(&mut cache, &p.path, &p.name, 22.0, cx)
-                };
-                let pid = p.pid;
-                let has_path = !p.path.is_empty();
-                let path_open = p.path.clone();
-                let p_insp = p.clone();
-                col.child(
-                    hairline_panel(cx)
-                        .px_4()
-                        .py_2p5()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_3()
-                                .child(
-                                    h_flex()
-                                        .gap_2p5()
-                                        .items_center()
-                                        .min_w_0()
-                                        .child(icon)
-                                        .child(
-                                            v_flex()
-                                                .min_w_0()
-                                                .child(
-                                                    h_flex()
-                                                        .gap_2()
-                                                        .items_center()
-                                                        .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(p.name.clone()))
-                                                        .child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes(p.ram_bytes)), None, cx)),
-                                                )
-                                                .when(has_path, |v| {
-                                                    v.child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(p.path.clone()))
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .child(
-                                            Button::new("sel-kill-all")
-                                                .danger()
-                                                .small()
-                                                .icon(IconName::Zap)
-                                                .label("End Entire App")
-                                                .on_click(cx.listener({
-                                                    let name = p.name.clone();
-                                                    move |this, _, _, cx| {
-                                                        match processes::terminate_all_by_name(&name) {
-                                                            Ok(msg) => {
-                                                                this.status_toast = Some(msg);
-                                                                this.status_is_err = false;
-                                                                this.selected_pid = None;
-                                                                this.refresh_activity_snapshot(cx);
-                                                            }
-                                                            Err(e) => {
-                                                                this.status_toast = Some(e);
-                                                                this.status_is_err = true;
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("sel-kill")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::CircleX)
-                                                .label("End PID")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    match processes::terminate_process(pid, false) {
-                                                        Ok(msg) => {
-                                                            this.status_toast = Some(msg);
-                                                            this.status_is_err = false;
-                                                            this.selected_pid = None;
-                                                            this.refresh_activity_snapshot(cx);
-                                                        }
-                                                        Err(e) => {
-                                                            this.status_toast = Some(e);
-                                                            this.status_is_err = true;
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("sel-kill-tree")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Trash)
-                                                .label("Kill Tree")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    match processes::terminate_process(pid, true) {
-                                                        Ok(msg) => {
-                                                            this.status_toast = Some(msg);
-                                                            this.selected_pid = None;
-                                                            this.refresh_activity_snapshot(cx);
-                                                        }
-                                                        Err(e) => this.status_toast = Some(e),
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .when(has_path, |row| {
-                                            row.child(
-                                                Button::new("sel-open-loc")
-                                                    .outline()
-                                                    .small()
-                                                    .icon(IconName::FolderOpen)
-                                                    .label("Open Folder")
-                                                    .on_click(move |_, _, _| processes::open_file_location(&path_open)),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("sel-inspect-pal")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Command)
-                                                .label("Inspect")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_palette_with(Some(PaletteInspect::Process(p_insp.clone())), cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-                )
-            })
-            // Selected Service Action & Inspector Strip
-            .when_some(selected_svc, |col, s| {
-                let running = s.state == ServiceState::Running;
-                let s_start = s.name.clone();
-                let s_stop = s.name.clone();
-                let s_restart = s.name.clone();
-                let s_insp = s.clone();
-                col.child(
-                    hairline_panel(cx)
-                        .px_4()
-                        .py_2p5()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_3()
-                                .child(
-                                    h_flex()
-                                        .gap_2p5()
-                                        .items_center()
-                                        .min_w_0()
-                                        .child(Icon::new(IconName::Server).small().text_color(if running { cx.theme().green } else { cx.theme().muted_foreground }))
-                                        .child(
-                                            v_flex()
-                                                .min_w_0()
-                                                .child(
-                                                    h_flex()
-                                                        .gap_2()
-                                                        .items_center()
-                                                        .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(s.display_name.clone()))
-                                                        .child(meta_chip(s.state.label(), Some(if running { cx.theme().green } else { cx.theme().muted_foreground }), cx)),
-                                                )
-                                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(s.name.clone())),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .when(!running, |row| {
-                                            row.child(
-                                                Button::new("sel-svc-start")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Play)
-                                                    .label("Start")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        match processes::control_service(&s_start, ServiceAction::Start) {
-                                                            Ok(msg) => {
-                                                                this.status_toast = Some(msg);
-                                                                this.refresh_activity_snapshot(cx);
-                                                                this.refresh_activity_snapshot(cx);
-                                                            }
-                                                            Err(e) => this.status_toast = Some(e),
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        })
-                                        .when(running, |row| {
-                                            row.child(
-                                                Button::new("sel-svc-stop")
-                                                    .danger()
-                                                    .small()
-                                                    .icon(IconName::Square)
-                                                    .label("Stop")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        match processes::control_service(&s_stop, ServiceAction::Stop) {
-                                                            Ok(msg) => {
-                                                                this.status_toast = Some(msg);
-                                                                this.refresh_activity_snapshot(cx);
-                                                                this.refresh_activity_snapshot(cx);
-                                                            }
-                                                            Err(e) => this.status_toast = Some(e),
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("sel-svc-restart")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::RefreshCw)
-                                                .label("Restart")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    match processes::control_service(&s_restart, ServiceAction::Restart) {
-                                                        Ok(msg) => {
-                                                            this.status_toast = Some(msg);
-                                                            this.refresh_activity_snapshot(cx);
-                                                            this.refresh_activity_snapshot(cx);
-                                                        }
-                                                        Err(e) => this.status_toast = Some(e),
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("sel-svc-insp")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Command)
-                                                .label("Inspect")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let bin = processes::query_service_binary(&s_insp.name);
-                                                    this.open_palette_with(
-                                                        Some(PaletteInspect::Service {
-                                                            entry: s_insp.clone(),
-                                                            binary_path: bin,
-                                                        }),
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                hairline_panel(cx)
-                    .relative()
-                    .w_full()
-                    .h(px(table_h))
-                    .p_2()
-                    .child(DataTable::new(&self.activity_table))
-                    .when(shown == 0, |panel| {
-                        panel.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    v_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_6()
-                                        .py_5()
-                                        .rounded_xl()
-                                        .bg(cx.theme().secondary.opacity(0.92))
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .child(Icon::new(IconName::AppWindow).size(px(22.)).text_color(cx.theme().muted_foreground))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(cx.theme().foreground)
-                                                .child(if q_len > 0 {
-                                                    "No items match your search"
-                                                } else if self.activity_mode == ActivityTabMode::NetworkActive {
-                                                    if capture_live { "No measured transfers right now" } else { capture_status }
-                                                } else {
-                                                    "Scanning running processes..."
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(if q_len > 0 {
-                                                    "Clear the filter box or search by name, service ID, or PID."
-                                                } else if self.activity_mode == ActivityTabMode::NetworkActive && !self.svc_installed {
-                                                    "Install the Windows Telemetry Service or switch to All Processes."
-                                                } else if self.activity_mode == ActivityTabMode::NetworkActive {
-                                                    if capture_live { "Apps appear here when a transfer is measured." } else { "All Processes still shows CPU and memory usage." }
-                                                } else {
-                                                    "Refresh the list to check for changes."
-                                                }),
-                                        ),
-                                ),
-                        )
-                    }),
-            )
-    }
 }
 
 impl Render for OmniStudio {
@@ -3273,13 +2837,27 @@ impl Render for OmniStudio {
             self.applied_pill_radius = radius;
             self.pill_radius_slider.update(cx, |slider, cx| slider.set_value(f32::from(radius), window, cx));
         }
-        if let Some(page)=self.pending_navigation.take() {
-            self.page=page;
-            self.scroll.reset();
-            if page==StudioPage::History { self.reload_history(); }
-            if page==StudioPage::Activity { self.refresh_activity_snapshot(cx); }
-            if page==StudioPage::Diagnostics { self.refresh_diagnostics(cx); }
+        if let Some(page) = self.pending_navigation.take() {
+            self.navigate_to_page(page, cx);
             window.activate_window();
+        }
+        if let Some(pid) = self.pending_filter_pid.take() {
+            let pid_text = pid.to_string();
+            if self.page == StudioPage::Diagnostics {
+                self.socket_filter = SocketFilter::All;
+                self.selected_socket = None;
+                self.socket_search.update(cx, |s, cx| s.set_value(pid_text, window, cx));
+            } else {
+                self.activity_mode = ActivityTabMode::AllProcesses;
+                self.selected_pid = Some(pid);
+                self.selected_service = None;
+                self.activity_search.update(cx, |s, cx| s.set_value(pid_text.clone(), window, cx));
+                self.activity_table.update(cx, |t, cx| {
+                    t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
+                    t.delegate_mut().set_filter(pid_text);
+                    t.refresh(cx);
+                });
+            }
         }
 
         if self.pending_ping_sync {
@@ -3299,6 +2877,16 @@ impl Render for OmniStudio {
             self.pending_root_focus = false;
             window.focus(&self.root_focus, cx);
         }
+        if let Some(target) = self.pending_search_focus.take() {
+            match target {
+                StudioPage::Diagnostics => {
+                    window.focus(&self.socket_search.focus_handle(cx), cx);
+                }
+                _ => {
+                    window.focus(&self.activity_search.focus_handle(cx), cx);
+                }
+            }
+        }
         self.kick_palette_anim(window, cx);
         let render_started = Instant::now();
         let latest_for_ease = self.snap.latest().unwrap_or_default();
@@ -3307,6 +2895,9 @@ impl Render for OmniStudio {
         } else {
             f32::NAN
         };
+        let ui_visible = self.is_ui_visible();
+        let ease_overview = ui_visible && self.cfg.animations && self.page == StudioPage::Overview;
+        let ease_hardware = ui_visible && self.cfg.animations && self.page == StudioPage::Hardware;
         let mut anim_needs_frame = false;
         let ease_step = |cur: &mut f32, target: f32, anim_on: bool, need_next: &mut bool| {
             if !anim_on || !target.is_finite() || !cur.is_finite() {
@@ -3321,15 +2912,15 @@ impl Render for OmniStudio {
                 }
             }
         };
-        ease_step(&mut self.display_cpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_CPU) != 0 { latest_for_ease.cpu_pct } else { f32::NAN }, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_ram, ram_target, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_gpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_GPU) != 0 { latest_for_ease.gpu_pct } else { f32::NAN }, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_cpu_temp, if latest_for_ease.cpu_temp_c > 0.0 { latest_for_ease.cpu_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_gpu_temp, if latest_for_ease.gpu_temp_c > 0.0 { latest_for_ease.gpu_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_soc_temp, if latest_for_ease.soc_temp_c > 0.0 { latest_for_ease.soc_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_board_temp, if latest_for_ease.board_temp_c > 0.0 { latest_for_ease.board_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_bat_temp, if latest_for_ease.battery_temp_c > 0.0 { latest_for_ease.battery_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
-        ease_step(&mut self.display_bat_health, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0 { latest_for_ease.battery_health_pct } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_cpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_CPU) != 0 { latest_for_ease.cpu_pct } else { f32::NAN }, ease_overview, &mut anim_needs_frame);
+        ease_step(&mut self.display_ram, ram_target, ease_overview, &mut anim_needs_frame);
+        ease_step(&mut self.display_gpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_GPU) != 0 { latest_for_ease.gpu_pct } else { f32::NAN }, ease_overview, &mut anim_needs_frame);
+        ease_step(&mut self.display_cpu_temp, if latest_for_ease.cpu_temp_c > 0.0 { latest_for_ease.cpu_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
+        ease_step(&mut self.display_gpu_temp, if latest_for_ease.gpu_temp_c > 0.0 { latest_for_ease.gpu_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
+        ease_step(&mut self.display_soc_temp, if latest_for_ease.soc_temp_c > 0.0 { latest_for_ease.soc_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
+        ease_step(&mut self.display_board_temp, if latest_for_ease.board_temp_c > 0.0 { latest_for_ease.board_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
+        ease_step(&mut self.display_bat_temp, if latest_for_ease.battery_temp_c > 0.0 { latest_for_ease.battery_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
+        ease_step(&mut self.display_bat_health, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0 { latest_for_ease.battery_health_pct } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
         if anim_needs_frame && !self.metric_animating {
             self.metric_animating = true;
             let view = cx.entity().clone();
@@ -3354,7 +2945,7 @@ impl Render for OmniStudio {
         let ambient_accent = cx.theme().primary;
         let latest = self.snap.latest().unwrap_or_default();
         let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds).filter(|_| self.snap.is_fresh());
-        let rate = |i: usize| rates.map(|r| format::speed(r[i] as f64, self.cfg.unit, self.cfg.decimals).to_string()).unwrap_or_else(|| "—".into());
+        let rate = |i: usize| rates.map(|r| format::speed_with_base(r[i] as f64, self.cfg.unit, self.cfg.decimals, self.cfg.limits.decimal_gb).to_string()).unwrap_or_else(|| "—".into());
         let fresh = self.snap.is_fresh();
         let view_pal = cx.entity().clone();
         let view_close = cx.entity().clone();
@@ -3380,10 +2971,23 @@ impl Render for OmniStudio {
             StudioPage::Designer => "Pill Studio",
             StudioPage::Settings => "Preferences",
         };
-        let status_label = if self.snap.iface_name.is_empty() || vw < 720.0 {
+        let status_label = if self.snap.iface_name.is_empty() || vw < 680.0 {
             if fresh { "Live".into() } else { "Standby".into() }
         } else {
             format!("{} · {}", if fresh { "Live" } else { "Standby" }, self.snap.iface_name)
+        };
+        let hdr_quota = self
+            .quota_usage
+            .iter()
+            .max_by(|a, b| a.fraction().total_cmp(&b.fraction()))
+            .filter(|u| u.fraction() >= 0.75);
+        let hdr_today = if fresh {
+            Some(format::bytes_with_unit(
+                self.snap.today_rx + self.snap.today_tx,
+                self.cfg.limits.decimal_gb,
+            ))
+        } else {
+            None
         };
 
         let root_el = v_flex()
@@ -3392,11 +2996,89 @@ impl Render for OmniStudio {
             .size_full()
             .relative()
             .bg(cx.theme().background)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.palette_open && this.palette_inspect.is_some() && ev.keystroke.key == "backspace" {
+                    this.palette_inspect = None;
+                    this.pending_kill = None;
+                    this.pending_palette_focus = true;
+                    cx.notify();
+                    return;
+                }
+                let mods = &ev.keystroke.modifiers;
+                if ev.keystroke.key == "space"
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && !mods.shift
+                {
+                    let typing = this.palette_open
+                        || this.activity_search.focus_handle(cx).is_focused(window)
+                        || this.socket_search.focus_handle(cx).is_focused(window)
+                        || this.ping_input.focus_handle(cx).is_focused(window);
+                    if !typing {
+                        match this.page {
+                            StudioPage::Overview => this.toggle_live_pause(cx),
+                            StudioPage::Activity => this.toggle_activity_pause(cx),
+                            _ => {}
+                        }
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
                 this.toggle_palette(cx);
             }))
-            .on_action(cx.listener(|this, _: &CloseHud, _, cx| {
-                if this.palette_open {
+            .on_action(cx.listener(|this, _: &SwitchTab1, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::Overview, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab2, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::Activity, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab3, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::Hardware, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab4, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::History, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab5, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::Diagnostics, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab6, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::Designer, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab7, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::Settings, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                if this.page == StudioPage::Diagnostics {
+                    this.pending_search_focus = Some(StudioPage::Diagnostics);
+                } else {
+                    if this.page != StudioPage::Activity {
+                        this.navigate_to_page(StudioPage::Activity, cx);
+                    }
+                    this.pending_search_focus = Some(StudioPage::Activity);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseHud, window, cx| {
+                if this.pending_kill.is_some() {
+                    this.pending_kill = None;
+                    cx.notify();
+                } else if this.palette_open {
                     if this.palette_inspect.is_some() {
                         this.palette_inspect = None;
                         this.pending_palette_focus = true;
@@ -3404,9 +3086,33 @@ impl Render for OmniStudio {
                     } else {
                         this.close_palette(cx);
                     }
+                } else if this.confirm_clear_history || this.confirm_reset_defaults {
+                    this.confirm_clear_history = false;
+                    this.confirm_reset_defaults = false;
+                    cx.notify();
+                } else if this.selected_pid.is_some()
+                    || this.selected_service.is_some()
+                    || this.selected_socket.is_some()
+                    || this.pinned_spike.is_some()
+                    || this.hist_pinned_hour.is_some()
+                {
+                    this.selected_pid = None;
+                    this.selected_service = None;
+                    this.selected_socket = None;
+                    this.pinned_spike = None;
+                    this.hist_pinned_hour = None;
+                    cx.notify();
+                } else if this.page == StudioPage::Activity && !this.activity_search.read(cx).value().is_empty() {
+                    this.activity_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    window.focus(&this.root_focus, cx);
+                    cx.notify();
+                } else if this.page == StudioPage::Diagnostics && !this.socket_search.read(cx).value().is_empty() {
+                    this.socket_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    window.focus(&this.root_focus, cx);
+                    cx.notify();
                 }
             }))
-            // Responsive TitleBar (single unified Brand + Active View breadcrumb + Live chip)
+            // Responsive TitleBar (Wordmark + Breadcrumb + Clickable Live Telemetry pills + Command Palette trigger)
             .child(
                 TitleBar::new()
                     .on_close_window(|_, _, _| {
@@ -3422,33 +3128,71 @@ impl Render for OmniStudio {
                             .gap_2()
                             .items_center()
                             .h_full()
-                            .child(div().h_full().flex().items_center().child(brand_mark(17.0)))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.5))
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
                                     .flex_shrink_0()
-                                    .line_height(px(17.0))
                                     .child("OmniMeter"),
                             )
-                            .when(vw >= 600.0, |bar| {
-                                bar.child(div().text_xs().text_color(cx.theme().muted_foreground.opacity(0.6)).child("/"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(page_title),
-                                    )
+                            .when(vw >= 480.0, |bar| {
+                                bar.child(
+                                    div()
+                                        .w(px(1.))
+                                        .h(px(12.))
+                                        .bg(cx.theme().border.opacity(0.75))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(page_title),
+                                )
                             })
-                            .when(vw >= 520.0, |bar| {
-                                bar.child(meta_chip(
-                                    &status_label,
-                                    Some(if fresh { cx.theme().green } else { cx.theme().yellow }),
-                                    cx,
-                                ))
+                            .when(vw >= 420.0, |bar| {
+                                let net_col = if fresh { cx.theme().green } else { cx.theme().yellow };
+                                let hover_bg = cx.theme().secondary_hover;
+                                bar.child(
+                                    h_flex()
+                                        .id("hdr-net-status")
+                                        .flex_shrink_0()
+                                        .h(px(20.))
+                                        .px_2()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded_full()
+                                        .bg(cx.theme().secondary.opacity(0.55))
+                                        .border_1()
+                                        .border_color(cx.theme().border.opacity(0.55))
+                                        .hover(move |s| {
+                                            s.bg(hover_bg)
+                                                .border_color(net_col.opacity(0.55))
+                                        })
+                                        .cursor_pointer()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Click to inspect Network & Ping").build(window, cx)
+                                        })
+                                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_to_page(StudioPage::Diagnostics, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(net_col))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground)
+                                                .child(status_label),
+                                        ),
+                                )
                             }),
                     )
                     .child(
@@ -3460,6 +3204,75 @@ impl Render for OmniStudio {
                             .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, cx| {
                                 window.prevent_default();
                                 cx.stop_propagation();
+                            })
+                            .when(vw >= 1040.0 && (hdr_quota.is_some() || hdr_today.is_some()), |bar| {
+                                if let Some(q) = hdr_quota {
+                                    let pct = (q.fraction() * 100.0).clamp(0.0, 999.0);
+                                    let q_col = if pct >= 95.0 { cx.theme().red } else { cx.theme().yellow };
+                                    bar.child(
+                                        h_flex()
+                                            .id("hdr-quota-pill")
+                                            .h(px(22.))
+                                            .px_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded_md()
+                                            .bg(q_col.opacity(0.14))
+                                            .border_1()
+                                            .border_color(q_col.opacity(0.45))
+                                            .hover(move |s| s.bg(q_col.opacity(0.22)))
+                                            .cursor_pointer()
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Data quota warning · Click for Data limits")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings_section = pages::SettingsSection::Quotas;
+                                                this.navigate_to_page(StudioPage::Settings, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_features(tabular_nums())
+                                                    .font_semibold()
+                                                    .text_color(q_col)
+                                                    .child(format!("Quota {pct:.0}%")),
+                                            ),
+                                    )
+                                } else if let Some(today) = hdr_today {
+                                    bar.child(
+                                        h_flex()
+                                            .id("hdr-today-pill")
+                                            .h(px(22.))
+                                            .px_2()
+                                            .items_center()
+                                            .rounded_md()
+                                            .bg(cx.theme().secondary.opacity(0.45))
+                                            .border_1()
+                                            .border_color(cx.theme().border.opacity(0.55))
+                                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                                            .cursor_pointer()
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Today's cumulative transfer · Click for Usage History")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.navigate_to_page(StudioPage::History, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_features(tabular_nums())
+                                                    .font_medium()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!("Today {today}")),
+                                            ),
+                                    )
+                                } else {
+                                    bar
+                                }
                             })
                             .child(
                                 Button::new("hdr-hud")
@@ -3483,19 +3296,26 @@ impl Render for OmniStudio {
                         let label_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
                         let collapsed_pill_alpha = (1.0 - t * 1.35).clamp(0.0, 1.0);
                         let show_labels = t > 0.16;
+                        let compact_h = vh < 640.0;
+                        let tight_h = vh < 560.0;
+                        let nav_item_h = if tight_h { 32.0 } else if compact_h { 35.0 } else { 40.0 };
+                        let nav_hdr_h = if compact_h { 18.0 } else { 24.0 };
+                        let nav_gap = if tight_h { 2.0 } else if compact_h { 3.0 } else { 4.0 };
+                        let nav_py = if tight_h { 6.0 } else if compact_h { 8.0 } else { 10.0 };
+                        let nav_div_py = if tight_h { 3.0 } else if compact_h { 4.0 } else { 7.0 };
                         let render_group = |title: &'static str,
                                             items: Vec<(StudioPage, &'static str, IconName)>,
                                             cx: &mut Context<Self>| {
                             v_flex()
                                 .w_full()
-                                .gap(px(4.))
+                                .gap(px(nav_gap))
                                 .child(
                                     h_flex()
                                         .w_full()
-                                        .h(px(24.))
+                                        .h(px(nav_hdr_h))
                                         .items_center()
                                         .when(show_labels, |h| {
-                                            h.px(px(6.)).child(
+                                            h.px(px(10.)).child(
                                                 div()
                                                     .text_size(px(11.))
                                                     .font_medium()
@@ -3551,7 +3371,7 @@ impl Render for OmniStudio {
                                         .id(("omni-nav-item", pg as usize))
                                         .cursor_pointer()
                                         .w_full()
-                                        .h(px(40.))
+                                        .h(px(nav_item_h))
                                         .rounded_lg()
                                         .border_1()
                                         .border_color(row_border)
@@ -3563,15 +3383,7 @@ impl Render for OmniStudio {
                                             el.tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.page = pg;
-                                            this.scroll.reset();
-                                            if pg == StudioPage::History {
-                                                this.reload_history();
-                                            } else if pg == StudioPage::Diagnostics {
-                                                this.refresh_diagnostics(cx);
-                                            } else if pg == StudioPage::Activity {
-                                                this.refresh_activity_snapshot(cx);
-                                            }
+                                            this.navigate_to_page(pg, cx);
                                             cx.notify();
                                         }))
                                         .child(
@@ -3589,7 +3401,7 @@ impl Render for OmniStudio {
                                                             .absolute()
                                                             .left(px(0.))
                                                             .w(px(3.))
-                                                            .h(px(16.))
+                                                            .h(px(if tight_h { 14. } else { 16. }))
                                                             .rounded_full()
                                                             .bg(cx.theme().primary),
                                                     )
@@ -3621,15 +3433,16 @@ impl Render for OmniStudio {
                             .h_full()
                             .overflow_hidden()
                             .px(px(12.))
-                            .py(px(10.))
+                            .py(px(nav_py))
                             .bg(cx.theme().sidebar)
                             .border_r_1()
                             .border_color(cx.theme().sidebar_border)
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .h(px(36.))
-                                    .mb(px(8.))
+                                    .h(px(if compact_h { 28. } else { 36. }))
+                                    .mb(px(if compact_h { 2. } else { 6. }))
+                                    .flex_shrink_0()
                                     .items_center()
                                     .justify_between()
                                     .overflow_hidden()
@@ -3638,7 +3451,7 @@ impl Render for OmniStudio {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .pl(px(6.))
+                                                .pl(px(10.))
                                                 .text_size(px(11.))
                                                 .font_semibold()
                                                 .text_color(cx.theme().muted_foreground.opacity(label_alpha))
@@ -3651,7 +3464,7 @@ impl Render for OmniStudio {
                                         div()
                                             .when(!show_labels, |d| d.w(px(40.)))
                                             .when(show_labels, |d| d.w(px(32.)))
-                                            .h(px(32.))
+                                            .h(px(if compact_h { 28. } else { 32. }))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
@@ -3662,19 +3475,36 @@ impl Render for OmniStudio {
                                                     .accessibility_label("Toggle navigation sidebar")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.sidebar_collapsed = !this.sidebar_collapsed;
+                                                        this.cfg.studio_sidebar_collapsed = this.sidebar_collapsed;
+                                                        this.persist_studio_ui_prefs();
                                                         cx.notify();
                                                     })),
                                             ),
                                     ),
                             )
-                            .child(render_group("Monitoring", telemetry_nav.to_vec(), cx))
-                            .child(div().h(px(8.)))
-                            .child(render_group("Studio", studio_nav.to_vec(), cx))
-                            .child(div().flex_1())
+                            .child(
+                                v_flex()
+                                    .id("omni-nav-scroll")
+                                    .w_full()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(render_group("Monitoring", telemetry_nav.to_vec(), cx))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .px(px(10.))
+                                            .py(px(nav_div_py))
+                                            .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45))),
+                                    )
+                                    .child(render_group("Studio", studio_nav.to_vec(), cx)),
+                            )
                             .child(if t < 0.72 {
                                 let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
                                 div()
                                     .id("rail-status-orb")
+                                    .flex_shrink_0()
+                                    .mt(px(if compact_h { 6. } else { 8. }))
                                     .w(px(40.))
                                     .h(px(36.))
                                     .flex()
@@ -3719,8 +3549,10 @@ impl Render for OmniStudio {
                                 let card_alpha = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
                                 v_flex()
                                     .w_full()
-                                    .p_2p5()
-                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .mt(px(if compact_h { 6. } else { 8. }))
+                                    .when(compact_h, |c| c.p_2().gap_1p5())
+                                    .when(!compact_h, |c| c.p_2p5().gap_2())
                                     .rounded_xl()
                                     .bg(cx.theme().muted.opacity(card_alpha))
                                     .border_1()
@@ -3749,59 +3581,72 @@ impl Render for OmniStudio {
                                                     .font_features(tabular_nums())
                                                     .font_medium()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(latest.ping_for_target(&self.cfg.ping_target).filter(|_| fresh).map(format::latency).unwrap_or_else(|| "—".into())),
+                                                    .child({
+                                                        if !fresh {
+                                                            "—".into()
+                                                        } else {
+                                                            match omnimeter_ipc::shm::TelemetrySample::recent_ping_for_target(&self.snap.samples, &self.cfg.ping_target, 2) {
+                                                                Some((ms, 0)) => format::latency(ms),
+                                                                Some((ms, missed)) => format!("{} · {missed}m", format::latency(ms)),
+                                                                None => "—".into(),
+                                                            }
+                                                        }
+                                                    }),
                                             ),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0p5()
-                                                    .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("DOWN"))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_features(tabular_nums())
-                                                            .font_semibold()
-                                                            .text_color(cx.theme().chart_1)
-                                                            .truncate()
-                                                            .child(rate(0)),
-                                                    ),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .items_end()
-                                                    .gap_0p5()
-                                                    .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("UP"))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_features(tabular_nums())
-                                                            .font_semibold()
-                                                            .text_color(cx.theme().chart_2)
-                                                            .truncate()
-                                                            .child(rate(1)),
-                                                    ),
-                                            ),
-                                    )
+                                    .when(self.page != StudioPage::Overview, |card| {
+                                        card.child(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
+                                                        .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("DOWN"))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_features(tabular_nums())
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().chart_1)
+                                                                .truncate()
+                                                                .child(rate(0)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .items_end()
+                                                        .gap_0p5()
+                                                        .child(div().text_size(px(9.5)).font_medium().text_color(cx.theme().muted_foreground).child("UP"))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_features(tabular_nums())
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().chart_2)
+                                                                .truncate()
+                                                                .child(rate(1)),
+                                                        ),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         h_flex()
                                             .pt_1p5()
                                             .border_t_1()
                                             .border_color(cx.theme().border.opacity(0.55))
                                             .justify_between()
+                                            .gap_1p5()
                                             .text_size(px(10.5))
                                             .font_features(tabular_nums())
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(div().child(if fresh { format!("Day {}", format::bytes(self.snap.today_rx + self.snap.today_tx)) } else { "Day —".into() }))
-                                            .child(div().child(if fresh { format!("Mo {}", format::bytes(self.snap.month_rx + self.snap.month_tx)) } else { "Mo —".into() })),
+                                            .child(div().truncate().child(if fresh { format!("Day {}", format::bytes_with_unit(self.snap.today_rx + self.snap.today_tx, self.cfg.limits.decimal_gb)) } else { "Day —".into() }))
+                                            .child(div().truncate().child(if fresh { format!("Mo {}", format::bytes_with_unit(self.snap.month_rx + self.snap.month_tx, self.cfg.limits.decimal_gb)) } else { "Mo —".into() })),
                                     )
                                     .into_any_element()
                             })
@@ -3836,62 +3681,72 @@ impl Render for OmniStudio {
                                     .size_full(),
                                 )
                             })
-                            .child(
-                                div()
-                                    .id("studio-scroll")
-                                    .size_full()
-                                    .track_scroll(&self.scroll.handle)
-                                    .overflow_y_scroll()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_h_full()
-                                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                                                if this.cfg.animations {
-                                                    this.scroll.on_wheel(ev, window, cx, |s| &mut s.scroll);
-                                                }
-                                            }))
-                                            .map(|this| match self.page {
-                                                StudioPage::Overview if !fresh => this.child(
-                                                    surface_card(cx).m_6().max_w(px(580.)).items_start()
-                                                        .child(accent_icon(IconName::Activity, cx.theme().yellow, 42.0))
-                                                        .child(div().text_2xl().font_semibold().child(if self.snap.samples.is_empty() { "Waiting for telemetry" } else { "Telemetry interrupted" }))
-                                                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Studio will resume live readings when the agent publishes a sample."))
-                                                        .child(h_flex().gap_2().flex_wrap()
-                                                            .child(Button::new("offline-start").primary().small().label("Start agent")
+                            .when(self.page == StudioPage::Designer, |host| {
+                                host.child(div().id("designer-host").size_full().child(self.render_designer(content_width, cx)))
+                            })
+                            .when(self.page != StudioPage::Designer, |host| {
+                                host.child(
+                                    div()
+                                        .id("studio-scroll")
+                                        .size_full()
+                                        .track_scroll(&self.scroll.handle)
+                                        .overflow_y_scroll()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_h_full()
+                                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                                                    if this.cfg.animations {
+                                                        this.scroll.on_wheel(ev, window, cx, |s| &mut s.scroll);
+                                                    }
+                                                }))
+                                                .map(|this| match self.page {
+                                                    StudioPage::Overview if !fresh => this.child(
+                                                        surface_card(cx).m_6().max_w(px(580.)).items_start()
+                                                            .child(accent_icon(IconName::Activity, cx.theme().yellow, 42.0))
+                                                            .child(div().text_2xl().font_semibold().child(if self.snap.samples.is_empty() { "Waiting for telemetry" } else { "Telemetry interrupted" }))
+                                                            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Studio will resume live readings when the agent publishes a sample."))
+                                                            .child(h_flex().gap_2().flex_wrap()
+                                                                .child(Button::new("offline-start").primary().small().label("Start agent")
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.launch_agent();
+                                                                        cx.notify();
+                                                                    })))
+                                                                .child(Button::new("offline-history").outline().small().label("View usage history")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.launch_agent();
+                                                                    this.navigate_to_page(StudioPage::History, cx);
                                                                     cx.notify();
-                                                                })))
-                                                            .child(Button::new("offline-history").outline().small().label("View usage history")
-                                                            .on_click(cx.listener(|this, _, _, cx| { this.page = StudioPage::History; this.reload_history(); cx.notify(); }))))
-                                                ),
-                                                StudioPage::Overview => this.child(self.render_overview(content_width, cx)),
-                                                StudioPage::Activity => this.child(self.render_activity(content_width, vh, cx)),
-                                                StudioPage::Hardware => this.child(self.render_hardware(content_width, cx)),
-                                                StudioPage::History => this.child(self.render_history(content_width, cx)),
-                                                StudioPage::Diagnostics => this.child(self.render_diagnostics(content_width, cx)),
-                                                StudioPage::Designer => this.child(self.render_designer(content_width, cx)),
-                                                StudioPage::Settings => this.child(self.render_settings(content_width, cx)),
-                                            }),
+                                                                }))))
+                                                    ),
+                                                    StudioPage::Overview => this.child(self.render_overview(content_width, cx)),
+                                                    StudioPage::Activity => this.child(self.render_activity(content_width, vh, cx)),
+                                                    StudioPage::Hardware => this.child(self.render_hardware(content_width, cx)),
+                                                    StudioPage::History => this.child(self.render_history(content_width, cx)),
+                                                    StudioPage::Diagnostics => this.child(self.render_diagnostics(content_width, cx)),
+                                                    StudioPage::Designer => this,
+                                                    StudioPage::Settings => this.child(self.render_settings(content_width, cx)),
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div().absolute().inset_0().child(
+                                        Scrollbar::new(&self.scroll.handle)
+                                            .id("studio-scrollbar")
+                                            .axis(ScrollbarAxis::Vertical)
+                                            .viewport_from_layout(),
                                     ),
-                            )
-                            .child(
-                                div().absolute().inset_0().child(
-                                    Scrollbar::new(&self.scroll.handle)
-                                        .id("studio-scrollbar")
-                                        .axis(ScrollbarAxis::Vertical)
-                                        .viewport_from_layout(),
-                                ),
-                            ),
+                                )
+                            }),
                     ),
             )
             // Global In-Window Command Palette Modal Overlay (Smooth fade/slide open & close; Ctrl+K, Esc, backdrop, or [X])
             .when(self.palette_open || self.palette_t > 0.01, |root| {
                 let t = self.palette_t.clamp(0.0, 1.0);
                 let ease = t * t * (3.0 - 2.0 * t);
-                let modal_w = (vw - 32.0).clamp(400.0, 760.0);
-                let modal_h = (vh - 56.0).clamp(360.0, 620.0);
+                let (pref_w, pref_h) = self.cfg.palette_dimensions(true);
+                let top_pad = if vh < 620.0 { 42.0 } else { 58.0 };
+                let modal_w = pref_w.min((vw - 24.0).max(340.0)).max(340.0);
+                let modal_h = pref_h.min((vh - top_pad - 12.0).max(280.0)).max(280.0);
                 let view_insp = cx.entity().clone();
                 let view_query = cx.entity().clone();
                 root.child(
@@ -3904,7 +3759,7 @@ impl Render for OmniStudio {
                         .flex()
                         .justify_center()
                         .items_start()
-                        .pt(px(58.0 + 8.0 * (1.0 - ease)))
+                        .pt(px(top_pad + 8.0 * (1.0 - ease)))
                         .child(
                             div()
                                 .id("palette-dialog-box")
@@ -3925,9 +3780,11 @@ impl Render for OmniStudio {
                                         procs: &self.proc_snapshot,
                                         svcs: &self.svc_snapshot,
                                         inspect: self.palette_inspect.as_ref(),
+                                        pending_kill: self.pending_kill.as_ref(),
                                         icon_cache: &self.icon_cache,
                                         status_msg: self.status_toast.as_deref(),
                                         status_is_err: self.status_is_err,
+                                        list_max_h: (modal_h - 154.0).max(180.0),
                                     },
                                     move |act, window, cx| {
                                         view_pal.update(cx, |this, cx| this.handle_palette_confirm(act, window, cx));
@@ -3936,7 +3793,10 @@ impl Render for OmniStudio {
                                         view_insp.update(cx, |this, cx| this.handle_palette_inspect_cmd(cmd, window, cx));
                                     }),
                                     move |cx| {
-                                        view_query.update(cx, |_, cx| cx.notify());
+                                        view_query.update(cx, |this, cx| {
+                                            this.pending_kill = None;
+                                            cx.notify();
+                                        });
                                     },
                                     move |_, cx| {
                                         view_close.update(cx, |this, cx| this.close_palette(cx));
@@ -3980,6 +3840,8 @@ impl Render for OmniStudio {
                         .child(Button::new("toast-close").outline().xsmall().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
                             this.status_toast = None;
                             this.status_is_err = false;
+                            this.toast_seen_msg = None;
+                            this.toast_expires_at = None;
                             cx.notify();
                         }))),
                 )
@@ -3989,10 +3851,106 @@ impl Render for OmniStudio {
     }
 }
 
-fn set_windows_icon(window: &Window) {
+fn window_hwnd(window: &Window) -> Option<HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
+    Some(HWND(handle.hwnd.get() as *mut _))
+}
+
+fn hwnd_is_hidden_or_minimized(hwnd_raw: Option<isize>) -> bool {
+    let Some(raw) = hwnd_raw else { return false };
+    let hwnd = HWND(raw as *mut _);
+    unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+}
+
+fn restore_studio_hwnd(hwnd_raw: Option<isize>) {
+    let Some(raw) = hwnd_raw else { return };
+    let hwnd = HWND(raw as *mut _);
+    unsafe {
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn window_restore_rect(window: &Window) -> Option<(i32, i32, i32, i32)> {
+    let b = window.window_bounds().get_bounds();
+    let w = f32::from(b.size.width).round() as i32;
+    let h = f32::from(b.size.height).round() as i32;
+    if w < 640 || h < 520 {
+        return None;
+    }
+    Some((
+        f32::from(b.origin.x).round() as i32,
+        f32::from(b.origin.y).round() as i32,
+        w,
+        h,
+    ))
+}
+
+fn clamp_rect_to_displays(
+    saved: (i32, i32, i32, i32),
+    displays: &[(i32, i32, i32, i32)],
+) -> Option<(i32, i32, i32, i32)> {
+    let (sx, sy, sw, sh) = saved;
+    if sw < 640 || sh < 520 || displays.is_empty() {
+        return None;
+    }
+    let sx2 = sx.saturating_add(sw);
+    let sy2 = sy.saturating_add(sh);
+    let cx = sx + sw / 2;
+    let cy = sy + sh / 2;
+    let target = displays
+        .iter()
+        .copied()
+        .max_by_key(|&(dx, dy, dw, dh)| {
+            let ix = (sx2.min(dx + dw) - sx.max(dx)).max(0) as i64;
+            let iy = (sy2.min(dy + dh) - sy.max(dy)).max(0) as i64;
+            let area = ix * iy;
+            let dcx = (cx - (dx + dw / 2)) as i64;
+            let dcy = (cy - (dy + dh / 2)) as i64;
+            let dist_sq = dcx * dcx + dcy * dcy;
+            (area > 0, area, -dist_sq)
+        })?;
+    let (vx, vy, vw, vh) = target;
+    let w = sw.clamp(640, vw.max(640));
+    let h = sh.clamp(520, vh.max(520));
+    let x = sx.clamp(vx, vx.saturating_add((vw - w).max(0)));
+    let y = sy.clamp(vy, vy.saturating_add((vh - h).max(0)));
+    Some((x, y, w, h))
+}
+
+fn restored_studio_bounds(saved: Option<(i32, i32, i32, i32)>, cx: &App) -> WindowBounds {
+    if let Some(rect) = saved {
+        let displays: Vec<(i32, i32, i32, i32)> = cx
+            .displays()
+            .into_iter()
+            .map(|d| {
+                let b = d.visible_bounds();
+                (
+                    f32::from(b.origin.x).round() as i32,
+                    f32::from(b.origin.y).round() as i32,
+                    f32::from(b.size.width).round() as i32,
+                    f32::from(b.size.height).round() as i32,
+                )
+            })
+            .filter(|(_, _, w, h)| *w >= 320 && *h >= 240)
+            .collect();
+        if let Some((x, y, w, h)) = clamp_rect_to_displays(rect, &displays) {
+            return WindowBounds::Windowed(Bounds::new(
+                Point::new(px(x as f32), px(y as f32)),
+                size(px(w as f32), px(h as f32)),
+            ));
+        }
+    }
+    WindowBounds::centered(None, size(px(1240.), px(820.)), cx)
+}
+
+fn set_windows_icon(window: &Window) {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -4000,9 +3958,7 @@ fn set_windows_icon(window: &Window) {
         SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
-    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    let Some(hwnd) = window_hwnd(window) else { return };
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return };
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -4027,6 +3983,21 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(|s| StudioPage::from_name(s))
         .unwrap_or(StudioPage::Overview);
+    let filter_pid = args
+        .iter()
+        .position(|a| a == "--pid")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<u32>().ok());
+    let section = args
+        .iter()
+        .position(|a| a == "--section")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let initial_req = StudioNavRequest {
+        page,
+        filter_pid,
+        section,
+    };
 
     let instance_lock = if !is_hud {
         omnimeter_ipc::locking::SharedLock::new(&format!("Local\\OmniMeter.Studio{}",omnimeter_ipc::instance_suffix()))
@@ -4040,7 +4011,7 @@ fn main() {
             Some(guard)=>Some(guard),
             None=>{
                 for _ in 0..20 {
-                    if control::request_studio(page).is_ok_and(|r|r.ok) { return; }
+                    if control::request_studio_target(&initial_req).is_ok_and(|r| r.ok) { return; }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 omnimeter_core::sys::log("Existing Studio did not accept navigation");
@@ -4049,10 +4020,13 @@ fn main() {
         }
     } else { None };
     if !is_hud {
-        control::spawn_studio_server(|page| {
+        control::spawn_studio_target_server(|req| {
             match STUDIO_NAVIGATION.lock() {
-                Ok(mut pending)=>{*pending=Some(page);control::ControlReply::ok("Studio navigation requested")}
-                Err(_)=>control::ControlReply::err("Studio navigation unavailable"),
+                Ok(mut pending) => {
+                    *pending = Some(req);
+                    control::ControlReply::ok("Studio navigation requested")
+                }
+                Err(_) => control::ControlReply::err("Studio navigation unavailable"),
             }
         });
     }
@@ -4072,6 +4046,14 @@ fn main() {
             KeyBinding::new("alt-f4", QuitStudio, None),
             KeyBinding::new("ctrl-k", TogglePalette, None),
             KeyBinding::new("escape", CloseHud, None),
+            KeyBinding::new("ctrl-1", SwitchTab1, None),
+            KeyBinding::new("ctrl-2", SwitchTab2, None),
+            KeyBinding::new("ctrl-3", SwitchTab3, None),
+            KeyBinding::new("ctrl-4", SwitchTab4, None),
+            KeyBinding::new("ctrl-5", SwitchTab5, None),
+            KeyBinding::new("ctrl-6", SwitchTab6, None),
+            KeyBinding::new("ctrl-7", SwitchTab7, None),
+            KeyBinding::new("ctrl-f", FocusSearch, None),
         ]);
         cx.on_action(|_: &QuitStudio, cx: &mut App| {
             if !config::load().keep_background_on_close {
@@ -4095,9 +4077,10 @@ fn main() {
             if let Some(r) = BusReader::open() {
                 let _ = r.read_if_changed(None, &mut snap);
             }
+            let (hud_w, hud_h) = cfg.palette_dimensions(false);
             let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(710.), px(580.)), cx)),
-                window_min_size: Some(size(px(480.), px(440.))),
+                window_bounds: Some(WindowBounds::centered(None, size(px(hud_w), px(hud_h)), cx)),
+                window_min_size: Some(size(px(400.), px(340.))),
                 kind: WindowKind::PopUp,
                 window_background: gpui_kit::WindowBackgroundAppearance::Transparent,
                 titlebar: None,
@@ -4149,8 +4132,9 @@ fn main() {
                 view
             });
         } else {
+            let initial_bounds = restored_studio_bounds(cfg.studio_bounds, cx);
             let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(820.)), cx)),
+                window_bounds: Some(initial_bounds),
                 window_min_size: Some(size(px(640.), px(520.))),
                 ..TitleBar::window_options()
             };
@@ -4159,8 +4143,69 @@ fn main() {
                 window.set_window_title("OmniMeter");
                 set_windows_icon(window);
                 theme_engine::apply_preset(cfg.theme, Some(window), cx);
-                cx.new(|cx| OmniStudio::new(page, window, cx))
+                cx.new(|cx| OmniStudio::new(initial_req, window, cx))
             });
         }
     });
+}
+
+fn load_today_app_map(exclude_lan: bool) -> HashMap<String, (u64, u64)> {
+    let mut map: HashMap<String, (u64, u64)> = HashMap::new();
+    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+        return map;
+    };
+    let k = tsdb::day_key(Local::now().date_naive());
+    for app in tsdb::apps_between(&db, &k, &k) {
+        let (rx, tx) = if exclude_lan { (app.wan_rx, app.wan_tx) } else { (app.rx, app.tx) };
+        if rx + tx == 0 {
+            continue;
+        }
+        let full = app.key.to_ascii_lowercase();
+        let base = app.key.rsplit(['\\', '/']).next().unwrap_or(&app.key).to_ascii_lowercase();
+        map.entry(full.clone()).and_modify(|e| { e.0 += rx; e.1 += tx; }).or_insert((rx, tx));
+        if base != full {
+            map.entry(base).and_modify(|e| { e.0 += rx; e.1 += tx; }).or_insert((rx, tx));
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_rect_to_displays, ActivityTabMode, ActivityTable};
+    use crate::app_icons::AppIconCache;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn clamps_offscreen_saved_bounds_onto_nearest_display() {
+        let displays = [(0, 0, 1920, 1032)];
+        // Monitor 2 was disconnected at x = 2200
+        let clamped = clamp_rect_to_displays((2200, 150, 1240, 820), &displays).unwrap();
+        assert_eq!(clamped, (680, 150, 1240, 820));
+
+        // Oversized window shrinks into work area while respecting minimums
+        let shrunk = clamp_rect_to_displays((-200, -100, 2600, 1600), &displays).unwrap();
+        assert_eq!(shrunk, (0, 0, 1920, 1032));
+    }
+
+    #[test]
+    fn activity_table_preserves_resized_column_widths_across_tabs() {
+        let cache = Rc::new(RefCell::new(AppIconCache::default()));
+        let mut table = ActivityTable::new(cache);
+        table.save_column_widths(&[325.0, 80.0, 110.0, 105.0, 115.0, 170.0, 100.0, 95.0]);
+
+        table.set_mode(ActivityTabMode::Services);
+        assert_eq!(table.columns.len(), 4);
+        table.save_column_widths(&[360.0, 240.0, 120.0, 96.0]);
+
+        table.set_mode(ActivityTabMode::ByApp);
+        assert_eq!(table.columns[0].width.as_f32(), 325.0);
+        assert_eq!(table.columns[5].width.as_f32(), 170.0);
+        assert_eq!(table.columns[7].width.as_f32(), 95.0);
+
+        table.set_mode(ActivityTabMode::Services);
+        assert_eq!(table.columns[0].width.as_f32(), 360.0);
+        assert_eq!(table.columns[1].width.as_f32(), 240.0);
+    }
 }

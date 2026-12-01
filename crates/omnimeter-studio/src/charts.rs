@@ -7,6 +7,7 @@
 //! Coral/Indigo `HistoryTrafficChart` plus Catmull-Rom `SparklineCurve`
 //! canvases for the Pill Designer preview and Diagnostics latency chart.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme;
@@ -580,7 +581,7 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
 
         for (i, s) in self.series.iter().enumerate() {
             let v = (s.y)(d);
-            let txt = if !v.is_finite() { "No sample".into() } else if let Some(fmt) = &self.tooltip_value {
+            let txt = if !v.is_finite() { "Standby / No sample".into() } else if let Some(fmt) = &self.tooltip_value {
                 fmt(d, i, v)
             } else {
                 (self.y_tick_format)(v)
@@ -592,11 +593,43 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
     }
 }
 
+/// Recorded bar geometry from the last [`StackedTrafficChart`] paint pass so outer
+/// pointer handlers can hit-test clicked bars without duplicating scale constants.
+#[derive(Clone, Copy, Debug)]
+pub struct BandHitTest {
+    pub bounds: Bounds<Pixels>,
+    pub y_label_gap: f32,
+    pub count: usize,
+}
+
+impl BandHitTest {
+    /// Returns the bar index under `window_pos`, or `None` when outside the plot area.
+    pub fn index_at(&self, window_pos: Point<Pixels>) -> Option<usize> {
+        if self.count == 0 {
+            return None;
+        }
+        let local_x = (window_pos.x - self.bounds.origin.x).as_f32();
+        let local_y = (window_pos.y - self.bounds.origin.y).as_f32();
+        let total_w = self.bounds.size.width.as_f32();
+        let height = self.bounds.size.height.as_f32() - chart_axis_gap();
+        let w = total_w - self.y_label_gap;
+        if w < 12.0 || height < 12.0 || local_x < self.y_label_gap || local_x > total_w || local_y < 0.0 || local_y > height {
+            return None;
+        }
+        let band_scale = ScaleBand::new(0..self.count, [self.y_label_gap, self.y_label_gap + w])
+            .padding_inner(0.32)
+            .padding_outer(0.18);
+        let ix = band_scale.nearest_index(local_x);
+        (ix < self.count).then_some(ix)
+    }
+}
+
 /// Stacked bar plot for History Traffic (Download bottom in primary Coral, Upload
 /// stacked on top in cool steel-blue `chart_2`) with zero duplicate Y ticks and
 /// rich Down + Up + Total tooltips.
 pub struct StackedTrafficChart<T: 'static> {
     interactive: bool,
+    decimal_gb: bool,
     id: ElementId,
     data: Vec<T>,
     band: Rc<dyn Fn(&T) -> SharedString>,
@@ -608,6 +641,7 @@ pub struct StackedTrafficChart<T: 'static> {
     hover_index: Option<usize>,
     hover_focus: f32,
     pinned_index: Option<usize>,
+    hit_out: Option<Rc<RefCell<Option<BandHitTest>>>>,
 }
 
 impl<T: 'static> StackedTrafficChart<T> {
@@ -625,6 +659,7 @@ impl<T: 'static> StackedTrafficChart<T> {
         let band_rc: Rc<dyn Fn(&T) -> SharedString> = Rc::new(band);
         Self {
             interactive: true,
+            decimal_gb: false,
             id: id.into(),
             data: data.into_iter().collect(),
             band: band_rc.clone(),
@@ -636,6 +671,7 @@ impl<T: 'static> StackedTrafficChart<T> {
             hover_index: None,
             hover_focus: 0.0,
             pinned_index: None,
+            hit_out: None,
         }
     }
 
@@ -644,8 +680,18 @@ impl<T: 'static> StackedTrafficChart<T> {
         self
     }
 
+    pub fn decimal_gb(mut self, decimal_gb: bool) -> Self {
+        self.decimal_gb = decimal_gb;
+        self
+    }
+
     pub fn pinned_index(mut self, idx: Option<usize>) -> Self {
         self.pinned_index = idx;
+        self
+    }
+
+    pub fn band_hit_test(mut self, out: Rc<RefCell<Option<BandHitTest>>>) -> Self {
+        self.hit_out = Some(out);
         self
     }
 
@@ -700,7 +746,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let mut max_w = MIN_VALUE_AXIS_GAP;
         for i in 0..5 {
             let val = hi * (1.0 - i as f64 / 4.0);
-            let txt = format_axis_bytes(val.max(0.0));
+            let txt = format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb);
             max_w = max_w.max(measure_text_width(&txt, px(TEXT_SIZE), window) + TEXT_GAP * 3.0);
         }
         self.y_label_gap = max_w;
@@ -718,6 +764,13 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
     }
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        if let Some(hit) = &self.hit_out {
+            *hit.borrow_mut() = Some(BandHitTest {
+                bounds,
+                y_label_gap: self.y_label_gap,
+                count: self.data.len(),
+            });
+        }
         let Some((band_scale, y_scale, (lo, hi, top_pad, height))) = self.scales(bounds) else {
             return;
         };
@@ -743,14 +796,17 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
 
         let bw = band_scale.band_width().min(32.0);
         let n = self.data.len();
-        let step = if n > 14 { 2 } else { 1 };
+        let max_labels = (plot_bounds.size.width.as_f32() / 34.0).floor().max(3.0) as usize;
+        let step = n.div_ceil(max_labels).max(1);
         let label_color = cx.theme().muted_foreground;
         let x_labels: Vec<AxisText> = self
             .data
             .iter()
             .enumerate()
             .filter_map(|(i, d)| {
-                if i % step != 0 && i != n - 1 {
+                let is_step = i % step == 0;
+                let last_far_enough = i + 1 == n && (i % step >= (step + 1) / 2);
+                if !is_step && !last_far_enough {
                     return None;
                 }
                 let tx = band_scale.tick(&i)? + band_scale.band_width() * 0.5 - left;
@@ -869,7 +925,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let y_labels = ticks
             .into_iter()
             .map(|(val, y)| {
-                let txt = format_axis_bytes(val.max(0.0));
+                let txt = format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb);
                 let top = (y - TEXT_SIZE / 2.0).clamp(0.0, (height - TEXT_SIZE).max(0.0));
                 Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color).align(TextAlign::Right)
             })
@@ -922,32 +978,34 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
 }
 
 /// Formats byte Y-axis tick values without integer-truncation collisions (e.g. "0", "250M", "1.2G").
-pub fn format_axis_bytes(b: f64) -> SharedString {
+/// Formats byte Y-axis tick values respecting binary (`1024`) vs decimal (`1000`) units.
+pub fn format_axis_bytes_with_unit(b: f64, decimal_gb: bool) -> SharedString {
     if b <= 1.0 {
         return "0".into();
     }
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
-    if b >= TB {
-        format!("{:.1}T", b / TB).into()
-    } else if b >= GB {
-        let g = b / GB;
+    let base: f64 = if decimal_gb { 1000.0 } else { 1024.0 };
+    let kb = base;
+    let mb = kb * base;
+    let gb = mb * base;
+    let tb = gb * base;
+    if b >= tb {
+        format!("{:.1}T", b / tb).into()
+    } else if b >= gb {
+        let g = b / gb;
         if (g - g.round()).abs() < 0.06 {
             format!("{:.0}G", g).into()
         } else {
             format!("{:.1}G", g).into()
         }
-    } else if b >= MB {
-        let m = b / MB;
+    } else if b >= mb {
+        let m = b / mb;
         if m >= 100.0 || (m - m.round()).abs() < 0.08 {
             format!("{:.0}M", m).into()
         } else {
             format!("{:.1}M", m).into()
         }
-    } else if b >= KB {
-        format!("{:.0}K", b / KB).into()
+    } else if b >= kb {
+        format!("{:.0}K", b / kb).into()
     } else {
         format!("{:.0}B", b).into()
     }
@@ -1099,16 +1157,23 @@ pub fn smooth_sparkline(
 
 #[cfg(test)]
 mod tests {
-    use super::{TelemetryAreaChart, format_axis_bytes};
+    use super::{TelemetryAreaChart, format_axis_bytes_with_unit};
 
     #[test]
     fn history_axis_ticks_avoid_integer_collisions() {
-        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-        let ticks: Vec<String> = [0.0, 0.9 * GB, 1.3 * GB, 2.0 * GB, 3.4 * GB]
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let ticks: Vec<String> = [0.0, 0.9 * GIB, 1.3 * GIB, 2.0 * GIB, 3.4 * GIB]
             .into_iter()
-            .map(|v| format_axis_bytes(v).to_string())
+            .map(|v| format_axis_bytes_with_unit(v, false).to_string())
             .collect();
         assert_eq!(ticks, vec!["0", "922M", "1.3G", "2G", "3.4G"]);
+
+        const GB: f64 = 1_000_000_000.0;
+        let dec_ticks: Vec<String> = [0.0, 0.9 * GB, 1.3 * GB, 2.0 * GB, 3.4 * GB]
+            .into_iter()
+            .map(|v| format_axis_bytes_with_unit(v, true).to_string())
+            .collect();
+        assert_eq!(dec_ticks, vec!["0", "900M", "1.3G", "2G", "3.4G"]);
     }
 
     #[test]
@@ -1122,5 +1187,21 @@ mod tests {
         assert_eq!(vals, vec![100.0, 75.0, 50.0, 25.0, 0.0]);
         assert!((ys[0] - 8.0).abs() < 1e-3);
         assert!((ys[4] - 189.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn band_hit_test_maps_bars_and_ignores_gutters() {
+        use super::BandHitTest;
+        use gpui_kit::{Bounds, point, px, size};
+        let hit = BandHitTest {
+            bounds: Bounds::new(point(px(100.0), px(200.0)), size(px(340.0), px(200.0))),
+            y_label_gap: 40.0,
+            count: 3,
+        };
+        assert_eq!(hit.index_at(point(px(120.0), px(250.0))), None); // Left Y-axis gutter
+        assert_eq!(hit.index_at(point(px(200.0), px(395.0))), None); // Bottom X-axis gutter
+        assert_eq!(hit.index_at(point(px(160.0), px(260.0))), Some(0));
+        assert_eq!(hit.index_at(point(px(290.0), px(260.0))), Some(1));
+        assert_eq!(hit.index_at(point(px(410.0), px(260.0))), Some(2));
     }
 }
