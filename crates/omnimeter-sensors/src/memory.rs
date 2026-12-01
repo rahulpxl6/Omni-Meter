@@ -70,12 +70,12 @@ pub fn smbios_ram_speed_mts() -> u32 {
     }
     let mut buf = vec![0u8; size as usize];
     let got = unsafe { GetSystemFirmwareTable(RSMB, 0, Some(&mut buf)) };
-    if got < 16 {
+    if got < 16 || got > size {
         return 0;
     }
     let data = &buf[8..got as usize];
     let mut i = 0usize;
-    let mut best_speed = 0u32;
+    let mut common_speed = None;
     while i + 4 <= data.len() {
         let typ = data[i];
         let len = data[i + 1] as usize;
@@ -85,13 +85,9 @@ pub fn smbios_ram_speed_mts() -> u32 {
         if typ == 17 && len >= 0x17 {
             let size_mb = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
             if size_mb != 0 && size_mb != 0xFFFF {
-                let speed = u16::from_le_bytes([data[i + 0x15], data[i + 0x16]]) as u32;
-                let conf_speed = if len >= 0x22 {
-                    u16::from_le_bytes([data[i + 0x20], data[i + 0x21]]) as u32
-                } else {
-                    0
-                };
-                best_speed = best_speed.max(conf_speed.max(speed));
+                let configured = configured_speed(&data[i..i + len]);
+                if common_speed.is_some_and(|previous| previous != configured) { return 0; }
+                common_speed = Some(configured);
             }
         }
         let mut next = i + len;
@@ -100,7 +96,31 @@ pub fn smbios_ram_speed_mts() -> u32 {
         }
         i = next + 2;
     }
-    best_speed
+    common_speed.unwrap_or(0)
+}
+
+fn configured_speed(device: &[u8]) -> u32 {
+    let Some(bytes) = device.get(0x20..0x22) else { return 0 };
+    match u16::from_le_bytes([bytes[0], bytes[1]]) {
+        u16::MAX => device.get(0x58..0x5c)
+            .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) & 0x7fff_ffff)
+            .unwrap_or(0),
+        speed => u32::from(speed),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn configured_speed_respects_downclock_and_extended_field() {
+    let mut module = [0u8; 0x5c];
+    module[0x15..0x17].copy_from_slice(&6400u16.to_le_bytes());
+    assert_eq!(configured_speed(&module), 0);
+    module[0x20..0x22].copy_from_slice(&4800u16.to_le_bytes());
+    assert_eq!(configured_speed(&module), 4800);
+    module[0x20..0x22].copy_from_slice(&u16::MAX.to_le_bytes());
+    module[0x58..0x5c].copy_from_slice(&72000u32.to_le_bytes());
+    assert_eq!(configured_speed(&module), 72000);
+    assert_eq!(configured_speed(&module[..0x22]), 0);
 }
 
 /// Safe user-mode working set trim across accessible processes; returns reclaimed bytes.

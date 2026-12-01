@@ -12,12 +12,12 @@ use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use omnimeter_core::config::legacy_speedmeter_db;
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, OpenFlags, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MinuteRecord {
     pub ts: i64,
     pub day: String,
@@ -29,6 +29,8 @@ pub struct MinuteRecord {
     pub peak_tx: f64,
     pub cpu_avg: f32,
     pub sample_count: u32,
+    #[serde(default)]
+    pub cpu_sample_count: u32,
     pub wan_samples: u32,
     pub ping_samples: Vec<f32>,
     pub cpu_peak: f32,
@@ -39,7 +41,7 @@ pub struct MinuteRecord {
     pub ping_p95_ms: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppDelta {
     pub key: String,
     pub name: String,
@@ -52,7 +54,7 @@ pub struct AppDelta {
     pub disk_write: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppMinute {
     pub hour: i64,
     pub day: String,
@@ -164,13 +166,21 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             PRIMARY KEY(ts, app)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS minute_samples(
             ts INTEGER PRIMARY KEY, day TEXT NOT NULL, samples INTEGER NOT NULL,
+            cpu_samples INTEGER NOT NULL DEFAULT 0,
             wan_samples INTEGER NOT NULL, cpu_sum REAL NOT NULL, replies BLOB NOT NULL);
          CREATE TRIGGER IF NOT EXISTS minute_samples_delete AFTER DELETE ON minute
             BEGIN DELETE FROM minute_samples WHERE ts=old.ts; END;
+         CREATE TABLE IF NOT EXISTS committed_bucket(id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS meta(
             k TEXT PRIMARY KEY,
             v TEXT NOT NULL);",
     )?;
+    if !table_has_column(&c, "minute_samples", "cpu_samples") {
+        c.execute_batch(
+            "ALTER TABLE minute_samples ADD COLUMN cpu_samples INTEGER NOT NULL DEFAULT 0;
+            UPDATE minute_samples SET cpu_samples=samples;",
+        )?;
+    }
     Ok(c)
 }
 
@@ -235,17 +245,18 @@ fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::Result<()> 
                 }
             }
             tx.execute(
-                "INSERT INTO minute_samples(ts,day,samples,wan_samples,cpu_sum,replies)
-                VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(ts) DO UPDATE SET
-                samples=samples+excluded.samples, wan_samples=wan_samples+excluded.wan_samples,
+                "INSERT INTO minute_samples(ts,day,samples,wan_samples,cpu_sum,replies,cpu_samples)
+                VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(ts) DO UPDATE SET
+                samples=samples+excluded.samples, cpu_samples=cpu_samples+excluded.cpu_samples, wan_samples=wan_samples+excluded.wan_samples,
                 cpu_sum=cpu_sum+excluded.cpu_sum,replies=excluded.replies",
                 params![
                     r.ts,
                     r.day,
                     r.sample_count,
                     r.wan_samples,
-                    r.cpu_avg as f64 * r.sample_count as f64,
-                    replies
+                    r.cpu_avg as f64 * r.cpu_sample_count as f64,
+                    replies,
+                    r.cpu_sample_count
                 ],
             )?;
             let mut values: Vec<f32> = replies
@@ -263,7 +274,7 @@ fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::Result<()> 
                     values[(values.len() * 95).div_ceil(100) - 1],
                 )
             };
-            tx.execute("UPDATE minute SET cpu_avg=(SELECT cpu_sum/samples FROM minute_samples WHERE ts=?1),
+            tx.execute("UPDATE minute SET cpu_avg=(SELECT CASE WHEN cpu_samples>0 THEN cpu_sum/cpu_samples ELSE 0 END FROM minute_samples WHERE ts=?1),
                 ping_avg_ms=?2,ping_p95_ms=?3 WHERE ts=?1", params![r.ts,mean,p95])?;
         }
 
@@ -358,6 +369,7 @@ fn write_app_rows(tx: &Connection, m: &AppMinute) -> rusqlite::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn write_bucket(
     conn: &mut Connection,
     minute: &MinuteRecord,
@@ -371,6 +383,10 @@ fn write_bucket(
 
 pub fn prune(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
     let cutoff = Local::now().timestamp() - keep_days as i64 * 86_400;
+    c.execute(
+        "DELETE FROM committed_bucket WHERE ts < ?1",
+        params![cutoff],
+    )?;
     c.execute("DELETE FROM app_hour WHERE ts < ?1", params![cutoff])?;
     c.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])
 }
@@ -530,7 +546,7 @@ pub fn restore_from_path(
     for (table, basic, extra) in [
         (
             "minute_samples",
-            "ts,day,samples,wan_samples,cpu_sum,replies",
+            "ts,day,samples,wan_samples,cpu_sum,replies,cpu_samples",
             "",
         ),
         (
@@ -571,7 +587,14 @@ pub fn restore_from_path(
         } else {
             "day"
         };
-        let mut read = src.prepare(&format!("SELECT {date},{columns} FROM {table}"))?;
+        let projection = if table == "minute_samples"
+            && !table_has_column(&src, "minute_samples", "cpu_samples")
+        {
+            columns.replace("cpu_samples", "samples AS cpu_samples")
+        } else {
+            columns.clone()
+        };
+        let mut read = src.prepare(&format!("SELECT {date},{projection} FROM {table}"))?;
         let count = read.column_count() - 1;
         let placeholders = vec!["?"; count].join(",");
         let mut write = tx.prepare(&format!(
@@ -622,60 +645,163 @@ pub fn import_legacy_from_path(dst: &mut Connection, src_path: &Path) -> rusqlit
     restore_from_path(dst, src_path, false).map(|_| true)
 }
 
-pub fn spawn_writer(path: PathBuf) -> mpsc::Sender<WriteMsg> {
-    let (tx, rx) = mpsc::channel::<WriteMsg>();
+/// The writer retains failed records on disk. The bounded RAM queue is used only
+/// while the filesystem itself cannot accept a journal record.
+pub struct HistoryWriter {
+    sender: mpsc::SyncSender<WriteMsg>,
+    status: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+impl HistoryWriter {
+    pub fn send(&self, msg: WriteMsg) -> Result<(), Box<mpsc::SendError<WriteMsg>>> {
+        self.sender.send(msg).map_err(Box::new)
+    }
+    pub fn status(&self) -> u32 {
+        self.status.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn stage_bucket(directory: &Path, minute: &MinuteRecord, apps: &AppMinute) -> rusqlite::Result<()> {
+    std::fs::create_dir_all(directory).map_err(io_error)?;
+    let mut file = tempfile::Builder::new()
+        .prefix("bucket-")
+        .suffix(".tmp")
+        .tempfile_in(directory)
+        .map_err(io_error)?;
+    serde_json::to_writer(&mut file, &(minute, apps)).map_err(io_error)?;
+    file.as_file().sync_all().map_err(io_error)?;
+    let final_path = file.path().with_extension("json");
+    file.persist(final_path).map_err(io_error)?;
+    Ok(())
+}
+
+fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite::Result<usize> {
+    if !directory.exists() {
+        return Ok(0);
+    }
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(directory).map_err(io_error)? {
+        let path = entry.map_err(io_error)?.path();
+        if path.extension().is_some_and(|e| e == "invalid") {
+            damaged += 1;
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let id = path
+            .file_name()
+            .ok_or_else(|| io_error("Invalid journal identity"))?
+            .to_string_lossy();
+        let committed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM committed_bucket WHERE id=?1)",
+            [id.as_ref()],
+            |r| r.get(0),
+        )?;
+        if committed {
+            std::fs::remove_file(&path).map_err(io_error)?;
+            continue;
+        }
+        let file = std::fs::File::open(&path).map_err(io_error)?;
+        let (minute, apps): (MinuteRecord, AppMinute) = match serde_json::from_reader(file) {
+            Ok(bucket) => bucket,
+            Err(error) => {
+                // Preserve the original bytes for recovery, and allow other records to commit.
+                let quarantine = path.with_extension("invalid");
+                if quarantine.exists() {
+                    return Err(io_error("Recovery file already exists"));
+                }
+                std::fs::rename(&path, &quarantine).map_err(io_error)?;
+                omnimeter_core::sys::log(&format!(
+                    "History record needs recovery {}: {error}",
+                    quarantine.display()
+                ));
+                damaged += 1;
+                continue;
+            }
+        };
+        let tx = conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO committed_bucket(id,ts) VALUES(?1,?2)",
+            params![id, minute.ts],
+        )?;
+        if inserted != 0 {
+            write_minute_rows(&tx, &minute)?;
+            write_app_rows(&tx, &apps)?;
+        }
+        tx.commit()?;
+        // A crash before deletion is safe. The receipt prevents a second increment.
+        std::fs::remove_file(path).map_err(io_error)?;
+    }
+    Ok(damaged)
+}
+
+pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let (tx, rx) = mpsc::sync_channel::<WriteMsg>(8);
+    let status = std::sync::Arc::new(AtomicU32::new(0));
+    let health = status.clone();
     std::thread::Builder::new()
         .name("omnimeter-tsdb".into())
         .spawn(move || {
+            let directory = path.with_extension("pending");
             let mut conn = None;
             let mut unsaved = std::collections::VecDeque::new();
-            for msg in rx {
-                let mut ack = None;
-                let mut retention = None;
-                match msg {
-                    WriteMsg::Bucket(minute, apps) => unsaved.push_back((minute, apps)),
-                    WriteMsg::Prune { keep_days } => retention = Some(keep_days),
-                    WriteMsg::Flush(reply) => ack = Some(reply),
+            let mut retention = None;
+            let mut acknowledgements = Vec::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(WriteMsg::Bucket(minute, apps)) => unsaved.push_back((minute, apps)),
+                    Ok(WriteMsg::Prune { keep_days }) => retention = Some(keep_days),
+                    Ok(WriteMsg::Flush(ack)) => acknowledgements.push(ack),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                let result = (|| -> rusqlite::Result<()> {
-                    if conn.is_none() {
-                        let mut db = open_writer(&path)?;
-                        if let Err(err) = import_legacy_speedmeter_if_needed(&mut db) {
-                            omnimeter_core::sys::log(&format!(
-                                "Could not import legacy history: {err}"
-                            ));
+                loop {
+                    let result = (|| -> rusqlite::Result<usize> {
+                        while let Some((minute, apps)) = unsaved.front() {
+                            stage_bucket(&directory, minute, apps)?;
+                            unsaved.pop_front();
                         }
-                        conn = Some(db);
-                    }
-                    let db = conn.as_mut().expect("connection initialized above");
-                    while let Some((minute, apps)) = unsaved.front() {
-                        write_bucket(db, minute, apps)?;
-                        unsaved.pop_front();
-                    }
-                    if let Some(days) = retention {
-                        prune(db, days)?;
-                    }
-                    Ok(())
-                })();
-                match result {
-                    Ok(()) => {
-                        if let Some(ack) = ack {
-                            let _ = ack.send(());
+                        if conn.is_none() {
+                            let mut db = open_writer(&path)?;
+                            if let Err(err) = import_legacy_speedmeter_if_needed(&mut db) {
+                                omnimeter_core::sys::log(&format!("Legacy import failed: {err}"));
+                            }
+                            conn = Some(db);
+                        }
+                        let db = conn.as_mut().expect("connection initialized");
+                        let damaged = drain_buckets(db, &directory)?;
+                        if let Some(days) = retention {
+                            prune(db, days)?;
+                            retention = None;
+                        }
+                        Ok(damaged)
+                    })();
+                    match result {
+                        Ok(damaged) => {
+                            health.store(if damaged == 0 { 0 } else { 3 }, Ordering::Release);
+                            for ack in acknowledgements.drain(..) {
+                                let _ = ack.send(());
+                            }
+                        }
+                        Err(err) => {
+                            health
+                                .store(if unsaved.len() >= 120 { 2 } else { 1 }, Ordering::Release);
+                            omnimeter_core::sys::log(&format!("History pending: {err}"));
+                            conn = None;
                         }
                     }
-                    Err(err) => {
-                        omnimeter_core::sys::log(&format!(
-                            "History writer {}: {err}. {} minutes pending.",
-                            path.display(),
-                            unsaved.len()
-                        ));
-                        conn = None;
+                    if unsaved.len() < 120 {
+                        break;
                     }
+                    // Filesystem unavailable. Apply backpressure instead of dropping minutes or
+                    // allowing the in-memory backlog to grow without a bound.
+                    std::thread::sleep(Duration::from_secs(2));
                 }
             }
         })
         .expect("spawn omnimeter-tsdb");
-    tx
+    HistoryWriter { sender: tx, status }
 }
 
 pub fn day_key(d: NaiveDate) -> String {
@@ -731,7 +857,7 @@ pub fn sum_days(c: &Connection, from: &str, to: &str) -> (u64, u64) {
 pub fn recent_minutes(c: &Connection, limit: usize) -> Vec<MinuteRecord> {
     let lim = (limit.clamp(1, 240)) as i64;
     let Ok(mut st) = c.prepare(
-        "SELECT ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,COALESCE(samples,0),COALESCE(wan_samples,0)
+        "SELECT ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,COALESCE(samples,0),COALESCE(wan_samples,0),COALESCE(cpu_samples,0)
          FROM minute LEFT JOIN minute_samples USING(ts) ORDER BY ts DESC LIMIT ?1",
     ) else {
         return Vec::new();
@@ -755,6 +881,7 @@ pub fn recent_minutes(c: &Connection, limit: usize) -> Vec<MinuteRecord> {
                 ping_avg_ms: r.get(12)?,
                 ping_p95_ms: r.get(13)?,
                 sample_count: r.get(14)?,
+                cpu_sample_count: r.get(16)?,
                 wan_samples: r.get(15)?,
                 ping_samples: Vec::new(),
             })
@@ -1199,6 +1326,7 @@ mod tests {
             rx: 100,
             cpu_avg: 10.0,
             sample_count: 1,
+            cpu_sample_count: 1,
             wan_samples: 1,
             ping_samples: vec![3.0],
             ..Default::default()
@@ -1208,6 +1336,7 @@ mod tests {
         rec.rx = 900;
         rec.cpu_avg = 40.0;
         rec.sample_count = 2;
+        rec.cpu_sample_count = 2;
         rec.ping_samples = vec![6.0, 9.0];
         write_minute(&mut db, &rec).unwrap();
         assert_eq!(
@@ -1255,5 +1384,116 @@ mod tests {
         assert!(write_bucket(&mut db, &rec, &apps).is_err());
         assert_eq!(day_totals(&db, &rec.day), (0, 0));
         assert!(recent_minutes(&db, 1).is_empty());
+    }
+    #[test]
+    fn journal_replay_commits_each_bucket_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("pending");
+        let mut db = open_writer(&dir.path().join("live.db")).unwrap();
+        let rec = MinuteRecord {
+            ts: 120,
+            day: "2000-01-01".into(),
+            rx: 321,
+            sample_count: 2,
+            ..Default::default()
+        };
+        let apps = AppMinute {
+            hour: 0,
+            day: rec.day.clone(),
+            rows: vec![AppDelta {
+                key: "example".into(),
+                rx: 300,
+                ..Default::default()
+            }],
+        };
+        stage_bucket(&journal, &rec, &apps).unwrap();
+        let path = std::fs::read_dir(&journal)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = std::fs::read(&path).unwrap();
+        drain_buckets(&mut db, &journal).unwrap();
+        // Simulate the crash window after commit and before unlink.
+        std::fs::write(&path, bytes).unwrap();
+        drain_buckets(&mut db, &journal).unwrap();
+        assert_eq!(day_totals(&db, &rec.day).0, 321);
+        assert_eq!(apps_between(&db, &rec.day, &rec.day)[0].rx, 300);
+        assert!(!path.exists());
+        assert_eq!(recent_minutes(&db, 1)[0].cpu_sample_count, 0);
+    }
+
+    #[test]
+    fn older_minute_sample_schema_migrates_without_losing_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE minute_samples(ts INTEGER PRIMARY KEY,day TEXT,samples INTEGER,wan_samples INTEGER,cpu_sum REAL,replies BLOB);
+            INSERT INTO minute_samples VALUES(120,'2000-01-01',3,2,60,x'');").unwrap();
+        drop(db);
+        let db = open_writer(&path).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT cpu_samples FROM minute_samples WHERE ts=120",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            3
+        );
+    }
+    #[test]
+    fn damaged_journal_preserves_bytes_and_does_not_block_good_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("pending");
+        std::fs::create_dir(&journal).unwrap();
+        let bad = journal.join("interrupted.json");
+        let broken = b"{unfinished record";
+        std::fs::write(&bad, broken).unwrap();
+        let rec = MinuteRecord {
+            ts: 120,
+            day: "2000-01-01".into(),
+            rx: 789,
+            ..Default::default()
+        };
+        let apps = AppMinute {
+            hour: 0,
+            day: rec.day.clone(),
+            rows: vec![],
+        };
+        stage_bucket(&journal, &rec, &apps).unwrap();
+        let mut db = open_writer(&dir.path().join("live.db")).unwrap();
+        assert_eq!(drain_buckets(&mut db, &journal).unwrap(), 1);
+        assert_eq!(day_totals(&db, &rec.day).0, 789);
+        assert_eq!(
+            std::fs::read(bad.with_extension("invalid")).unwrap(),
+            broken
+        );
+        assert_eq!(drain_buckets(&mut db, &journal).unwrap(), 1);
+        assert_eq!(day_totals(&db, &rec.day).0, 789);
+    }
+
+    #[test]
+    fn acknowledged_damaged_file_is_removed_using_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("pending");
+        std::fs::create_dir(&journal).unwrap();
+        std::fs::write(journal.join("committed.json"), b"incomplete").unwrap();
+        let mut db = open_writer(&dir.path().join("live.db")).unwrap();
+        db.execute(
+            "INSERT INTO committed_bucket VALUES('committed.json',120)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(drain_buckets(&mut db, &journal).unwrap(), 0);
+        assert!(!journal.join("committed.json").exists());
+        prune(&db, 1).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM committed_bucket", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
     }
 }

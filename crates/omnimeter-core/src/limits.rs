@@ -75,7 +75,7 @@ pub fn period_start(period: Period, d: NaiveDate, start_day: u32) -> NaiveDate {
 pub fn limit_text(bytes: u64) -> String {
     const GB: u64 = 1024 * 1024 * 1024;
     if bytes.is_multiple_of(GB) {
-        format!("{} GB", bytes / GB)
+        format!("{} GiB", bytes / GB)
     } else {
         format::bytes(bytes)
     }

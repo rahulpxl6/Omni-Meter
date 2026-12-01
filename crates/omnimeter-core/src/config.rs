@@ -50,6 +50,82 @@ pub enum PillGrouping {
     Separate,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillShape {
+    #[default]
+    Rounded,
+    Capsule,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillSpacing {
+    Compact,
+    #[default]
+    Balanced,
+    Spacious,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillShadow {
+    Off,
+    #[default]
+    Subtle,
+    Medium,
+}
+
+impl PillShadow {
+    pub fn style(self) -> (u8, f32) {
+        match self {
+            Self::Off => (0, 0.0),
+            Self::Subtle => (4, 0.22),
+            Self::Medium => (7, 0.36),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PillAppearance {
+    pub shape: PillShape,
+    pub radius: u8,
+    pub spacing: PillSpacing,
+    pub opacity: u8,
+    pub border: bool,
+    pub shadow: PillShadow,
+}
+
+impl Default for PillAppearance {
+    fn default() -> Self {
+        Self { shape: PillShape::Rounded, radius: 9, spacing: PillSpacing::Balanced,
+            opacity: 100, border: true, shadow: PillShadow::Subtle }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteShortcut {
+    #[default]
+    CtrlAltSpace,
+    CtrlShiftSpace,
+    AltSpace,
+    Off,
+}
+
+impl PaletteShortcut {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltSpace => "Ctrl+Alt+Space",
+            Self::CtrlShiftSpace => "Ctrl+Shift+Space",
+            Self::AltSpace => "Alt+Space",
+            Self::Off => "Off",
+        }
+    }
+}
+
 /// Metric chips displayed inside the taskbar pill / desktop gadget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,7 +217,10 @@ pub struct Limit {
 
 impl Default for Limit {
     fn default() -> Self {
-        Self { on: false, gb: 100.0 }
+        Self {
+            on: false,
+            gb: 100.0,
+        }
     }
 }
 
@@ -179,8 +258,14 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             daily: Limit { on: false, gb: 5.0 },
-            weekly: Limit { on: false, gb: 25.0 },
-            monthly: Limit { on: false, gb: 100.0 },
+            weekly: Limit {
+                on: false,
+                gb: 25.0,
+            },
+            monthly: Limit {
+                on: false,
+                gb: 100.0,
+            },
             month_starts: 1,
             download_only: false,
             bar: true,
@@ -193,7 +278,9 @@ impl Default for Limits {
 
 impl Limits {
     pub fn any(&self) -> bool {
-        self.daily.bytes().is_some() || self.weekly.bytes().is_some() || self.monthly.bytes().is_some()
+        self.daily.bytes().is_some()
+            || self.weekly.bytes().is_some()
+            || self.monthly.bytes().is_some()
     }
 }
 
@@ -233,8 +320,10 @@ pub struct Config {
     pub multi_monitor: MultiMonitorMode,
     pub offset: i32,
     pub floating_pos: Option<(i32, i32)>,
+    pub floating_always_on_top: bool,
     pub layout: MeterLayout,
     pub pill_grouping: PillGrouping,
+    pub pill_appearance: PillAppearance,
     pub separate_positions: BTreeMap<String, (i32, i32)>,
     pub chips: Vec<MetricChip>,
     pub show_sparkline_in_taskbar: bool,
@@ -252,7 +341,7 @@ pub struct Config {
     pub show_tray_icon: bool,
     pub keep_background_on_close: bool,
     pub show_osd: bool,
-    pub hud_hotkey: String,
+    pub palette_shortcut: PaletteShortcut,
     pub ping_target: String,
     pub enable_pawnio_sensors: bool,
     pub theme: ThemePreset,
@@ -274,8 +363,10 @@ impl Default for Config {
             multi_monitor: MultiMonitorMode::AllTaskbars,
             offset: 0,
             floating_pos: None,
+            floating_always_on_top: true,
             layout: MeterLayout::Stacked,
             pill_grouping: PillGrouping::Unified,
+            pill_appearance: PillAppearance::default(),
             separate_positions: BTreeMap::new(),
             chips: vec![MetricChip::Net, MetricChip::Cpu, MetricChip::Ram],
             show_sparkline_in_taskbar: true,
@@ -293,7 +384,7 @@ impl Default for Config {
             show_tray_icon: true,
             keep_background_on_close: true,
             show_osd: false,
-            hud_hotkey: "Alt+Space".into(),
+            palette_shortcut: PaletteShortcut::default(),
             ping_target: "1.1.1.1".into(),
             enable_pawnio_sensors: true,
             theme: ThemePreset::ObsidianDither,
@@ -364,12 +455,22 @@ pub fn load() -> Config {
 }
 
 fn sanitize(mut c: Config) -> Config {
+    c.pill_appearance.radius = c.pill_appearance.radius.min(25);
+    c.pill_appearance.opacity = c.pill_appearance.opacity.clamp(25, 100);
     c.font_size = c.font_size.clamp(8.5, 16.0);
     c.offset = c.offset.clamp(-2000, 2000);
     c.keep_minutes_days = c.keep_minutes_days.clamp(1, 3650);
     c.limits.month_starts = c.limits.month_starts.clamp(1, 28);
-    for l in [&mut c.limits.daily, &mut c.limits.weekly, &mut c.limits.monthly] {
-        l.gb = if l.gb.is_finite() { l.gb.clamp(0.1, 1_000_000.0) } else { 100.0 };
+    for l in [
+        &mut c.limits.daily,
+        &mut c.limits.weekly,
+        &mut c.limits.monthly,
+    ] {
+        l.gb = if l.gb.is_finite() {
+            l.gb.clamp(0.1, 1_000_000.0)
+        } else {
+            100.0
+        };
     }
     c.font = match c.font.trim() {
         "" | "Bahnschrift" | "Segoe UI Variable Text" => "Inter".into(),
@@ -400,7 +501,9 @@ fn sanitize(mut c: Config) -> Config {
 
 /// Atomic file write with brief retry on Windows AV/reader sharing locks.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
     std::fs::write(&tmp, text)?;
     for attempt in 0..5 {
         match std::fs::rename(&tmp, path) {
@@ -415,13 +518,99 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn configuration_lock(
+    path: &std::path::Path,
+) -> std::io::Result<omnimeter_ipc::locking::SharedLock> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().to_lowercase().hash(&mut h);
+    omnimeter_ipc::locking::SharedLock::new(&format!("Local\\OmniMeter.Config.{:016x}", h.finish()))
+        .ok_or_else(|| std::io::Error::other("Cannot open configuration lock"))
+}
+
+fn merge_changes(
+    base: &serde_json::Value,
+    edited: &serde_json::Value,
+    current: &mut serde_json::Value,
+) {
+    if base == edited {
+        return;
+    }
+    if let (Some(before), Some(after), Some(target)) = (
+        base.as_object(),
+        edited.as_object(),
+        current.as_object_mut(),
+    ) {
+        for key in before.keys().filter(|key| !after.contains_key(*key)) {
+            target.remove(key);
+        }
+        for (key, value) in after {
+            match before.get(key) {
+                Some(original) if original == value => {}
+                Some(original) => merge_changes(
+                    original,
+                    value,
+                    target.entry(key.clone()).or_insert(serde_json::Value::Null),
+                ),
+                None => {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    } else {
+        *current = edited.clone();
+    }
+}
+
+fn save_changes_at(
+    path: &std::path::Path,
+    base: &Config,
+    edited: &Config,
+) -> std::io::Result<Config> {
+    let lock = configuration_lock(path)?;
+    let _guard = lock
+        .acquire()
+        .ok_or_else(|| std::io::Error::other("Configuration is busy; try again"))?;
+    let mut current = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(std::io::Error::other)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            serde_json::to_value(base).map_err(std::io::Error::other)?
+        }
+        Err(e) => return Err(e),
+    };
+    merge_changes(
+        &serde_json::to_value(base).map_err(std::io::Error::other)?,
+        &serde_json::to_value(edited).map_err(std::io::Error::other)?,
+        &mut current,
+    );
+    let merged = sanitize(serde_json::from_value(current).map_err(std::io::Error::other)?);
+    write_atomic(
+        path,
+        &serde_json::to_string_pretty(&merged).map_err(std::io::Error::other)?,
+    )?;
+    Ok(merged)
+}
+
+/// Merge only the fields edited by this surface with the latest on-disk settings.
+pub fn save_changes(base: &Config, edited: &Config) -> std::io::Result<Config> {
+    save_changes_at(&config_path(), base, edited)
+}
+
 pub fn save(c: &Config) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(c).map_err(std::io::Error::other)?;
-    write_atomic(&config_path(), &text)
+    let path = config_path();
+    let lock = configuration_lock(&path)?;
+    let _guard = lock
+        .acquire()
+        .ok_or_else(|| std::io::Error::other("Configuration is busy; try again"))?;
+    let text = serde_json::to_string_pretty(&sanitize(c.clone())).map_err(std::io::Error::other)?;
+    write_atomic(&path, &text)
 }
 
 pub fn modified() -> Option<SystemTime> {
-    std::fs::metadata(config_path()).and_then(|m| m.modified()).ok()
+    std::fs::metadata(config_path())
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 #[cfg(test)]
@@ -452,5 +641,61 @@ mod tests {
         let s2 = sanitize(empty);
         assert_eq!(s2.chips, vec![MetricChip::Net]);
         assert_eq!(s2.font, "Inter");
+    }
+    #[test]
+    fn stale_surfaces_merge_settings_and_nested_edits() {
+        let directory = std::env::temp_dir().join(format!(
+            "omnimeter-config-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("config.json");
+        let original = Config::default();
+        let mut studio = original.clone();
+        studio.unit = UnitMode::Bits;
+        studio.limits.daily.gb = 42.0;
+        save_changes_at(&path, &original, &studio).unwrap();
+        let mut pill = original.clone();
+        pill.floating_pos = Some((123, 456));
+        pill.floating_always_on_top = false;
+        pill.limits.weekly.gb = 123.0;
+        let merged = save_changes_at(&path, &original, &pill).unwrap();
+        assert_eq!(merged.unit, UnitMode::Bits);
+        assert_eq!(merged.floating_pos, Some((123, 456)));
+        assert!(!merged.floating_always_on_top);
+        assert_eq!(merged.limits.daily.gb, 42.0);
+        assert_eq!(merged.limits.weekly.gb, 123.0);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn configuration_patch_preserves_defaults_for_missing_fields() {
+        let base = Config::default();
+        let mut edited = base.clone();
+        edited.theme = ThemePreset::FluentLight;
+        edited.pill_appearance.border = false;
+        let mut current = serde_json::json!({ "start_with_windows": false });
+        merge_changes(&serde_json::to_value(&base).unwrap(), &serde_json::to_value(&edited).unwrap(), &mut current);
+        let merged: Config = serde_json::from_value(current).unwrap();
+        assert_eq!(merged.connection, base.connection);
+        assert!(merged.floating_always_on_top);
+        assert_eq!(merged.theme, ThemePreset::FluentLight);
+        assert!(!merged.pill_appearance.border);
+        assert!(!merged.start_with_windows);
+    }
+
+    #[test]
+    fn configuration_patch_removes_positions_without_overwriting_other_changes() {
+        let before = serde_json::json!({"positions":{"cpu":[1,2],"ram":[3,4]},"unit":"bytes"});
+        let edited = serde_json::json!({"positions":{"ram":[3,4]},"unit":"bytes"});
+        let mut current =
+            serde_json::json!({"positions":{"cpu":[1,2],"ram":[30,40]},"unit":"bits"});
+        merge_changes(&before, &edited, &mut current);
+        assert_eq!(
+            current,
+            serde_json::json!({"positions":{"ram":[30,40]},"unit":"bits"})
+        );
     }
 }

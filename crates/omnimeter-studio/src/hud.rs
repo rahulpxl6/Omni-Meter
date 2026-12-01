@@ -1,5 +1,5 @@
 //! Unified Command Palette & Process/Service Action Inspector
-//! (`Ctrl+K` in-window modal + `Alt+Space` / `Ctrl+Alt+Space` global `--hud`).
+//! (`Ctrl+K` in-window modal + configurable global `--hud`).
 //!
 //! Features:
 //! * Organized empty-state hierarchy: Navigation, Quick System Actions, Top Active Apps,
@@ -19,11 +19,11 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IndexPath, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    actions, canvas, div, px, size, App, Bounds, ClipboardItem, Context, Div, Entity, IntoElement,
-    Keystroke, ParentElement, Pixels, Point, Render, RenderImage, Styled, Window,
+    actions, div, px, App, ClipboardItem, Context, Div, Entity, IntoElement, Keystroke, ParentElement,
+    Render, Styled, Window,
 };
 use omnimeter_core::config::{self, ThemePreset};
-use omnimeter_core::format::{self, Decimals, UnitMode};
+use omnimeter_core::format::{self, UnitMode};
 use omnimeter_ipc::control::{self, ControlCommand};
 use omnimeter_ipc::shm::{BusSnapshot, StudioPage};
 use omnimeter_sensors::processes::{
@@ -32,7 +32,6 @@ use omnimeter_sensors::processes::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const HUD_WINDOW_TITLE: &str = "OmniMeter Command HUD";
@@ -43,12 +42,14 @@ actions!(omnimeter_studio, [TogglePalette]);
 #[derive(Clone)]
 pub(crate) enum PaletteAction {
     Message(String),
+    Error(String),
     Navigate(StudioPage),
     CycleTheme,
     ToggleUnits,
     ToggleStacked,
     ToggleGrouping,
     QuitAll,
+    FindTaskToEnd,
     KillAllByName(String),
     InspectProcess(ProcessEntry),
     InspectService(ServiceEntry),
@@ -135,20 +136,26 @@ pub(crate) fn next_theme_preset(cur: ThemePreset) -> ThemePreset {
     }
 }
 
+fn command_feedback(result: Result<control::ControlReply,String>) -> PaletteAction {
+    match result {
+        Ok(reply) if reply.ok => PaletteAction::Message(reply.message),
+        Ok(reply) => PaletteAction::Error(reply.message),
+        Err(error) => PaletteAction::Error(format!("Agent command failed: {error}")),
+    }
+}
+
 pub(crate) fn execute_quick_action(act: &PaletteAction) -> Option<PaletteAction> {
     match act {
         PaletteAction::Message(cmd_id) => match cmd_id.as_str() {
             "trim_ram" => {
                 let r = control::send_command(&ControlCommand::TrimStandbyRam);
-                Some(PaletteAction::Message(r.map(|x| x.message).unwrap_or_else(|e| e)))
+                Some(command_feedback(r))
             }
             "toggle_osd" => {
-                let _ = control::send_command(&ControlCommand::ToggleOsd);
-                Some(PaletteAction::Message("Toggled Gaming OSD overlay".into()))
+                Some(command_feedback(control::send_command(&ControlCommand::ToggleOsd)))
             }
             "refresh_net" => {
-                let _ = control::send_command(&ControlCommand::ForceAdapterRefresh);
-                Some(PaletteAction::Message("Refreshed network adapters".into()))
+                Some(command_feedback(control::send_command(&ControlCommand::ForceAdapterRefresh)))
             }
             "open_data" => {
                 let _ = std::process::Command::new("explorer.exe")
@@ -183,6 +190,22 @@ fn is_system_noise(name: &str) -> bool {
     )
 }
 
+fn app_command_row(
+    label: String,
+    path: &str,
+    name: &str,
+    data: &PalettePanelData<'_>,
+) -> CommandItem {
+    // Capture the cached image because command rows can be measured more than once.
+    let image = data.icon_cache.borrow_mut().icon_for(path, name);
+    let display = label.clone();
+    CommandItem::new().label(label).child(move |_, cx| {
+        h_flex().min_w_0().gap_2().items_center()
+            .child(crate::brand::app_icon_image(image.clone(), 18.0, cx))
+            .child(div().min_w_0().truncate().text_sm().child(display.clone()))
+    })
+}
+
 fn build_palette_entries(
     query: &str,
     data: &PalettePanelData<'_>,
@@ -194,7 +217,7 @@ fn build_palette_entries(
         .or_else(|| q.strip_prefix("end "))
         .or_else(|| q.strip_prefix("stop "))
         .map(str::trim);
-    let kill_intent = kill_prefix.is_some();
+    let kill_intent = kill_prefix.is_some() || matches!(q.as_str(), "end" | "kill" | "stop");
 
     let mut groups: Vec<CommandGroup> = Vec::new();
     let mut actions: Vec<Vec<PaletteAction>> = Vec::new();
@@ -256,7 +279,13 @@ fn build_palette_entries(
     }
 
     // Helper: System & Quick Actions
-    let cmd_specs: [(IconName, &str, &[&str], PaletteAction); 9] = [
+    let cmd_specs: [(IconName, &str, &[&str], PaletteAction); 10] = [
+        (
+            IconName::CircleX,
+            "End Task…",
+            &["end", "kill", "stop", "terminate", "task"],
+            PaletteAction::FindTaskToEnd,
+        ),
         (
             IconName::Zap,
             "Trim process working sets",
@@ -328,9 +357,9 @@ fn build_palette_entries(
 
     // Helper: Active Apps (Inspect by default)
     let mut app_group = CommandGroup::new().label(if is_search {
-        "Matching Apps (Inspect or End Entire App)"
+        "Matching apps"
     } else {
-        "Active Applications (Enter to Inspect, type 'kill <app>' to End)"
+        "Active apps"
     });
     let mut app_acts = Vec::new();
     let app_cap = if is_search { 16 } else { 8 };
@@ -350,8 +379,8 @@ fn build_palette_entries(
             let net_tag = if g.down_bps + g.up_bps > 128.0 {
                 format!(
                     " · ↓{} ↑{}",
-                    format::speed(g.down_bps as f64, UnitMode::Bytes, Decimals::Auto),
-                    format::speed(g.up_bps as f64, UnitMode::Bytes, Decimals::Auto),
+                    format::speed(g.down_bps as f64, data.cfg.unit, data.cfg.decimals),
+                    format::speed(g.up_bps as f64, data.cfg.unit, data.cfg.decimals),
                 )
             } else {
                 String::new()
@@ -362,15 +391,8 @@ fn build_palette_entries(
                 String::new()
             };
             let label = format!("{}{}  ·  {}{}", g.name, procs_tag, format::bytes(g.total_ram), net_tag);
-            let icon = if g.down_bps + g.up_bps > 128.0 {
-                IconName::ArrowDownUp
-            } else {
-                IconName::AppWindow
-            };
             app_group = app_group.item(
-                CommandItem::new()
-                    .icon(icon)
-                    .label(label)
+                app_command_row(label, &g.path, &g.name, data)
                     .keywords([g.name.clone(), g.path.clone(), "inspect".into(), "app".into()]),
             );
             app_acts.push(PaletteAction::InspectProcess(first_proc.clone()));
@@ -380,12 +402,14 @@ fn build_palette_entries(
         }
     }
 
-    // Helper: Fast End Task (shown ONLY during search or explicit `kill <app>` / `end <app>`)
-    let mut kill_group = CommandGroup::new().label("Fast End Task — Terminates Entire App");
+    // Only an explicit end-task query offers group termination.
+    let mut kill_group = CommandGroup::new().label("End Task · All processes with this name");
     let mut kill_acts = Vec::new();
-    if is_search {
-        let term = kill_prefix.unwrap_or(&q);
+    if let Some(term) = kill_prefix.filter(|term| !term.is_empty()) {
         for g in data.app_groups {
+            if is_system_noise(&g.name) || matches!(g.name.to_ascii_lowercase().as_str(), "omnimeter.exe" | "omnimeter-studio.exe" | "omnimeter-service.exe") {
+                continue;
+            }
             let nl = g.name.to_ascii_lowercase();
             let pl = g.path.to_ascii_lowercase();
             if !term.is_empty() && !nl.contains(term) && !pl.contains(term) {
@@ -396,7 +420,7 @@ fn build_palette_entries(
             } else {
                 String::new()
             };
-            let label = format!("End Entire App: {}{}  ·  {}", g.name, count_tag, format::bytes(g.total_ram));
+            let label = format!("End {}{}  ·  {}", g.name, count_tag, format::bytes(g.total_ram));
             kill_group = kill_group.item(
                 CommandItem::new()
                     .icon(IconName::Zap)
@@ -429,17 +453,15 @@ fn build_palette_entries(
             let net_txt = if p.down_bps + p.up_bps > 128.0 {
                 format!(
                     " · ↓{} ↑{}",
-                    format::speed(p.down_bps as f64, UnitMode::Bytes, Decimals::Auto),
-                    format::speed(p.up_bps as f64, UnitMode::Bytes, Decimals::Auto),
+                    format::speed(p.down_bps as f64, data.cfg.unit, data.cfg.decimals),
+                    format::speed(p.up_bps as f64, data.cfg.unit, data.cfg.decimals),
                 )
             } else {
                 String::new()
             };
             let label = format!("{}  —  PID {} · {}{}", p.name, p.pid, format::bytes(p.ram_bytes), net_txt);
             proc_group = proc_group.item(
-                CommandItem::new()
-                    .icon(IconName::Cpu)
-                    .label(label)
+                app_command_row(label, &p.path, &p.name, data)
                     .keywords([p.name.clone(), pid_s, p.path.clone()]),
             );
             proc_acts.push(PaletteAction::InspectProcess(p.clone()));
@@ -489,13 +511,13 @@ fn build_palette_entries(
     // Assemble sections in priority order:
     // * Explicit `kill <app>` / `end <app>` -> Fast End Task at #1
     // * Empty default -> Navigation -> System Commands -> Active Applications -> Key Services
-    // * General search -> Navigation/Commands -> Matching Apps -> Fast End Task -> PIDs -> Services
+    // * General search -> Navigation/Commands -> Matching Apps -> PIDs -> Services
     let ordered: Vec<(CommandGroup, Vec<PaletteAction>)> = if kill_intent {
-        vec![
-            (kill_group, kill_acts),
-            (app_group, app_acts),
-            (svc_group, svc_acts),
-        ]
+        if kill_prefix.is_some() {
+            vec![(kill_group, kill_acts)]
+        } else {
+            vec![(act_group, act_acts)]
+        }
     } else if !is_search {
         vec![
             (nav_group, nav_acts),
@@ -580,6 +602,7 @@ fn render_inspector(
     procs: &[ProcessEntry],
     icon_cache: &Rc<RefCell<AppIconCache>>,
     on_cmd: InspectCmdHandler,
+    cfg: &config::Config,
     cx: &App,
 ) -> Div {
     let cb_back = on_cmd.clone();
@@ -655,8 +678,8 @@ fn render_inspector(
                                         "Network Down / Up",
                                         format!(
                                             "↓ {}  ↑ {}",
-                                            format::speed(p.down_bps as f64, UnitMode::Bytes, Decimals::Auto),
-                                            format::speed(p.up_bps as f64, UnitMode::Bytes, Decimals::Auto),
+                                            format::speed(p.down_bps as f64, cfg.unit, cfg.decimals),
+                                            format::speed(p.up_bps as f64, cfg.unit, cfg.decimals),
                                         ),
                                         false,
                                         cx,
@@ -930,7 +953,7 @@ pub(crate) fn build_palette_panel(
     let latest = data.snap.latest().unwrap_or_default();
     let rates = latest.net_speeds(data.cfg.exclude_lan_from_live_speeds).filter(|_| data.snap.is_fresh());
     let speed = |i: usize| rates.map(|r| format::speed(r[i] as f64, data.cfg.unit, data.cfg.decimals).to_string()).unwrap_or_else(|| "—".into());
-    let ram_gb = latest.ram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let ram_gb = latest.memory_used_gib();
     let fresh = data.snap.is_fresh();
     let is_dark = cx.theme().is_dark();
     let close_btn_cb = on_close.clone();
@@ -946,7 +969,7 @@ pub(crate) fn build_palette_panel(
         .bordered(false)
         .filterable(false)
         .highlight_matches(true)
-        .placeholder("Search views, commands, apps, PIDs, services — or type 'kill <app>'...")
+        .placeholder("Search pages or apps · type end followed by an app name")
         .max_h(px(430.));
     for g in groups {
         cmd_widget = cmd_widget.group(g);
@@ -970,70 +993,32 @@ pub(crate) fn build_palette_panel(
         .h_full()
         .bg(cx.theme().popover)
         .border_1()
-        .border_color(cx.theme().foreground.opacity(if is_dark { 0.14 } else { 0.12 }))
+        .border_color(cx.theme().border)
         .rounded_xl()
         .shadow(theme_engine::hud_shadow(is_dark))
         .overflow_hidden()
-        .child(shader_fx::top_sheen_line(cx.theme().foreground))
+        .child(shader_fx::top_sheen_line(cx.theme().primary))
         .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .px_4()
-                .py_2p5()
-                .gap_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .min_w_0()
-                        .child(brand_mark(18.0, cx.theme().primary))
-                        .child(
-                            div()
-                                .w(px(6.))
-                                .h(px(6.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(if fresh { cx.theme().green } else { cx.theme().yellow }),
-                        )
-                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child("Command Palette"))
-                        .when_some(data.status_msg.map(str::to_string), |this, msg| {
-                            this.child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(status_fg.opacity(0.16))
-                                    .text_xs()
-                                    .text_color(status_fg)
-                                    .truncate()
-                                    .child(msg),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .flex_shrink_0()
-                        .child(hud_stat_chip("↓", speed(0), Some(cx.theme().chart_1), cx))
-                        .child(hud_stat_chip("↑", speed(1), Some(cx.theme().chart_2), cx))
-                        .child(hud_stat_chip("CPU", if fresh { format!("{:.0}%", latest.cpu_pct) } else { "—".into() }, None, cx))
-                        .child(hud_stat_chip("RAM", if fresh { format!("{ram_gb:.1} GiB") } else { "—".into() }, None, cx))
-                        .child(
-                            Button::new("hud-close-x")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::X)
-                                .on_click(move |_, window, cx| close_btn_cb(window, cx)),
-                        ),
-                ),
+            v_flex().gap_2().px_4().py_3()
+                .border_b_1().border_color(cx.theme().border).bg(cx.theme().muted)
+                .child(h_flex().justify_between().items_center().gap_2()
+                    .child(h_flex().gap_2().items_center().min_w_0()
+                        .child(brand_mark(22.0))
+                        .child(div().truncate().text_sm().font_semibold().child("Command Palette")))
+                    .child(Button::new("hud-close-x").ghost().xsmall().icon(IconName::X)
+                        .on_click(move |_, window, cx| close_btn_cb(window, cx))))
+                .child(h_flex().gap_1p5().items_center().flex_wrap()
+                    .child(hud_stat_chip(if fresh { "Live" } else { "Standby" }, String::new(),
+                        Some(if fresh { cx.theme().green } else { cx.theme().yellow }), cx))
+                    .child(hud_stat_chip("↓", speed(0), Some(cx.theme().chart_1), cx))
+                    .child(hud_stat_chip("↑", speed(1), Some(cx.theme().chart_2), cx))
+                    .child(hud_stat_chip("CPU", if fresh && latest.cpu_pct.is_finite() { format::percent(latest.cpu_pct) } else { "—".into() }, None, cx))
+                    .child(hud_stat_chip("RAM", if fresh && latest.memory_valid() { format!("{ram_gb:.1} GiB") } else { "—".into() }, None, cx)))
+                .when_some(data.status_msg.map(str::to_string), |panel, msg| panel.child(
+                    div().px_2().py_1().rounded_md().bg(status_fg.opacity(0.12)).text_xs().text_color(status_fg).child(msg))),
         )
         .child(if let Some(target) = data.inspect {
-            render_inspector(target, data.procs, data.icon_cache, on_inspect_cmd, cx).into_any_element()
+            render_inspector(target, data.procs, data.icon_cache, on_inspect_cmd, data.cfg, cx).into_any_element()
         } else {
             div()
                 .flex_1()
@@ -1092,9 +1077,10 @@ pub(crate) fn build_palette_panel(
         )
 }
 
-/// Standalone floating global Command HUD (`omnimeter-studio.exe --hud`, Alt+Space / Ctrl+Alt+Space).
+/// Standalone floating global Command HUD (`omnimeter-studio.exe --hud`, configurable global shortcut).
 pub struct RaycastHud {
     cfg: config::Config,
+    cfg_mtime: Option<std::time::SystemTime>,
     cmd_state: Entity<CommandState>,
     snap: BusSnapshot,
     proc_mon: ProcessMonitor,
@@ -1105,7 +1091,6 @@ pub struct RaycastHud {
     icon_cache: Rc<RefCell<AppIconCache>>,
     status_msg: Option<String>,
     status_is_err: bool,
-    dither_tex: Arc<RenderImage>,
     anim_t: f32,
     closing: bool,
     animating: bool,
@@ -1116,35 +1101,42 @@ impl RaycastHud {
     pub fn new(snap: BusSnapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cmd_state = cx.new(|cx| CommandState::new(window, cx));
         cmd_state.update(cx, |s, cx| s.focus(window, cx));
-        let mut proc_mon = ProcessMonitor::default();
-        let mut procs = proc_mon.sample(&snap.apps);
-        procs.sort_by(|a, b| {
-            let a_net = a.down_bps + a.up_bps > 128.0;
-            let b_net = b.down_bps + b.up_bps > 128.0;
-            b_net
-                .cmp(&a_net)
-                .then_with(|| b.ram_bytes.cmp(&a.ram_bytes))
-        });
-        let app_groups = build_app_groups(&procs);
-        let svcs = processes::list_services();
         Self {
             cmd_state,
             snap,
             cfg: config::load(),
-            proc_mon,
-            procs,
-            app_groups,
-            svcs,
+            cfg_mtime: std::fs::metadata(config::config_path()).and_then(|m|m.modified()).ok(),
+            proc_mon: ProcessMonitor::default(),
+            procs: Vec::new(),
+            app_groups: Vec::new(),
+            svcs: Vec::new(),
             inspect: None,
             icon_cache: Rc::new(RefCell::new(AppIconCache::default())),
             status_msg: None,
             status_is_err: false,
-            dither_tex: shader_fx::build_bayer_dither_texture(5),
             anim_t: 0.0,
             closing: false,
             animating: false,
             anim_last: Instant::now(),
         }
+    }
+
+    pub(crate) fn load_initial_results(&self, cx: &mut Context<Self>) {
+        let apps = self.snap.apps.clone();
+        cx.spawn(async move |view, cx| {
+            let (monitor, procs, services) = cx.background_spawn(async move {
+                let mut monitor = ProcessMonitor::default();
+                let procs = monitor.sample(&apps);
+                (monitor, procs, processes::list_services())
+            }).await;
+            let _ = view.update(cx, |this, cx| {
+                this.proc_mon = monitor;
+                this.app_groups = build_app_groups(&procs);
+                this.procs = procs;
+                this.svcs = services;
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn refresh_lists(&mut self) {
@@ -1161,18 +1153,30 @@ impl RaycastHud {
     }
 
     pub fn update_snapshot(&mut self, snap: BusSnapshot, cx: &mut Context<Self>) {
+        let modified = std::fs::metadata(config::config_path()).and_then(|m|m.modified()).ok();
+        if modified != self.cfg_mtime {
+            let next=config::load();
+            if self.cfg.theme != next.theme { theme_engine::apply_preset(next.theme,None,cx); }
+            self.cfg = next;
+            self.cfg_mtime = modified;
+        }
         self.snap = snap;
         cx.notify();
     }
 
-    fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         self.closing = true;
+        if !self.cfg.animations { window.remove_window(); return; }
         self.kick_anim(window, cx);
         cx.notify();
     }
 
     fn kick_anim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = if self.closing { 0.0 } else { 1.0 };
+        if !self.cfg.animations { self.anim_t = target; return; }
         if self.animating || (target - self.anim_t).abs() <= 0.01 {
             if self.closing && self.anim_t <= 0.01 {
                 window.remove_window();
@@ -1195,19 +1199,14 @@ impl RaycastHud {
                     .clamp(0.001, 0.05);
                 this.anim_last = now;
                 let target = if this.closing { 0.0 } else { 1.0 };
-                let tau = if this.closing { 0.042 } else { 0.055 };
-                let diff = target - this.anim_t;
-                if diff.abs() <= 0.012 {
-                    this.anim_t = target;
-                    this.animating = false;
-                    if this.closing {
-                        window.remove_window();
-                        return;
-                    }
-                } else {
-                    let k = 1.0 - (-dt / tau).exp();
-                    this.anim_t += diff * k;
-                    keep_going = true;
+                let duration = if this.closing { 0.12 } else { 0.16 };
+                this.anim_t = if this.closing { (this.anim_t - dt / duration).max(0.0) }
+                    else { (this.anim_t + dt / duration).min(1.0) };
+                this.animating = this.anim_t != target;
+                keep_going = this.animating;
+                if this.closing && !keep_going {
+                    window.remove_window();
+                    return;
                 }
                 cx.notify();
             });
@@ -1219,72 +1218,137 @@ impl RaycastHud {
 
     fn execute(&mut self, act: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
         match act {
+            PaletteAction::Error(m) => {
+                self.status_msg=Some(m);
+                self.status_is_err=true;
+            }
             PaletteAction::Message(m) => {
                 self.status_msg = Some(m);
                 self.status_is_err = false;
             }
             PaletteAction::Navigate(page) => {
-                let _ = control::send_command(&control::open_studio_cmd(page, false));
+                if !control::send_command(&control::open_studio_cmd(page,false)).is_ok_and(|r|r.ok) {
+                    let launch=std::env::current_exe().and_then(|exe|std::process::Command::new(exe).args(["--page",page.as_str()]).spawn());
+                    if let Err(e)=launch {
+                        self.status_msg=Some(format!("Could not open Studio: {e}"));
+                        self.status_is_err=true;
+                        cx.notify();
+                        return;
+                    }
+                }
                 self.start_close(window, cx);
                 return;
             }
             PaletteAction::CycleTheme => {
                 let mut cfg = omnimeter_core::config::load();
+                let original=cfg.clone();
                 cfg.theme = next_theme_preset(cfg.theme);
-                let _ = omnimeter_core::config::save(&cfg);
+                let cfg=match config::save_changes(&original,&cfg) {
+                    Ok(merged)=>merged,
+                    Err(error)=>{
+                        self.status_msg=Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err=true;
+                        cx.notify();
+                        return;
+                    }
+                };
                 self.cfg = cfg.clone();
                 theme_engine::apply_preset(cfg.theme, Some(window), cx);
-                let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
+                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!("Theme switched to {:?}", cfg.theme));
+                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
             }
             PaletteAction::ToggleUnits => {
                 let mut cfg = omnimeter_core::config::load();
+                let original=cfg.clone();
                 cfg.unit = match cfg.unit {
                     UnitMode::Bytes => UnitMode::Bits,
                     UnitMode::Bits => UnitMode::Bytes,
                 };
-                let _ = omnimeter_core::config::save(&cfg);
+                let cfg=match config::save_changes(&original,&cfg) {
+                    Ok(merged)=>merged,
+                    Err(error)=>{
+                        self.status_msg=Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err=true;
+                        cx.notify();
+                        return;
+                    }
+                };
                 self.cfg = cfg.clone();
-                let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
+                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!(
                     "Speed units set to {}",
                     if cfg.unit == UnitMode::Bits { "Bits/s" } else { "Bytes/s" }
                 ));
+                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
             }
             PaletteAction::ToggleStacked => {
                 let mut cfg = omnimeter_core::config::load();
+                let original=cfg.clone();
                 cfg.layout = match cfg.layout {
                     omnimeter_core::config::MeterLayout::Stacked => omnimeter_core::config::MeterLayout::Inline,
                     omnimeter_core::config::MeterLayout::Inline => omnimeter_core::config::MeterLayout::Stacked,
                 };
-                let _ = omnimeter_core::config::save(&cfg);
+                let cfg=match config::save_changes(&original,&cfg) {
+                    Ok(merged)=>merged,
+                    Err(error)=>{
+                        self.status_msg=Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err=true;
+                        cx.notify();
+                        return;
+                    }
+                };
                 self.cfg = cfg.clone();
-                let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
+                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!(
                     "Pill layout set to {}",
                     if cfg.layout == omnimeter_core::config::MeterLayout::Stacked { "Stacked" } else { "Inline" }
                 ));
+                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
             }
             PaletteAction::ToggleGrouping => {
                 let mut cfg = omnimeter_core::config::load();
+                let original=cfg.clone();
                 cfg.pill_grouping = match cfg.pill_grouping {
                     omnimeter_core::config::PillGrouping::Unified => omnimeter_core::config::PillGrouping::Separate,
                     omnimeter_core::config::PillGrouping::Separate => omnimeter_core::config::PillGrouping::Unified,
                 };
-                let _ = omnimeter_core::config::save(&cfg);
+                let cfg=match config::save_changes(&original,&cfg) {
+                    Ok(merged)=>merged,
+                    Err(error)=>{
+                        self.status_msg=Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err=true;
+                        cx.notify();
+                        return;
+                    }
+                };
                 self.cfg = cfg.clone();
-                let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
+                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!("Pill grouping set to {:?}", cfg.pill_grouping));
+                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
             }
             PaletteAction::QuitAll => {
-                let _ = control::send_command(&ControlCommand::QuitAll);
+                if let PaletteAction::Error(error)=command_feedback(control::send_command(&ControlCommand::QuitAll)) {
+                    self.status_msg=Some(error);
+                    self.status_is_err=true;
+                    cx.notify();
+                    return;
+                }
                 window.remove_window();
                 cx.quit();
                 return;
+            }
+            PaletteAction::FindTaskToEnd => {
+                self.status_is_err = false;
+                self.status_msg = Some("Type an app name after end, then choose the matching task.".into());
+                self.cmd_state.update(cx, |state, cx| {
+                    state.set_query("end ", window, cx);
+                    state.focus(window, cx);
+                });
             }
             PaletteAction::KillAllByName(name) => {
                 match processes::terminate_all_by_name(&name) {
@@ -1392,13 +1456,12 @@ impl RaycastHud {
 impl Render for RaycastHud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.kick_anim(window, cx);
-        let ease = 1.0 - (1.0 - self.anim_t.clamp(0.0, 1.0)).powi(3);
+        let t = self.anim_t.clamp(0.0, 1.0);
+        let ease = t * t * (3.0 - 2.0 * t);
         let view = cx.entity().clone();
         let view_cmd = cx.entity().clone();
         let view_query = cx.entity().clone();
         let view_close = cx.entity().clone();
-        let dither = self.dither_tex.clone();
-        let ambient = cx.theme().primary;
 
         div()
             .size_full()
@@ -1416,27 +1479,6 @@ impl Render for RaycastHud {
                     this.start_close(window, cx);
                 }
             }))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
-                        let tile = px(256.0);
-                        let mut y = bounds.origin.y;
-                        while y < bounds.origin.y + bounds.size.height {
-                            let mut x = bounds.origin.x;
-                            while x < bounds.origin.x + bounds.size.width {
-                                let tb = Bounds::new(Point::new(x, y), size(tile, tile));
-                                let _ = window.paint_image(bounds, tb, px(0.).into(), dither.clone(), 0, false);
-                                x += tile;
-                            }
-                            y += tile;
-                        }
-                        shader_fx::paint_ambient_sheen(bounds, ambient, window);
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
             .child(build_palette_panel(
                 PalettePanelData {
                     cmd_state: &self.cmd_state,
@@ -1464,5 +1506,16 @@ impl Render for RaycastHud {
                 },
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod command_feedback_tests {
+    use super::*;
+    #[test]
+    fn failed_agent_commands_are_errors_in_both_palettes() {
+        assert!(matches!(command_feedback(Err("unreachable".into())),PaletteAction::Error(_)));
+        assert!(matches!(command_feedback(Ok(control::ControlReply::err("rejected"))),PaletteAction::Error(_)));
+        assert!(matches!(command_feedback(Ok(control::ControlReply::ok("accepted"))),PaletteAction::Message(_)));
     }
 }

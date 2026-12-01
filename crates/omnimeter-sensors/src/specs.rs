@@ -71,16 +71,7 @@ pub fn collect_static_specs(power: &PowerReading) -> SystemSpecs {
 
     let os_version = read_os_version();
     let ram_summary = smbios_ram_summary();
-    let battery_name = if power.has_battery {
-        match (power.device_name.is_empty(), power.chemistry.is_empty()) {
-            (false, false) => format!("{} · {}", power.device_name, power.chemistry),
-            (false, true) => power.device_name.clone(),
-            (true, false) => format!("System Battery · {}", power.chemistry),
-            (true, true) => "System Battery".into(),
-        }
-    } else {
-        "AC Workstation".into()
-    };
+    let battery_name = battery_label(power);
 
     SystemSpecs {
         cpu_brand,
@@ -107,12 +98,19 @@ pub fn collect_static_specs(power: &PowerReading) -> SystemSpecs {
 pub fn refresh_dynamic_specs(specs: &mut SystemSpecs, power: &PowerReading) {
     specs.uptime_secs = unsafe { GetTickCount64() / 1000 };
     specs.power_plan = active_power_plan();
-    if power.has_battery && !power.device_name.is_empty() {
-        specs.battery_name = if power.chemistry.is_empty() {
-            power.device_name.clone()
-        } else {
-            format!("{} · {}", power.device_name, power.chemistry)
-        };
+    specs.battery_name = battery_label(power);
+}
+
+fn battery_label(power: &PowerReading) -> String {
+    if power.has_battery {
+        match (power.device_name.is_empty(), power.chemistry.is_empty()) {
+            (false, false) => format!("{} · {}", power.device_name, power.chemistry),
+            (false, true) => power.device_name.clone(),
+            (true, false) => format!("System Battery · {}", power.chemistry),
+            (true, true) => "System Battery".into(),
+        }
+    } else {
+        "No battery reading".into()
     }
 }
 
@@ -213,12 +211,12 @@ fn smbios_ram_summary() -> String {
     }
     let mut buf = vec![0u8; size as usize];
     let got = unsafe { GetSystemFirmwareTable(RSMB, 0, Some(&mut buf)) };
-    if got < 16 {
+    if got < 16 || got > size {
         return String::new();
     }
     let data = &buf[8..got as usize];
     let mut i = 0usize;
-    let mut populated_mb = 0u64;
+    let mut populated_kib = 0u64;
     let mut active_slots = 0u32;
     let mut total_slots = 0u32;
     let mut mem_type_code = 0u8;
@@ -233,21 +231,19 @@ fn smbios_ram_summary() -> String {
         if typ == 17 && len >= 0x17 {
             total_slots += 1;
             let raw_mb = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
-            let size_mb = if raw_mb == 0x7FFF && len >= 0x20 {
-                u32::from_le_bytes([
-                    data[i + 0x1C],
-                    data[i + 0x1D],
-                    data[i + 0x1E],
-                    data[i + 0x1F],
-                ]) as u64
-            } else if raw_mb != 0 && raw_mb != 0xFFFF {
-                raw_mb as u64
-            } else {
-                0
+            let size_kib = match raw_mb {
+                0 | 0xffff => 0,
+                0x7fff if len >= 0x20 => {
+                    let extended = u32::from_le_bytes(data[i + 0x1c..i + 0x20].try_into().unwrap());
+                    u64::from(extended & 0x7fff_ffff) * 1024
+                }
+                0x7fff => 0,
+                value if value & 0x8000 != 0 => u64::from(value & 0x7fff),
+                value => u64::from(value) * 1024,
             };
-            if size_mb > 0 {
+            if size_kib > 0 {
                 active_slots += 1;
-                populated_mb += size_mb;
+                populated_kib += size_kib;
                 if mem_type_code == 0 {
                     mem_type_code = data[i + 0x12];
                 }
@@ -266,41 +262,43 @@ fn smbios_ram_summary() -> String {
     let ddr = match mem_type_code {
         0x18 => "DDR3",
         0x1A => "DDR4",
-        0x1B..=0x1E => "LPDDR4",
+        0x1B => "LPDDR",
+        0x1C => "LPDDR2",
+        0x1D => "LPDDR3",
+        0x1E => "LPDDR4",
         0x22 => "DDR5",
         0x23 => "LPDDR5",
-        _ => "DDR",
+        _ => "RAM",
     };
     let form = match form_code {
         0x0D => "SODIMM",
         0x09 => "DIMM",
         _ => "",
     };
-    let gb = populated_mb as f64 / 1024.0;
+    if populated_kib == 0 { return String::new(); }
+    let capacity = omnimeter_core::format::bytes(populated_kib * 1024);
     let slot_txt = if total_slots >= active_slots && active_slots > 0 {
         format!("{active_slots}/{total_slots} slots")
     } else {
         String::new()
     };
     match (speed > 0, form.is_empty(), slot_txt.is_empty()) {
-        (true, false, false) => format!("{gb:.0} GB {ddr}-{speed} {form} · {slot_txt}"),
-        (true, true, false) => format!("{gb:.0} GB {ddr}-{speed} · {slot_txt}"),
-        (true, _, true) => format!("{gb:.0} GB {ddr}-{speed}"),
-        (false, _, false) => format!("{gb:.0} GB {ddr} · {slot_txt}"),
-        _ => format!("{gb:.0} GB {ddr}"),
+        (true, false, false) => format!("{capacity} {ddr}-{speed} {form} · {slot_txt}"),
+        (true, true, false) => format!("{capacity} {ddr}-{speed} · {slot_txt}"),
+        (true, _, true) => format!("{capacity} {ddr}-{speed}"),
+        (false, _, false) => format!("{capacity} {ddr} · {slot_txt}"),
+        _ => format!("{capacity} {ddr}"),
     }
 }
 
 fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(1);
+    let threads = crate::cpu::logical_processor_count();
     let mut len = 0u32;
     unsafe {
         let _ = GetLogicalProcessorInformationEx(RelationAll, None, &mut len);
     }
     if len == 0 {
-        return (threads, threads, threads, 0, 0, 0, 0);
+        return (0, threads, 0, 0, 0, 0, 0);
     }
     let mut buf = vec![0u8; len as usize];
     let ok = unsafe {
@@ -312,7 +310,7 @@ fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
         .is_ok()
     };
     if !ok {
-        return (threads, threads, threads, 0, 0, 0, 0);
+        return (0, threads, 0, 0, 0, 0, 0);
     }
 
     let mut classes = Vec::new();
@@ -340,7 +338,7 @@ fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
         off += entry.Size as usize;
     }
 
-    let phys = (classes.len() as u32).max(1);
+    let phys = classes.len() as u32;
     let (p_cores, e_cores) = if let (Some(&hi), Some(&lo)) = (classes.iter().max(), classes.iter().min()) {
         if hi == lo {
             (phys, 0)

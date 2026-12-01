@@ -42,66 +42,36 @@ impl TaskbarInfo {
         (self.rect.bottom - self.rect.top).max(24)
     }
 
-    pub fn slot(&self, placement: Placement, width: i32, offset_dip: i32) -> RECT {
-        let s = self.scale();
-        let px = |dip: f32| (dip * s).round() as i32;
-        let r = self.rect;
-        let offset = px(offset_dip as f32);
-        let tray_margin = px(10.0);
-        let raw_tray_left = self
-            .tray_left
-            .or(self.tray.map(|t| t.left))
-            .unwrap_or(r.right - px(if self.primary { 260.0 } else { 120.0 }));
-        let max_right_edge = (raw_tray_left - tray_margin).max(r.left + width);
-
-        let mut valid_buttons: Vec<RECT> = self
-            .buttons
-            .iter()
-            .copied()
-            .filter(|b| b.left >= r.left - 2 && b.right <= raw_tray_left + 2)
-            .collect();
-        valid_buttons.sort_by_key(|b| b.left);
-
-        let x = match placement {
-            Placement::TaskbarLeft => {
-                let gap = px(10.0);
-                let mut candidate = r.left + px(10.0);
-                for b in &valid_buttons {
-                    if b.left < candidate + width + gap && b.right + gap > candidate {
-                        candidate = b.right + gap;
-                    }
-                }
-                candidate + offset
-            }
-            _ => {
-                let gap = px(10.0);
-                let ideal = raw_tray_left - tray_margin - width - offset;
-                let mut candidate = ideal;
-                // Avoid colliding into rightmost taskbar app icons if possible.
-                if let Some(rightmost_app) = valid_buttons
-                    .iter()
-                    .rev()
-                    .find(|b| b.right <= raw_tray_left - tray_margin)
-                {
-                    if candidate < rightmost_app.right + gap && rightmost_app.right + gap + width <= raw_tray_left - 4 {
-                        candidate = rightmost_app.right + gap;
-                    }
-                }
-                candidate.min(max_right_edge - width)
-            }
-        };
-
-        let upper_x = match placement {
-            Placement::TaskbarLeft => (max_right_edge - width).max(r.left),
-            _ => (max_right_edge - width).max(r.left),
-        };
-        let x = x.clamp(r.left, upper_x);
-        RECT {
-            left: x,
-            top: r.top,
-            right: x + width,
-            bottom: r.bottom,
+    pub fn slot(&self, placement: Placement, width: i32, offset_dip: i32) -> Option<RECT> {
+        let px = |dip: i32| (dip as f32 * self.scale()).round() as i32;
+        let gap = px(10);
+        let left = self.rect.left + gap;
+        let right = self.tray_left.or(self.tray.map(|r| r.left))
+            .unwrap_or(self.rect.right - px(if self.primary { 260 } else { 120 }))
+            .min(self.rect.right) - gap;
+        if width <= 0 || width > right - left || self.buttons.is_empty() {
+            return None;
         }
+
+        let prefer_left = placement == Placement::TaskbarLeft;
+        let ideal = if prefer_left { left + px(offset_dip) } else { right - width - px(offset_dip) };
+        let mut occupied: Vec<_> = self.buttons.iter()
+            .filter(|r| r.right > left && r.left < right)
+            .map(|r| (r.left - gap, r.right + gap)).collect();
+        occupied.sort_unstable();
+        let mut cursor = left;
+        let mut best = None;
+        // The sentinel evaluates the final free interval before the system tray.
+        for (start, end) in occupied.into_iter().chain(std::iter::once((right, right))) {
+            if start.min(right) - cursor >= width {
+                let x = ideal.clamp(cursor, start.min(right) - width);
+                if best.is_none_or(|prev: i32| x.abs_diff(ideal) < prev.abs_diff(ideal)) {
+                    best = Some(x);
+                }
+            }
+            cursor = cursor.max(end);
+        }
+        best.map(|x| RECT { left: x, right: x + width, top: self.rect.top, bottom: self.rect.bottom })
     }
 }
 
@@ -288,9 +258,7 @@ fn query_taskbar(
         }
     }
 
-    if !next_buttons.is_empty() {
-        info.buttons = next_buttons;
-    }
+    info.buttons = next_buttons;
     if next_tray_left.is_some() {
         info.tray_left = next_tray_left;
     }
@@ -362,4 +330,28 @@ pub fn spawn_layout_watcher() -> SharedTaskbars {
             }
         });
     shared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_uses_free_intervals_for_the_whole_group() {
+        let rect = |left, right| RECT { left, top: 100, right, bottom: 148 };
+        let mut tb = TaskbarInfo {
+            hwnd: HWND::default(), primary: true, rect: rect(-1000, 0),
+            tray: Some(rect(-100, 0)), dpi: 96, visible: true,
+            buttons: vec![rect(-960, -900), rect(-520, -175)], tray_left: None,
+        };
+        for side in [Placement::TaskbarLeft, Placement::TaskbarRight] {
+            for offset in [-40, 0, 160] {
+                let slot = tb.slot(side, 340, offset).unwrap();
+                assert!(slot.left >= -890 && slot.right <= -530);
+                assert!(tb.slot(side, 380, offset).is_none());
+            }
+        }
+        tb.buttons.clear();
+        assert!(tb.slot(Placement::TaskbarRight, 120, 0).is_none());
+    }
 }

@@ -152,7 +152,7 @@ fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<f32> {
         }
         let mut max_c = 0.0_f32;
         for item in std::slice::from_raw_parts(ptr, count as usize) {
-            if item.FmtValue.CStatus != 0 {
+            if item.FmtValue.CStatus > 1 {
                 continue;
             }
             let raw_k = item.FmtValue.Anonymous.doubleValue as f32;
@@ -166,5 +166,17 @@ fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<f32> {
             }
         }
         (max_c > 0.0).then_some(max_c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn acpi_zone_is_never_a_cpu_fallback() {
+        let sampler=ThermalSampler::new();
+        let reading=sampler.sample(&AdlAuxSensors::default(),&HardwareSensors::default(),&[]);
+        assert_eq!(reading.cpu_temp_c,0.0);
+        assert_eq!(reading.cpu_power_w,0.0);
     }
 }

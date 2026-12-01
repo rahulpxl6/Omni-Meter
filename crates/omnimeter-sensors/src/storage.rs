@@ -31,6 +31,7 @@ pub struct DiskSampler {
     prev: HashMap<String, PrevPerf>,
     cached: Vec<LiveDisk>,
     tick: u64,
+    pub temperature_timestamp_ms: i64,
 }
 
 impl Default for DiskSampler {
@@ -45,6 +46,7 @@ impl DiskSampler {
             prev: HashMap::new(),
             cached: Vec::new(),
             tick: 0,
+            temperature_timestamp_ms: 0,
         }
     }
 
@@ -58,6 +60,7 @@ impl DiskSampler {
                 .map(|d| (d.mount.clone(), (d.read_bps, d.write_bps)))
                 .collect();
             self.cached = sample_volume_geometry();
+            self.temperature_timestamp_ms = chrono::Utc::now().timestamp_millis();
             for d in &mut self.cached {
                 if let Some(&(r, w)) = prev_rates.get(&d.mount) {
                     d.read_bps = r;
@@ -68,28 +71,34 @@ impl DiskSampler {
         self.tick += 1;
 
         for disk in &mut self.cached {
-            disk.read_bps = 0.0;
-            disk.write_bps = 0.0;
+            disk.read_bps = f32::NAN;
+            disk.write_bps = f32::NAN;
             if let Some((read_bytes, write_bytes)) = volume_io_counters(&disk.mount) {
                 if let Some(prev) = self.prev.get_mut(&disk.mount) {
                     let dt = now.duration_since(prev.at).as_secs_f64();
                     if dt > 0.05 {
-                        let dr = read_bytes.saturating_sub(prev.read) as f64;
-                        let dw = write_bytes.saturating_sub(prev.write) as f64;
-                        disk.read_bps = (dr / dt).min(100_000_000_000.0) as f32;
-                        disk.write_bps = (dw / dt).min(100_000_000_000.0) as f32;
+                        if let (Some(dr), Some(dw)) = (
+                            read_bytes.checked_sub(prev.read),
+                            write_bytes.checked_sub(prev.write),
+                        ) {
+                            let (read, write) = (dr as f64 / dt, dw as f64 / dt);
+                            disk.read_bps = read as f32;
+                            disk.write_bps = write as f32;
+                        }
                         prev.read = read_bytes;
                         prev.write = write_bytes;
                         prev.at = now;
                     }
                 } else {
-                    disk.read_bps = 0.0;
-                    disk.write_bps = 0.0;
+                    disk.read_bps = f32::NAN;
+                    disk.write_bps = f32::NAN;
                     self.prev.insert(
                         disk.mount.clone(),
                         PrevPerf { read: read_bytes, write: write_bytes, at: now },
                     );
                 }
+            } else {
+                self.prev.remove(&disk.mount);
             }
         }
         self.cached.clone()
@@ -319,7 +328,7 @@ fn volume_io_counters(mount: &str) -> Option<(u64, u64)> {
         let _ = CloseHandle(h);
     }
     if ok && (bytes as usize) >= std::mem::size_of::<DISK_PERFORMANCE>() {
-        Some((perf.BytesRead.max(0) as u64, perf.BytesWritten.max(0) as u64))
+        Some((u64::try_from(perf.BytesRead).ok()?, u64::try_from(perf.BytesWritten).ok()?))
     } else {
         None
     }

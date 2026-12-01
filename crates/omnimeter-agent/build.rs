@@ -37,13 +37,15 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_path = out_dir.join("omnimeter.rc");
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric_version = format!("{},{},{},0", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"), env!("CARGO_PKG_VERSION_PATCH"));
     let rc_body = format!(
         r#"#pragma code_page(65001)
 1 ICON "{ico}"
 1 24 "{manifest}"
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION {numeric_version}
+PRODUCTVERSION {numeric_version}
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -55,8 +57,8 @@ BEGIN
       VALUE "ProductName", "OmniMeter"
       VALUE "CompanyName", "OmniMeter"
       VALUE "LegalCopyright", "Copyright (c) 2026 OmniMeter. MIT License."
-      VALUE "FileVersion", "1.1.0"
-      VALUE "ProductVersion", "1.1.0"
+      VALUE "FileVersion", "{version}"
+      VALUE "ProductVersion", "{version}"
       VALUE "OriginalFilename", "omnimeter.exe"
     END
   END

@@ -4760,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-agent"
-version = "1.1.0"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "omnimeter-core",
@@ -4772,7 +4772,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-core"
-version = "1.1.0"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "omnimeter-ipc",
@@ -4783,7 +4783,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-ipc"
-version = "1.1.0"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4793,8 +4793,9 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-sensors"
-version = "1.1.0"
+version = "1.8.0"
 dependencies = [
+ "chrono",
  "omnimeter-core",
  "omnimeter-ipc",
  "windows 0.58.0",
@@ -4802,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-service"
-version = "1.1.0"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "omnimeter-ipc",
@@ -4811,7 +4812,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-storage"
-version = "1.1.0"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "omnimeter-core",
@@ -4824,7 +4825,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-studio"
-version = "1.1.0"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -4833,6 +4834,7 @@ dependencies = [
  "omnimeter-ipc",
  "omnimeter-sensors",
  "omnimeter-storage",
+ "raw-window-handle",
  "smallvec",
  "smol",
  "windows 0.58.0",

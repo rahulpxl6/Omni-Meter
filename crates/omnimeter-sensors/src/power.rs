@@ -35,11 +35,13 @@ pub struct PowerReading {
     pub design_mwh: u32,
     pub full_mwh: u32,
     pub remaining_mwh: u32,
+    pub remaining_valid: bool,
     pub health_pct: f32,
     pub wear_pct: f32,
     pub cycle_count: u32,
     pub voltage_v: f32,
     pub watts: f32,
+    pub watts_valid: bool,
     pub temp_c: f32,
     pub device_name: String,
     pub chemistry: String,
@@ -48,6 +50,7 @@ pub struct PowerReading {
 #[derive(Default)]
 struct CachedBatteryStatic {
     dev_path: String,
+    tag: u32,
     absolute_units: bool,
     device_name: String,
     chemistry: String,
@@ -57,10 +60,21 @@ struct CachedBatteryStatic {
     last_static_at: Option<Instant>,
 }
 
+impl CachedBatteryStatic {
+    fn reset_metadata(&mut self, tag: u32) {
+        let path = std::mem::take(&mut self.dev_path);
+        *self = Self { dev_path: path, tag, ..Default::default() };
+    }
+    fn accept_tag(&mut self, tag: u32) {
+        if self.tag != tag { self.reset_metadata(tag); }
+    }
+}
+
 /// Stateful battery telemetry sampler combining `GetSystemPowerStatus` with
 /// native Win32 `IOCTL_BATTERY_QUERY_INFORMATION` / `IOCTL_BATTERY_QUERY_STATUS`.
 pub struct PowerSampler {
     cache: CachedBatteryStatic,
+    inventory_at: Option<Instant>,
 }
 
 impl Default for PowerSampler {
@@ -73,25 +87,30 @@ impl PowerSampler {
     pub fn new() -> Self {
         Self {
             cache: CachedBatteryStatic::default(),
+            inventory_at: None,
         }
     }
 
     pub fn sample(&mut self) -> PowerReading {
         let mut st = SYSTEM_POWER_STATUS::default();
         if unsafe { GetSystemPowerStatus(&mut st) }.is_err() {
+            self.cache = CachedBatteryStatic::default();
+            self.inventory_at = None;
             return PowerReading::default();
         }
         let has_battery = st.BatteryFlag != 128 && st.BatteryLifePercent <= 100;
         let mut out = PowerReading {
             has_battery,
             ac_online: st.ACLineStatus == 1,
-            charging: (st.BatteryFlag & 8) != 0,
+            charging: st.BatteryFlag != 255 && (st.BatteryFlag & 8) != 0,
             discharging: st.ACLineStatus == 0 && has_battery,
             percent: if has_battery { st.BatteryLifePercent as f32 } else { 0.0 },
             life_secs: (st.BatteryLifeTime != u32::MAX).then_some(st.BatteryLifeTime),
             ..Default::default()
         };
         if !has_battery {
+            self.cache = CachedBatteryStatic::default();
+            self.inventory_at = None;
             return out;
         }
 
@@ -99,9 +118,11 @@ impl PowerSampler {
             .cache
             .last_static_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-        if need_static || self.cache.dev_path.is_empty() {
-            if let Some(path) = first_battery_device_path() {
-                self.cache.dev_path = path;
+        if self.inventory_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+            self.inventory_at = Some(Instant::now());
+            let path = single_battery_device_path().unwrap_or_default();
+            if path != self.cache.dev_path {
+                self.cache = CachedBatteryStatic { dev_path: path, ..Default::default() };
             }
         }
 
@@ -122,6 +143,8 @@ impl PowerSampler {
             )
         };
         let Ok(h) = h else {
+            self.cache = CachedBatteryStatic::default();
+            self.inventory_at = None;
             return out;
         };
         if h == INVALID_HANDLE_VALUE {
@@ -146,6 +169,7 @@ impl PowerSampler {
         };
 
         if tag_ok && tag != 0 {
+            self.cache.accept_tag(tag);
             if need_static || self.cache.design_mwh == 0 {
                 let bqi = BATTERY_QUERY_INFORMATION {
                     BatteryTag: tag,
@@ -166,6 +190,7 @@ impl PowerSampler {
                     )
                     .is_ok()
                 };
+                self.cache.reset_metadata(tag);
                 if ok_bi {
                     self.cache.absolute_units = bi.Capabilities & windows::Win32::System::Power::BATTERY_CAPACITY_RELATIVE == 0;
                     self.cache.design_mwh = if bi.DesignedCapacity == u32::MAX { 0 } else { bi.DesignedCapacity };
@@ -198,7 +223,7 @@ impl PowerSampler {
                 if ok_name && ret >= 2 {
                     self.cache.device_name = omnimeter_core::sys::from_wide(&name_buf);
                 }
-                self.cache.last_static_at = Some(Instant::now());
+                if ok_bi { self.cache.last_static_at = Some(Instant::now()); }
             }
 
             let bws = BATTERY_WAIT_STATUS {
@@ -222,6 +247,7 @@ impl PowerSampler {
             if ok_bs {
                 if self.cache.absolute_units && bs.Capacity != u32::MAX {
                     out.remaining_mwh = bs.Capacity;
+                    out.remaining_valid = true;
                 }
                 if bs.Voltage != u32::MAX && bs.Voltage > 0 {
                     out.voltage_v = bs.Voltage as f32 / 1000.0;
@@ -229,6 +255,7 @@ impl PowerSampler {
                 out.charging = (bs.PowerState & BATTERY_CHARGING) != 0;
                 out.discharging = (bs.PowerState & BATTERY_DISCHARGING) != 0;
                 if self.cache.absolute_units && bs.Rate != i32::MIN {
+                    out.watts_valid = true;
                     let abs_w = (bs.Rate as f32).abs() / 1000.0;
                     out.watts = if out.discharging {
                         -abs_w
@@ -264,6 +291,7 @@ impl PowerSampler {
             }
         }
 
+        if !tag_ok || tag == 0 { self.cache.reset_metadata(0); }
         unsafe {
             let _ = CloseHandle(h);
         }
@@ -277,7 +305,7 @@ impl PowerSampler {
         out.chemistry = self.cache.chemistry.clone();
         if out.design_mwh > 0 && out.full_mwh > 0 {
             out.health_pct =
-                ((out.full_mwh as f64 / out.design_mwh as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                ((out.full_mwh as f64 / out.design_mwh as f64) * 100.0) as f32;
             out.wear_pct = (100.0 - out.health_pct).max(0.0);
         }
         out
@@ -288,7 +316,7 @@ pub fn sample() -> PowerReading {
     PowerSampler::new().sample()
 }
 
-fn first_battery_device_path() -> Option<String> {
+fn single_battery_device_path() -> Option<String> {
     unsafe {
         let devs = SetupDiGetClassDevsW(
             Some(&GUID_DEVINTERFACE_BATTERY),
@@ -302,7 +330,12 @@ fn first_battery_device_path() -> Option<String> {
             cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
             ..Default::default()
         };
-        let res = if SetupDiEnumDeviceInterfaces(
+        // Windows charge and runtime describe the system. Single-pack health and
+        // voltage can only be attached to them when there is one battery endpoint.
+        let mut second = did;
+        let single = SetupDiEnumDeviceInterfaces(devs, None, &GUID_DEVINTERFACE_BATTERY, 1, &mut second)
+            .is_err_and(|e| e.code() == windows::Win32::Foundation::ERROR_NO_MORE_ITEMS.to_hresult());
+        let res = if single && SetupDiEnumDeviceInterfaces(
             devs,
             None,
             &GUID_DEVINTERFACE_BATTERY,
@@ -367,7 +400,23 @@ mod tests {
         let r = s.sample();
         assert!(r.percent >= 0.0 && r.percent <= 100.0);
         if r.design_mwh > 0 && r.full_mwh > 0 {
-            assert!(r.health_pct > 0.0 && r.health_pct <= 100.0);
+            assert!((r.health_pct - 100.0 * r.full_mwh as f32 / r.design_mwh as f32).abs() < 0.001);
         }
     }
+    #[test]
+    fn replacement_battery_tag_cannot_inherit_previous_capacity() {
+        let mut cache=CachedBatteryStatic{
+            dev_path:"battery-device".into(),tag:1,design_mwh:50000,full_mwh:40000,
+            absolute_units:true,cycle_count:200,last_static_at:Some(Instant::now()),
+            ..Default::default()
+        };
+        cache.accept_tag(1);
+        assert_eq!(cache.full_mwh,40000);
+        cache.accept_tag(2);
+        assert_eq!(cache.dev_path,"battery-device");
+        assert_eq!((cache.design_mwh,cache.full_mwh,cache.cycle_count),(0,0,0));
+        assert!(!cache.absolute_units);
+        assert!(cache.last_static_at.is_none());
+    }
+
 }

@@ -6,8 +6,8 @@ use crate::charts::{StackedTrafficChart, smooth_sparkline};
 use crate::pill_preview::render_pill_simulation;
 use crate::theme_engine::switch_active_color;
 use crate::{
-    hairline_panel, inset_well, interactive_card, is_telemetry_service_running,
-    manage_service_elevated, meta_chip, page_header, surface_card, HistScale, OmniStudio,
+    hairline_panel, inset_well, interactive_card, meta_chip, page_header, page_spacing,
+    surface_card, HistScale, OmniStudio, STUDIO_CONTENT_MAX,
 };
 use chrono::{Datelike, Local, NaiveDate};
 use gpui_kit::assets::IconName;
@@ -15,13 +15,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::slider::{Slider, SliderValue};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, hsla, px, App, Context, Div, ElementId, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
-    self, Config, Connection, MeterLayout, MetricChip, MultiMonitorMode, PillGrouping, Placement,
+    self, Config, Connection, MeterLayout, MetricChip, MultiMonitorMode, PaletteShortcut, PillGrouping, PillShadow, PillShape, PillSpacing, Placement,
     ThemePreset, FONT_CHOICES,
 };
 use omnimeter_core::format::{self, UnitMode};
@@ -145,6 +146,9 @@ fn hex_hsla(rgb: u32) -> gpui_kit::Hsla {
     hsla(h, s, l, 1.0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsSection { General, Monitoring, Quotas, Maintenance }
+
 fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str) -> (String, String) {
     match scale {
         HistScale::Day => {
@@ -195,12 +199,12 @@ fn settings_row(
         .child(
             v_flex()
                 .flex_1()
-                .min_w(px(210.))
+                .min_w(px(160.))
                 .gap_0p5()
                 .child(div().text_sm().font_medium().text_color(cx.theme().foreground).child(title.to_string()))
                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child(desc.to_string())),
         )
-        .child(h_flex().flex_shrink_0().items_center().gap_2().child(control))
+        .child(h_flex().min_w_0().max_w_full().items_center().gap_2().child(control))
 }
 
 struct HistBarPoint {
@@ -244,8 +248,7 @@ impl OmniStudio {
 
 
     pub(crate) fn render_history(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
-        let pad = if vw >= 900.0 { px(24.) } else { px(16.) };
-        let gap = if vw >= 900.0 { px(20.) } else { px(14.) };
+        let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
         let scales = [
             (HistScale::Day, "Day"),
@@ -254,8 +257,10 @@ impl OmniStudio {
             (HistScale::All, "All Time"),
         ];
         let scale_ix = scales.iter().position(|(s, _)| *s == self.hist_scale).unwrap_or(1);
-        let total_rx: u64 = self.hist_rows.iter().map(|r| r.rx).sum();
-        let total_tx: u64 = self.hist_rows.iter().map(|r| r.tx).sum();
+        let chart_rx: u64 = self.hist_rows.iter().map(|r| r.rx).sum();
+        let chart_tx: u64 = self.hist_rows.iter().map(|r| r.tx).sum();
+        let (total_rx, total_tx) = self.history_day_total.unwrap_or((chart_rx, chart_tx));
+        let detailed_history_partial = self.hist_scale == HistScale::Day && (chart_rx < total_rx || chart_tx < total_tx);
         let bars: Vec<HistBarPoint> = self
             .hist_rows
             .iter()
@@ -295,14 +300,13 @@ impl OmniStudio {
             calendar_cells.push(None);
         }
         let weeks: Vec<Vec<Option<(u32, u64)>>> = calendar_cells.chunks(7).map(|c| c.to_vec()).collect();
-        let max_app_bytes = self.hist_apps.iter().map(|a| a.total()).max().unwrap_or(1).max(1);
 
         let dl_stat = self.kpi_cell("DOWNLOADED", format::bytes(total_rx), "Selected Period".into(), cx.theme().chart_1, IconName::ArrowDown, cx);
         let ul_stat = self.kpi_cell("UPLOADED", format::bytes(total_tx), "Selected Period".into(), cx.theme().chart_2, IconName::ArrowUp, cx);
         let tot_stat = self.kpi_cell(
-            "AGGREGATED WIRE TRAFFIC",
+            "TOTAL TRAFFIC",
             format::bytes(total_rx + total_tx),
-            format!("{active_buckets} active intervals"),
+            if detailed_history_partial { "Daily archive total".into() } else { format!("{active_buckets} active intervals") },
             cx.theme().primary,
             IconName::Database,
             cx,
@@ -336,17 +340,18 @@ impl OmniStudio {
 
         let mut root = v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
             .p(pad)
             .gap(gap)
             .child(page_header(
                 match self.hist_scale {
-                    HistScale::Day => "HOURLY BREAKDOWN (00:00 – 23:59)",
-                    HistScale::Month => "DAILY TRAFFIC ARCHIVE",
-                    HistScale::Year => "MONTHLY BREAKDOWN",
-                    HistScale::All => "ANNUAL ARCHIVE",
+                    HistScale::Day => "Usage by hour",
+                    HistScale::Month => "Usage by day",
+                    HistScale::Year => "Usage by month",
+                    HistScale::All => "Usage by year",
                 },
+                IconName::CalendarDays,
                 match self.hist_scale {
                     HistScale::Day => self.hist_anchor.format("%A, %B %d, %Y").to_string(),
                     HistScale::Month => self.hist_anchor.format("%B %Y").to_string(),
@@ -463,6 +468,10 @@ impl OmniStudio {
                             .into_any_element()
                     }),
             )
+            .when(detailed_history_partial, |page| page.child(
+                inset_well(cx).text_sm().text_color(cx.theme().muted_foreground)
+                    .child("Hourly records are incomplete for this day. The totals above come from the daily archive."),
+            ))
             // Stacked Traffic Chart stage (Coral Download + Steel-Sky Upload)
             .child(
                 hairline_panel(cx)
@@ -511,6 +520,7 @@ impl OmniStudio {
                                 |b| b.tx as f64,
                                 |v| format::bytes(v.max(0.0) as u64).into(),
                             )
+                            .interactive(!self.palette_open && self.palette_t <= 0.01)
                             .tooltip_title(|b| b.full_period.clone().into()))
                             .into_any_element()
                     }),
@@ -522,24 +532,66 @@ impl OmniStudio {
             .gap_3()
             .overflow_hidden()
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
+                v_flex()
+                    .gap_1p5()
                     .pb_2()
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Top Applications in Period"))
-                    .child(meta_chip(&format!("{} apps", self.hist_apps.len()), None, cx)),
+                    .child(h_flex().justify_between().items_center().gap_2()
+                        .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Top apps"))
+                        .when(!self.hist_apps.is_empty(), |row| row.child(meta_chip(
+                            &format!("{} shown", self.hist_apps.len()), None, cx))))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                        .child(if self.cfg.exclude_lan_from_app_history {
+                            "Share of captured internet traffic"
+                        } else {
+                            "Share of all captured app traffic"
+                        }))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                        .child("App capture and interface counters measure different traffic. App totals can also be incomplete when capture is interrupted.")),
             )
             .when(self.hist_apps.is_empty(), |t| {
-                t.child(div().py_4().text_xs().text_color(cx.theme().muted_foreground).child(if self.svc_running { "No application traffic was recorded for this period and scope." } else { "Enable the telemetry service in Apps & Processes to collect per-application history." }))
+                let msg = if self.svc_running {
+                    "No application traffic was recorded for this period and filter."
+                } else if self.svc_installed {
+                    "No app traffic was recorded for this period and filter. The capture service is currently stopped."
+                } else {
+                    "No app traffic was recorded for this period and filter. Install the capture service to record future traffic."
+                };
+                t.child(
+                    v_flex()
+                        .py_4()
+                        .gap_2p5()
+                        .items_start()
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(msg))
+                        .when(!self.svc_installed || !self.svc_running, |box_col| {
+                            let action = if !self.svc_installed { "install" } else { "start" };
+                            let label = if self.service_busy {
+                                "Working..."
+                            } else if !self.svc_installed {
+                                "Install ETW Service"
+                            } else {
+                                "Start ETW Service"
+                            };
+                            box_col.child(
+                                Button::new("hist-svc-recover")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Shield)
+                                    .label(label)
+                                    .disabled(self.service_busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_service_action(action, cx);
+                                    })),
+                            )
+                        }),
+                )
             })
             .when(!self.hist_apps.is_empty(), |panel| {
-                let count = self.hist_apps.len().min(12);
-                let period_total = (total_rx + total_tx).max(1) as f32;
+                let count = self.hist_apps.len();
+                let period_total = self.captured_period_bytes.max(1) as f32;
                 panel.child(
-                    v_flex().overflow_hidden().children(self.hist_apps.iter().take(12).enumerate().map(|(i, a)| {
-                        let frac = ((a.total() as f32 / max_app_bytes as f32) * 100.0).clamp(2.0, 100.0);
+                    v_flex().overflow_hidden().children(self.hist_apps.iter().enumerate().map(|(i, a)| {
                         let share_pct = (a.total() as f32 / period_total * 100.0).clamp(0.0, 100.0);
                         let app_icon = {
                             let mut cache = self.icon_cache.borrow_mut();
@@ -573,7 +625,7 @@ impl OmniStudio {
                                             .items_center()
                                             .flex_shrink_0()
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::bytes(a.total())))
-                                            .child(meta_chip(&format!("{share_pct:.0}%"), None, cx)),
+                                            .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx)),
                                     ),
                             )
                             .child(
@@ -582,7 +634,7 @@ impl OmniStudio {
                                     .h(px(3.0))
                                     .rounded_full()
                                     .bg(cx.theme().muted)
-                                    .child(div().w(gpui_kit::relative(frac / 100.0)).h_full().rounded_full().bg(cx.theme().primary.opacity(0.84))),
+                                    .child(div().w(gpui_kit::relative(share_pct / 100.0)).h_full().rounded_full().bg(cx.theme().primary.opacity(0.84))),
                             )
                     })),
                 )
@@ -688,7 +740,7 @@ impl OmniStudio {
                     }))
                 }));
 
-            if vw >= 1120.0 {
+            if vw >= 910.0 {
                 root = root.child(
                     h_flex()
                         .gap(gap)
@@ -708,12 +760,11 @@ impl OmniStudio {
     }
 
     pub(crate) fn render_diagnostics(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
-        let pad = if vw >= 900.0 { px(24.) } else { px(16.) };
-        let gap = if vw >= 900.0 { px(20.) } else { px(14.) };
+        let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
         let latest = self.snap.latest().unwrap_or_default();
         let ping_targets = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
-        let rssi_bars = if self.snap.wifi_ssid.is_empty() {
+        let rssi_bars = if !self.snap.is_fresh() || self.snap.wifi_ssid.is_empty() {
             0
         } else if self.snap.wifi_rssi_dbm >= -55 {
             4
@@ -726,7 +777,7 @@ impl OmniStudio {
         };
 
         let sock_q = self.socket_search.read(cx).value().trim().to_ascii_lowercase();
-        let filtered_sockets: Vec<_> = self
+        let mut filtered_sockets: Vec<_> = self
             .sockets
             .iter()
             .filter(|s| {
@@ -740,19 +791,29 @@ impl OmniStudio {
                     || s.remote_port.to_string().contains(&sock_q)
                     || s.state.to_ascii_lowercase().contains(&sock_q)
             })
-            .take(32)
             .collect();
+        let matched_sockets = filtered_sockets.len();
+        filtered_sockets.truncate(self.socket_limit);
 
-        let reply = self.snap.is_fresh() && latest.valid_mask & omnimeter_ipc::shm::VALID_PING != 0;
-        let ping_history: Vec<f32> = self.snap.samples.iter().rev().take(60).rev().map(|s|
-            if s.valid_mask & omnimeter_ipc::shm::VALID_PING != 0 { s.ping_ms } else { f32::NAN }
-        ).collect();
+        let fresh = self.snap.is_fresh();
+        let reply = fresh && latest.ping_for_target(&self.cfg.ping_target).is_some();
+        let ping_history = omnimeter_ipc::shm::probe_readings(&self.snap.samples, &self.cfg.ping_target, 60);
         let measured: Vec<_> = ping_history.iter().copied().filter(|v| v.is_finite()).collect();
+        let ping_quality = if ping_history.is_empty() {
+            "Waiting for probes".to_string()
+        } else {
+            let unanswered = ping_history.len() - measured.len();
+            let loss = unanswered as f32 * 100.0 / ping_history.len() as f32;
+            let jitter = omnimeter_sensors::probe::reply_jitter(&ping_history)
+                .map(|ms| format!("Jitter {ms:.1} ms · "))
+                .unwrap_or_default();
+            format!("{jitter}Loss {loss:.1}% · {unanswered}/{} unanswered", ping_history.len())
+        };
         let ping_max = measured.iter().copied().fold(0.0_f32, f32::max);
         let stats = if measured.is_empty() { "No replies in this window".to_string() } else {
             let min = measured.iter().copied().fold(f32::MAX, f32::min);
             let avg = measured.iter().sum::<f32>() / measured.len() as f32;
-            format!("Min {min:.0} · Avg {avg:.0} · Max {ping_max:.0} ms")
+            format!("Min {} · Avg {} · Max {}", format::latency(min), format::latency(avg), format::latency(ping_max))
         };
         let ping_y_hi = (ping_max * 1.25).max(55.0);
         let ping_line_col = if !reply { cx.theme().muted_foreground } else if latest.ping_ms >= self.cfg.alerts.high_ping_ms {
@@ -801,14 +862,22 @@ impl OmniStudio {
                                     .font_features(tabular_nums())
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
-                                    .child(if reply { format::latency(latest.ping_ms) } else { "No recent reply".into() }),
+                                    .child(if reply {
+                                        format::latency(latest.ping_ms)
+                                    } else if !fresh {
+                                        "Live data unavailable".into()
+                                    } else if ping_history.is_empty() {
+                                        "Waiting for probes".into()
+                                    } else {
+                                        "No recent reply".into()
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .font_features(tabular_nums())
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(if reply { format!("Jitter {:.1} ms · Loss {:.1}%", latest.jitter_ms, latest.packet_loss_pct) } else { "IPv4 ICMP".into() }),
+                                    .child(ping_quality),
                             ),
                     )
                     .child(
@@ -880,7 +949,7 @@ impl OmniStudio {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Icon::new(IconName::Wifi).small().text_color(if self.snap.wifi_ssid.is_empty() { cx.theme().muted_foreground } else { wifi_col }))
+                            .child(Icon::new(IconName::Wifi).small().text_color(if rssi_bars == 0 { cx.theme().muted_foreground } else { wifi_col }))
                             .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("WI-FI PHY & SIGNAL")),
                     )
                     .child(
@@ -902,8 +971,8 @@ impl OmniStudio {
                     .font_semibold()
                     .text_color(cx.theme().foreground)
                     .truncate()
-                    .child(if self.snap.wifi_ssid.is_empty() {
-                        "Wired / Virtual Link".into()
+                    .child(if rssi_bars == 0 {
+                        "Wi-Fi unavailable".into()
                     } else {
                         self.snap.wifi_ssid.clone()
                     }),
@@ -913,19 +982,23 @@ impl OmniStudio {
                     .text_xs()
                     .font_features(tabular_nums())
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("Signal {} dBm · PHY Link {} Mbps", self.snap.wifi_rssi_dbm, self.snap.wifi_link_mbps)),
+                    .child(if rssi_bars == 0 { "No current Wi-Fi reading from Windows.".to_string() } else {
+                        let rate = if self.snap.wifi_link_mbps > 0 { format!("{} Mbps", self.snap.wifi_link_mbps) } else { "unavailable".into() };
+                        format!("Estimated signal {} dBm · Receive link rate {rate}", self.snap.wifi_rssi_dbm)
+                    }),
             );
 
         let is_auto_conn = self.cfg.connection == Connection::Auto;
 
         v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
             .p(pad)
             .gap(gap)
             .child(page_header(
-                "INTERFACES, LATENCY & SOCKETS",
+                "Inspect adapters, response times and connections",
+                IconName::Network,
                 "Network & Ping",
                 Button::new("bind-auto-wan")
                     .small()
@@ -1042,7 +1115,7 @@ impl OmniStudio {
                                     .gap_2()
                                     .items_center()
                                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Active TCPv4 Connections"))
-                                    .child(meta_chip(&format!("{} shown", filtered_sockets.len()), None, cx)),
+                                    .child(meta_chip(&format!("{} of {} matches", filtered_sockets.len(), matched_sockets), None, cx)),
                             )
                             .child(
                                 div().w(px(250.)).child(
@@ -1133,12 +1206,19 @@ impl OmniStudio {
                             })),
                     ),
             )
+            .when(matched_sockets > self.socket_limit, |page| page.child(
+                Button::new("sockets-more").outline().small().label("Show 64 more connections")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.socket_limit = this.socket_limit.saturating_add(64);
+                        cx.notify();
+                    }))
+            ))
     }
 
     pub(crate) fn render_hardware(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
-        let pad = if vw >= 900.0 { px(24.) } else { px(16.) };
-        let gap = if vw >= 900.0 { px(20.) } else { px(14.) };
+        let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
+        let fresh = self.snap.is_fresh();
         let latest = self.snap.latest().unwrap_or_default();
         let specs = &self.snap.specs;
         let gpu0 = self.snap.gpus.first().cloned().unwrap_or_default();
@@ -1169,8 +1249,6 @@ impl OmniStudio {
 
         let cpu_temp_headline = if latest.cpu_temp_c > 0.0 {
             format::temp_c(latest.cpu_temp_c)
-        } else if latest.board_temp_c > 0.0 {
-            format::temp_c(latest.board_temp_c)
         } else {
             "—".into()
         };
@@ -1182,7 +1260,7 @@ impl OmniStudio {
         let gpu_temp_headline = if latest.gpu_temp_c > 0.0 {
             format::temp_c(latest.gpu_temp_c)
         } else {
-            format!("{:.0}% load", latest.gpu_pct)
+            "Unavailable".into()
         };
         let gpu_temp_col = if latest.gpu_temp_c > 0.0 {
             temp_accent(latest.gpu_temp_c, self.cfg.alerts.gpu_temp_c, cx)
@@ -1191,12 +1269,12 @@ impl OmniStudio {
         };
 
         let c_cpu = self.kpi_cell(
-            "CPU THERMAL",
+            "CPU TEMPERATURE",
             cpu_temp_headline,
             if latest.cpu_power_w > 0.0 {
-                format!("{:.1}W · {:.0} MHz · SoC {}", latest.cpu_power_w, latest.cpu_mhz, if latest.soc_temp_c > 0.0 { format::temp_c(latest.soc_temp_c) } else { "—".into() })
+                format!("{} · {} · {:.1} W (CPU sensor)", latest.cpu_temperature_label(), latest.sensor_age(latest.thermal_timestamp_ms), latest.cpu_power_w)
             } else {
-                format!("{:.0} MHz · {:.0}% load", latest.cpu_mhz, latest.cpu_pct)
+                format!("{} · {}", latest.cpu_temperature_label(), latest.sensor_age(latest.thermal_timestamp_ms))
             },
             cpu_temp_col,
             IconName::Cpu,
@@ -1206,9 +1284,9 @@ impl OmniStudio {
             "GPU THERMAL",
             gpu_temp_headline,
             if latest.gpu_core_mhz > 0 {
-                format!("{} MHz · {:.0}% · VRAM {}", latest.gpu_core_mhz, latest.gpu_pct, format::sensor_bytes(latest.vram_used_bytes))
+                format!("{} · {} MHz · VRAM {}", latest.sensor_age(latest.gpu_timestamp_ms), latest.gpu_core_mhz, format::sensor_bytes(latest.vram_used_bytes))
             } else {
-                format!("{:.0}% · VRAM {}", latest.gpu_pct, format::sensor_bytes(latest.vram_used_bytes))
+                format!("{} · VRAM {}", latest.sensor_age(latest.gpu_timestamp_ms), format::sensor_bytes(latest.vram_used_bytes))
             },
             gpu_temp_col,
             IconName::Flame,
@@ -1225,7 +1303,7 @@ impl OmniStudio {
             },
             if has_health {
                 let wear = (100.0 - latest.battery_health_pct).max(0.0);
-                format!("{:.1}/{:.1}Wh · {} cyc · {:.1}% wear", latest.battery_full_mwh as f32 / 1000.0, latest.battery_design_mwh as f32 / 1000.0, latest.battery_cycles, wear)
+                format!("{:.1}/{:.1}Wh · {} · {:.1}% wear", latest.battery_full_mwh as f32 / 1000.0, latest.battery_design_mwh as f32 / 1000.0, format::battery_cycles(latest.battery_cycles), wear)
             } else if has_bat {
                 if latest.battery_ac_online != 0 { "AC Connected".into() } else { "On Battery".into() }
             } else {
@@ -1235,22 +1313,20 @@ impl OmniStudio {
             IconName::BatteryCharging,
             cx,
         );
-        let eff_title = if latest.battery_watts.abs() > 0.1 {
-            format!("{:+.1} W", latest.battery_watts)
+        let eff_title = if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0 {
+            latest.battery_power_text()
         } else if latest.cpu_power_w > 0.0 {
             format!("{:.1} W", latest.cpu_power_w)
-        } else if latest.board_temp_c > 0.0 {
-            format::temp_c(latest.board_temp_c)
         } else {
-            specs.power_plan.clone()
+            "Unavailable".into()
         };
         let eff_sub = if has_bat && latest.battery_voltage_v > 0.1 {
             format!("{:.2}V · {} · {}", latest.battery_voltage_v, if latest.battery_ac_online != 0 { "AC" } else { "Bat" }, specs.power_plan)
         } else {
-            format!("{} · {} free", specs.power_plan, format::bytes(self.snap.ram_standby_bytes))
+            specs.power_plan.clone()
         };
         let c_eff = self.kpi_cell(
-            "POWER",
+            if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER == 0 && latest.cpu_power_w > 0.0 { "CPU POWER" } else { "BATTERY POWER" },
             eff_title,
             eff_sub,
             cx.theme().primary,
@@ -1261,7 +1337,7 @@ impl OmniStudio {
         let kpi_band = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 1120.0 {
+            .child(if vw >= 910.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()
@@ -1314,8 +1390,8 @@ impl OmniStudio {
         let mut thermal_rows: Vec<(String, String, f32, gpui_kit::Hsla)> = Vec::new();
         if latest.cpu_temp_c > 0.0 {
             thermal_rows.push((
-                "CPU Pkg".into(),
-                if latest.cpu_power_w > 0.0 { format!("{:.1}W", latest.cpu_power_w) } else { "Die".into() },
+                "CPU sensor".into(),
+                latest.cpu_temperature_label().into(),
                 latest.cpu_temp_c,
                 temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx),
             ));
@@ -1330,7 +1406,7 @@ impl OmniStudio {
         }
         if latest.gpu_temp_c > 0.0 {
             thermal_rows.push((
-                "GPU Edge".into(),
+                "GPU temperature".into(),
                 compact_hw(&gpu0.name),
                 latest.gpu_temp_c,
                 temp_accent(latest.gpu_temp_c, self.cfg.alerts.gpu_temp_c, cx),
@@ -1346,17 +1422,17 @@ impl OmniStudio {
         }
         if latest.board_temp_c > 0.0 {
             thermal_rows.push((
-                "ACPI Chassis".into(),
-                "_TZ.THRM".into(),
+                "ACPI thermal zone".into(),
+                "Hottest reported zone".into(),
                 latest.board_temp_c,
                 temp_accent(latest.board_temp_c, self.cfg.alerts.cpu_temp_c, cx),
             ));
         }
         for d in &self.snap.disks {
             if d.temp_c > 0.0 {
-                let model_short = d.model.trim_start_matches("NVMe - ").trim();
+                let model_short = d.model.trim();
                 thermal_rows.push((
-                    format!("NVMe {}", d.mount),
+                    format!("Drive {}", d.mount),
                     model_short.to_string(),
                     d.temp_c,
                     temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx),
@@ -1398,13 +1474,13 @@ impl OmniStudio {
 
         let sensor_tip = |label: &str, temp_c: f32| -> String {
             match label {
-                "CPU Pkg" => format!("Live CPU package temperature ({temp_c:.0}°C) from hardware die/EC sensor. Keep sustained workloads below ~85°C to prevent throttling."),
-                "SoC Fabric" => format!("Integrated memory controller & Infinity Fabric/uncore temperature ({temp_c:.0}°C)."),
-                "GPU Edge" => format!("Graphics core edge temperature ({temp_c:.0}°C). Safe load window is typically under 82°C."),
+                "CPU sensor" => format!("{} reports {temp_c:.0}°C. Sensor scope and thermal limits depend on the processor and firmware.", latest.cpu_temperature_label()),
+                "SoC Fabric" => format!("AMD driver-reported SoC temperature ({temp_c:.0}°C)."),
+                "GPU temperature" => format!("Graphics temperature reported by the driver ({temp_c:.0}°C)."),
                 "GPU Hotspot" => format!("Peak junction temperature inside the GPU silicon ({temp_c:.0}°C). Can run 10–15°C warmer than Edge under load."),
-                "ACPI Chassis" => format!("Motherboard/chassis thermal zone (_TZ.THRM: {temp_c:.0}°C). High chassis temps (>55°C) heat the adjacent battery pack and accelerate Li-Ion wear."),
+                "ACPI thermal zone" => format!("Hottest ACPI thermal zone reported by firmware ({temp_c:.0}°C). Firmware has not identified its physical location."),
                 "Battery" => format!("Internal battery BMS thermistor ({temp_c:.0}°C). Li-Ion longevity degrades fastest above 35°C, especially while at 100% SoC."),
-                _ => format!("NVMe controller SMART temperature ({temp_c:.0}°C). Optimal operating window is 25–55°C."),
+                _ => format!("Drive temperature reported by the storage controller ({temp_c:.0}°C). Volumes on the same device may share this sensor."),
             }
         };
 
@@ -1428,18 +1504,18 @@ impl OmniStudio {
                             .child(hw_tip_badge(
                                 "hw-tip-thermals",
                                 "Hardware Thermal Telemetry",
-                                "Reads direct die/board sensors via AMD ADL2 / NVML, Win32 NVMe SMART storage health, and Windows ACPI thermal zones. Hover any sensor row for safe thresholds.".into(),
+                                "Available readings depend on your hardware and drivers. CPU package readings can also come from a running LibreHardwareMonitor provider. ACPI zones are listed separately.".into(),
                                 cx.theme().primary,
                                 cx,
                             )),
                     )
-                    .child(meta_chip(&format!("{} sensors", thermal_rows.len()), None, cx)),
+                    .child(meta_chip(&format!("{} readings", thermal_rows.len()), None, cx)),
             )
             .when(thermal_rows.is_empty(), |col| {
                 col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No thermal sensors exposed."))
             })
             .children(thermal_rows.into_iter().enumerate().map(|(i, (label, sub, temp_c, col))| {
-                let norm = ((temp_c - 20.0) / 80.0 * 100.0).clamp(6.0, 100.0);
+                let norm = ((temp_c - 20.0) / 80.0 * 100.0).clamp(0.0, 100.0);
                 let tip_body = sensor_tip(&label, temp_c);
                 let tip_title = label.clone();
                 v_flex()
@@ -1487,7 +1563,7 @@ impl OmniStudio {
         } else if latest.battery_charging != 0 {
             "Charging".into()
         } else if latest.battery_ac_online != 0 {
-            "Full · AC".into()
+            "Plugged in · Not charging".into()
         } else {
             "—".into()
         };
@@ -1556,7 +1632,7 @@ impl OmniStudio {
                 };
                 col.when(has_health, |b| {
                     let ret_tip = format!(
-                        "FullChargedCapacity ({:.2} Wh) ÷ DesignedCapacity ({:.2} Wh) = {:.1}%.\nPermanent wear loss: {:.2} Wh ({:.1}%). Replacement is typically considered below 75% or if runtime drops steeply.",
+                        "FullChargedCapacity ({:.2} Wh) ÷ DesignedCapacity ({:.2} Wh) = {:.1}%.\nReported shortfall from design: {:.2} Wh ({:.1}%).",
                         latest.battery_full_mwh as f32 / 1000.0,
                         latest.battery_design_mwh as f32 / 1000.0,
                         latest.battery_health_pct,
@@ -1599,13 +1675,7 @@ impl OmniStudio {
                     "Charge",
                     format!("{:.0}% · {}", latest.battery_pct, bat_eta),
                     "State of Charge (SoC)",
-                    if latest.battery_ac_online != 0 && latest.battery_pct >= 94.0 {
-                        "Plugged in near 100% SoC. Enabling an 80% OEM charge cap keeps cell voltage lower and can double remaining battery life when mostly on AC.".into()
-                    } else if latest.battery_ac_online != 0 && (58.0..=83.0).contains(&latest.battery_pct) && latest.battery_charging == 0 {
-                        "Resting inside optimal 60–80% AC hold band. Minimal high-voltage electrolyte stress.".into()
-                    } else {
-                        "Daily sweet spot for Li-Ion packs is 20%–80%; avoid deep discharges below 15%.".into()
-                    },
+                    "Current charge and charging state reported by Windows.".into(),
                 ))
                 .child(row(
                     "hw-bat-cap",
@@ -1621,7 +1691,7 @@ impl OmniStudio {
                     },
                     "Full vs Factory Design",
                     format!(
-                        "Factory design: {:.2} Wh · Current full capacity: {:.2} Wh · Capacity lost: {:.2} Wh. Note: recalibrate 20%→100% only once every 2–3 months if % jumps.",
+                        "Factory design: {:.2} Wh · Current full capacity: {:.2} Wh · Capacity lost: {:.2} Wh.",
                         latest.battery_design_mwh as f32 / 1000.0,
                         latest.battery_full_mwh as f32 / 1000.0,
                         lost_wh_val,
@@ -1630,10 +1700,10 @@ impl OmniStudio {
                 .child(row(
                     "hw-bat-rem",
                     "Remaining",
-                    if latest.battery_remaining_mwh > 0 {
+                    if latest.battery_remaining_mwh > 0 || latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_REMAINING != 0 {
                         format!("{:.2} Wh ({} mWh)", latest.battery_remaining_mwh as f32 / 1000.0, latest.battery_remaining_mwh)
                     } else {
-                        format!("{:.0}%", latest.battery_pct)
+                        "Unavailable".into()
                     },
                     "Live Stored Energy",
                     "Instantaneous remaining watt-hours reported by the Embedded Controller fuel gauge.".into(),
@@ -1651,7 +1721,7 @@ impl OmniStudio {
                             let msg = if latest.battery_cycles > 0 && has_health {
                                 let per100 = (wear_pct_val / latest.battery_cycles as f32) * 100.0;
                                 format!(
-                                    "{} full equivalent cycles recorded. Current rate: {:.1}% wear per 100 cycles (normal cycling is ~5–8%/100; higher indicates 100% AC float & heat calendar aging).",
+                                    "{} reported cycles. The capacity difference from design averages {:.1}% per 100 reported cycles. This single reading does not establish a cause or a trend.",
                                     latest.battery_cycles, per100
                                 )
                             } else {
@@ -1677,20 +1747,9 @@ impl OmniStudio {
                 .child(row(
                     "hw-bat-elec",
                     "Electrical",
-                    format!(
-                        "{:.2}V · {}",
-                        latest.battery_voltage_v,
-                        if latest.battery_watts.abs() > 0.05 {
-                            format!("{:+.1}W", latest.battery_watts)
-                        } else {
-                            "0.0W Idle".into()
-                        }
-                    ),
-                    "Pack Voltage & Charge Rate",
-                    format!(
-                        "Live terminal voltage {:.3} V and signed BMS current rate ({:+.2} W). 0.0W on AC means power is bypassing battery cells to run the system directly.",
-                        latest.battery_voltage_v, latest.battery_watts
-                    ),
+                    latest.battery_electrical_text(),
+                    "Pack voltage and power",
+                    "Windows reports voltage and charge or discharge power separately.".into(),
                 ))
             });
 
@@ -1783,7 +1842,11 @@ impl OmniStudio {
         let topo_str = if specs.cpu_e_cores > 0 {
             format!("{}C ({}P/{}E) · {}T", specs.cpu_phys_cores, specs.cpu_p_cores, specs.cpu_e_cores, specs.cpu_threads)
         } else {
-            format!("{}C / {}T", specs.cpu_phys_cores.max(1), specs.cpu_threads.max(1))
+            match (specs.cpu_phys_cores, specs.cpu_threads) {
+                (0, 0) => "Topology unavailable".into(),
+                (0, threads) => format!("{threads} threads"),
+                (cores, threads) => format!("{cores}C / {threads}T"),
+            }
         };
         let cache_str = format!("L1 {} · L2 {} · L3 {}", fmt_cache(specs.l1_cache_kb), fmt_cache(specs.l2_cache_kb), fmt_cache(specs.l3_cache_kb));
 
@@ -1804,7 +1867,15 @@ impl OmniStudio {
             )
             .child(spec_row("Processor", compact_hw(&specs.cpu_brand), true))
             .child(spec_row("Cache", cache_str, false))
-            .child(spec_row("Clocks", format!("Base {} MHz · Live {:.0} MHz", specs.cpu_base_mhz, latest.cpu_mhz), true))
+            .child(spec_row(
+                "Clocks",
+                if fresh && latest.cpu_mhz > 0.0 {
+                    format!("Base {} MHz · Live {:.0} MHz", specs.cpu_base_mhz, latest.cpu_mhz)
+                } else {
+                    format!("Base {} MHz", specs.cpu_base_mhz)
+                },
+                true,
+            ))
             .child(spec_row("Memory", compact_hw(&specs.ram_summary), true));
 
         let io_specs = v_flex()
@@ -1820,10 +1891,10 @@ impl OmniStudio {
                     .border_b_1()
                     .border_color(hairline)
                     .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Graphics & Storage"))
-                    .child(meta_chip(&format!("{} GPU · {} Disks", self.snap.gpus.len(), self.snap.disks.len()), Some(cx.theme().chart_4), cx)),
+                    .child(meta_chip(&format!("{} GPU · {} volumes", self.snap.gpus.len(), self.snap.disks.len()), Some(cx.theme().chart_4), cx)),
             )
-            .children(self.snap.gpus.iter().take(2).enumerate().map(|(i, g)| {
-                let lbl = if i == 0 { "Primary GPU" } else { "Secondary GPU" };
+            .children(self.snap.gpus.iter().enumerate().map(|(i, g)| {
+                let lbl = if i == 0 { "Primary GPU".into() } else { format!("GPU {}", i + 1) };
                 v_flex()
                     .gap_1()
                     .py_1()
@@ -1840,13 +1911,13 @@ impl OmniStudio {
                                     .gap_1p5()
                                     .items_center()
                                     .child(meta_chip(&format!("VRAM {}", format::bytes(g.vram_total_bytes)), Some(cx.theme().chart_4), cx))
-                                    .when(g.core_mhz > 0, |r| r.child(meta_chip(&format!("{} MHz", g.core_mhz), None, cx))),
+                                    .when(fresh && g.core_mhz > 0, |r| r.child(meta_chip(&format!("{} MHz", g.core_mhz), None, cx))),
                             ),
                     )
                     .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(compact_hw(&g.name)))
             }))
-            .children(self.snap.disks.iter().take(3).map(|d| {
-                let model_short = d.model.trim_start_matches("NVMe - ").trim();
+            .children(self.snap.disks.iter().map(|d| {
+                let model_short = d.model.trim();
                 v_flex()
                     .gap_1()
                     .py_1()
@@ -1870,7 +1941,7 @@ impl OmniStudio {
                                     .items_center()
                                     .flex_shrink_0()
                                     .child(meta_chip(&format::bytes(d.total_bytes), None, cx))
-                                    .when(d.temp_c > 0.0, |r| {
+                                    .when(fresh && d.temp_c > 0.0, |r| {
                                         r.child(meta_chip(&format::temp_c(d.temp_c), Some(temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))
                                     }),
                             ),
@@ -1880,7 +1951,7 @@ impl OmniStudio {
         let specs_panel = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 1260.0 {
+            .child(if vw >= 1040.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()
@@ -1920,8 +1991,8 @@ impl OmniStudio {
             cx.theme().red
         };
         let cap_chip_lbl = match scan.cap_status {
-            ChargeCapStatus::SuspectedCap80 => Some(("80% Cap Active", cx.theme().green)),
-            ChargeCapStatus::UncappedFullOnAc => Some(("Uncapped @ 100% AC", cx.theme().yellow)),
+            ChargeCapStatus::SuspectedCap80 => Some(("Possible charge limit", cx.theme().green)),
+            ChargeCapStatus::UncappedFullOnAc => Some(("100% charge on AC", cx.theme().yellow)),
             ChargeCapStatus::NormalCycling | ChargeCapStatus::Unknown => None,
         };
         let advisor_panel = hairline_panel(cx)
@@ -1943,13 +2014,13 @@ impl OmniStudio {
                             .items_center()
                             .flex_wrap()
                             .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Battery Longevity Analyzer"))
-                            .child(meta_chip(&if has_health { format!("{}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
+                            .child(meta_chip(&if has_health { format!("Estimate {}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
                             .when_some(cap_chip_lbl, |row, (lbl, col)| row.child(meta_chip(lbl, Some(col), cx)))
                             .when_some(scan.oem_app_name.clone(), |row, app| row.child(meta_chip(&format!("{app} Installed"), Some(cx.theme().primary), cx)))
                             .child(hw_tip_badge(
                                 "hw-tip-advisor",
                                 "How Battery Scanning Works",
-                                "Analyzes BMS design vs full capacity, wear per 100 cycles, AC hold voltage near 100%, chassis/pack temperatures, active Windows power scheme, and installed OEM charge-control utilities.".into(),
+                                "Analyzes BMS design vs full capacity, wear per 100 cycles, AC hold voltage near 100%, reported battery temperature, active Windows power scheme, and installed OEM charge-control utilities.".into(),
                                 cx.theme().primary,
                                 cx,
                             )),
@@ -2086,33 +2157,156 @@ impl OmniStudio {
 
         v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
             .p(pad)
             .gap(gap)
             .child(page_header(
-                "THERMAL, BATTERY & DEVICE SPECS",
+                "Temperatures, battery and device details",
+                IconName::Cpu,
                 "System & Health",
                 h_flex()
                     .gap_2()
                     .items_center()
                     .flex_wrap()
-                    .child(meta_chip(&format!("Up {uptime_fmt}"), Some(cx.theme().green), cx))
+                    .when(fresh, |b| b.child(meta_chip(&format!("Up {uptime_fmt}"), Some(cx.theme().green), cx)))
+                    .when(fresh && latest.nvme_max_temp_c > 0.0, |b| b.child(meta_chip(&format!("Disk temperature · {}", latest.sensor_age(latest.disk_temperature_timestamp_ms)), None, cx)))
                     .when(!specs.power_plan.is_empty(), |b| b.child(meta_chip(&specs.power_plan, None, cx)))
                     .into_any_element(),
                 cx,
             ))
-            .child(kpi_band)
-            .child(dual_health)
-            .child(advisor_panel)
-            .child(specs_panel)
+            .map(|page| {
+                if fresh {
+                    page.child(kpi_band).child(dual_health).child(advisor_panel).child(specs_panel)
+                } else {
+                    page.child(
+                        hairline_panel(cx)
+                            .p_4()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(if self.snap.latest().is_some() {
+                                                "Live hardware sensors paused"
+                                            } else {
+                                                "Waiting for hardware readings"
+                                            }))
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                                                "Live thermals, battery draw, and clocks resume automatically when the background agent is running.",
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("hw-start-agent")
+                                            .primary()
+                                            .small()
+                                            .label("Start agent")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.launch_agent();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(!specs.cpu_brand.is_empty(), |p| p.child(specs_panel))
+                }
+            })
+    }
+
+    fn pill_appearance_panel(&self, cx: &Context<Self>) -> Div {
+        let appearance = self.cfg.pill_appearance;
+        let floating = self.cfg.placement == Placement::Floating;
+        let border = Some(cx.theme().border.opacity(0.6));
+        let radius = match self.pill_radius_slider.read(cx).value() {
+            SliderValue::Single(value) => value,
+            _ => f32::from(appearance.radius),
+        };
+        hairline_panel(cx)
+            .child(h_flex().flex_wrap().gap_2().justify_between().items_center().p_4()
+                .child(div().text_sm().font_semibold().child("Pill appearance"))
+                .child(Button::new("reset-pill-style").small().outline().label("Reset appearance")
+                    .disabled(appearance == config::PillAppearance::default())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cfg.pill_appearance = config::PillAppearance::default();
+                        this.save_and_apply(window, cx);
+                    }))))
+            .child(settings_row(
+                "Shape", "Choose the outline of the pill.",
+                h_flex().gap_2().flex_wrap().children([(PillShape::Rounded, "Rounded rectangle"), (PillShape::Capsule, "Capsule"), (PillShape::Custom, "Custom")]
+                    .into_iter().map(|(value, label)| Button::new(format!("pill-shape-{value:?}")).small()
+                        .when(appearance.shape == value, |button| button.primary())
+                        .when(appearance.shape != value, |button| button.outline())
+                        .label(label).on_click(cx.listener(move |this, _, window, cx| {
+                            this.cfg.pill_appearance.shape = value;
+                            this.save_and_apply(window, cx);
+                        })))).into_any_element(), border, cx,
+            ))
+            .when(appearance.shape == PillShape::Custom, |panel| panel.child(settings_row(
+                "Corner radius", "Pills cap the radius at half their height.",
+                h_flex().gap_2().items_center().child(div().w(px(130.)).child(Slider::new(&self.pill_radius_slider)))
+                    .child(stepper_value_badge(format!("{radius:.0} px"), cx)).into_any_element(), border, cx,
+            )))
+            .child(settings_row(
+                "Spacing", "Adjust padding and the gap between metrics.",
+                h_flex().gap_2().flex_wrap().children([(PillSpacing::Compact, "Compact"), (PillSpacing::Balanced, "Balanced"), (PillSpacing::Spacious, "Spacious")]
+                    .into_iter().map(|(value, label)| Button::new(format!("pill-spacing-{value:?}")).small()
+                        .when(appearance.spacing == value, |button| button.primary())
+                        .when(appearance.spacing != value, |button| button.outline())
+                        .label(label).on_click(cx.listener(move |this, _, window, cx| {
+                            this.cfg.pill_appearance.spacing = value;
+                            this.save_and_apply(window, cx);
+                        })))).into_any_element(), border, cx,
+            ))
+            .when(floating, |panel| panel
+            .child(settings_row(
+                "Shadow", "Separate the pill from the desktop background.",
+                h_flex().gap_2().flex_wrap().children([(PillShadow::Off, "Off"), (PillShadow::Subtle, "Subtle"), (PillShadow::Medium, "Medium")]
+                    .into_iter().map(|(value, label)| Button::new(format!("pill-shadow-{value:?}")).small()
+                        .when(appearance.shadow == value, |button| button.primary())
+                        .when(appearance.shadow != value, |button| button.outline())
+                        .label(label).on_click(cx.listener(move |this, _, window, cx| {
+                            this.cfg.pill_appearance.shadow = value;
+                            this.save_and_apply(window, cx);
+                        })))).into_any_element(), border, cx,
+            ))
+                .child(settings_row(
+                    "Background opacity", "Adjust the fill behind the readings.",
+                    h_flex().gap_2().items_center()
+                        .child(Button::new("pill-opacity-less").small().outline().label("−").disabled(appearance.opacity <= 25)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.pill_appearance.opacity = this.cfg.pill_appearance.opacity.saturating_sub(5).max(25);
+                                this.save_and_apply(window, cx);
+                            })))
+                        .child(stepper_value_badge(format!("{}%", appearance.opacity), cx))
+                        .child(Button::new("pill-opacity-more").small().outline().label("+").disabled(appearance.opacity >= 100)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.pill_appearance.opacity = (this.cfg.pill_appearance.opacity + 5).min(100);
+                                this.save_and_apply(window, cx);
+                            }))).into_any_element(), border, cx,
+                ))
+                .child(settings_row(
+                    "Border", "Draw an outline around the floating pill.",
+                    studio_switch("pill-border", appearance.border, cx).on_click(cx.listener(|this, &value, window, cx| {
+                        this.cfg.pill_appearance.border = value;
+                        this.save_and_apply(window, cx);
+                    })).into_any_element(), None, cx,
+                )))
     }
 
     pub(crate) fn render_designer(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
-        let pad = if vw >= 900.0 { px(24.) } else { px(16.) };
-        let gap = if vw >= 900.0 { px(20.) } else { px(14.) };
+        let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
-        let latest = self.snap.latest().unwrap_or_default();
+        let live_preview = self.snap.is_fresh();
+        let latest = self.snap.latest().filter(|_| live_preview).unwrap_or(omnimeter_ipc::shm::TelemetrySample {
+            valid_mask: omnimeter_ipc::shm::UNAVAILABLE_INTERFACE,
+            cpu_pct: f32::NAN, disk_read_bps: f32::NAN, disk_write_bps: f32::NAN,
+            ..Default::default()
+        });
         let swatches = crate::theme_engine::preset_swatches();
 
         let all_chips = [
@@ -2129,6 +2323,20 @@ impl OmniStudio {
         let is_inline = self.cfg.layout == MeterLayout::Inline;
         let is_separate = self.cfg.pill_grouping == PillGrouping::Separate;
         let is_floating = self.cfg.placement == Placement::Floating;
+        let show_network_options = self.cfg.chips.contains(&MetricChip::Net);
+        let show_temperature_option = self.cfg.chips.iter().any(|chip| matches!(chip, MetricChip::Cpu | MetricChip::Gpu));
+        let mut preview_cfg = self.cfg.clone();
+        if preview_cfg.pill_appearance.shape == PillShape::Custom {
+            if let SliderValue::Single(radius) = self.pill_radius_slider.read(cx).value() {
+                preview_cfg.pill_appearance.radius = radius.round() as u8;
+            }
+        }
+        let preview_width = if is_separate {
+            self.cfg.chips.iter().map(|chip| omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &[*chip], is_floating, None).width).sum::<f32>()
+                + omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * self.cfg.chips.len().saturating_sub(1) as f32
+        } else {
+            omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &self.cfg.chips, is_floating, None).width
+        };
         let has_custom_pos = self.cfg.floating_pos.is_some() || !self.cfg.separate_positions.is_empty();
 
         let chips_panel = hairline_panel(cx)
@@ -2143,7 +2351,7 @@ impl OmniStudio {
                     .bg(cx.theme().muted)
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Modular Metric Pills & Order"))
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Metrics and display order"))
                     .child(meta_chip(
                         &format!("{} active · {}", self.cfg.chips.len(), if is_separate { "Separate" } else { "Unified" }),
                         Some(cx.theme().primary),
@@ -2234,7 +2442,7 @@ impl OmniStudio {
             )
             .child(settings_row(
                 "Pill Placement",
-                "Dock into the Windows 11 taskbar or float anywhere on desktop",
+                "Dock in free taskbar space or float on the desktop. A docked pill hides when the group cannot fit.",
                 h_flex()
                     .gap_1p5()
                     .flex_wrap()
@@ -2251,7 +2459,7 @@ impl OmniStudio {
                         this.save_and_apply(window, cx);
                     })))
                     .when(is_floating || has_custom_pos, |row| {
-                        row.child(Button::new("des-reset-pos").small().outline().icon(IconName::RotateCcw).label("Reset Pos").on_click(cx.listener(|this, _, window, cx| {
+                        row.child(Button::new("des-reset-pos").small().outline().icon(IconName::RotateCcw).label("Reset position").on_click(cx.listener(|this, _, window, cx| {
                             this.cfg.floating_pos = None;
                             this.cfg.separate_positions.clear();
                             this.status_toast = Some("Reset floating pill positions".into());
@@ -2262,7 +2470,19 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .child(settings_row(
+            .when(is_floating, |panel| panel.child(settings_row(
+                "Always on top",
+                "Keep floating pills above other windows.",
+                studio_switch("des-float-topmost", self.cfg.floating_always_on_top, cx)
+                    .on_click(cx.listener(|this, &enabled, window, cx| {
+                        this.cfg.floating_always_on_top = enabled;
+                        this.save_and_apply(window, cx);
+                    }))
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            )))
+            .when(!is_floating, |panel| panel.child(settings_row(
                 "Multi-Monitor Taskbars",
                 "Mirror docked pills across secondary monitor taskbars (when not Floating)",
                 studio_switch("des-multimon", self.cfg.multi_monitor == MultiMonitorMode::AllTaskbars, cx)
@@ -2273,9 +2493,9 @@ impl OmniStudio {
                     .into_any_element(),
                 Some(hairline.opacity(0.6)),
                 cx,
-            ))
-            .child(settings_row(
-                "Taskbar Edge Offset",
+            )))
+            .when(!is_floating, |panel| panel.child(settings_row(
+                "Taskbar offset",
                 "Fine horizontal nudge inside Windows taskbar docking slot",
                 h_flex()
                     .gap_1()
@@ -2292,7 +2512,7 @@ impl OmniStudio {
                     .into_any_element(),
                 Some(hairline.opacity(0.6)),
                 cx,
-            ))
+            )))
             .child(settings_row(
                 "Pill Grouping",
                 "Combine metrics inside one unified capsule or split into discrete micro-pills",
@@ -2400,56 +2620,50 @@ impl OmniStudio {
                 v_flex()
                     .p_4()
                     .gap_2p5()
-                    .child(
+                    .when(show_network_options, |panel| panel.child(
                         studio_switch("toggle-spark", self.cfg.show_sparkline_in_taskbar, cx)
-                            .label("Live Catmull-Rom sparkline curve inside pill")
+                            .label("Show network speed graph")
                             .on_click(cx.listener(|this, &v, window, cx| {
                                 this.cfg.show_sparkline_in_taskbar = v;
                                 this.save_and_apply(window, cx);
                             })),
-                    )
-                    .child(
+                    ))
+                    .when(show_temperature_option && !is_inline, |panel| panel.child(
                         studio_switch("toggle-temps-pill", self.cfg.show_temps_in_pill, cx)
                             .label("Show CPU / GPU temperatures inside pill")
                             .on_click(cx.listener(|this, &v, window, cx| {
                                 this.cfg.show_temps_in_pill = v;
                                 this.save_and_apply(window, cx);
                             })),
-                    )
-                    .child(
+                    ))
+                    .when(show_network_options, |panel| panel.child(
                         studio_switch("toggle-arrows", self.cfg.show_arrows, cx)
                             .label("Direction chevrons (↑ / ↓)")
                             .on_click(cx.listener(|this, &v, window, cx| {
                                 this.cfg.show_arrows = v;
                                 this.save_and_apply(window, cx);
                             })),
-                    )
-                    .child(
+                    ))
+                    .when(show_network_options, |panel| panel.child(
                         studio_switch("toggle-upfirst", self.cfg.upload_first, cx)
-                            .label("Upload speed on top row")
+                            .label(if is_inline { "Show upload before download" } else { "Show upload above download" })
                             .on_click(cx.listener(|this, &v, window, cx| {
                                 this.cfg.upload_first = v;
                                 this.save_and_apply(window, cx);
                             })),
-                    )
-                    .child(
-                        studio_switch("toggle-osd", self.cfg.show_osd, cx)
-                            .label("Click-through Gaming Corner OSD")
-                            .on_click(cx.listener(|this, &v, window, cx| {
-                                this.cfg.show_osd = v;
-                                this.save_and_apply(window, cx);
-                            })),
-                    ),
+                    ))
+,
             );
 
         v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
             .p(pad)
             .gap(gap)
             .child(page_header(
-                "TASKBAR CAPSULES, FLOATING GADGETS & THEMES",
+                "Design your floating or taskbar pill",
+                IconName::Palette,
                 "Pill Studio",
                 h_flex()
                     .gap_2()
@@ -2473,7 +2687,7 @@ impl OmniStudio {
                         Button::new("sim-theme-btn")
                             .small()
                             .outline()
-                            .label(if sim_dark { "Taskbar: Dark" } else { "Taskbar: Light" })
+                            .label(if sim_dark { "Pill preview: Dark" } else { "Pill preview: Light" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.designer_preview_dark = !this.designer_preview_dark;
                                 cx.notify();
@@ -2497,33 +2711,50 @@ impl OmniStudio {
                                     .items_center()
                                     .child(Icon::new(IconName::Monitor).small().text_color(cx.theme().primary))
                                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(
-                                        if is_floating { "Floating Pill Simulation" } else { "Live Windows 11 Taskbar Simulation" }
+                                        if !live_preview { "Pill preview · Waiting for live readings" } else if is_floating { "Floating pill preview" } else { "Taskbar pill preview" }
                                     )),
                             )
                             .child(meta_chip(
-                                &format!("{} · {}", if is_separate { "Separate Capsules" } else { "Unified Capsule" }, if is_inline { "Inline" } else { "Stacked" }),
+                                &format!("{preview_width:.0} px wide"),
                                 None,
                                 cx,
                             )),
                     )
+                    .when(is_floating, |card| card.child(h_flex().justify_end().child(Button::new("pill-preview-backdrop").small().outline()
+                        .label(if self.pill_backdrop_dark { "Backdrop: Dark" } else { "Backdrop: Light" })
+                        .on_click(cx.listener(|this, _, _, cx| { this.pill_backdrop_dark = !this.pill_backdrop_dark; cx.notify(); })))))
                     .child(render_pill_simulation(
-                        &self.cfg,
+                        &preview_cfg,
                         &self.snap,
                         &latest,
                         sim_dark,
                         self.designer_preview_hover,
+                        self.pill_backdrop_dark,
                         cx,
-                    )),
+                    ))
+                    .when(!is_floating && live_preview && latest.pill_dock_no_space == 1, |card| {
+                        card.child(div().text_sm().text_color(cx.theme().yellow)
+                            .child("The pill group cannot fit on one or more taskbars. Try Compact spacing, fewer metrics, or Floating placement."))
+                    }),
             )
+            .child(TabBar::new("pill-studio-sections").segmented().selected_index(self.pill_studio_tab)
+                .on_click(cx.listener(|this, tab: &usize, _, cx| {
+                    this.pill_studio_tab = *tab;
+                    cx.notify();
+                }))
+                .child(Tab::new().label("Appearance"))
+                .child(Tab::new().label("Metrics & layout"))
+                .child(Tab::new().label("Themes")))
+            .when(self.pill_studio_tab == 0, |view| view.child(self.pill_appearance_panel(cx)))
             // Curated Studio & HUD Themes
-            .child(
+            .when(self.pill_studio_tab == 2, |view| view.child(
                 v_flex()
                     .gap_2p5()
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Curated Studio & Floating Pill Themes"))
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Studio and floating pill theme"))
                             .child(meta_chip("Syncs Studio + Floating Pill", Some(cx.theme().primary), cx)),
                     )
                     .child(
@@ -2577,45 +2808,66 @@ impl OmniStudio {
                                     )
                             })),
                     ),
-            )
-            .child(if vw >= 920.0 {
+            ))
+            .when(self.pill_studio_tab == 1, |view| view.child(if vw >= 870.0 {
                 h_flex().gap(gap).items_start().child(chips_panel).child(fx_panel).into_any_element()
             } else {
                 v_flex().gap(gap).child(chips_panel).child(fx_panel).into_any_element()
-            })
+            }))
     }
 
-    pub(crate) fn render_settings(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
-        let pad = if vw >= 900.0 { px(24.) } else { px(16.) };
-        let gap = if vw >= 900.0 { px(20.) } else { px(14.) };
-        let hairline = cx.theme().border.opacity(0.70);
-        let mut usage = Vec::new();
+    pub(crate) fn refresh_quota_usage(&mut self) {
+        self.quota_checked = Some(std::time::Instant::now());
+        self.quota_usage.clear();
+        let limits = &self.cfg.limits;
+        if !(limits.daily.on || limits.weekly.on || limits.monthly.on) { return; }
         if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
             let d = Local::now().date_naive();
             let day_k = tsdb::day_key(d);
             let today = tsdb::day_totals(&db, &day_k);
             let week = tsdb::sum_days(&db, &tsdb::day_key(limits::week_start(d)), &day_k);
             let month = tsdb::sum_days(&db, &tsdb::day_key(limits::month_start(d, self.cfg.limits.month_starts)), &day_k);
-            usage = limits::usages(&self.cfg.limits, d, today, (week.0 + today.0, week.1 + today.1), (month.0 + today.0, month.1 + today.1));
+            self.quota_usage = limits::usages(&self.cfg.limits, d, today, (week.0 + today.0, week.1 + today.1), (month.0 + today.0, month.1 + today.1));
         }
+    }
+
+    pub(crate) fn render_settings(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
+        let (pad, gap) = page_spacing(vw);
+        let hairline = cx.theme().border.opacity(0.70);
 
         v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
             .p(pad)
             .gap(gap)
             .child(page_header(
-                "PREFERENCES, ALERTS, QUOTAS & BACKUP",
+                "Manage display, monitoring, data limits and history",
+                IconName::Settings,
                 "Preferences",
-                meta_chip(&config::config_path().display().to_string(), None, cx).into_any_element(),
+                TabBar::new("preference-sections").segmented().small()
+                    .selected_index(self.settings_section as usize)
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        let sections = [SettingsSection::General, SettingsSection::Monitoring, SettingsSection::Quotas, SettingsSection::Maintenance];
+                        if let Some(&section) = sections.get(*ix) {
+                            this.settings_section = section;
+                            this.confirm_clear_history = false;
+                            if section == SettingsSection::Quotas { this.refresh_quota_usage(); }
+                            cx.notify();
+                        }
+                    }))
+                    .child(Tab::new().label("General"))
+                    .child(Tab::new().label("Monitoring"))
+                    .child(Tab::new().label("Data limits"))
+                    .child(Tab::new().label("Maintenance"))
+                    .into_any_element(),
                 cx,
             ))
             // Section 1: General & Windows Integration
-            .child(
+            .when(self.settings_section == SettingsSection::General, |page| page.child(
                 v_flex()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Windows Integration & App Lifecycle"))
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Startup and appearance"))
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
@@ -2657,11 +2909,11 @@ impl OmniStudio {
                             ))
                             .child(settings_row(
                                 "Display Speed Units",
-                                "Format bandwidth as Bytes/sec (MB/s) or Bits/sec (Mbps)",
+                                "Format bandwidth as Bytes/sec (MiB/s) or Bits/sec (Mbps)",
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(Button::new("unit-bytes").small().when(self.cfg.unit == UnitMode::Bytes, |b| b.primary()).when(self.cfg.unit != UnitMode::Bytes, |b| b.outline()).label("Bytes (MB/s)").on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("unit-bytes").small().when(self.cfg.unit == UnitMode::Bytes, |b| b.primary()).when(self.cfg.unit != UnitMode::Bytes, |b| b.outline()).label("Bytes (MiB/s)").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.unit = UnitMode::Bytes;
                                         this.save_and_apply(window, cx);
                                     })))
@@ -2674,8 +2926,45 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
-                                "Architectural Dither Texture",
-                                "Ultra-fine ordered Bayer film grain and ambient top wash to prevent banding",
+                                "Speed precision",
+                                "Choose how many decimal places speed readings display.",
+                                h_flex().gap_1p5().flex_wrap().children([
+                                    (format::Decimals::Auto, "Auto"),
+                                    (format::Decimals::One, "1 decimal"),
+                                    (format::Decimals::Two, "2 decimals"),
+                                ].into_iter().map(|(precision, label)| {
+                                    Button::new(format!("speed-precision-{precision:?}")).small()
+                                        .when(self.cfg.decimals == precision, |b| b.primary())
+                                        .when(self.cfg.decimals != precision, |b| b.outline())
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.decimals = precision;
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                })).into_any_element(),
+                                Some(hairline.opacity(0.6)), cx,
+                            ))
+                            .child(settings_row(
+                                "Global Command Palette shortcut",
+                                "Open the palette from any app. Ctrl+K also works inside Studio.",
+                                h_flex().gap_1p5().flex_wrap().children([
+                                    PaletteShortcut::CtrlAltSpace, PaletteShortcut::CtrlShiftSpace,
+                                    PaletteShortcut::AltSpace, PaletteShortcut::Off,
+                                ].into_iter().map(|shortcut| {
+                                    Button::new(format!("palette-shortcut-{shortcut:?}")).small()
+                                        .when(self.cfg.palette_shortcut == shortcut, |b| b.primary())
+                                        .when(self.cfg.palette_shortcut != shortcut, |b| b.outline())
+                                        .label(shortcut.label())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.palette_shortcut = shortcut;
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                })).into_any_element(),
+                                Some(hairline.opacity(0.6)), cx,
+                            ))
+                            .child(settings_row(
+                                "Background texture",
+                                "Add a fine grain to Studio and dark floating pills.",
                                 studio_switch("set-dither-fx", self.cfg.dither_fx, cx)
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.dither_fx = v;
@@ -2686,8 +2975,8 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
-                                "Animated Telemetry Transitions",
-                                "Smoothly ease speed counters, sparklines, and progress bars across updates",
+                                "Animate changes",
+                                "Ease pill network speeds and hover effects, and animate Studio panels. The pill respects Windows animation settings.",
                                 studio_switch("set-anim", self.cfg.animations, cx)
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.animations = v;
@@ -2698,30 +2987,28 @@ impl OmniStudio {
                                 cx,
                             )),
                     ),
-            )
+            ))
             // Section 2: Sensors & Alerts
-            .child(
+            .when(self.settings_section == SettingsSection::Monitoring, |page| page.child(
                 v_flex()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Sensors, WAN Filtering & Threshold Alerts"))
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Overlay, traffic scope and alerts"))
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
                             .child(settings_row(
-                                "Signed PawnIO Thermal Bridge",
-                                "Read hardware CPU package & NVMe thermal sensors cleanly",
-                                studio_switch("set-pawnio", self.cfg.enable_pawnio_sensors, cx)
+                                "Desktop performance overlay",
+                                "Show a separate click-through overlay in the top-left corner.",
+                                studio_switch("toggle-osd", self.cfg.show_osd, cx)
                                     .on_click(cx.listener(|this, &v, window, cx| {
-                                        this.cfg.enable_pawnio_sensors = v;
+                                        this.cfg.show_osd = v;
                                         this.save_and_apply(window, cx);
-                                    }))
-                                    .into_any_element(),
-                                Some(hairline.opacity(0.6)),
-                                cx,
+                                    })).into_any_element(),
+                                Some(hairline.opacity(0.6)), cx,
                             ))
                             .child(settings_row(
                                 "Exclude LAN from Live Speeds",
-                                "Filter local subnet transfers out of live pill download/upload gauges",
+                                "Show internet-only live rates in the pill and Studio. Requires active traffic capture.",
                                 studio_switch("set-wan-live", self.cfg.exclude_lan_from_live_speeds, cx)
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.exclude_lan_from_live_speeds = v;
@@ -2733,11 +3020,10 @@ impl OmniStudio {
                             ))
                             .child(settings_row(
                                 "Exclude LAN from App History",
-                                "Exclude private subnet bytes from SQLite traffic history archives",
+                                "Show internet-only traffic in the app history list. Recorded interface totals stay the same.",
                                 studio_switch("set-wan-hist", self.cfg.exclude_lan_from_app_history, cx)
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.exclude_lan_from_app_history = v;
-                                        this.reload_history();
                                         this.save_and_apply(window, cx);
                                     }))
                                     .into_any_element(),
@@ -2829,9 +3115,9 @@ impl OmniStudio {
                                 cx,
                             )),
                     ),
-            )
+            ))
             // Section 3: Data Quotas & Retention (neatly separated aligned rows with inline steppers)
-            .child(
+            .when(self.settings_section == SettingsSection::Quotas, |page| page.child(
                 v_flex()
                     .gap_2()
                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Data Quotas & Archive Retention"))
@@ -2928,15 +3214,19 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
-                                "Download-Only Quota & Retention",
-                                "Count download traffic only toward quotas and configure minute-level TSDB retention",
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(studio_switch("lim-dl-only", self.cfg.limits.download_only, cx).label("Download only").on_click(cx.listener(|this, &v, window, cx| {
+                                "Count downloads only",
+                                "Exclude uploads when calculating quota usage.",
+                                studio_switch("lim-dl-only", self.cfg.limits.download_only, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.limits.download_only = v;
                                         this.save_and_apply(window, cx);
-                                    })))
+                                    })).into_any_element(),
+                                Some(hairline.opacity(0.6)), cx,
+                            ))
+                            .child(settings_row(
+                                "Detailed history retention",
+                                "Number of days to keep minute-by-minute traffic readings.",
+                                h_flex()
                                     .child(
                                         h_flex()
                                             .gap_1()
@@ -2955,7 +3245,7 @@ impl OmniStudio {
                                 None,
                                 cx,
                             ))
-                            .children(usage.iter().map(|u| {
+                            .children(self.quota_usage.iter().map(|u| {
                                 let q_pct = (u.fraction() as f32 * 100.0).clamp(0.0, 100.0);
                                 v_flex()
                                     .px_4()
@@ -2973,9 +3263,9 @@ impl OmniStudio {
                                     .child(Progress::new(format!("quota-prog-{:?}", u.period)).xsmall().color(usage_accent(q_pct, cx)).value(q_pct))
                             })),
                     ),
-            )
+            ))
             // Section 4: Backup, Restore & Maintenance
-            .child(
+            .when(self.settings_section == SettingsSection::Maintenance, |page| page.child(
                 v_flex()
                     .gap_2()
                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Backup, Restore & Maintenance"))
@@ -3017,7 +3307,7 @@ impl OmniStudio {
                                                     Ok(mut db) => match tsdb::import_legacy_speedmeter_if_needed(&mut db) {
                                                         Ok(true) => {
                                                             this.reload_history();
-                                                            let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: true });
+                                                            let _ = control::send_command(&ControlCommand::HistoryImported);
                                                             this.status_toast = Some("Imported legacy SpeedMeter history into telemetry.db".into());
                                                         }
                                                         Ok(false) => {
@@ -3031,23 +3321,25 @@ impl OmniStudio {
                                                 }
                                                 cx.notify();
                                             })))
-                                            .child(
+                                            .child({
+                                                let action = if self.svc_installed { "uninstall" } else { "install" };
+                                                let label = if self.service_busy {
+                                                    "Working..."
+                                                } else if self.svc_installed {
+                                                    "Uninstall Service"
+                                                } else {
+                                                    "Install ETW Service"
+                                                };
                                                 Button::new("svc-toggle")
                                                     .small()
-                                                    .when(self.svc_installed, |b| b.outline().icon(IconName::Server).label("Uninstall Service"))
-                                                    .when(!self.svc_installed, |b| b.primary().icon(IconName::Shield).label("Install ETW Service"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        let install = !this.svc_installed;
-                                                        this.status_toast = Some(match manage_service_elevated(install) {
-                                                            Ok(()) => if install { "Telemetry Service installed".into() } else { "Telemetry Service removed".into() },
-                                                            Err(e) => e,
-                                                        });
-                                                        let (inst, run) = is_telemetry_service_running();
-                                                        this.svc_installed = inst;
-                                                        this.svc_running = run;
-                                                        cx.notify();
-                                                    })),
-                                            ),
+                                                    .when(self.svc_installed, |b| b.outline().icon(IconName::Server))
+                                                    .when(!self.svc_installed, |b| b.primary().icon(IconName::Shield))
+                                                    .label(label)
+                                                    .disabled(self.service_busy)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_service_action(action, cx);
+                                                    }))
+                                            }),
                                     )
                                     .child(
                                         h_flex()
@@ -3063,7 +3355,6 @@ impl OmniStudio {
                                                         this.cfg = Config::default();
                                                         this.save_and_apply(window, cx);
                                                         this.pending_ping_sync = true;
-                                                        this.status_toast = Some("Restored default settings".into());
                                                     })),
                                             )
                                             .when(!self.confirm_clear_history, |row| {
@@ -3115,6 +3406,6 @@ impl OmniStudio {
                                     ),
                             ),
                     ),
-            )
+            ))
     }
 }

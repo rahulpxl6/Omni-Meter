@@ -2,13 +2,13 @@
 //! background agent to `omnimeter-studio`.
 
 use crate::{get_wide, instance_suffix, set_wide};
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
-use windows::core::HSTRING;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
-    FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
 };
+use windows::core::HSTRING;
 
 /// One hour of 1-second samples (3,600 entries).
 pub const RING_CAP: usize = 3600;
@@ -22,8 +22,13 @@ pub const MAX_DISKS: usize = 8;
 pub const MAX_CORES: usize = 128;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 2;
+const BUS_VERSION: u32 = 3;
 
+pub const VALID_BATTERY_REMAINING: u32 = 1 << 13;
+pub const VALID_BATTERY_POWER: u32 = 1 << 12;
+pub const VALID_CPU: u32 = 1 << 9;
+pub const VALID_MEMORY: u32 = 1 << 10;
+pub const VALID_DISK_IO: u32 = 1 << 11;
 pub const UNAVAILABLE_INTERFACE: u32 = 1 << 8;
 pub const VALID_INTERNET: u32 = 1 << 0;
 pub const VALID_PING: u32 = 1 << 1;
@@ -88,9 +93,23 @@ impl StudioPage {
 pub struct TelemetrySample {
     /// Unix epoch milliseconds.
     pub timestamp_ms: i64,
+    pub cpu_timestamp_ms: i64,
+    pub memory_timestamp_ms: i64,
+    pub gpu_timestamp_ms: i64,
+    pub thermal_timestamp_ms: i64,
+    pub disk_timestamp_ms: i64,
+    pub disk_temperature_timestamp_ms: i64,
+    pub probe_timestamp_ms: i64,
+    pub probe_attempt: u64,
+    pub probe_target_id: u64,
+    /// 0 unavailable, 1 AMD driver. ACPI zones never identify a CPU sensor.
+    pub cpu_temperature_source: u32,
+    /// 0 committed, 1 pending/retrying, 2 memory buffer full.
+    pub storage_status: u32,
     /// Bitmask of `VALID_*` flags.
     pub valid_mask: u32,
-    pub _pad: u32,
+    /// 1 when a visible, measured taskbar could not fit the pill group.
+    pub pill_dock_no_space: u32,
     /// Adapter L2 download & upload (bytes/sec).
     pub net_down_bps: f32,
     pub net_up_bps: f32,
@@ -141,12 +160,104 @@ pub struct TelemetrySample {
     pub battery_charging: u32,
 }
 
+pub fn ping_target_id(target: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    target.trim().to_lowercase().hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn probe_readings(samples: &[TelemetrySample], target: &str, limit: usize) -> Vec<f32> {
+    let target = ping_target_id(target);
+    let mut indices = std::collections::HashMap::new();
+    let mut result: Vec<f32> = Vec::new();
+    for s in samples.iter().rev().filter(|s| s.probe_attempt != 0 && s.probe_target_id == target) {
+        let measured = s.valid_mask & VALID_PING != 0 && s.ping_ms.is_finite() && s.ping_ms >= 0.0;
+        if let Some(&index) = indices.get(&s.probe_attempt) {
+            // A repeated observation can age out after a successful reply.
+            if measured && result.get(index).is_some_and(|rate: &f32| !rate.is_finite()) {
+                result[index] = s.ping_ms;
+            }
+        } else if result.len() < limit {
+            indices.insert(s.probe_attempt, result.len());
+            result.push(if measured { s.ping_ms } else { f32::NAN });
+        }
+    }
+    result.reverse();
+    result
+}
+
 impl TelemetrySample {
+    pub fn ping_for_target(&self, target: &str) -> Option<f32> {
+        (self.valid_mask & VALID_PING != 0 && self.probe_attempt != 0
+            && self.probe_target_id == ping_target_id(target)
+            && self.ping_ms.is_finite() && self.ping_ms >= 0.0).then_some(self.ping_ms)
+    }
+
+
+    pub fn measured_battery_pct(&self) -> f32 {
+        if self.valid_mask & VALID_BATTERY != 0 { self.battery_pct } else { f32::NAN }
+    }
+
+    pub fn battery_power_text(&self) -> String {
+        if self.valid_mask & VALID_BATTERY_POWER == 0 {
+            "Power unavailable".into()
+        } else if self.battery_watts.abs() < 0.05 {
+            "0.0 W".into()
+        } else {
+            format!("{:+.1} W", self.battery_watts)
+        }
+    }
+
+    pub fn battery_electrical_text(&self) -> String {
+        if self.battery_voltage_v > 0.0 {
+            format!("{:.2} V · {}", self.battery_voltage_v, self.battery_power_text())
+        } else {
+            self.battery_power_text()
+        }
+    }
+
+    pub fn memory_valid(&self) -> bool {
+        self.valid_mask & VALID_MEMORY != 0
+    }
+    pub fn memory_used_gib(&self) -> f32 {
+        if self.memory_valid() {
+            self.ram_used_bytes as f32 / 1073741824.0
+        } else {
+            f32::NAN
+        }
+    }
+    pub fn memory_percent(&self) -> f32 {
+        if self.memory_valid() && self.ram_total_bytes > 0 {
+            100.0 * self.ram_used_bytes as f32 / self.ram_total_bytes as f32
+        } else {
+            f32::NAN
+        }
+    }
+    pub fn cpu_temperature_label(&self) -> &'static str {
+        match self.cpu_temperature_source {
+            1 => "AMD CPU sensor",
+            2 => "LibreHardwareMonitor CPU sensor",
+            _ => "CPU sensor unavailable",
+        }
+    }
+    pub fn sensor_age(&self, observed: i64) -> String {
+        if observed <= 0 {
+            "Unavailable".into()
+        } else {
+            format!(
+                "{:.1}s ago",
+                (self.timestamp_ms - observed).max(0) as f64 / 1000.0
+            )
+        }
+    }
     pub fn net_speeds(&self, exclude_lan: bool) -> Option<[f32; 2]> {
         if exclude_lan {
-            ((self.valid_mask & VALID_INTERNET) != 0).then_some([self.wan_down_bps, self.wan_up_bps])
+            ((self.valid_mask & VALID_INTERNET) != 0)
+                .then_some([self.wan_down_bps, self.wan_up_bps])
         } else {
-            (self.valid_mask & UNAVAILABLE_INTERFACE == 0).then_some([self.net_down_bps, self.net_up_bps])
+            (self.valid_mask & UNAVAILABLE_INTERFACE == 0)
+                .then_some([self.net_down_bps, self.net_up_bps])
         }
     }
 
@@ -442,8 +553,13 @@ impl BusSnapshot {
     }
 
     pub fn is_fresh(&self) -> bool {
-        self.latest()
-            .is_some_and(|s| (0..4500).contains(&chrono::Utc::now().timestamp_millis().saturating_sub(s.timestamp_ms)))
+        self.latest().is_some_and(|s| {
+            (0..4500).contains(
+                &chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(s.timestamp_ms),
+            )
+        })
     }
 }
 
@@ -473,7 +589,7 @@ pub struct PublishPayload<'a> {
 }
 
 fn mapping_name() -> HSTRING {
-    HSTRING::from(format!("Local\\OmniMeter.Bus.v1{}", instance_suffix()))
+    HSTRING::from(format!("Local\\OmniMeter.Bus.v3{}", instance_suffix()))
 }
 
 struct Mapping {
@@ -483,7 +599,15 @@ struct Mapping {
 
 impl Mapping {
     unsafe fn create(name: &HSTRING, size: usize) -> Option<Self> {
-        let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, size as u32, name).ok()?;
+        let handle = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            None,
+            PAGE_READWRITE,
+            0,
+            size as u32,
+            name,
+        )
+        .ok()?;
         let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size);
         if view.Value.is_null() {
             let _ = CloseHandle(handle);
@@ -518,6 +642,7 @@ impl Drop for Mapping {
 
 pub struct BusWriter {
     map: Mapping,
+    lock: crate::locking::SharedLock,
 }
 
 unsafe impl Send for BusWriter {}
@@ -528,6 +653,8 @@ impl BusWriter {
     }
 
     pub fn create_named(name: &HSTRING) -> Option<Self> {
+        let lock = crate::locking::SharedLock::new(&format!("{}.lock", name))?;
+        let guard = lock.acquire()?;
         let size = std::mem::size_of::<LiveBusLayout>();
         let map = unsafe { Mapping::create(name, size)? };
         unsafe {
@@ -537,7 +664,10 @@ impl BusWriter {
             fence(Ordering::Release);
             bus.magic = BUS_MAGIC;
             bus.version = BUS_VERSION;
-            bus.generation.store(chrono::Utc::now().timestamp_millis() as u64, Ordering::Release);
+            bus.generation.store(
+                chrono::Utc::now().timestamp_millis() as u64,
+                Ordering::Release,
+            );
             bus.head.store(0, Ordering::Release);
             bus.shutting_down = 0;
             bus.apps_count = 0;
@@ -546,10 +676,14 @@ impl BusWriter {
             bus.core_count = 0;
             bus.seq.store(writing.wrapping_add(1), Ordering::Release);
         }
-        Some(Self { map })
+        drop(guard);
+        Some(Self { map, lock })
     }
 
     pub fn publish(&mut self, p: &PublishPayload<'_>) {
+        let Some(_guard) = self.lock.acquire() else {
+            return;
+        };
         let bus = unsafe { &mut *self.map.ptr() };
         bus.seq.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::Release);
@@ -578,7 +712,10 @@ impl BusWriter {
         set_wide(&mut bus.wifi_ssid, p.wifi_ssid);
 
         set_wide(&mut bus.specs.cpu_brand, &p.specs.cpu_brand);
-        set_wide(&mut bus.specs.system_manufacturer, &p.specs.system_manufacturer);
+        set_wide(
+            &mut bus.specs.system_manufacturer,
+            &p.specs.system_manufacturer,
+        );
         set_wide(&mut bus.specs.system_model, &p.specs.system_model);
         set_wide(&mut bus.specs.baseboard, &p.specs.baseboard);
         set_wide(&mut bus.specs.bios_version, &p.specs.bios_version);
@@ -652,6 +789,9 @@ impl BusWriter {
     }
 
     pub fn signal_shutdown(&mut self) {
+        let Some(_guard) = self.lock.acquire() else {
+            return;
+        };
         let bus = unsafe { &mut *self.map.ptr() };
         unsafe {
             std::ptr::write_volatile(&mut bus.shutting_down, 1);
@@ -662,12 +802,16 @@ impl BusWriter {
 
 pub struct BusReader {
     map: Mapping,
+    lock: crate::locking::SharedLock,
 }
 
 unsafe impl Send for BusReader {}
 
 impl BusReader {
     pub fn is_shutting_down(&self) -> bool {
+        let Some(_guard) = self.lock.acquire() else {
+            return false;
+        };
         let bus = unsafe { &*self.map.ptr() };
         unsafe { std::ptr::read_volatile(&bus.shutting_down) != 0 }
     }
@@ -676,21 +820,32 @@ impl BusReader {
     }
 
     pub fn open_named(name: &HSTRING) -> Option<Self> {
+        let lock = crate::locking::SharedLock::new(&format!("{}.lock", name))?;
+        let guard = lock.acquire()?;
         let size = std::mem::size_of::<LiveBusLayout>();
         let map = unsafe { Mapping::open_read(name, size)? };
         unsafe {
             let bus = &*map.ptr();
-            if std::ptr::read_volatile(&bus.magic) != BUS_MAGIC || std::ptr::read_volatile(&bus.version) != BUS_VERSION {
+            if std::ptr::read_volatile(&bus.magic) != BUS_MAGIC
+                || std::ptr::read_volatile(&bus.version) != BUS_VERSION
+            {
                 return None;
             }
         }
-        Some(Self { map })
+        drop(guard);
+        Some(Self { map, lock })
     }
 
     /// Reads a snapshot ONLY if `(generation, head)` advanced beyond `last_cursor`.
     /// Returns `Ok(None)` when unchanged, eliminating 60–144 FPS ring-copy churn.
     #[allow(clippy::result_unit_err)]
-    pub fn read_if_changed(&self, last_cursor: Option<(u64, u64)>, out: &mut BusSnapshot) -> Result<bool, ()> {
+    pub fn read_if_changed(
+        &self,
+        last_cursor: Option<(u64, u64)>,
+        out: &mut BusSnapshot,
+    ) -> Result<bool, ()> {
+        let _guard = self.lock.acquire().ok_or(())?;
+        let mut candidate = BusSnapshot::default();
         let bus = unsafe { &*self.map.ptr() };
         for _ in 0..64 {
             let s1 = bus.seq.load(Ordering::Acquire);
@@ -706,38 +861,41 @@ impl BusReader {
             }
             unsafe {
                 let n = head.min(RING_CAP as u64) as usize;
-                out.samples.clear();
-                out.samples.reserve(n);
+                candidate.samples.clear();
+                candidate.samples.reserve(n);
                 let start = head - n as u64;
                 for i in start..head {
                     let slot = (i % RING_CAP as u64) as usize;
-                    out.samples.push(std::ptr::read_volatile(&bus.samples[slot]));
+                    candidate
+                        .samples
+                        .push(std::ptr::read_volatile(&bus.samples[slot]));
                 }
-                out.generation = generation;
-                out.head = head;
-                out.today_rx = std::ptr::read_volatile(&bus.today_rx);
-                out.today_tx = std::ptr::read_volatile(&bus.today_tx);
-                out.month_rx = std::ptr::read_volatile(&bus.month_rx);
-                out.month_tx = std::ptr::read_volatile(&bus.month_tx);
-                out.iface_name = get_wide(&std::ptr::read_volatile(&bus.iface_name));
-                out.iface_desc = get_wide(&std::ptr::read_volatile(&bus.iface_desc));
-                out.wifi_ssid = get_wide(&std::ptr::read_volatile(&bus.wifi_ssid));
-                out.wifi_rssi_dbm = std::ptr::read_volatile(&bus.wifi_rssi_dbm);
-                out.wifi_link_mbps = std::ptr::read_volatile(&bus.wifi_link_mbps);
-                out.apps_state = match std::ptr::read_volatile(&bus.apps_state) {
+                candidate.generation = generation;
+                candidate.head = head;
+                candidate.today_rx = std::ptr::read_volatile(&bus.today_rx);
+                candidate.today_tx = std::ptr::read_volatile(&bus.today_tx);
+                candidate.month_rx = std::ptr::read_volatile(&bus.month_rx);
+                candidate.month_tx = std::ptr::read_volatile(&bus.month_tx);
+                candidate.iface_name = get_wide(&std::ptr::read_volatile(&bus.iface_name));
+                candidate.iface_desc = get_wide(&std::ptr::read_volatile(&bus.iface_desc));
+                candidate.wifi_ssid = get_wide(&std::ptr::read_volatile(&bus.wifi_ssid));
+                candidate.wifi_rssi_dbm = std::ptr::read_volatile(&bus.wifi_rssi_dbm);
+                candidate.wifi_link_mbps = std::ptr::read_volatile(&bus.wifi_link_mbps);
+                candidate.apps_state = match std::ptr::read_volatile(&bus.apps_state) {
                     1 => AppsServiceState::Counting,
                     2 => AppsServiceState::Error,
                     _ => AppsServiceState::Off,
                 };
-                out.apps_exclude_lan = std::ptr::read_volatile(&bus.apps_exclude_lan) != 0;
-                out.shutting_down = std::ptr::read_volatile(&bus.shutting_down) != 0;
-                out.etw_events_lost = std::ptr::read_volatile(&bus.etw_events_lost);
-                out.ram_standby_bytes = std::ptr::read_volatile(&bus.ram_standby_bytes);
-                out.ram_commit_bytes = std::ptr::read_volatile(&bus.ram_commit_bytes);
-                out.ram_commit_limit_bytes = std::ptr::read_volatile(&bus.ram_commit_limit_bytes);
-                out.ram_speed_mts = std::ptr::read_volatile(&bus.ram_speed_mts);
+                candidate.apps_exclude_lan = std::ptr::read_volatile(&bus.apps_exclude_lan) != 0;
+                candidate.shutting_down = std::ptr::read_volatile(&bus.shutting_down) != 0;
+                candidate.etw_events_lost = std::ptr::read_volatile(&bus.etw_events_lost);
+                candidate.ram_standby_bytes = std::ptr::read_volatile(&bus.ram_standby_bytes);
+                candidate.ram_commit_bytes = std::ptr::read_volatile(&bus.ram_commit_bytes);
+                candidate.ram_commit_limit_bytes =
+                    std::ptr::read_volatile(&bus.ram_commit_limit_bytes);
+                candidate.ram_speed_mts = std::ptr::read_volatile(&bus.ram_speed_mts);
                 let sp = std::ptr::read_volatile(&bus.specs);
-                out.specs = SystemSpecs {
+                candidate.specs = SystemSpecs {
                     cpu_brand: get_wide(&sp.cpu_brand),
                     system_manufacturer: get_wide(&sp.system_manufacturer),
                     system_model: get_wide(&sp.system_model),
@@ -759,16 +917,16 @@ impl BusReader {
                 };
 
                 let nc = (std::ptr::read_volatile(&bus.core_count) as usize).min(MAX_CORES);
-                out.core_pcts.clear();
+                candidate.core_pcts.clear();
                 for core_ptr in bus.core_pcts.iter().take(nc) {
-                    out.core_pcts.push(std::ptr::read_volatile(core_ptr));
+                    candidate.core_pcts.push(std::ptr::read_volatile(core_ptr));
                 }
 
                 let ng = (std::ptr::read_volatile(&bus.gpu_count) as usize).min(MAX_GPUS);
-                out.gpus.clear();
+                candidate.gpus.clear();
                 for gpu_ptr in bus.gpus.iter().take(ng) {
                     let g = std::ptr::read_volatile(gpu_ptr);
-                    out.gpus.push(LiveGpu {
+                    candidate.gpus.push(LiveGpu {
                         name: get_wide(&g.name),
                         util_3d_pct: g.util_3d_pct,
                         util_copy_pct: g.util_copy_pct,
@@ -787,10 +945,10 @@ impl BusReader {
                 }
 
                 let nd = (std::ptr::read_volatile(&bus.disk_count) as usize).min(MAX_DISKS);
-                out.disks.clear();
+                candidate.disks.clear();
                 for disk_ptr in bus.disks.iter().take(nd) {
                     let d = std::ptr::read_volatile(disk_ptr);
-                    out.disks.push(LiveDisk {
+                    candidate.disks.push(LiveDisk {
                         model: get_wide(&d.model),
                         mount: get_wide(&d.mount),
                         read_bps: d.read_bps,
@@ -805,10 +963,10 @@ impl BusReader {
                 }
 
                 let na = (std::ptr::read_volatile(&bus.apps_count) as usize).min(LIVE_APPS_CAP);
-                out.apps.clear();
+                candidate.apps.clear();
                 for app_ptr in bus.apps.iter().take(na) {
                     let a = std::ptr::read_volatile(app_ptr);
-                    out.apps.push(LiveApp {
+                    candidate.apps.push(LiveApp {
                         key: get_wide(&a.key),
                         pid: a.pid,
                         down_bps: a.down_bps,
@@ -822,6 +980,7 @@ impl BusReader {
             }
             fence(Ordering::Acquire);
             if bus.seq.load(Ordering::Acquire) == s1 {
+                *out = candidate;
                 return Ok(true);
             }
         }
@@ -832,6 +991,21 @@ impl BusReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_copies_do_not_erase_ping_replies_or_move_them_to_another_target() {
+        let reply = TelemetrySample {
+            probe_attempt: 1,
+            probe_target_id: ping_target_id("127.0.0.1"),
+            valid_mask: VALID_PING,
+            ping_ms: 12.0,
+            ..Default::default()
+        };
+        let stale = TelemetrySample { valid_mask: 0, ..reply };
+        assert_eq!(probe_readings(&[reply, stale], "127.0.0.1", 1), vec![12.0]);
+        assert_eq!(reply.ping_for_target("1.1.1.1"), None);
+        assert_eq!(reply.ping_for_target("127.0.0.1"), Some(12.0));
+    }
 
     #[test]
     fn bus_round_trip_and_dirty_skip() {
@@ -904,6 +1078,63 @@ mod tests {
         assert_eq!(snap.apps[0].pid, 4242);
 
         // Unchanged cursor returns Ok(false) without copying.
-        assert_eq!(reader.read_if_changed(Some((snap.generation, snap.head)), &mut snap), Ok(false));
+        assert_eq!(
+            reader.read_if_changed(Some((snap.generation, snap.head)), &mut snap),
+            Ok(false)
+        );
+    }
+    #[test]
+    fn ping_statistics_use_distinct_attempts_for_the_selected_target() {
+        let a = TelemetrySample {
+            probe_attempt: 1,
+            probe_target_id: ping_target_id("a"),
+            ping_ms: 10.,
+            valid_mask: VALID_PING,
+            ..Default::default()
+        };
+        let b = TelemetrySample {
+            probe_attempt: 2,
+            ping_ms: 30.,
+            ..a
+        };
+        let other = TelemetrySample {
+            probe_attempt: 3,
+            probe_target_id: ping_target_id("b"),
+            ping_ms: 999.,
+            ..a
+        };
+        assert_eq!(probe_readings(&[a, a, b, other], "a", 60), vec![10., 30.]);
+    }
+
+    #[test]
+    fn missing_memory_has_no_numeric_percentage() {
+        let sample = TelemetrySample::default();
+        assert!(sample.memory_percent().is_nan());
+        assert!(sample.memory_used_gib().is_nan());
+    }
+
+    #[test]
+    fn failed_snapshot_read_preserves_the_previous_snapshot() {
+        let name = HSTRING::from(format!(
+            "Local\\OmniMeter.Snapshot.Test.{}",
+            std::process::id()
+        ));
+        let writer = BusWriter::create_named(&name).unwrap();
+        let reader = BusReader::open_named(&name).unwrap();
+        let guard = writer.lock.acquire().unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let mut snapshot = BusSnapshot {
+                        today_rx: 12345,
+                        ..Default::default()
+                    };
+                    assert!(reader.read_if_changed(None, &mut snapshot).is_err());
+                    assert_eq!(snapshot.today_rx, 12345);
+                })
+                .join()
+                .unwrap();
+        });
+        drop(guard);
     }
 }

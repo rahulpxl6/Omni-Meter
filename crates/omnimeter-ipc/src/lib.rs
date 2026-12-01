@@ -9,6 +9,7 @@
 //! * Separate Named Pipe control channel (`\\.\pipe\OmniMeter.Control.v1`).
 
 pub mod control;
+pub mod locking;
 pub mod service_table;
 pub mod shm;
 

@@ -313,7 +313,8 @@ impl Counters {
             flows.truncate(SERVICE_CAPACITY);
         }
 
-        let table = out.table();
+        let Some(_guard) = out.lock.acquire() else { return; };
+        let table = unsafe { &mut *out.mapping.ptr::<ServiceTable>() };
         table.header.seq.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::Release);
         for (i, ((pid, created, luid), f)) in flows.iter().enumerate() {
@@ -356,12 +357,15 @@ impl Counters {
 
 pub struct Publisher {
     mapping: ServiceMapping,
+    lock: omnimeter_ipc::locking::SharedLock,
 }
 
 unsafe impl Send for Publisher {}
 
 impl Publisher {
     pub fn create() -> Result<Self, String> {
+        let lock = omnimeter_ipc::locking::SharedLock::new("Global\\OmniMeter.Service.v2.lock").ok_or("Could not open telemetry lock")?;
+        let guard = lock.acquire().ok_or("Telemetry lock timed out")?;
         let sddl = w!("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GR;;;AU)");
         unsafe {
             let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -378,8 +382,11 @@ impl Publisher {
             let handle = handle.map_err(|e| format!("shared table failed: {e}"))?;
             let mapping = ServiceMapping::map(handle, FILE_MAP_ALL_ACCESS, size)
                 .ok_or_else(|| "mapping view failed".to_owned())?;
-            let mut p = Self { mapping };
-            let t = p.table();
+            drop(guard);
+            let p = Self { mapping, lock };
+            let lock = &p.lock;
+            let _guard = lock.acquire().ok_or("Telemetry lock timed out")?;
+            let t = &mut *p.mapping.ptr::<ServiceTable>();
             let h = &mut t.header;
             let writing = h.seq.fetch_or(1, Ordering::AcqRel) | 1;
             fence(Ordering::Release);
@@ -394,11 +401,10 @@ impl Publisher {
             h.error_text[0] = 0;
             h.magic = SERVICE_MAGIC;
             h.seq.store(writing.wrapping_add(1), Ordering::Release);
+            drop(_guard);
             Ok(p)
         }
     }
 
-    fn table(&mut self) -> &mut ServiceTable {
-        unsafe { &mut *self.mapping.ptr() }
-    }
+
 }

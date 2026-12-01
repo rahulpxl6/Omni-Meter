@@ -337,11 +337,11 @@ pub fn analyze_battery_health(
     }
 
     // 3. Thermal stress check (Heat + SoC multiplier)
-    if sample.board_temp_c >= 55.0 || sample.battery_temp_c >= 36.0 || sample.cpu_temp_c >= 78.0 {
+    if sample.battery_temp_c >= 36.0 {
         let hot_label = if sample.battery_temp_c >= 36.0 {
             format!("Pack {:.0}°C", sample.battery_temp_c)
         } else if sample.board_temp_c >= 55.0 {
-            format!("Chassis {:.0}°C", sample.board_temp_c)
+            format!("ACPI zone {:.0}°C", sample.board_temp_c)
         } else {
             format!("CPU {:.0}°C", sample.cpu_temp_c)
         };
@@ -592,7 +592,7 @@ mod tests {
         assert!(report.score < 60);
         assert!(report.findings.iter().any(|f| f.id == "ac-100-uncapped"));
         assert!(report.findings.iter().any(|f| f.id == "accelerated-wear"));
-        assert!(report.findings.iter().any(|f| f.id == "thermal-aging"));
+        assert!(!report.findings.iter().any(|f| f.id == "thermal-aging"));
     }
 
     #[test]

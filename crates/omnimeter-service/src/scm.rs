@@ -112,6 +112,41 @@ pub fn install() -> u32 {
     }
 }
 
+pub fn start() -> u32 {
+    unsafe {
+        let Ok(scm) = Handle::open_connect() else {
+            return install();
+        };
+        match OpenServiceW(scm.0, SERVICE_NAME, SERVICE_START | SERVICE_QUERY_STATUS) {
+            Ok(h) => {
+                let svc = Handle(h);
+                let mut st = SERVICE_STATUS::default();
+                if QueryServiceStatus(svc.0, &mut st).is_ok()
+                    && st.dwCurrentState == SERVICE_RUNNING
+                {
+                    return 0;
+                }
+                match StartServiceW(svc.0, None) {
+                    Ok(()) => 0,
+                    Err(e) => err_code(&e),
+                }
+            }
+            Err(e) if err_code(&e) == ERROR_SERVICE_DOES_NOT_EXIST.0 => install(),
+            Err(e) => err_code(&e),
+        }
+    }
+}
+
+impl Handle {
+    fn open_connect() -> Result<Self, u32> {
+        unsafe {
+            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map(Handle)
+                .map_err(|e| err_code(&e))
+        }
+    }
+}
+
 fn try_install() -> Result<(), u32> {
     unsafe {
         let scm = Handle(

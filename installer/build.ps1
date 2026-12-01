@@ -1,7 +1,11 @@
 # Builds OmniMeter release binaries and Inno Setup 6 installer.
+param([string]$TargetDir = "target\release-installer")
+
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+$targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
+$binaryDir = Join-Path $targetPath "release"
 
 $mingw = "$env:LOCALAPPDATA\Programs\Toolchain\mingw64\bin"
 if ((Test-Path $mingw) -and ($env:PATH -notlike "*$mingw*")) {
@@ -16,9 +20,14 @@ if ((Test-Path "$sdkBin\fxc.exe") -and ($env:PATH -notlike "*$sdkBin*")) {
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 Write-Host "Building OmniMeter $version"
 
+cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+if ($LASTEXITCODE -ne 0) { throw "Clippy failed" }
+
 cargo test --locked --workspace
 if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
-cargo build --release --locked --workspace
+# Keep the working release executables available even while an older copy is running.
+$env:CARGO_BUILD_BUILD_DIR = Join-Path $root "target"
+cargo build --release --locked --workspace --target-dir $targetPath
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 
 $iscc = @(
@@ -28,9 +37,9 @@ $iscc = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
 if ($iscc) {
-    & $iscc "/DAppVersion=$version" "installer\omnimeter.iss"
+    & $iscc "/DAppVersion=$version" "/DBinaryDir=$binaryDir" "installer\omnimeter.iss"
     if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
     Write-Host "Done: installer\Output\OmniMeter-Setup-$version.exe"
 } else {
-    Write-Host "Inno Setup 6 not found; release binaries built in target\release\"
+    Write-Host "Inno Setup 6 not found; release binaries built in $binaryDir\"
 }

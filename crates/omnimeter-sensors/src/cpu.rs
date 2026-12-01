@@ -69,6 +69,11 @@ impl Default for CpuSampler {
     }
 }
 
+pub(crate) fn logical_processor_count() -> u32 {
+    use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+}
+
 impl CpuSampler {
     pub fn new() -> Self {
         let (p_cores, e_cores) = detect_core_topology();
@@ -82,7 +87,7 @@ impl CpuSampler {
     }
 
     pub fn sample(&mut self) -> CpuReading {
-        let count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let count = logical_processor_count().max(1) as usize;
         let mut cur = vec![SystemProcessorPerformanceInformation::default(); count];
         let mut ret_len = 0u32;
         let ok = nt_query_system_info().is_some_and(|f| unsafe {
@@ -90,7 +95,7 @@ impl CpuSampler {
             f(8, cur.as_mut_ptr() as *mut _, bytes, &mut ret_len).is_ok()
         });
         if !ok {
-            return CpuReading::default();
+            return CpuReading { total_pct: f32::NAN, ..Default::default() };
         }
         let actual = (ret_len as usize) / std::mem::size_of::<SystemProcessorPerformanceInformation>();
         cur.truncate(actual);
@@ -116,7 +121,7 @@ impl CpuSampler {
         let total_pct = if sum_total > 0 {
             ((sum_busy as f64 / sum_total as f64) * 100.0).clamp(0.0, 100.0) as f32
         } else {
-            0.0
+            f32::NAN
         };
         let (current_mhz, max_mhz) = query_cpu_clocks(actual.max(1));
 

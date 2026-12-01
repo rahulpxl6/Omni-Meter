@@ -2,7 +2,7 @@
 //! semantic chip formatting, and brand palette constants so Windows Agent Pills
 //! and Studio's Pill Designer preview render 1:1 identically.
 
-use crate::config::{Config, MeterLayout, MetricChip, ThemePreset};
+use crate::config::{Config, MeterLayout, MetricChip, PillGrouping, PillShape, PillSpacing, ThemePreset};
 use crate::fonts::resolve_font_families;
 use crate::format;
 use crate::heat;
@@ -15,8 +15,6 @@ pub const BRAND_INK_RGB: [u8; 3] = [248, 248, 252];
 
 /// Minimum sparkline auto-scale peak (32 KB/s) so idle keepalive packets stay calm.
 pub const SPARK_MIN_PEAK_BPS: f32 = 32.0 * 1024.0;
-/// Below this peak (512 B/s), the sparkline renders as a quiet ambient baseline.
-pub const SPARK_IDLE_PEAK_BPS: f32 = 512.0;
 /// Maximum recent telemetry samples rendered inside the pill sparkline.
 pub const SPARK_SAMPLE_COUNT: usize = 18;
 
@@ -298,6 +296,14 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
     }
 }
 
+pub fn separate_pill_gap(cfg: &Config) -> f32 {
+    match cfg.pill_appearance.spacing {
+        PillSpacing::Compact => 4.0,
+        PillSpacing::Balanced => 6.0,
+        PillSpacing::Spacious => 10.0,
+    }
+}
+
 impl PillMetrics {
     /// Computes complete 1:1 DIP geometry for any chip slice (`Unified` or `Separate` micro-pill).
     pub fn compute(cfg: &Config, chips: &[MetricChip], floating: bool, explicit_h_dip: Option<f32>) -> Self {
@@ -329,7 +335,14 @@ impl PillMetrics {
             12.0
         };
 
-        let sep_w = if dense { 10.0 } else { 12.0 };
+        let spacing = match cfg.pill_appearance.spacing {
+            PillSpacing::Compact => -4.0,
+            PillSpacing::Balanced => 0.0,
+            PillSpacing::Spacious => 4.0,
+        };
+        let pad_h = pad_h + spacing;
+        let sep_w = if dense { 10.0 } else { 12.0 } + spacing;
+        let shadow_pad = if floating { f32::from(cfg.pill_appearance.shadow.style().0) } else { 0.0 };
         let arrow_w = if cfg.show_arrows { 10.0 } else { 0.0 };
         let spark_w = if inline {
             if dense { 24.0 } else { 28.0 }
@@ -346,15 +359,19 @@ impl PillMetrics {
         };
         let pad_v = if floating { if inline { 2.5 } else { 3.0 } } else { 3.0 };
         let default_h = base_capsule_h + if floating { pad_v * 2.0 } else { 4.0 };
-        let height = explicit_h_dip.map_or(default_h, |h| h.max(22.0));
-        let capsule_h = base_capsule_h.min((height - if floating { pad_v * 2.0 } else { 4.0 }).max(18.0));
+        let height = explicit_h_dip.map_or(default_h + shadow_pad * 2.0, |h| h.max(22.0));
+        let capsule_h = base_capsule_h.min((height - shadow_pad * 2.0 - if floating { pad_v * 2.0 } else { 4.0 }).max(18.0));
         let capsule_y = ((height - capsule_h) * 0.5).max(1.0);
-        let corner_radius = if inline {
-            (capsule_h * 0.5).min(17.0)
-        } else if floating {
-            (capsule_h * 0.48).clamp(11.0, 17.5)
-        } else {
-            (capsule_h * 0.42).clamp(9.0, 15.0)
+        let radius: f32 = match (cfg.pill_grouping, inline) {
+            (PillGrouping::Unified, true) => 7.0,
+            (PillGrouping::Unified, false) => 9.0,
+            (PillGrouping::Separate, true) => 9.0,
+            (PillGrouping::Separate, false) => 11.0,
+        };
+        let corner_radius = match cfg.pill_appearance.shape {
+            PillShape::Rounded => radius.min(capsule_h * 0.4),
+            PillShape::Capsule => capsule_h * 0.5,
+            PillShape::Custom => f32::from(cfg.pill_appearance.radius).min(capsule_h * 0.5),
         };
 
         let (net_val_w, net_unit_w) = if inline {
@@ -363,7 +380,7 @@ impl PillMetrics {
             stacked_net_metrics(fs)
         };
         let mut slots = Vec::with_capacity(n);
-        let mut x = pad_h;
+        let mut x = pad_h + shadow_pad;
         for (idx, &chip) in effective_chips.iter().enumerate() {
             let cw = chip_width(cfg, chip, dense, single_chip);
             let net_spark_x = if inline {
@@ -386,7 +403,7 @@ impl PillMetrics {
                 x += sep_w;
             }
         }
-        let width = (x + pad_h).max(40.0);
+        let width = (x + pad_h + shadow_pad).max(40.0);
 
         Self {
             inline,
@@ -397,9 +414,9 @@ impl PillMetrics {
             value_family,
             width,
             height,
-            capsule_x: 1.0,
+            capsule_x: 1.0 + shadow_pad,
             capsule_y,
-            capsule_w: (width - 2.0).max(20.0),
+            capsule_w: (width - 2.0 - 2.0 * shadow_pad).max(20.0),
             capsule_h,
             corner_radius,
             pad_h,
@@ -507,11 +524,11 @@ pub fn chip_display(
             ChipDisplay {
                 label: "CPU",
                 inline_label: "CPU",
-                value: format!("{:.0}%", live.cpu_pct),
+                value: if live.cpu_pct.is_finite() { format!("{:.0}%",live.cpu_pct) } else { "—".into() },
                 temp_text: show_temp.then(|| format!("{:.0}°", live.cpu_temp_c)),
                 value_rgb: val_col,
                 temp_rgb: show_temp.then(|| heat::temp_color(live.cpu_temp_c, dark)),
-                bar_fraction: Some((live.cpu_pct / 100.0).clamp(0.0, 1.0)),
+                bar_fraction: live.cpu_pct.is_finite().then_some((live.cpu_pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
             }
@@ -527,11 +544,11 @@ pub fn chip_display(
             ChipDisplay {
                 label: "RAM",
                 inline_label: "RAM",
-                value: format!("{:.1}G", live.ram_used_gb),
+                value: if live.ram_used_gb.is_finite() { format!("{:.1}G",live.ram_used_gb) } else { "—".into() },
                 temp_text: None,
                 value_rgb: val_col,
                 temp_rgb: None,
-                bar_fraction: Some((pct / 100.0).clamp(0.0, 1.0)),
+                bar_fraction: pct.is_finite().then_some((pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
             }
@@ -555,7 +572,7 @@ pub fn chip_display(
                 temp_text: show_temp.then(|| format!("{:.0}°", live.gpu_temp_c)),
                 value_rgb: val_col,
                 temp_rgb: show_temp.then(|| heat::temp_color(live.gpu_temp_c, dark)),
-                bar_fraction: Some((live.gpu_pct / 100.0).clamp(0.0, 1.0)),
+                bar_fraction: live.gpu_pct.is_finite().then_some((live.gpu_pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
             }
@@ -582,11 +599,11 @@ pub fn chip_display(
             ChipDisplay {
                 label: "BAT",
                 inline_label: "BAT",
-                value: format!("{:.0}%", live.battery_pct),
+                value: if live.battery_pct.is_finite() { format!("{:.0}%", live.battery_pct) } else { "—".into() },
                 temp_text: None,
                 value_rgb: val_col,
                 temp_rgb: None,
-                bar_fraction: Some((live.battery_pct / 100.0).clamp(0.0, 1.0)),
+                bar_fraction: live.battery_pct.is_finite().then_some((live.battery_pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
             }
@@ -621,13 +638,18 @@ pub fn build_spark_curve(samples_bps: &[f32], sx: f32, sy: f32, sw: f32, sh: f32
     let baseline_y = sy + sh - 0.5;
     let take_n = samples_bps.len().min(SPARK_SAMPLE_COUNT);
     let slice = &samples_bps[samples_bps.len().saturating_sub(take_n)..];
+    let valid_start = slice.iter().rposition(|v| !v.is_finite() || *v < 0.0).map_or(0, |i| i + 1);
+    let slice = &slice[valid_start..];
+    let step = sw / (SPARK_SAMPLE_COUNT - 1) as f32;
+    let sw = step * slice.len().saturating_sub(1) as f32;
+    let sx = sx + step * (SPARK_SAMPLE_COUNT - slice.len().max(1)) as f32;
     let peak = slice
         .iter()
         .copied()
         .filter(|v| v.is_finite() && *v > 0.0)
         .fold(0.0f32, f32::max);
 
-    if take_n < 2 || peak < SPARK_IDLE_PEAK_BPS {
+    if slice.len() < 2 || peak == 0.0 {
         return SparkCurve {
             idle: true,
             start: SparkPoint { x: sx, y: baseline_y },
@@ -638,7 +660,6 @@ pub fn build_spark_curve(samples_bps: &[f32], sx: f32, sy: f32, sw: f32, sh: f32
     }
 
     let max_v = peak.max(SPARK_MIN_PEAK_BPS);
-    let step = sw / (take_n - 1) as f32;
     let usable_h = (sh - 1.5).max(2.0);
     let pts: Vec<SparkPoint> = slice
         .iter()
@@ -661,11 +682,11 @@ pub fn build_spark_curve(samples_bps: &[f32], sx: f32, sy: f32, sw: f32, sh: f32
         let p3 = pts[(i + 2).min(pts.len() - 1)];
         let cp1 = SparkPoint {
             x: (p1.x + (p2.x - p0.x) / 6.0).clamp(p1.x, p2.x),
-            y: (p1.y + (p2.y - p0.y) / 6.0).clamp(sy + 0.5, baseline_y),
+            y: (p1.y + (p2.y - p0.y) / 6.0).clamp(p1.y.min(p2.y), p1.y.max(p2.y)),
         };
         let cp2 = SparkPoint {
             x: (p2.x - (p3.x - p1.x) / 6.0).clamp(p1.x, p2.x),
-            y: (p2.y - (p3.y - p1.y) / 6.0).clamp(sy + 0.5, baseline_y),
+            y: (p2.y - (p3.y - p1.y) / 6.0).clamp(p1.y.min(p2.y), p1.y.max(p2.y)),
         };
         segments.push(SparkBezier { cp1, cp2, to: p2 });
     }
@@ -684,6 +705,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appearance_changes_width_and_reserves_shadow_space_only_when_floating() {
+        let mut cfg = Config::default();
+        let measure = |cfg: &Config, floating| PillMetrics::compute(cfg, &cfg.chips, floating, None);
+        let balanced = measure(&cfg, false);
+        cfg.pill_appearance.spacing = PillSpacing::Compact;
+        let compact = measure(&cfg, false);
+        assert!(compact.width < balanced.width);
+        assert_eq!(compact.val_pt, balanced.val_pt);
+        cfg.pill_appearance.shape = PillShape::Custom;
+        cfg.pill_appearance.radius = 25;
+        let shallow = PillMetrics::compute(&cfg, &cfg.chips, false, Some(22.0));
+        assert_eq!(shallow.corner_radius, shallow.capsule_h / 2.0);
+        let floating = measure(&cfg, true);
+        cfg.pill_appearance.shadow = crate::config::PillShadow::Off;
+        let unshadowed = measure(&cfg, true);
+        assert!(floating.width > unshadowed.width && floating.height > unshadowed.height);
+        assert_eq!(floating.capsule_h, unshadowed.capsule_h);
+        assert_eq!(measure(&cfg, false).width, compact.width);
+    }
+
+    #[test]
     fn equal_value_scale_and_spark_floor() {
         let cfg = Config::default();
         let m = PillMetrics::compute(&cfg, &cfg.chips, true, None);
@@ -691,10 +733,13 @@ mod tests {
         assert!(m.label_pt >= 7.6 && m.label_pt < m.val_pt);
         assert!(m.unit_pt >= 8.0 && m.unit_pt < m.val_pt);
         assert_eq!(m.chips.len(), 3);
-        assert!(m.corner_radius >= 12.0);
+
 
         let idle = build_spark_curve(&[120.0, 240.0, 180.0], 0.0, 0.0, 34.0, 18.0);
-        assert!(idle.idle);
+        assert!(!idle.idle);
+        let gap = build_spark_curve(&[1024.0, f32::NAN, 0.0, 1024.0], 0.0, 0.0, 34.0, 18.0);
+        assert_eq!(gap.segments.len(), 1);
+        assert_eq!((gap.start.x, gap.end_x), (32.0, 34.0));
 
         let low_keepalive = build_spark_curve(&[0.0, 1024.0, 512.0, 1024.0], 0.0, 0.0, 34.0, 18.0);
         assert!(!low_keepalive.idle);

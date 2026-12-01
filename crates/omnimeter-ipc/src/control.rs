@@ -5,18 +5,18 @@ use crate::instance_suffix;
 use crate::shm::StudioPage;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use windows::core::HSTRING;
 use windows::Win32::Foundation::{
-    GetLastError, CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, FlushFileBuffers,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_WAIT, WaitNamedPipeW,
 };
+use windows::core::HSTRING;
 
 pub fn pipe_name() -> String {
     format!(r"\\.\pipe\OmniMeter.Control.v1{}", instance_suffix())
@@ -45,16 +45,36 @@ pub struct ControlReply {
 
 impl ControlReply {
     pub fn ok(msg: impl Into<String>) -> Self {
-        Self { ok: true, message: msg.into(), reclaimed_bytes: 0 }
+        Self {
+            ok: true,
+            message: msg.into(),
+            reclaimed_bytes: 0,
+        }
     }
 
     pub fn err(msg: impl Into<String>) -> Self {
-        Self { ok: false, message: msg.into(), reclaimed_bytes: 0 }
+        Self {
+            ok: false,
+            message: msg.into(),
+            reclaimed_bytes: 0,
+        }
     }
 }
 
 pub fn send_command(cmd: &ControlCommand) -> Result<ControlReply, String> {
-    let name = HSTRING::from(pipe_name());
+    send_to(&pipe_name(), cmd)
+}
+
+pub fn request_studio(page: StudioPage) -> Result<ControlReply, String> {
+    request_studio_named(&format!("{}.Studio", pipe_name()), page)
+}
+
+fn request_studio_named(pipe: &str, page: StudioPage) -> Result<ControlReply, String> {
+    send_to(pipe, &open_studio_cmd(page, false))
+}
+
+fn send_to(pipe: &str, cmd: &ControlCommand) -> Result<ControlReply, String> {
+    let name = HSTRING::from(pipe);
     let open = || unsafe {
         CreateFileW(
             &name,
@@ -118,7 +138,28 @@ pub fn send_command(cmd: &ControlCommand) -> Result<ControlReply, String> {
 
 /// Spawns the control pipe listener thread inside `omnimeter-agent`.
 pub fn spawn_server(handler: impl Fn(ControlCommand) -> ControlReply + Send + Sync + 'static) {
-    let name = HSTRING::from(pipe_name());
+    spawn_named_server(pipe_name(), handler);
+}
+
+pub fn spawn_studio_server(handler: impl Fn(StudioPage) -> ControlReply + Send + Sync + 'static) {
+    spawn_studio_server_named(format!("{}.Studio", pipe_name()), handler)
+}
+
+fn spawn_studio_server_named(
+    pipe: String,
+    handler: impl Fn(StudioPage) -> ControlReply + Send + Sync + 'static,
+) {
+    spawn_named_server(pipe, move |cmd| match cmd {
+        ControlCommand::OpenStudio { page, .. } => handler(StudioPage::from_name(&page)),
+        _ => ControlReply::err("Expected Studio navigation"),
+    });
+}
+
+fn spawn_named_server(
+    pipe: String,
+    handler: impl Fn(ControlCommand) -> ControlReply + Send + Sync + 'static,
+) {
+    let name = HSTRING::from(pipe);
     std::thread::Builder::new()
         .name("omnimeter-control-pipe".into())
         .spawn(move || {
@@ -129,7 +170,10 @@ pub fn spawn_server(handler: impl Fn(ControlCommand) -> ControlReply + Send + Sy
                         CreateNamedPipeW(
                             &name,
                             PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_TYPE_BYTE
+                                | PIPE_READMODE_BYTE
+                                | PIPE_WAIT
+                                | windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
                             8,
                             4096,
                             4096,
@@ -148,7 +192,8 @@ pub fn spawn_server(handler: impl Fn(ControlCommand) -> ControlReply + Send + Sy
                 if connected {
                     let mut buf = [0u8; 4096];
                     let mut read = 0u32;
-                    let ok = unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_ok();
+                    let ok =
+                        unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_ok();
                     let reply = if ok {
                         let line = std::str::from_utf8(&buf[..read as usize])
                             .unwrap_or("")
@@ -184,7 +229,10 @@ pub fn spawn_server(handler: impl Fn(ControlCommand) -> ControlReply + Send + Sy
 }
 
 pub fn open_studio_cmd(page: StudioPage, hud: bool) -> ControlCommand {
-    ControlCommand::OpenStudio { page: page.as_str().to_string(), hud }
+    ControlCommand::OpenStudio {
+        page: page.as_str().to_string(),
+        hud,
+    }
 }
 
 // Keep unused import warnings clean when io traits aren't needed directly.
@@ -197,8 +245,8 @@ mod tests {
 
     #[test]
     fn named_pipe_round_trip() {
-        std::env::set_var("OMNIMETER_DATA_DIR", format!("omnimeter-pipe-test-{}", std::process::id()));
-        spawn_server(|cmd| match cmd {
+        let pipe = format!(r"\\.\pipe\OmniMeter.Test.Control.{}", std::process::id());
+        spawn_named_server(pipe.clone(), |cmd| match cmd {
             ControlCommand::Ping => ControlReply::ok("pong"),
             ControlCommand::TrimStandbyRam => ControlReply {
                 ok: true,
@@ -208,9 +256,33 @@ mod tests {
             _ => ControlReply::err("unsupported"),
         });
         std::thread::sleep(std::time::Duration::from_millis(80));
-        let pong = send_command(&ControlCommand::Ping).expect("ping reply");
+        let pong = send_to(&pipe, &ControlCommand::Ping).expect("ping reply");
         assert!(pong.ok && pong.message == "pong");
-        let trim = send_command(&ControlCommand::TrimStandbyRam).expect("trim reply");
+        let trim = send_to(&pipe, &ControlCommand::TrimStandbyRam).expect("trim reply");
         assert!(trim.ok && trim.reclaimed_bytes == 4096);
+    }
+    #[test]
+    fn studio_navigation_uses_a_separate_control_route() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let pipe = format!(r"\\.\pipe\OmniMeter.Test.Studio.{}", std::process::id());
+        spawn_studio_server_named(pipe.clone(), move |page| {
+            send.send(page).unwrap();
+            ControlReply::ok("accepted")
+        });
+        let mut reply = None;
+        for _ in 0..20 {
+            if let Ok(value) = request_studio_named(&pipe, StudioPage::Designer) {
+                reply = Some(value);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(reply.unwrap().ok);
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            StudioPage::Designer
+        );
     }
 }

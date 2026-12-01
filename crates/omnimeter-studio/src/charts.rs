@@ -136,6 +136,7 @@ type BandChartScales = (ScaleBand<usize>, ScaleLinear<f64>, (f64, f64, f32, f32)
 /// Multi-series smooth telemetry area + thick stroke chart with responsive gutter,
 /// dashed grid, reference lines, and interactive crosshair tooltip.
 pub struct TelemetryAreaChart<T: 'static> {
+    interactive: bool,
     id: ElementId,
     data: Vec<T>,
     x: Rc<dyn Fn(&T) -> SharedString>,
@@ -160,6 +161,7 @@ impl<T: 'static> TelemetryAreaChart<T> {
         I: IntoIterator<Item = T>,
     {
         Self {
+            interactive: true,
             id: id.into(),
             data: data.into_iter().collect(),
             x: Rc::new(x),
@@ -179,6 +181,11 @@ impl<T: 'static> TelemetryAreaChart<T> {
             reference_lines: Vec::new(),
             y_label_gap: MIN_VALUE_AXIS_GAP,
         }
+    }
+
+    pub fn interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
     }
 
     pub fn series(mut self, series: ChartSeries<T>) -> Self {
@@ -477,6 +484,7 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
     }
 
     fn tooltip_state(&self, position: Point<Pixels>, bounds: Bounds<Pixels>, _cx: &App) -> Option<TooltipState> {
+        if !self.interactive { return None; }
         let (x_scale, y_scale, _) = self.scales(bounds)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
         if position.y.as_f32() > height || position.x.as_f32() < self.y_label_gap {
@@ -502,6 +510,7 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        if !self.interactive { return None; }
         let d = self.data.get(state.index)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
         let mut tip = Tooltip::new(cursor, bounds.size)
@@ -539,6 +548,7 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
 /// stacked on top in cool steel-blue `chart_2`) with zero duplicate Y ticks and
 /// rich Down + Up + Total tooltips.
 pub struct StackedTrafficChart<T: 'static> {
+    interactive: bool,
     id: ElementId,
     data: Vec<T>,
     band: Rc<dyn Fn(&T) -> SharedString>,
@@ -565,6 +575,7 @@ impl<T: 'static> StackedTrafficChart<T> {
     {
         let band_rc: Rc<dyn Fn(&T) -> SharedString> = Rc::new(band);
         Self {
+            interactive: true,
             id: id.into(),
             data: data.into_iter().collect(),
             band: band_rc.clone(),
@@ -576,6 +587,11 @@ impl<T: 'static> StackedTrafficChart<T> {
             hover_index: None,
             hover_focus: 0.0,
         }
+    }
+
+    pub fn interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
     }
 
     pub fn tooltip_title(mut self, title: impl Fn(&T) -> SharedString + 'static) -> Self {
@@ -726,8 +742,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                 let rx_fn = rx_fn.clone();
                 move |(_, d)| {
                     let r = rx_fn(d).max(0.0);
-                    let t = ys.tick(&r).unwrap_or(height);
-                    Some(if r > 0.0 { t.min(height - 2.0) } else { height })
+                    ys.tick(&r)
                 }
             })
             .corner_radii(Corners {
@@ -746,7 +761,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
             });
         rx_bar.paint(&bounds, window, cx);
 
-        // Paint Upload bars (stacked atop Download with crisp 1px seam)
+        // Paint Upload bars (stacked at the measured download height)
         let tx_bar = Bar::new()
             .data(self.data.iter().enumerate())
             .alignment(BarAlignment::Bottom)
@@ -760,12 +775,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                 let rx_fn = rx_fn.clone();
                 move |(_, d)| {
                     let r = rx_fn(d).max(0.0);
-                    let base_y = ys.tick(&r).unwrap_or(height);
-                    if r > 0.0 {
-                        (base_y.min(height - 2.0) - 1.5).max(top_pad)
-                    } else {
-                        height
-                    }
+                    ys.tick(&r).unwrap_or(height)
                 }
             })
             .value({
@@ -779,13 +789,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                         return None;
                     }
                     let tot = (r + u).min(hi);
-                    let base_y = if r > 0.0 {
-                        (ys.tick(&r).unwrap_or(height).min(height - 2.0) - 1.5).max(top_pad)
-                    } else {
-                        height
-                    };
-                    let top_y = ys.tick(&tot).unwrap_or(base_y).min(base_y - 2.0);
-                    Some(top_y.max(top_pad - 2.0))
+                    ys.tick(&tot)
                 }
             })
             .corner_radii(Corners {
@@ -813,6 +817,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
     }
 
     fn tooltip_state(&self, position: Point<Pixels>, bounds: Bounds<Pixels>, _cx: &App) -> Option<TooltipState> {
+        if !self.interactive { return None; }
         let (band_scale, _, _) = self.scales(bounds)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
         if position.y.as_f32() > height || position.x.as_f32() < self.y_label_gap {
@@ -831,6 +836,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        if !self.interactive { return None; }
         let (band_scale, _, _) = self.scales(bounds)?;
         let d = self.data.get(state.index)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();

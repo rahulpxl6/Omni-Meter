@@ -10,15 +10,14 @@ use gpui_kit::{
     AnyElement, App, Bounds, Div, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Styled,
     canvas, div, hsla, linear_color_stop, linear_gradient, point, px, rgba,
 };
-use omnimeter_core::config::{Config, MetricChip, PillGrouping, Placement};
+use omnimeter_core::config::{Config, MetricChip, PillGrouping, Placement, ThemePreset};
 use omnimeter_core::format;
 use omnimeter_core::pill_layout::{
-    self, ChipSlot, PillLiveValues, PillMetrics, PillPalette, SPARK_IDLE_PEAK_BPS,
+    self, ChipSlot, PillLiveValues, PillMetrics, PillPalette,
 };
 use omnimeter_ipc::shm::{BusSnapshot, TelemetrySample};
 
 use crate::brand::{brand_mark, tabular_nums};
-use crate::theme_engine;
 
 fn rgb_hsla(rgb: [u8; 3], a: f32) -> Hsla {
     rgba(
@@ -30,29 +29,19 @@ fn rgb_hsla(rgb: [u8; 3], a: f32) -> Hsla {
     .into()
 }
 
-fn live_values_from_snap(snap: &BusSnapshot, latest: &TelemetrySample) -> PillLiveValues {
-    let ram_used_gb = latest.ram_used_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+fn live_values_from_sample(latest: &TelemetrySample, cfg: &Config) -> PillLiveValues {
+    let ram_used_gb = latest.memory_used_gib();
     let ram_total_gb = latest.ram_total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
     PillLiveValues {
-        ping_ms: if latest.valid_mask & omnimeter_ipc::shm::VALID_PING != 0 { latest.ping_ms } else { f32::NAN },
+        ping_ms: latest.ping_for_target(&cfg.ping_target).unwrap_or(f32::NAN),
         cpu_pct: latest.cpu_pct,
         cpu_temp_c: latest.cpu_temp_c,
         ram_used_gb,
         ram_total_gb,
-        gpu_pct: latest.gpu_pct,
+        gpu_pct: if latest.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { latest.gpu_pct } else { f32::NAN },
         gpu_temp_c: latest.gpu_temp_c,
         disk_bps: latest.disk_read_bps + latest.disk_write_bps,
-        battery_pct: latest.battery_pct,
-    }
-    .tap_none(snap)
-}
-
-trait TapNone {
-    fn tap_none(self, _snap: &BusSnapshot) -> Self;
-}
-impl TapNone for PillLiveValues {
-    fn tap_none(self, _snap: &BusSnapshot) -> Self {
-        self
+        battery_pct: latest.measured_battery_pct(),
     }
 }
 
@@ -65,16 +54,6 @@ fn preview_spark_samples(snap: &BusSnapshot, exclude_lan: bool) -> Vec<f32> {
         .map(|s| s.display_net_speeds(exclude_lan)[0])
         .collect();
     vals.reverse();
-    let peak = vals.iter().copied().fold(0.0_f32, f32::max);
-    if vals.len() < 2 || peak < SPARK_IDLE_PEAK_BPS {
-        // Gentle representative transfer wave in standby so Designer shows the real bezier silhouette
-        let kb = 1024.0_f32;
-        return vec![
-            18.0 * kb, 26.0 * kb, 21.0 * kb, 38.0 * kb, 46.0 * kb, 34.0 * kb, 58.0 * kb,
-            49.0 * kb, 41.0 * kb, 64.0 * kb, 54.0 * kb, 46.0 * kb, 72.0 * kb, 61.0 * kb,
-            52.0 * kb, 66.0 * kb, 57.0 * kb, 48.0 * kb,
-        ];
-    }
     vals
 }
 
@@ -101,6 +80,7 @@ fn paint_pill_spark(
                     h,
                 );
                 if curve.idle {
+                    if curve.start.x >= curve.end_x { return; }
                     let mut baseline = PathBuilder::stroke(px(1.2));
                     baseline.move_to(point(px(curve.start.x), px(curve.baseline_y)));
                     baseline.line_to(point(px(curve.end_x), px(curve.baseline_y)));
@@ -154,7 +134,6 @@ fn paint_pill_spark(
 #[derive(Clone, Copy)]
 struct CapsuleFlags {
     dark: bool,
-    hover: bool,
     floating: bool,
 }
 
@@ -167,16 +146,17 @@ fn render_capsule(
     flags: CapsuleFlags,
 ) -> AnyElement {
     let sim_dark = flags.dark;
-    let sim_hover = flags.hover;
     let is_floating = flags.floating;
     let m: PillMetrics = PillMetrics::compute(cfg, chips, is_floating, None);
-    let live = live_values_from_snap(snap, latest);
+    let live = live_values_from_sample(latest, cfg);
     let [dn, up] = latest.display_net_speeds(cfg.exclude_lan_from_live_speeds);
     let dn_fmt = format::speed(dn as f64, cfg.unit, cfg.decimals);
     let up_fmt = format::speed(up as f64, cfg.unit, cfg.decimals);
-    let spark_samples = preview_spark_samples(snap, cfg.exclude_lan_from_live_speeds);
+    let spark_samples = if snap.is_fresh() { preview_spark_samples(snap, cfg.exclude_lan_from_live_speeds) } else { Vec::new() };
 
-    let bg_col = rgb_hsla(pal.bg, pal.bg_alpha);
+    let appearance = cfg.pill_appearance;
+    let opacity = if is_floating { f32::from(appearance.opacity) / 100.0 } else { 1.0 };
+    let bg_col = rgb_hsla(pal.bg, pal.bg_alpha * opacity);
     let border_col = rgb_hsla(pal.border, pal.border_alpha);
     let ink_col = rgb_hsla(pal.ink, 1.0);
     let muted_col = rgb_hsla(pal.muted, 1.0);
@@ -348,7 +328,7 @@ fn render_capsule(
                                 .bg(track_col)
                                 .child(
                                     div()
-                                        .w(gpui_kit::relative(frac.clamp(0.03, 1.0)))
+                                        .w(gpui_kit::relative(frac.clamp(0.0, 1.0)))
                                         .h_full()
                                         .rounded_full()
                                         .bg(rgb_hsla(disp.accent_rgb, 1.0)),
@@ -368,8 +348,7 @@ fn render_capsule(
         .py(px(if m.inline { 4.0 } else { 5.0 }))
         .items_center()
         .rounded(px(m.corner_radius))
-        .border_1()
-        .border_color(border_col)
+        .when(!is_floating || appearance.border, |body| body.border_1().border_color(border_col))
         .bg(bg_col)
         .children(m.chips.iter().enumerate().map(|(idx, slot)| {
             h_flex()
@@ -388,10 +367,24 @@ fn render_capsule(
                 .child(render_slot(slot))
         }));
 
-    if is_floating || sim_hover {
-        body.shadow(theme_engine::hud_shadow(sim_dark)).into_any_element()
+    let (spread, opacity) = appearance.shadow.style();
+    if is_floating && spread > 0 {
+        let spread = f32::from(spread);
+        div().p(px(spread + 1.0)).child(body.shadow(vec![
+            gpui_kit::BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., opacity)).blur_radius(px(spread)),
+        ])).into_any_element()
     } else {
-        body.into_any_element()
+        div().px(px(1.)).child(body).into_any_element()
+    }
+}
+
+fn preview_theme(selected: ThemePreset, dark: bool) -> ThemePreset {
+    if selected.is_dark(dark) == dark {
+        selected
+    } else if dark {
+        ThemePreset::ObsidianDither
+    } else {
+        ThemePreset::FluentLight
     }
 }
 
@@ -401,27 +394,27 @@ pub(crate) fn render_pill_simulation(
     latest: &TelemetrySample,
     sim_dark: bool,
     sim_hover: bool,
+    backdrop_dark: bool,
     cx: &App,
 ) -> Div {
     let is_floating = cfg.placement == Placement::Floating;
     let is_taskbar_left = cfg.placement == Placement::TaskbarLeft;
     let is_separate = cfg.pill_grouping == PillGrouping::Separate;
     let hover_f = if sim_hover { 1.0 } else { 0.0 };
-    let pal = pill_layout::palette_for_theme(cfg.theme, sim_dark, hover_f, is_floating);
+    let pal = pill_layout::palette_for_theme(preview_theme(cfg.theme, sim_dark), sim_dark, hover_f, is_floating);
 
     let sim_ink = rgb_hsla(pal.ink, 1.0);
     let sim_muted = rgb_hsla(pal.muted, 1.0);
 
     let flags = CapsuleFlags {
         dark: sim_dark,
-        hover: sim_hover,
         floating: is_floating,
     };
 
     let pill_cluster = || -> AnyElement {
         if is_separate {
             h_flex()
-                .gap_2()
+                .gap(px(pill_layout::separate_pill_gap(cfg)))
                 .items_center()
                 .flex_wrap()
                 .children(cfg.chips.iter().map(|&c| {
@@ -434,7 +427,7 @@ pub(crate) fn render_pill_simulation(
     };
 
     let stage_bg = if is_floating {
-        if sim_dark {
+        if backdrop_dark {
             hsla(246. / 360., 0.16, 0.06, 1.0)
         } else {
             hsla(220. / 360., 0.18, 0.90, 1.0)
@@ -492,7 +485,7 @@ pub(crate) fn render_pill_simulation(
                 .child(Icon::new(IconName::Search).xsmall().text_color(sim_muted))
                 .child(div().text_size(px(10.0)).text_color(sim_muted).child("Search")),
         )
-        .child(brand_mark(24.0, cx.theme().primary))
+        .child(brand_mark(24.0))
         .child(div().w(px(24.)).h(px(24.)).rounded_md().bg(sim_ink.opacity(0.07)));
 
     let system_tray = h_flex()
@@ -549,23 +542,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_spark_falls_back_to_smooth_wave_when_idle() {
+    fn preview_appearance_overrides_fixed_themes_without_changing_the_selection() {
+        assert_eq!(preview_theme(ThemePreset::AuroraTeal, true), ThemePreset::AuroraTeal);
+        assert_eq!(preview_theme(ThemePreset::AuroraTeal, false), ThemePreset::FluentLight);
+        assert_eq!(preview_theme(ThemePreset::FluentLight, true), ThemePreset::ObsidianDither);
+        assert_eq!(preview_theme(ThemePreset::System, false), ThemePreset::System);
+    }
+
+    #[test]
+    fn preview_spark_stays_idle_without_recorded_samples() {
         let snap = BusSnapshot::default();
         let samples = preview_spark_samples(&snap, false);
-        assert_eq!(samples.len(), pill_layout::SPARK_SAMPLE_COUNT);
+        assert!(samples.is_empty());
         let curve = pill_layout::build_spark_curve(&samples, 0.0, 0.0, 34.0, 20.0);
-        assert!(!curve.idle);
-        assert!(!curve.segments.is_empty());
+        assert!(curve.idle);
+        assert!(curve.segments.is_empty());
     }
 
     #[test]
     fn preview_metrics_match_core_equal_value_sizes() {
         let cfg = Config::default();
         let unified = PillMetrics::compute(&cfg, &cfg.chips, false, None);
-        let sep_cpu = PillMetrics::compute(&cfg, &[MetricChip::Cpu], true, None);
+        let separate = Config { pill_grouping: PillGrouping::Separate, ..cfg.clone() };
+        let sep_cpu = PillMetrics::compute(&separate, &[MetricChip::Cpu], true, None);
         assert_eq!(unified.val_pt, cfg.font_size);
         assert_eq!(sep_cpu.val_pt, cfg.font_size);
-        assert!(unified.corner_radius >= 9.0);
-        assert!(sep_cpu.corner_radius >= 11.0);
+        assert_eq!(unified.corner_radius, 9.0);
+        assert_eq!(sep_cpu.corner_radius, 11.0);
     }
 }

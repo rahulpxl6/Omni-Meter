@@ -2,22 +2,18 @@
 
 use super::{MAIN_HWND, WM_APP_WIDGET};
 use omnimeter_core::config::MetricChip;
-use omnimeter_core::sys::wide;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     MapWindowPoints, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    SetWindowTheme, TTF_IDISHWND, TTF_SUBCLASS, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
-    WM_MOUSELEAVE,
-};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetDoubleClickTime, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,13 +26,13 @@ pub const EV_DESTROYED: usize = 6;
 pub const EV_SINGLE_CLICK: usize = 7;
 
 const CLASS: PCWSTR = w!("OmniMeter.TaskbarBar");
-const TTM_ADDTOOLW: u32 = WM_USER + 50;
-const TTM_UPDATETIPTEXTW: u32 = WM_USER + 57;
-const TTM_SETMAXTIPWIDTH: u32 = WM_USER + 24;
+const CLICK_TIMER: usize = 1;
 
 thread_local! {
+    static PENDING_CLICK: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static TRACKING: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
-    static DRAG_START: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
+    static PRESSED: Cell<Option<(isize, POINT)>> = const { Cell::new(None) };
 }
 
 fn post(hwnd: HWND, ev: usize) {
@@ -46,11 +42,41 @@ fn post(hwnd: HWND, ev: usize) {
     }
 }
 
+fn cancel_click(hwnd: HWND) -> bool {
+    unsafe { let _ = KillTimer(hwnd, CLICK_TIMER); }
+    PENDING_CLICK.with(|pending| pending.borrow_mut().remove(&(hwnd.0 as isize)))
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let key = hwnd.0 as isize;
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
+            if let Some((owner, start)) = PRESSED.get() {
+                if owner == key && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 {
+                    let mut cursor = POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok()
+                        && (cursor.x.abs_diff(start.x) >= GetSystemMetrics(SM_CXDRAG).max(1) as u32
+                            || cursor.y.abs_diff(start.y) >= GetSystemMetrics(SM_CYDRAG).max(1) as u32)
+                    {
+                        PRESSED.set(None);
+                        DRAGGING.set(true);
+                        cancel_click(hwnd);
+                        let mut before = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut before);
+                        let _ = ReleaseCapture();
+                        let coordinates = (cursor.x as u16 as u32) | ((cursor.y as u16 as u32) << 16);
+                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(coordinates as isize));
+                        DRAGGING.set(false);
+                        let mut after = RECT::default();
+                        if GetWindowRect(hwnd, &mut after).is_ok() && (after.left, after.top) != (before.left, before.top) {
+                            post(hwnd, EV_MOVED);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
+            if DRAGGING.get() || PRESSED.get().is_some() { return LRESULT(0); }
             let need_track = TRACKING.with(|s| s.borrow_mut().insert(key));
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
@@ -69,25 +95,46 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             });
             post(hwnd, EV_HOVER_OFF);
         }
-        WM_LBUTTONDBLCLK => post(hwnd, EV_DOUBLE_CLICK),
         WM_LBUTTONDOWN => {
-            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 {
-                let mut before = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut before);
-                DRAG_START.set((before.left, before.top));
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_ok() {
+                PRESSED.set(Some((key, cursor)));
+                SetCapture(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            if PRESSED.get().is_some_and(|(owner, _)| owner == key) {
+                PRESSED.set(None);
                 let _ = ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
-                let mut after = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut after);
-                if (after.left, after.top) != DRAG_START.get() {
-                    post(hwnd, EV_MOVED);
+                if SetTimer(hwnd, CLICK_TIMER, GetDoubleClickTime(), None) != 0 {
+                    PENDING_CLICK.with(|pending| pending.borrow_mut().insert(key));
                 } else {
                     post(hwnd, EV_SINGLE_CLICK);
                 }
             }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK => {
+            PRESSED.set(None);
+            cancel_click(hwnd);
+            let _ = ReleaseCapture();
+            post(hwnd, EV_DOUBLE_CLICK);
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == CLICK_TIMER => {
+            if cancel_click(hwnd) { post(hwnd, EV_SINGLE_CLICK); }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if PRESSED.get().is_some_and(|(owner, _)| owner == key) {
+                PRESSED.set(None);
+            }
         }
         WM_RBUTTONUP => post(hwnd, EV_RIGHT_CLICK),
         WM_DESTROY => {
+            cancel_click(hwnd);
+            if PRESSED.get().is_some_and(|(owner, _)| owner == key) { PRESSED.set(None); }
             TRACKING.with(|s| {
                 s.borrow_mut().remove(&key);
             });
@@ -122,9 +169,7 @@ pub struct Widget {
     pub hover: bool,
     pub hover_t: f32,
     rect: Option<RECT>,
-    tooltip: HWND,
-    tip_text: Vec<u16>,
-    tooltip_dark: Option<bool>,
+    topmost: bool,
     screen_coords: bool,
 }
 
@@ -133,17 +178,13 @@ impl Widget {
         floating: bool,
         click_through: bool,
         taskbar: Option<HWND>,
-        owner: HWND,
         chip: Option<MetricChip>,
     ) -> Option<Self> {
         unsafe {
             let hinst = GetModuleHandleW(None).ok()?;
             let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            if floating {
-                ex |= WS_EX_TOPMOST;
-                if click_through {
-                    ex |= WS_EX_TRANSPARENT;
-                }
+            if floating && click_through {
+                ex |= WS_EX_TRANSPARENT;
             }
             let hwnd = CreateWindowExW(
                 ex,
@@ -170,7 +211,6 @@ impl Widget {
                 }
                 parent = tb;
             }
-            let tooltip = Self::make_tooltip(hwnd, owner);
             Some(Self {
                 hwnd,
                 floating,
@@ -179,77 +219,9 @@ impl Widget {
                 hover: false,
                 hover_t: 0.0,
                 rect: None,
-                tooltip,
-                tip_text: Vec::new(),
-                tooltip_dark: None,
+                topmost: false,
                 screen_coords: false,
             })
-        }
-    }
-
-    fn make_tooltip(hwnd: HWND, owner: HWND) -> HWND {
-        unsafe {
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let Ok(tt) = CreateWindowExW(
-                WS_EX_TOPMOST,
-                w!("tooltips_class32"),
-                None,
-                WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                owner,
-                None,
-                hinst,
-                None,
-            ) else {
-                return HWND::default();
-            };
-            let mut text = wide("OmniMeter");
-            let ti = TTTOOLINFOW {
-                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                hwnd,
-                uId: hwnd.0 as usize,
-                lpszText: PWSTR(text.as_mut_ptr()),
-                ..Default::default()
-            };
-            SendMessageW(tt, TTM_ADDTOOLW, WPARAM(0), LPARAM(&ti as *const _ as isize));
-            SendMessageW(tt, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(520));
-            tt
-        }
-    }
-
-    pub fn set_tooltip(&mut self, text: &str) {
-        if self.tooltip.is_invalid() {
-            return;
-        }
-        let w = wide(text);
-        if w == self.tip_text {
-            return;
-        }
-        self.tip_text = w;
-        unsafe {
-            let ti = TTTOOLINFOW {
-                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                hwnd: self.hwnd,
-                uId: self.hwnd.0 as usize,
-                lpszText: PWSTR(self.tip_text.as_mut_ptr()),
-                ..Default::default()
-            };
-            SendMessageW(self.tooltip, TTM_UPDATETIPTEXTW, WPARAM(0), LPARAM(&ti as *const _ as isize));
-        }
-    }
-
-    pub fn set_dark(&mut self, dark: bool) {
-        if self.tooltip.is_invalid() || self.tooltip_dark == Some(dark) {
-            return;
-        }
-        self.tooltip_dark = Some(dark);
-        unsafe {
-            let theme = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
-            let _ = SetWindowTheme(self.tooltip, theme, None);
         }
     }
 
@@ -300,20 +272,26 @@ impl Widget {
         self.rect = Some(r);
     }
 
-    pub fn place_floating(&mut self, x: i32, y: i32, w: i32, h: i32) {
+    pub fn place_floating(&mut self, x: i32, y: i32, w: i32, h: i32, topmost: bool) {
         let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
-        if self.rect == Some(r) {
+        let stacking_changed = self.topmost != topmost;
+        if self.rect == Some(r) && !stacking_changed {
             return;
         }
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        if !stacking_changed {
+            flags |= SWP_NOZORDER;
         }
-        self.rect = Some(r);
+        let z_order = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        if unsafe { SetWindowPos(self.hwnd, z_order, x, y, w, h, flags) }.is_ok() {
+            self.rect = Some(r);
+            self.topmost = topmost;
+        }
     }
 
-    pub fn resize_floating(&mut self, w: i32, h: i32) {
+    pub fn resize_floating(&mut self, w: i32, h: i32, topmost: bool) {
         let cur = self.screen_rect();
-        self.place_floating(cur.left, cur.top, w, h);
+        self.place_floating(cur.left, cur.top, w, h, topmost);
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -352,9 +330,6 @@ impl Widget {
 impl Drop for Widget {
     fn drop(&mut self) {
         unsafe {
-            if !self.tooltip.is_invalid() {
-                let _ = DestroyWindow(self.tooltip);
-            }
             if IsWindow(self.hwnd).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
             }

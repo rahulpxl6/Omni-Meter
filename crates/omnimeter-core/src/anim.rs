@@ -44,12 +44,24 @@ impl Track {
         self.row.speed = target;
         self.row.scale = 1.0;
         self.velocity = 0.0;
+        self.row.phase = 0.0;
         let (c, hot) = tier_ink(target, heat, dark, ink);
         self.row.color = [c[0] as f32, c[1] as f32, c[2] as f32];
         self.row.heat = hot;
     }
 
+    pub fn retarget(&mut self, target: f64, heat: &Heat, dark: bool, ink: [u8; 3]) {
+        if target.is_finite() && self.row.speed.is_finite() {
+            self.target = target;
+        } else {
+            self.snap(target, heat, dark, ink);
+        }
+    }
+
     pub fn step(&mut self, dt: f32, heat: &Heat, dark: bool, ink: [u8; 3]) -> bool {
+        if !self.target.is_finite() {
+            return false;
+        }
         let x = self.row.speed.max(0.0).ln_1p();
         let goal_x = self.target.max(0.0).ln_1p();
         let next = x + (goal_x - x) * (1.0 - (-(dt as f64) / 0.22).exp());
@@ -86,5 +98,26 @@ impl Track {
         }
 
         self.row.speed != self.target || self.velocity != 0.0 || intensity > 0.02 || fading
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_eases_between_observations_and_snaps_on_data_loss_and_recovery() {
+        let mut track = Track::default();
+        let heat = Heat::default();
+        let ink = [255; 3];
+        track.snap(100.0, &heat, true, ink);
+        track.retarget(10_000.0, &heat, true, ink);
+        assert!(track.step(0.016, &heat, true, ink));
+        assert!((100.0..10_000.0).contains(&track.row.speed));
+        track.retarget(f64::NAN, &heat, true, ink);
+        assert!(!track.step(0.016, &heat, true, ink));
+        assert!(track.row.speed.is_nan());
+        track.retarget(100.0, &heat, true, ink);
+        assert_eq!(track.row.speed, 100.0);
     }
 }

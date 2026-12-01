@@ -14,6 +14,7 @@ pub mod cpu;
 pub mod gpu;
 pub mod memory;
 pub mod network;
+pub mod package_temperature;
 pub mod pawnio;
 pub mod power;
 pub mod probe;

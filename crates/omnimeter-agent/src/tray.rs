@@ -18,13 +18,12 @@ use windows::Win32::UI::Shell::{
     NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
 };
-use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
     added: bool,
-    tip: String,
     temporary_until: Option<Instant>,
 }
 
@@ -39,7 +38,6 @@ impl Tray {
             hwnd,
             icon,
             added: false,
-            tip: String::new(),
             temporary_until: None,
         }
     }
@@ -84,7 +82,7 @@ impl Tray {
             Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 },
             ..Default::default()
         };
-        set_wide(&mut nid.szTip, if self.tip.is_empty() { "OmniMeter" } else { &self.tip });
+        set_wide(&mut nid.szTip, "OmniMeter");
         nid
     }
 
@@ -108,22 +106,14 @@ impl Tray {
         self.set_visible(visible);
     }
 
-    pub fn set_tip(&mut self, tip: &str) {
-        if tip == self.tip {
-            return;
-        }
-        self.tip = tip.to_string();
-        if self.added {
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &self.data());
-            }
-        }
-    }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
         self.set_visible(false);
+        if !self.icon.is_invalid() {
+            unsafe { let _ = DestroyIcon(self.icon); }
+        }
     }
 }
 

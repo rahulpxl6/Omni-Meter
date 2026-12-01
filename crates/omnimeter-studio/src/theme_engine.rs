@@ -83,7 +83,7 @@ fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
     if dark {
         c.foreground = hsla(0., 0., 0.96, 1.0);
         c.secondary_foreground = hsla(0., 0., 0.94, 1.0);
-        c.muted_foreground = hsla(240. / 360., 0.04, 0.58, 1.0);
+        c.muted_foreground = hsla(240. / 360., 0.06, 0.67, 1.0);
         c.popover_foreground = hsla(0., 0., 0.97, 1.0);
         c.sidebar_foreground = hsla(240. / 360., 0.04, 0.78, 1.0);
         c.sidebar_accent_foreground = hsla(0., 0., 0.98, 1.0);
@@ -91,7 +91,7 @@ fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
         c.button_secondary_foreground = hsla(0., 0., 0.95, 1.0);
         c.tab_foreground = hsla(240. / 360., 0.04, 0.62, 1.0);
         c.tab_active_foreground = hsla(0., 0., 0.99, 1.0);
-        c.table_head_foreground = hsla(240. / 360., 0.04, 0.56, 1.0);
+        c.table_head_foreground = hsla(240. / 360., 0.06, 0.66, 1.0);
         // Raycast semantic chart & telemetry spectrum (warm coral, sage mint, amber, amethyst)
         c.blue = hsla(214. / 360., 0.86, 0.66, 1.0);
         c.cyan = hsla(192. / 360., 0.72, 0.56, 1.0);
@@ -107,15 +107,15 @@ fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
     } else {
         c.foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
         c.secondary_foreground = hsla(240. / 360., 0.08, 0.12, 1.0);
-        c.muted_foreground = hsla(240. / 360., 0.04, 0.44, 1.0);
+        c.muted_foreground = hsla(240. / 360., 0.06, 0.38, 1.0);
         c.popover_foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
         c.sidebar_foreground = hsla(240. / 360., 0.05, 0.28, 1.0);
         c.sidebar_accent_foreground = hsla(240. / 360., 0.08, 0.09, 1.0);
         c.button_foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
         c.button_secondary_foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
-        c.tab_foreground = hsla(240. / 360., 0.04, 0.44, 1.0);
+        c.tab_foreground = hsla(240. / 360., 0.06, 0.38, 1.0);
         c.tab_active_foreground = hsla(240. / 360., 0.08, 0.09, 1.0);
-        c.table_head_foreground = hsla(240. / 360., 0.04, 0.44, 1.0);
+        c.table_head_foreground = hsla(240. / 360., 0.06, 0.38, 1.0);
         c.blue = hsla(212. / 360., 0.90, 0.48, 1.0);
         c.cyan = hsla(164. / 360., 0.68, 0.36, 1.0);
         c.green = hsla(152. / 360., 0.68, 0.34, 1.0);
@@ -223,8 +223,8 @@ pub fn apply_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut A
     Theme::change(mode, window, cx);
 
     Theme::update(cx, |t| {
-        t.radius = px(8.);
-        t.radius_lg = px(12.);
+        t.radius = px(9.);
+        t.radius_lg = px(14.);
         t.font_family = "Inter".into();
         t.mono_font_family = "JetBrains Mono".into();
         t.motion.duration_fast = Duration::from_millis(130);
@@ -236,7 +236,7 @@ pub fn apply_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut A
                 // Obsidian Ember: warm carbon charcoal + Coral Rose accent (#FF6363)
                 let coral = hsla(358. / 360., 0.88, 0.67, 1.0);
                 apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 245. / 360., 0.055, 0.046, coral, hsla(0., 0., 0.99, 1.0));
+                apply_dark_surfaces(&mut t.colors, 245. / 360., 0.055, 0.046, coral, hsla(0., 0., 0.06, 1.0));
                 t.colors.progress_bar = coral;
                 t.colors.chart_1 = coral;
                 t.colors.chart_2 = hsla(214. / 360., 0.84, 0.66, 1.0);
@@ -245,7 +245,7 @@ pub fn apply_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut A
                 // Midnight Amethyst: deep violet-slate + Iris accent
                 let amethyst = hsla(262. / 360., 0.82, 0.70, 1.0);
                 apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 258. / 360., 0.075, 0.046, amethyst, hsla(0., 0., 0.99, 1.0));
+                apply_dark_surfaces(&mut t.colors, 258. / 360., 0.075, 0.046, amethyst, hsla(0., 0., 0.06, 1.0));
                 t.colors.chart_1 = amethyst;
                 t.colors.chart_2 = hsla(196. / 360., 0.86, 0.64, 1.0);
                 t.colors.progress_bar = amethyst;
@@ -263,7 +263,7 @@ pub fn apply_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut A
                 // Cobalt Dusk: deep indigo slate + Cerulean pulse & warm amber contrast
                 let cobalt = hsla(214. / 360., 0.90, 0.65, 1.0);
                 apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 222. / 360., 0.16, 0.048, cobalt, hsla(0., 0., 0.99, 1.0));
+                apply_dark_surfaces(&mut t.colors, 222. / 360., 0.16, 0.048, cobalt, hsla(0., 0., 0.06, 1.0));
                 t.colors.chart_1 = cobalt;
                 t.colors.chart_2 = hsla(164. / 360., 0.68, 0.54, 1.0);
                 t.colors.progress_bar = cobalt;
@@ -279,7 +279,7 @@ pub fn apply_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut A
             }
             ThemePreset::FluentLight | ThemePreset::System => {
                 // Nordic Daylight: architectural off-white + pure white elevated cards + Coral-Crimson
-                let crimson = hsla(356. / 360., 0.84, 0.56, 1.0);
+                let crimson = hsla(353. / 360., 0.71, 0.43, 1.0);
                 apply_shared_semantic(&mut t.colors, false);
                 let c = &mut t.colors;
                 c.background = hsla(240. / 360., 0.08, 0.955, 1.0);

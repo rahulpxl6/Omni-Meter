@@ -13,5 +13,6 @@ gpui-kit = { workspace = true }
 chrono = { workspace = true }
 image = "0.25"
 smallvec = "1"
+raw-window-handle = "0.6"
 smol = "2"
 windows = { workspace = true }

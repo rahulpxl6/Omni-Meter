@@ -10,14 +10,20 @@
 use omnimeter_ipc::shm::LiveGpu;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void};
-use windows::core::w;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
+use windows::core::w;
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCloseAdapter,
+    D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, D3DKMT_CLOSEADAPTER,
+    D3DKMT_ADAPTER_PERFDATA, D3DKMT_PHYSICAL_ADAPTER_COUNT,
+    KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_PHYSICALADAPTERCOUNT,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -83,10 +89,7 @@ impl NvmlApi {
                 lib,
                 windows::core::s!("nvmlDeviceGetHandleByIndex_v2"),
             )?),
-            name: std::mem::transmute(GetProcAddress(
-                lib,
-                windows::core::s!("nvmlDeviceGetName"),
-            )?),
+            name: std::mem::transmute(GetProcAddress(lib, windows::core::s!("nvmlDeviceGetName"))?),
             temp: std::mem::transmute(GetProcAddress(
                 lib,
                 windows::core::s!("nvmlDeviceGetTemperature"),
@@ -116,17 +119,17 @@ impl NvmlApi {
                 continue;
             }
             let mut name_buf = [0u8; 96];
-            let name =
-                if unsafe { (self.name)(dev, name_buf.as_mut_ptr() as *mut c_char, 96) } == 0 {
-                    let end = name_buf.iter().position(|&b| b == 0).unwrap_or(96);
-                    String::from_utf8_lossy(&name_buf[..end]).into_owned()
-                } else {
-                    format!("NVIDIA GPU {i}")
-                };
+            let name = if unsafe { (self.name)(dev, name_buf.as_mut_ptr() as *mut c_char, 96) } == 0
+            {
+                let end = name_buf.iter().position(|&b| b == 0).unwrap_or(96);
+                String::from_utf8_lossy(&name_buf[..end]).into_owned()
+            } else {
+                format!("NVIDIA GPU {i}")
+            };
             let mut util = NvmlUtilization::default();
             let util_ok = unsafe { (self.util)(dev, &mut util) } == 0;
             let mut temp = 0u32;
-            let _ = unsafe { (self.temp)(dev, 0, &mut temp) };
+            let temp_ok = unsafe { (self.temp)(dev, 0, &mut temp) } == 0;
             let mut power_mw = 0u32;
             let power_w = self
                 .power
@@ -141,21 +144,18 @@ impl NvmlApi {
                 }
             }
             let mut mem = NvmlMemory::default();
-            if let Some(f) = self.mem {
-                unsafe {
-                    let _ = f(dev, &mut mem);
-                }
-            }
+            let memory_ok = self.mem.is_some_and(|f| unsafe { f(dev, &mut mem) } == 0)
+                && mem.total != 0 && mem.total != u64::MAX && mem.used <= mem.total;
             out.push(LiveGpu {
                 name,
-                util_3d_pct: if util_ok { util.gpu as f32 } else { -1.0 },
-                temp_c: temp as f32,
+                util_3d_pct: if util_ok && util.gpu <= 100 { util.gpu as f32 } else { -1.0 },
+                temp_c: if temp_ok && (1..=150).contains(&temp) { temp as f32 } else { 0.0 },
                 power_w,
                 fan_rpm: 0,
                 core_mhz,
                 mem_mhz,
-                vram_used_bytes: mem.used,
-                vram_total_bytes: mem.total,
+                vram_used_bytes: if memory_ok { mem.used } else { u64::MAX },
+                vram_total_bytes: if memory_ok { mem.total } else { 0 },
                 ..Default::default()
             });
         }
@@ -200,20 +200,48 @@ unsafe extern "C" fn adl_malloc(size: c_int) -> *mut c_void {
     std::alloc::alloc_zeroed(layout) as *mut c_void
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlAdapterInfo {
+    size: i32,
+    index: i32,
+    udid: [c_char; 256],
+    bus: i32,
+    device: i32,
+    function: i32,
+    vendor: i32,
+    name: [c_char; 256],
+    display: [c_char; 256],
+    present: i32,
+    exists: i32,
+    driver_path: [c_char; 256],
+    driver_path_ext: [c_char; 256],
+    pnp: [c_char; 256],
+    os_display_index: i32,
+}
+type AdlCountFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
+type AdlInfoFn = unsafe extern "C" fn(*mut c_void, *mut AdlAdapterInfo, i32) -> i32;
+
 struct AdlApi {
     ctx: *mut c_void,
     destroy: Adl2DestroyFn,
     pmlog: Option<Adl2PmLogFn>,
     odn_temp: Option<Adl2OdnTempFn>,
+    count: AdlCountFn,
+    info: AdlInfoFn,
 }
 
 impl AdlApi {
     unsafe fn load() -> Option<Self> {
         let lib = LoadLibraryW(w!("atiadlxx.dll")).ok()?;
-        let create: Adl2CreateFn =
-            std::mem::transmute(GetProcAddress(lib, windows::core::s!("ADL2_Main_Control_Create"))?);
-        let destroy: Adl2DestroyFn =
-            std::mem::transmute(GetProcAddress(lib, windows::core::s!("ADL2_Main_Control_Destroy"))?);
+        let create: Adl2CreateFn = std::mem::transmute(GetProcAddress(
+            lib,
+            windows::core::s!("ADL2_Main_Control_Create"),
+        )?);
+        let destroy: Adl2DestroyFn = std::mem::transmute(GetProcAddress(
+            lib,
+            windows::core::s!("ADL2_Main_Control_Destroy"),
+        )?);
         let mut ctx: *mut c_void = std::ptr::null_mut();
         if create(adl_malloc, 1, &mut ctx) != 0 || ctx.is_null() {
             return None;
@@ -221,6 +249,14 @@ impl AdlApi {
         Some(Self {
             ctx,
             destroy,
+            count: std::mem::transmute(GetProcAddress(
+                lib,
+                windows::core::s!("ADL2_Adapter_NumberOfAdapters_Get"),
+            )?),
+            info: std::mem::transmute(GetProcAddress(
+                lib,
+                windows::core::s!("ADL2_Adapter_AdapterInfo_Get"),
+            )?),
             pmlog: GetProcAddress(lib, windows::core::s!("ADL2_New_QueryPMLogData_Get"))
                 .map(|p| std::mem::transmute(p)),
             odn_temp: GetProcAddress(lib, windows::core::s!("ADL2_OverdriveN_Temperature_Get"))
@@ -228,14 +264,66 @@ impl AdlApi {
         })
     }
 
-    fn query(&self) -> (Option<LiveGpu>, AdlAuxSensors) {
-        let mut gpu = LiveGpu { util_3d_pct: -1.0, ..Default::default() };
+    fn query(&self, devices: &[(LiveGpu, String)]) -> (Vec<LiveGpu>, AdlAuxSensors) {
+        let mut count = 0;
+        if unsafe { (self.count)(self.ctx, &mut count) } != 0 || !(1..=64).contains(&count) {
+            return (Vec::new(), AdlAuxSensors::default());
+        }
+        let mut adapters: Vec<AdlAdapterInfo> = (0..count)
+            .map(|_| {
+                let mut a: AdlAdapterInfo = unsafe { std::mem::zeroed() };
+                a.size = std::mem::size_of::<AdlAdapterInfo>() as i32;
+                a
+            })
+            .collect();
+        let bytes = std::mem::size_of_val(adapters.as_slice()) as i32;
+        if unsafe { (self.info)(self.ctx, adapters.as_mut_ptr(), bytes) } != 0 {
+            return (Vec::new(), AdlAuxSensors::default());
+        }
+        adapters.retain(|a| a.present != 0 && (a.vendor == 1002 || a.vendor == 0x1002));
+        adapters.sort_by_key(|a| (a.bus, a.device, a.function));
+        adapters.dedup_by_key(|a| (a.bus, a.device, a.function));
+        let matching: Vec<_> = adapters
+            .iter()
+            .filter_map(|a| {
+                let end = a.name.iter().position(|&b| b == 0).unwrap_or(a.name.len());
+                let name = String::from_utf8_lossy(
+                    &a.name[..end].iter().map(|&b| b as u8).collect::<Vec<_>>(),
+                )
+                .to_string();
+                let matches = devices
+                    .iter()
+                    .filter(|(g, _)| g.name.eq_ignore_ascii_case(&name))
+                    .count();
+                (matches == 1).then_some((a.index, name))
+            })
+            .collect();
+        let mut gpus = Vec::new();
+        let mut processor_sources = Vec::new();
+        for (index, name) in &matching {
+            if matching.iter().filter(|(_, other)| name.eq_ignore_ascii_case(other)).count() != 1 {
+                continue;
+            }
+            let (gpu, aux) = self.read_adapter(*index, name);
+            if let Some(gpu) = gpu { gpus.push(gpu); }
+            if aux.cpu_temp_c.is_some() { processor_sources.push(aux); }
+        }
+        let aux = if processor_sources.len() == 1 { processor_sources[0] } else { AdlAuxSensors::default() };
+        (gpus, aux)
+    }
+
+    fn read_adapter(&self, adapter_index: i32, adapter_name: &str) -> (Option<LiveGpu>, AdlAuxSensors) {
+        let mut gpu = LiveGpu {
+            name: adapter_name.to_owned(),
+            util_3d_pct: -1.0,
+            ..Default::default()
+        };
         let mut aux = AdlAuxSensors::default();
         let mut any = false;
 
         if let Some(pm) = self.pmlog {
             let mut out = AdlPmLogDataOutput::default();
-            if unsafe { pm(self.ctx, 0, &mut out) } == 0 {
+            if unsafe { pm(self.ctx, adapter_index, &mut out) } == 0 {
                 any = true;
                 let s = |ix: usize| -> Option<i32> {
                     let entry = out.sensors.get(ix)?;
@@ -251,7 +339,7 @@ impl AdlApi {
                         gpu.mem_mhz = mclk as u32;
                     }
                 }
-                if let Some(t) = s(28).or_else(|| s(8)) {
+                if let Some(t) = s(28).filter(|t| (1..=125).contains(t)).or_else(|| s(8)) {
                     if (1..=125).contains(&t) {
                         gpu.temp_c = t as f32;
                     }
@@ -266,8 +354,8 @@ impl AdlApi {
                         gpu.fan_rpm = rpm as u32;
                     }
                 }
-                if let Some(act) = s(19) {
-                    gpu.util_3d_pct = (act as f32).clamp(0.0, 100.0);
+                if let Some(act) = s(19).filter(|v| (0..=100).contains(v)) {
+                    gpu.util_3d_pct = act as f32;
                 }
                 if let Some(pw) = s(30).or_else(|| s(23)) {
                     if (0..=600).contains(&pw) {
@@ -295,7 +383,7 @@ impl AdlApi {
         if gpu.temp_c <= 0.0 {
             if let Some(odn) = self.odn_temp {
                 let mut milli_c = 0i32;
-                if unsafe { odn(self.ctx, 0, 1, &mut milli_c) } == 0 {
+                if unsafe { odn(self.ctx, adapter_index, 1, &mut milli_c) } == 0 {
                     let c = milli_c as f32 / 1000.0;
                     if (1.0..=125.0).contains(&c) {
                         gpu.temp_c = c;
@@ -351,12 +439,11 @@ impl PdhGpuUtil {
     }
 
     /// Returns total utilization grouped by adapter LUID string (e.g. `0x0000c556`) and overall peak.
-    fn sample_by_luid(&self) -> (HashMap<String, f32>, f32) {
+    fn sample_by_luid(&self) -> HashMap<String, f32> {
         let mut map: HashMap<String, f32> = HashMap::new();
-        let mut max_any = 0.0_f32;
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
-                return (map, 0.0);
+                return map;
             }
             let mut buf_sz = 0u32;
             let mut item_count = 0u32;
@@ -368,7 +455,7 @@ impl PdhGpuUtil {
                 None,
             );
             if buf_sz == 0 || item_count == 0 {
-                return (map, 0.0);
+                return map;
             }
             let mut raw = vec![0u8; buf_sz as usize];
             let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
@@ -380,7 +467,7 @@ impl PdhGpuUtil {
                 Some(items_ptr),
             ) != 0
             {
-                return (map, 0.0);
+                return map;
             }
             let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
             // Sum per (luid, engine) first, then take max across engine types for each LUID.
@@ -394,24 +481,19 @@ impl PdhGpuUtil {
                     continue;
                 }
                 let name = item.szName.to_string().unwrap_or_default();
-                let luid = extract_between(&name, "luid_0x00000000_", "_phys_")
-                    .unwrap_or_else(|| "default".into())
-                    .to_ascii_lowercase();
-                let eng = name
-                    .rsplit("_eng_")
-                    .next()
-                    .unwrap_or("0")
-                    .to_string();
+                let Some(luid) = extract_between(&name, "luid_", "_phys_") else { continue };
+                let Some((_, eng)) = name.split_once("_phys_") else { continue };
+                let luid = luid.to_ascii_lowercase();
+                let eng = eng.to_string();
                 *eng_sums.entry((luid, eng)).or_insert(0.0) += val;
             }
             for ((luid, _), sum) in eng_sums {
                 let capped = sum.clamp(0.0, 100.0);
-                max_any = max_any.max(capped);
                 let cur = map.entry(luid).or_insert(0.0);
                 *cur = cur.max(capped);
             }
         }
-        (map, max_any)
+        map
     }
 }
 
@@ -433,8 +515,8 @@ fn extract_between(haystack: &str, start: &str, end: &str) -> Option<String> {
 }
 
 pub struct GpuSampler {
-    nvml: Option<NvmlApi>,
-    adl: Option<AdlApi>,
+    nvml: std::sync::OnceLock<Option<NvmlApi>>,
+    adl: std::sync::OnceLock<Option<AdlApi>>,
     pdh: Option<PdhGpuUtil>,
     last_aux: AdlAuxSensors,
 }
@@ -448,8 +530,8 @@ impl Default for GpuSampler {
 impl GpuSampler {
     pub fn new() -> Self {
         Self {
-            nvml: unsafe { NvmlApi::load() },
-            adl: unsafe { AdlApi::load() },
+            nvml: Default::default(),
+            adl: Default::default(),
             pdh: PdhGpuUtil::open(),
             last_aux: AdlAuxSensors::default(),
         }
@@ -460,45 +542,54 @@ impl GpuSampler {
     }
 
     pub fn sample(&mut self) -> Vec<LiveGpu> {
-        let mut gpus_with_luid = dxgi_adapters();
+        let (mut gpus_with_luid, vendors) = dxgi_adapters();
         let pdh_map = self.pdh.as_ref().map(|p| p.sample_by_luid());
 
-        if let Some(nvml) = &self.nvml {
+        let no_dxgi_inventory = gpus_with_luid.is_empty();
+        let nvml = (vendors.contains(&0x10de) || no_dxgi_inventory)
+            .then(|| self.nvml.get_or_init(|| unsafe { NvmlApi::load() }).as_ref()).flatten();
+        if let Some(nvml) = nvml {
             let vendor_gpus = nvml.query_all();
             for n in &vendor_gpus {
-                let exact = gpus_with_luid.iter().filter(|(g, _)| g.name.eq_ignore_ascii_case(&n.name)).count();
-                let single = vendor_gpus.len() == 1 && gpus_with_luid.iter().filter(|(g,_)| g.name.contains("NVIDIA")).count() == 1;
-                if exact > 1 { continue; }
-                if let Some((existing, _)) = gpus_with_luid
-                    .iter_mut()
-                    .find(|(g, _)| g.name.eq_ignore_ascii_case(&n.name) || (single && g.name.contains("NVIDIA")))
-                {
+                let exact = gpus_with_luid
+                    .iter()
+                    .filter(|(g, _)| g.name.eq_ignore_ascii_case(&n.name))
+                    .count();
+                let unique_vendor_name = vendor_gpus.iter().filter(|g| g.name.eq_ignore_ascii_case(&n.name)).count() == 1;
+                if exact > 1 || !unique_vendor_name {
+                    continue;
+                }
+                if let Some((existing, _)) = gpus_with_luid.iter_mut().find(|(g, _)| g.name.eq_ignore_ascii_case(&n.name)) {
                     existing.util_3d_pct = n.util_3d_pct;
-                    existing.temp_c = n.temp_c;
+                    if n.temp_c > 0.0 { existing.temp_c = n.temp_c; }
                     existing.power_w = n.power_w;
-                    existing.fan_rpm = n.fan_rpm;
+                    if n.fan_rpm > 0 { existing.fan_rpm = n.fan_rpm; }
                     existing.core_mhz = n.core_mhz;
-                    existing.mem_mhz = n.mem_mhz;
+                    if n.mem_mhz > 0 { existing.mem_mhz = n.mem_mhz; }
                     if n.vram_total_bytes > 0 {
                         existing.vram_used_bytes = n.vram_used_bytes;
                     }
                     if n.vram_total_bytes > 0 {
                         existing.vram_total_bytes = n.vram_total_bytes;
                     }
-                } else if !gpus_with_luid.iter().any(|(g,_)| g.name.contains("NVIDIA")) {
+                } else if no_dxgi_inventory {
                     gpus_with_luid.push((n.clone(), String::new()));
                 }
             }
         }
 
-        if let Some(adl) = &self.adl {
-            let (amd_gpu, aux) = adl.query();
+        self.last_aux = AdlAuxSensors::default();
+        let adl = vendors.contains(&0x1002)
+            .then(|| self.adl.get_or_init(|| unsafe { AdlApi::load() }).as_ref()).flatten();
+        if let Some(adl) = adl {
+            let (amd_gpu, aux) = adl.query(&gpus_with_luid);
             self.last_aux = aux;
-            if let Some(a) = amd_gpu {
-                if let Some((existing, _)) = gpus_with_luid.iter_mut().find(|(g, _)| {
-                    g.name.contains("AMD") || g.name.contains("Radeon")
-                }) {
-                    if existing.temp_c <= 0.0 {
+            for a in amd_gpu {
+                if let Some((existing, _)) = gpus_with_luid
+                    .iter_mut()
+                    .find(|(g, _)| g.name.eq_ignore_ascii_case(&a.name))
+                {
+                    if a.temp_c > 0.0 {
                         existing.temp_c = a.temp_c;
                     }
                     if existing.hotspot_c <= 0.0 {
@@ -507,7 +598,7 @@ impl GpuSampler {
                     if existing.core_mhz == 0 {
                         existing.core_mhz = a.core_mhz;
                     }
-                    if existing.mem_mhz == 0 {
+                    if a.mem_mhz > 0 {
                         existing.mem_mhz = a.mem_mhz;
                     }
                     if existing.power_w <= 0.0 {
@@ -516,21 +607,18 @@ impl GpuSampler {
                     if existing.util_3d_pct < 0.0 && a.util_3d_pct >= 0.0 {
                         existing.util_3d_pct = a.util_3d_pct;
                     }
-                    if existing.fan_rpm == 0 {
+                    if a.fan_rpm > 0 {
                         existing.fan_rpm = a.fan_rpm;
                     }
                 }
             }
         }
 
-        if let Some((map, max_any)) = pdh_map {
-            let gpu_count = gpus_with_luid.len();
+        if let Some(map) = pdh_map {
             for (g, luid) in &mut gpus_with_luid {
                 if g.util_3d_pct < 0.0 {
                     if let Some(&u) = map.get(luid) {
                         g.util_3d_pct = u;
-                    } else if gpu_count == 1 && !map.is_empty() {
-                        g.util_3d_pct = max_any;
                     }
                 }
             }
@@ -540,10 +628,71 @@ impl GpuSampler {
     }
 }
 
-fn dxgi_adapters() -> Vec<(LiveGpu, String)> {
+fn read_windows_gpu_sensors(luid: windows::Win32::Foundation::LUID, gpu: &mut LiveGpu) {
+    let mut adapter = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, ..Default::default() };
+    unsafe {
+        if !D3DKMTOpenAdapterFromLuid(&mut adapter).is_ok() { return; }
+        let mut count = D3DKMT_PHYSICAL_ADAPTER_COUNT::default();
+        let mut query = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: adapter.hAdapter,
+            Type: KMTQAITYPE_PHYSICALADAPTERCOUNT,
+            pPrivateDriverData: std::ptr::from_mut(&mut count).cast(),
+            PrivateDriverDataSize: std::mem::size_of_val(&count) as u32,
+        };
+        if D3DKMTQueryAdapterInfo(&mut query).is_ok() && count.Count == 1 {
+            let mut data = D3DKMT_ADAPTER_PERFDATA::default();
+            query.Type = KMTQAITYPE_ADAPTERPERFDATA;
+            query.pPrivateDriverData = std::ptr::from_mut(&mut data).cast();
+            query.PrivateDriverDataSize = std::mem::size_of_val(&data) as u32;
+            if D3DKMTQueryAdapterInfo(&mut query).is_ok() {
+                apply_windows_performance(gpu, &data);
+            }
+        }
+        let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: adapter.hAdapter });
+    }
+}
+
+fn apply_windows_performance(gpu: &mut LiveGpu, data: &D3DKMT_ADAPTER_PERFDATA) {
+    if (1..=1500).contains(&data.Temperature) {
+        gpu.temp_c = data.Temperature as f32 / 10.0;
+    }
+    if data.FanRPM != u32::MAX { gpu.fan_rpm = data.FanRPM; }
+    if data.MemoryFrequency != u64::MAX {
+        gpu.mem_mhz = u32::try_from(data.MemoryFrequency / 1_000_000).unwrap_or(0);
+    }
+    // WDDM Power is a percentage of a driver-defined limit, not watts.
+}
+
+#[cfg(test)]
+#[test]
+fn windows_adapter_metrics_keep_the_reported_units() {
+    let mut gpu = LiveGpu::default();
+    let data = D3DKMT_ADAPTER_PERFDATA { Temperature: 527, FanRPM: 1700,
+        MemoryFrequency: 1_200_000_000, Power: 650, ..Default::default() };
+    apply_windows_performance(&mut gpu, &data);
+    assert_eq!((gpu.temp_c, gpu.mem_mhz, gpu.fan_rpm, gpu.power_w), (52.7, 1200, 1700, 0.0));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "samples the available Windows display drivers"]
+fn compare_windows_and_selected_gpu_sensors() {
+    let (native, vendors) = dxgi_adapters();
+    let mut sampler = GpuSampler::new();
+    let selected = sampler.sample();
+    for ((gpu, luid), vendor) in native.iter().zip(vendors) {
+        let measured = selected.iter().find(|g| g.name == gpu.name).expect("enumerated GPU");
+        println!("vendor={vendor:04x} luid={luid} {} Windows={}C selected={}C memory-clock={}MHz", gpu.name, gpu.temp_c, measured.temp_c, measured.mem_mhz);
+        assert!((0.0..=150.0).contains(&measured.temp_c));
+    }
+    println!("CPU driver reading: {:?}", sampler.aux_sensors().cpu_temp_c);
+}
+
+fn dxgi_adapters() -> (Vec<(LiveGpu, String)>, Vec<u32>) {
+    let mut vendors = Vec::new();
     let mut out = Vec::new();
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return out;
+        return (out, vendors);
     };
     let mut i = 0u32;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
@@ -554,19 +703,19 @@ fn dxgi_adapters() -> Vec<(LiveGpu, String)> {
         if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
             continue;
         }
+        vendors.push(desc.VendorId);
         let name = omnimeter_core::sys::from_wide(&desc.Description);
-        let luid_hex = format!("0x{:08x}", desc.AdapterLuid.LowPart);
-        out.push((
-            LiveGpu {
+        let luid_hex = format!("0x{:08x}_0x{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
+        let mut gpu = LiveGpu {
                 name,
                 util_3d_pct: -1.0,
                 vram_used_bytes: u64::MAX,
                 vram_total_bytes: desc.DedicatedVideoMemory as u64,
                 shared_used_bytes: 0,
                 ..Default::default()
-            },
-            luid_hex,
-        ));
+            };
+        read_windows_gpu_sensors(desc.AdapterLuid, &mut gpu);
+        out.push((gpu, luid_hex));
     }
-    out
+    (out, vendors)
 }

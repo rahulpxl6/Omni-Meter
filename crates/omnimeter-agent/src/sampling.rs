@@ -61,6 +61,8 @@ impl Sampler {
                 let mut apps = AppTracker::new();
                 let mut gpus = Vec::new();
                 let mut tick = 0u64;
+                let mut gpu_timestamp_ms = 0;
+                let mut package_reader = None;
                 while let Ok((cfg, refresh)) = queue.recv() {
                     tick += 1;
                     if refresh {
@@ -71,15 +73,20 @@ impl Sampler {
                     } else {
                         net.sample(&cfg.connection)
                     };
-                    let cpu_r = cpu.sample();
-                    let mem_r = memory::sample(Some(ram_speed));
+                    let mut cpu_r = cpu.sample();
+                    let cpu_timestamp_ms = chrono::Utc::now().timestamp_millis();
+                    let mut mem_r = memory::sample(Some(ram_speed));
+                    let memory_timestamp_ms = chrono::Utc::now().timestamp_millis();
                     if tick % 2 == 1 || gpus.is_empty() {
                         gpus = gpu.sample();
+                        gpu_timestamp_ms = chrono::Utc::now().timestamp_millis();
                     }
-                    let disks = disk.sample();
+                    let mut disks = disk.sample();
+                    let disk_timestamp_ms = chrono::Utc::now().timestamp_millis();
                     let pwr_r = power.sample();
-                    let hw_r = pawnio::sample(cfg.enable_pawnio_sensors);
-                    let therm_r = thermal.sample(&gpu.aux_sensors(), &hw_r, &disks);
+                    let hw_r = pawnio::HardwareSensors::default();
+                    let mut therm_r = thermal.sample(&gpu.aux_sensors(), &hw_r, &disks);
+                    let thermal_timestamp_ms = chrono::Utc::now().timestamp_millis();
                     if tick.is_multiple_of(5) {
                         specs::refresh_dynamic_specs(&mut specs, &pwr_r);
                     }
@@ -94,8 +101,64 @@ impl Sampler {
                         )
                     };
 
+                    let now = chrono::Utc::now().timestamp_millis();
+                    if now - cpu_timestamp_ms > 4500 {
+                        cpu_r.total_pct = f32::NAN;
+                        cpu_r.per_core_pct.clear();
+                    }
+                    if now - memory_timestamp_ms > 4500 {
+                        mem_r.used_bytes = 0;
+                        mem_r.total_bytes = 0;
+                    }
+                    if now - gpu_timestamp_ms > 4500 {
+                        for g in &mut gpus {
+                            g.util_3d_pct = -1.0;
+                            g.temp_c = 0.0;
+                            g.hotspot_c = 0.0;
+                            g.power_w = 0.0;
+                            g.vram_used_bytes = u64::MAX;
+                        }
+                        therm_r.cpu_temp_c = 0.0;
+                        therm_r.cpu_power_w = 0.0;
+                        therm_r.soc_temp_c = 0.0;
+                    }
+                    let mut package_timestamp = gpu_timestamp_ms.min(thermal_timestamp_ms);
+                    let mut package_source = u32::from(therm_r.cpu_temp_c > 0.0);
+                    if package_source == 0 {
+                        let reader = package_reader.get_or_insert_with(omnimeter_sensors::package_temperature::CpuPackageReader::new);
+                        if let Some((temp, observed)) = reader.latest() {
+                            therm_r.cpu_temp_c = temp;
+                            package_timestamp = observed;
+                            package_source = 2;
+                        }
+                    }
+                    if now - disk.temperature_timestamp_ms > 15000 {
+                        for d in &mut disks {
+                            d.temp_c = 0.0;
+                        }
+                        therm_r.nvme_max_temp_c = 0.0;
+                    }
+                    if now - disk_timestamp_ms > 4500 {
+                        for d in &mut disks {
+                            d.read_bps = f32::NAN;
+                            d.write_bps = f32::NAN;
+                        }
+                    }
                     let wan_opt = traffic.wan_rates;
                     let mut valid_mask = 0u32;
+                    if cpu_r.total_pct.is_finite() {
+                        valid_mask |= VALID_CPU;
+                    }
+                    if mem_r.total_bytes > 0 {
+                        valid_mask |= VALID_MEMORY;
+                    }
+                    if !disks.is_empty()
+                        && disks
+                            .iter()
+                            .all(|d| d.read_bps.is_finite() && d.write_bps.is_finite())
+                    {
+                        valid_mask |= VALID_DISK_IO;
+                    }
                     if !net_r.measured {
                         valid_mask |= UNAVAILABLE_INTERFACE;
                     }
@@ -113,6 +176,8 @@ impl Sampler {
                     if gpus.first().is_some_and(|g| g.util_3d_pct >= 0.0) {
                         valid_mask |= VALID_GPU;
                     }
+                    if pwr_r.remaining_valid { valid_mask |= VALID_BATTERY_REMAINING; }
+                    if pwr_r.watts_valid { valid_mask |= VALID_BATTERY_POWER; }
                     if pwr_r.has_battery {
                         valid_mask |= VALID_BATTERY;
                     }
@@ -133,12 +198,39 @@ impl Sampler {
                     }
 
                     let gpu0 = gpus.first().cloned().unwrap_or_default();
-                    let disk_read_bps: f32 = disks.iter().map(|d| d.read_bps).sum();
-                    let disk_write_bps: f32 = disks.iter().map(|d| d.write_bps).sum();
+                    let disk_read_bps: f32 = if valid_mask & VALID_DISK_IO != 0 {
+                        disks.iter().map(|d| d.read_bps).sum()
+                    } else {
+                        f32::NAN
+                    };
+                    let disk_write_bps: f32 = if valid_mask & VALID_DISK_IO != 0 {
+                        disks.iter().map(|d| d.write_bps).sum()
+                    } else {
+                        f32::NAN
+                    };
                     let sample = TelemetrySample {
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                        cpu_timestamp_ms: if cpu_r.total_pct.is_finite() {
+                            cpu_timestamp_ms
+                        } else {
+                            0
+                        },
+                        memory_timestamp_ms: if mem_r.total_bytes > 0 {
+                            memory_timestamp_ms
+                        } else {
+                            0
+                        },
+                        gpu_timestamp_ms,
+                        thermal_timestamp_ms: package_timestamp,
+                        disk_timestamp_ms,
+                        disk_temperature_timestamp_ms: disk.temperature_timestamp_ms,
+                        probe_timestamp_ms: probe.timestamp_ms,
+                        probe_attempt: probe.attempt,
+                        probe_target_id: ping_target_id(&probe.target),
+                        cpu_temperature_source: package_source,
+                        storage_status: 0,
                         valid_mask,
-                        _pad: 0,
+                        pill_dock_no_space: 0,
                         net_down_bps: net_r.down_bps as f32,
                         net_up_bps: net_r.up_bps as f32,
                         wan_down_bps: wan_opt.map_or(0.0, |x| x[0]),

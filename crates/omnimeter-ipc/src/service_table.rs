@@ -3,17 +3,17 @@
 //! so busy dev/container/browser workloads never truncate.
 
 use crate::{get_wide, set_wide};
-use std::sync::atomic::{fence, AtomicU32, Ordering};
-use windows::core::{w, PCWSTR};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP, FILE_MAP_READ,
-    MEMORY_MAPPED_VIEW_ADDRESS,
+    FILE_MAP, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
+    UnmapViewOfFile,
 };
+use windows::core::{PCWSTR, w};
 
-pub const SERVICE_MAPPING: PCWSTR = w!("Global\\OmniMeter.Service.v1");
+pub const SERVICE_MAPPING: PCWSTR = w!("Global\\OmniMeter.Service.v2");
 pub const SERVICE_MAGIC: u32 = 0x4F4D_5331; // "OMS1"
-pub const SERVICE_VERSION: u32 = 1;
+pub const SERVICE_VERSION: u32 = 2;
 pub const SERVICE_NAME: PCWSTR = w!("OmniMeterTelemetry");
 pub const SERVICE_EXE: &str = "omnimeter-service.exe";
 pub const SERVICE_CAPACITY: usize = 4096;
@@ -122,7 +122,7 @@ pub struct ServiceSnapshot {
 
 impl ServiceSnapshot {
     pub fn is_fresh(&self) -> bool {
-        chrono::Utc::now().timestamp_millis() - self.updated_ms < 5000
+        (0..5000).contains(&chrono::Utc::now().timestamp_millis().saturating_sub(self.updated_ms))
     }
 }
 
@@ -159,6 +159,7 @@ impl Drop for ServiceMapping {
 
 pub struct ServiceReader {
     mapping: ServiceMapping,
+    lock: crate::locking::SharedLock,
 }
 
 unsafe impl Send for ServiceReader {}
@@ -169,19 +170,30 @@ impl ServiceReader {
     }
 
     pub fn open_named(name: PCWSTR) -> Option<Self> {
+        let lock = crate::locking::SharedLock::new(&format!("{}.lock", unsafe {
+            name.to_string().ok()?
+        }))?;
+        let guard = lock.acquire()?;
         let size = std::mem::size_of::<ServiceTable>();
         unsafe {
             let handle = OpenFileMappingW(FILE_MAP_READ.0, false, name).ok()?;
             let mapping = ServiceMapping::map(handle, FILE_MAP_READ, size)?;
             let header = &*mapping.ptr::<ServiceHeader>();
-            if std::ptr::read_volatile(&header.magic) != SERVICE_MAGIC || std::ptr::read_volatile(&header.version) != SERVICE_VERSION {
+            if std::ptr::read_volatile(&header.magic) != SERVICE_MAGIC
+                || std::ptr::read_volatile(&header.version) != SERVICE_VERSION
+            {
                 return None;
             }
-            Some(Self { mapping })
+            drop(guard);
+            Some(Self { mapping, lock })
         }
     }
 
     pub fn read(&self, out: &mut ServiceSnapshot) -> bool {
+        let Some(_guard) = self.lock.acquire() else {
+            return false;
+        };
+        let mut candidate = ServiceSnapshot::default();
         let table = self.mapping.ptr::<ServiceTable>();
         for _ in 0..64 {
             unsafe {
@@ -194,23 +206,28 @@ impl ServiceReader {
                 fence(Ordering::Acquire);
                 let fc = (std::ptr::read_volatile(&h.flow_count) as usize).min(SERVICE_CAPACITY);
                 let ac = (std::ptr::read_volatile(&h.adapter_count) as usize).min(ADAPTER_CAPACITY);
-                out.flows.clear();
+                candidate.flows.clear();
                 for i in 0..fc {
-                    out.flows.push(std::ptr::read_volatile(&(*table).flows[i]));
+                    candidate
+                        .flows
+                        .push(std::ptr::read_volatile(&(*table).flows[i]));
                 }
-                out.adapters.clear();
+                candidate.adapters.clear();
                 for i in 0..ac {
-                    out.adapters.push(std::ptr::read_volatile(&(*table).adapters[i]));
+                    candidate
+                        .adapters
+                        .push(std::ptr::read_volatile(&(*table).adapters[i]));
                 }
-                out.version = std::ptr::read_volatile(&h.version);
-                out.generation = std::ptr::read_volatile(&h.generation);
-                out.updated_ms = std::ptr::read_volatile(&h.updated_ms);
-                out.events_lost = std::ptr::read_volatile(&h.events_lost);
-                out.error = std::ptr::read_volatile(&h.error);
-                out.counted = std::ptr::read_volatile(&h.counted);
-                out.error_text = get_wide(&std::ptr::read_volatile(&h.error_text));
+                candidate.version = std::ptr::read_volatile(&h.version);
+                candidate.generation = std::ptr::read_volatile(&h.generation);
+                candidate.updated_ms = std::ptr::read_volatile(&h.updated_ms);
+                candidate.events_lost = std::ptr::read_volatile(&h.events_lost);
+                candidate.error = std::ptr::read_volatile(&h.error);
+                candidate.counted = std::ptr::read_volatile(&h.counted);
+                candidate.error_text = get_wide(&std::ptr::read_volatile(&h.error_text));
                 fence(Ordering::Acquire);
                 if h.seq.load(Ordering::Acquire) == s1 {
+                    *out = candidate;
                     return true;
                 }
             }
@@ -226,16 +243,24 @@ pub fn write_image(dst: &mut [u16; 260], s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::core::HSTRING;
     use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, PAGE_READWRITE};
+    use windows::core::HSTRING;
 
     #[test]
     fn service_table_round_trip() {
         let name = HSTRING::from(format!("Local\\OmniMeter.Svc.Test.{}", std::process::id()));
         let size = std::mem::size_of::<ServiceTable>();
         let mapping = unsafe {
-            let h = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, size as u32, &name).unwrap();
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                size as u32,
+                &name,
+            )
+            .unwrap();
             ServiceMapping::map(h, FILE_MAP_ALL_ACCESS, size).unwrap()
         };
         unsafe {
@@ -253,13 +278,19 @@ mod tests {
                 ..Default::default()
             };
             write_image(&mut t.flows[0].image, r"\Device\HarddiskVolume3\app.exe");
-            t.adapters[0] = AdapterCounters { luid: 42, internet: ByteCounters { rx: 800, tx: 200 } };
+            t.adapters[0] = AdapterCounters {
+                luid: 42,
+                internet: ByteCounters { rx: 800, tx: 200 },
+            };
         }
         let reader = ServiceReader::open_named(PCWSTR(name.as_ptr())).unwrap();
         let mut snap = ServiceSnapshot::default();
         assert!(reader.read(&mut snap));
         assert_eq!(snap.flows[0].pid, 888);
         assert_eq!(snap.flows[0].disk_read, 4096);
-        assert_eq!(get_wide(&snap.flows[0].image), r"\Device\HarddiskVolume3\app.exe");
+        assert_eq!(
+            get_wide(&snap.flows[0].image),
+            r"\Device\HarddiskVolume3\app.exe"
+        );
     }
 }

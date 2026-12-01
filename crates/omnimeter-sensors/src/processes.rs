@@ -7,27 +7,27 @@
 
 use omnimeter_ipc::shm::LiveApp;
 use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
 use std::sync::OnceLock;
 use std::time::Instant;
-use std::os::windows::process::CommandExt;
-use windows::core::{s, w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, NTSTATUS};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
-    QueryServiceConfigW, QueryServiceStatus, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW,
-    QUERY_SERVICE_CONFIGW, SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-    SERVICE_CONTROL_STOP, SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_CONFIG,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL,
-    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_WIN32,
+    CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
+    OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatus,
+    SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_CONTROL_STOP,
+    SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS,
+    SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
 };
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+use windows::core::{HSTRING, PCWSTR, PWSTR, s, w};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -86,7 +86,10 @@ fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
     *FN.get_or_init(|| unsafe {
         let lib = LoadLibraryW(w!("ntdll.dll")).ok()?;
         let p = GetProcAddress(lib, s!("NtQuerySystemInformation"))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuerySystemInfoFn>(p))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQuerySystemInfoFn,
+        >(p))
     })
 }
 
@@ -151,9 +154,9 @@ pub enum ServiceAction {
 /// Stateful, low-memory process sampler that reuses a scratch buffer and prunes dead PIDs.
 pub struct ProcessMonitor {
     buf: Vec<u8>,
-    prev_ticks: HashMap<u32, i64>,
+    prev_ticks: HashMap<(u32, i64), i64>,
     prev_at: Option<Instant>,
-    path_cache: HashMap<u32, String>,
+    path_cache: HashMap<(u32, i64), String>,
     cpus: f64,
 }
 
@@ -176,6 +179,7 @@ impl ProcessMonitor {
         };
 
         let mut needed = 0u32;
+        let mut queried = false;
         for _ in 0..4 {
             let status = unsafe {
                 nt_query(
@@ -186,10 +190,17 @@ impl ProcessMonitor {
                 )
             };
             if status.0 >= 0 {
+                queried = true;
                 break;
             }
-            let next_len = (needed as usize).max(self.buf.len() * 2).saturating_add(65_536);
+            let next_len = (needed as usize)
+                .max(self.buf.len() * 2)
+                .saturating_add(65_536);
             self.buf.resize(next_len, 0);
+        }
+
+        if !queried {
+            return Vec::new();
         }
 
         // Index ETW apps by PID once per snapshot for O(1) network telemetry merge.
@@ -212,15 +223,17 @@ impl ProcessMonitor {
         let mut offset = 0usize;
 
         while offset + std::mem::size_of::<SystemProcessInformation>() <= self.buf.len() {
-            let entry = unsafe { &*(self.buf.as_ptr().add(offset) as *const SystemProcessInformation) };
+            let entry =
+                unsafe { &*(self.buf.as_ptr().add(offset) as *const SystemProcessInformation) };
             let pid = entry.unique_process_id as u32;
 
             if pid > 0 {
-                alive.insert(pid);
+                let identity = (pid, entry.create_time);
+                alive.insert(identity);
                 let total_ticks = entry.kernel_time.saturating_add(entry.user_time);
-                next_ticks.insert(pid, total_ticks);
+                next_ticks.insert(identity, total_ticks);
 
-                let cpu_pct = match (elapsed_ticks, self.prev_ticks.get(&pid)) {
+                let cpu_pct = match (elapsed_ticks, self.prev_ticks.get(&identity)) {
                     (Some(denom), Some(&prev)) => {
                         let d = total_ticks.saturating_sub(prev) as f64;
                         ((d / denom) * 100.0).clamp(0.0, 100.0) as f32
@@ -244,13 +257,16 @@ impl ProcessMonitor {
 
                 let etw = net_by_pid.get(&pid).copied();
                 let path = if let Some(a) = etw.filter(|a| !a.key.is_empty()) {
-                    let cached = self.path_cache.entry(pid).or_insert_with(|| a.key.clone());
+                    let cached = self
+                        .path_cache
+                        .entry(identity)
+                        .or_insert_with(|| a.key.clone());
                     cached.clone()
-                } else if let Some(cached) = self.path_cache.get(&pid) {
+                } else if let Some(cached) = self.path_cache.get(&identity) {
                     cached.clone()
                 } else {
                     let p = query_exe_path(pid).unwrap_or_default();
-                    self.path_cache.insert(pid, p.clone());
+                    self.path_cache.insert(identity, p.clone());
                     p
                 };
 
@@ -290,13 +306,9 @@ fn query_exe_path(pid: u32) -> Option<String> {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 260];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            h,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
+        let ok =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+                .is_ok();
         let _ = CloseHandle(h);
         (ok && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
@@ -337,7 +349,8 @@ fn run_elevated(exe: &str, args: &str) -> Result<u32, String> {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        ShellExecuteExW(&mut info).map_err(|_| "Administrator UAC approval was declined or cancelled".to_string())?;
+        ShellExecuteExW(&mut info)
+            .map_err(|_| "Administrator UAC approval was declined or cancelled".to_string())?;
         let mut code = 0u32;
         if !info.hProcess.is_invalid() {
             let _ = windows::Win32::System::Threading::WaitForSingleObject(info.hProcess, 15_000);
@@ -409,7 +422,9 @@ pub fn terminate_process(pid: u32, tree: bool) -> Result<String, String> {
             if tree { " tree" } else { "" }
         ))
     } else {
-        Err(format!("Windows denied termination of PID {pid} (protected/PPL process, code {code})"))
+        Err(format!(
+            "Windows denied termination of PID {pid} (protected/PPL process, code {code})"
+        ))
     }
 }
 
@@ -417,7 +432,12 @@ pub fn terminate_process(pid: u32, tree: bool) -> Result<String, String> {
 pub fn terminate_all_by_name(exe_name: &str) -> Result<String, String> {
     let self_pid = std::process::id();
     let target = exe_name.trim().to_ascii_lowercase();
-    if target.is_empty() || target == "system" || target == "registry" || target == "smss.exe" || target == "csrss.exe" {
+    if target.is_empty()
+        || target == "system"
+        || target == "registry"
+        || target == "smss.exe"
+        || target == "csrss.exe"
+    {
         return Err("Refusing to terminate protected Windows core component".into());
     }
 
@@ -447,9 +467,17 @@ pub fn terminate_all_by_name(exe_name: &str) -> Result<String, String> {
     }
     std::thread::sleep(std::time::Duration::from_millis(80));
 
-    let survivors: Vec<u32> = matching.iter().copied().filter(|&p| is_process_alive(p)).collect();
+    let survivors: Vec<u32> = matching
+        .iter()
+        .copied()
+        .filter(|&p| is_process_alive(p))
+        .collect();
     if survivors.is_empty() {
-        return Ok(format!("Ended entire {exe_name} ({} process{})", killed.max(matching.len()), if matching.len() == 1 { "" } else { "es" }));
+        return Ok(format!(
+            "Ended entire {exe_name} ({} process{})",
+            killed.max(matching.len()),
+            if matching.len() == 1 { "" } else { "es" }
+        ));
     }
 
     // Second pass: non-elevated taskkill /IM
@@ -460,7 +488,10 @@ pub fn terminate_all_by_name(exe_name: &str) -> Result<String, String> {
         .output();
     std::thread::sleep(std::time::Duration::from_millis(90));
 
-    let still_alive: Vec<u32> = survivors.into_iter().filter(|&p| is_process_alive(p)).collect();
+    let still_alive: Vec<u32> = survivors
+        .into_iter()
+        .filter(|&p| is_process_alive(p))
+        .collect();
     if still_alive.is_empty() {
         return Ok(format!(
             "Ended entire {exe_name} ({} process{})",
@@ -473,7 +504,10 @@ pub fn terminate_all_by_name(exe_name: &str) -> Result<String, String> {
     let quoted = format!("\"{}\"", exe_name.replace('"', ""));
     let code = run_elevated(&taskkill, &format!("/F /T /IM {quoted}"))?;
     std::thread::sleep(std::time::Duration::from_millis(120));
-    let remaining: Vec<u32> = still_alive.into_iter().filter(|&p| is_process_alive(p)).collect();
+    let remaining: Vec<u32> = still_alive
+        .into_iter()
+        .filter(|&p| is_process_alive(p))
+        .collect();
     if remaining.is_empty() || code == 0 {
         Ok(format!(
             "Ended entire {exe_name} ({} process{})",
@@ -556,7 +590,11 @@ pub fn list_services() -> Vec<ServiceEntry> {
         out.sort_by(|a, b| {
             (b.state == ServiceState::Running)
                 .cmp(&(a.state == ServiceState::Running))
-                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
         });
         out
     }
@@ -649,7 +687,9 @@ pub fn control_service(name: &str, action: ServiceAction) -> Result<String, Stri
         )?,
     };
     if code != 0 {
-        return Err(format!("Service {action:?} for {name} exited with code {code}"));
+        return Err(format!(
+            "Service {action:?} for {name} exited with code {code}"
+        ));
     }
     Ok(format!("{action:?} completed for {name}"))
 }
@@ -674,10 +714,17 @@ mod tests {
     fn enumerates_current_process_with_ram() {
         let mut mon = ProcessMonitor::default();
         let procs = mon.sample(&[]);
-        assert!(procs.len() > 5, "expected multiple processes, got {}", procs.len());
+        assert!(
+            procs.len() > 5,
+            "expected multiple processes, got {}",
+            procs.len()
+        );
         let me = std::process::id();
         let found = procs.iter().find(|p| p.pid == me);
-        assert!(found.is_some(), "current PID {me} missing from process snapshot");
+        assert!(
+            found.is_some(),
+            "current PID {me} missing from process snapshot"
+        );
         assert!(found.unwrap().ram_bytes > 0);
     }
 

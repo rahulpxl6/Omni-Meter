@@ -1,6 +1,6 @@
 use super::ChartPoint;
 use chrono::{Local, TimeZone};
-use omnimeter_ipc::shm::{TelemetrySample, VALID_GPU};
+use omnimeter_ipc::shm::{TelemetrySample, VALID_CPU, VALID_GPU};
 use omnimeter_storage::MinuteRecord;
 use std::collections::VecDeque;
 
@@ -65,13 +65,26 @@ pub(super) fn live_series(
             } else if minute.sample_count > 0 && minute.wan_samples == minute.sample_count {
                 (minute.wan_rx, minute.wan_tx)
             } else {
-                bucket.add([f64::NAN, f64::NAN, minute.cpu_avg.into(), f64::NAN]);
+                bucket.add([
+                    f64::NAN,
+                    f64::NAN,
+                    if minute.cpu_sample_count > 0 {
+                        minute.cpu_avg.into()
+                    } else {
+                        f64::NAN
+                    },
+                    f64::NAN,
+                ]);
                 continue;
             };
             bucket.add([
                 rx as f64 / (60.0 * MIB),
                 tx as f64 / (60.0 * MIB),
-                minute.cpu_avg.into(),
+                if minute.cpu_sample_count > 0 {
+                    minute.cpu_avg.into()
+                } else {
+                    f64::NAN
+                },
                 f64::NAN,
             ]);
         }
@@ -90,7 +103,7 @@ pub(super) fn live_series(
         let vals = [
             f64::from(net[0]) / MIB,
             f64::from(net[1]) / MIB,
-            sample.cpu_pct.into(),
+            if sample.valid_mask & VALID_CPU != 0 { sample.cpu_pct.into() } else { f64::NAN },
             gpu,
         ];
         if width == 1000 {
@@ -99,7 +112,11 @@ pub(super) fn live_series(
         buckets[b1].add(vals);
         prev = Some((b1, sample.timestamp_ms, vals));
     }
-    let fmt = if width < 60000 { "%I:%M:%S %p" } else { "%I:%M %p" };
+    let fmt = if width < 60000 {
+        "%I:%M:%S %p"
+    } else {
+        "%I:%M %p"
+    };
     buckets
         .into_iter()
         .enumerate()
@@ -132,7 +149,7 @@ fn bridge_jitter(
     v1: [f64; 4],
 ) {
     let Some((b0, t0, v0)) = prev else { return };
-    if b1 != b0 + 2 || !(1..=1600).contains(&(t1 - t0)) || buckets[b0 + 1].count != [0; 4] {
+    if b1 != b0 + 2 || !(1..=1450).contains(&(t1 - t0)) || buckets[b0 + 1].count != [0; 4] {
         return;
     }
     let mid = std::array::from_fn(|c| {
@@ -161,6 +178,7 @@ mod tests {
         };
         let points = live_series(&[a, b], &[], 3, false);
         assert_eq!(points[0].down_mb, 1.0);
+        assert!(points[0].cpu_pct.is_nan());
         assert!(points[1].down_mb.is_nan());
         assert!(points[2].gpu_pct.is_nan());
         assert!(live_series(&[a, b], &[], 3, true)[2].down_mb.is_nan());
@@ -182,15 +200,17 @@ mod tests {
         assert!(points[58].gpu_pct.is_nan());
     }
     #[test]
-    fn bridges_timer_phase_jitter_and_uses_12h_labels() {
+    fn bridges_1hz_phase_drift_and_uses_12h_labels() {
         let a = TelemetrySample {
             timestamp_ms: 1990,
+            valid_mask: VALID_CPU,
             net_down_bps: 1048576.0,
             cpu_pct: 10.0,
             ..Default::default()
         };
         let b = TelemetrySample {
             timestamp_ms: 3010,
+            valid_mask: VALID_CPU,
             net_down_bps: 3145728.0,
             cpu_pct: 30.0,
             ..Default::default()

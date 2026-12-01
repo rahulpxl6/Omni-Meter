@@ -1,8 +1,12 @@
 ; OmniMeter Installer (Inno Setup 6)
-; Fresh AppId & complete registry/service namespace isolation from SpeedMeter.
+; Keep AppId stable so new packages replace the existing OmniMeter installation.
 
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.8.0"
+#endif
+
+#ifndef BinaryDir
+  #define BinaryDir "..\target\release"
 #endif
 
 [Setup]
@@ -14,7 +18,9 @@ AppPublisher=OmniMeter
 DefaultDirName={localappdata}\Programs\OmniMeter
 DisableDirPage=yes
 DisableProgramGroupPage=yes
-DisableReadyPage=yes
+DisableReadyPage=no
+UsePreviousAppDir=yes
+SetupIconFile=..\assets\app.ico
 PrivilegesRequired=lowest
 OutputDir=Output
 OutputBaseFilename=OmniMeter-Setup-{#AppVersion}
@@ -33,16 +39,15 @@ RestartApplications=no
 Name: "telemetry"; Description: "Install or update the telemetry service for per-app metrics (asks for admin approval)"
 
 [Files]
-Source: "..\target\release\omnimeter.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\omnimeter-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\omnimeter-service.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinaryDir}\omnimeter.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinaryDir}\omnimeter-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinaryDir}\omnimeter-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\locales\*.json"; DestDir: "{localappdata}\OmniMeter\locales"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\OmniMeter"; Filename: "{app}\omnimeter.exe"
+Name: "{autoprograms}\OmniMeter"; Filename: "{app}\omnimeter.exe"; IconFilename: "{app}\omnimeter.exe"; AppUserModelID: "OmniMeter.Desktop.1"
 
 [Run]
-Filename: "{app}\omnimeter-service.exe"; Parameters: "--install"; Verb: "runas"; StatusMsg: "Installing OmniMeter Telemetry Service..."; Flags: shellexec waituntilterminated runhidden; Tasks: telemetry; Check: not WizardSilent
 Filename: "{app}\omnimeter.exe"; Description: "Launch OmniMeter"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\omnimeter.exe"; Parameters: "{param:launch|--background}"; Flags: nowait; Check: WizardSilent
 
@@ -58,6 +63,44 @@ Root: HKCU; Subkey: "Software\Classes\AppUserModelId\OmniMeter.Desktop.1"; Flags
 function TelemetryInstalled: Boolean;
 begin
   Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\OmniMeterTelemetry');
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  InstalledVersion: String;
+begin
+  if RegQueryStringValue(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B9F31A7E-8C24-4B5D-9E11-4A7C2D5F08A3}_is1',
+    'DisplayVersion', InstalledVersion) then
+    Result := 'Update OmniMeter ' + InstalledVersion + ' to {#AppVersion}'
+  else
+    Result := 'Install OmniMeter {#AppVersion}';
+  Result := Result + NewLine + Space + WizardDirValue + NewLine + NewLine +
+    'Existing settings and usage history are kept.';
+  if MemoTasksInfo <> '' then
+    Result := Result + NewLine + NewLine + MemoTasksInfo;
+end;
+
+procedure InitializeWizard;
+begin
+  if TelemetryInstalled then
+    WizardSelectTasks('telemetry');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ServiceResult: Integer;
+begin
+  if (CurStep = ssPostInstall) and not WizardSilent and WizardIsTaskSelected('telemetry') then begin
+    if not ShellExec('runas', ExpandConstant('{app}\omnimeter-service.exe'), '--install', '',
+      SW_HIDE, ewWaitUntilTerminated, ServiceResult) then
+      SuppressibleMsgBox('OmniMeter was installed, but the telemetry service upgrade could not start. Windows error: ' +
+        IntToStr(ServiceResult) + '.', mbInformation, MB_OK, IDOK)
+    else if ServiceResult <> 0 then
+      SuppressibleMsgBox('OmniMeter was installed, but the telemetry service reported error ' +
+        IntToStr(ServiceResult) + '. Per-app capture may be unavailable.', mbInformation, MB_OK, IDOK);
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

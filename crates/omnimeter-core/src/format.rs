@@ -119,6 +119,10 @@ pub fn speed_short(bytes_per_sec: f64, mode: UnitMode) -> String {
 }
 
 /// Windows ICMP reports round-trip time at whole-millisecond resolution.
+pub fn percent(value: f32) -> String {
+    if value.is_finite() { format!("{value:.0}%") } else { "—".into() }
+}
+
 pub fn latency(ms: f32) -> String {
     if !ms.is_finite() || ms < 0.0 { return "—".into(); }
     if ms < 1.0 { return "<1 ms".into(); }
@@ -126,7 +130,7 @@ pub fn latency(ms: f32) -> String {
 }
 
 pub fn ghz(mhz: f32) -> String {
-    if mhz <= 0.0 {
+    if !mhz.is_finite() || mhz <= 0.0 {
         "—".into()
     } else if mhz >= 1000.0 {
         format!("{:.2} GHz", mhz / 1000.0)
@@ -141,6 +145,10 @@ pub fn temp_c(c: f32) -> String {
     } else {
         "—".into()
     }
+}
+
+pub fn battery_cycles(count: u32) -> String {
+    if count == 0 { "Cycles unavailable".into() } else { format!("{count} cycles") }
 }
 
 #[cfg(test)]

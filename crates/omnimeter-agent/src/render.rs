@@ -439,11 +439,25 @@ impl PillRenderer {
             );
 
             if s.floating || s.hover > 0.01 {
-                brush.SetColor(&rgba(pal.bg, pal.bg_alpha));
+                let appearance = s.cfg.pill_appearance;
+                if s.floating {
+                    let (spread, opacity) = appearance.shadow.style();
+                    for layer in (1..=spread).rev() {
+                        let d = f32::from(layer);
+                        brush.SetColor(&rgba([0; 3], opacity * (1.0 - d / (f32::from(spread) + 1.0)) / f32::from(spread) * 2.0));
+                        let shadow = rrect(m.capsule_x - d, m.capsule_y - d, w - m.capsule_x + d,
+                            m.capsule_y + m.capsule_h + d, m.corner_radius + d);
+                        rt.FillRoundedRectangle(&shadow, &brush);
+                    }
+                }
+                let opacity = if s.floating { f32::from(appearance.opacity) / 100.0 } else { 1.0 };
+                brush.SetColor(&rgba(pal.bg, pal.bg_alpha * opacity));
                 rt.FillRoundedRectangle(&capsule, &brush);
-                brush.SetColor(&rgba(pal.border, pal.border_alpha));
-                rt.DrawRoundedRectangle(&capsule, &brush, if s.floating { 1.0 } else { 0.85 }, None);
-                if s.floating && pal.effective_dark && s.cfg.dither_fx {
+                if !s.floating || appearance.border {
+                    brush.SetColor(&rgba(pal.border, pal.border_alpha));
+                    rt.DrawRoundedRectangle(&capsule, &brush, if s.floating { 1.0 } else { 0.85 }, None);
+                }
+                if s.floating && pal.effective_dark && s.cfg.dither_fx && appearance.border {
                     let inner = rrect(
                         m.capsule_x + 0.9,
                         m.capsule_y + 0.9,
@@ -538,7 +552,7 @@ impl PillRenderer {
                 };
                 let bar_y = m.capsule_y + m.capsule_h - 2.3;
                 let bar_h = 1.2;
-                let inset = (m.corner_radius * 0.85).max(m.pad_h);
+                let inset = (m.corner_radius * 0.85).max(m.pad_h) + m.capsule_x - 1.0;
                 let bw = (w - inset * 2.0).max(12.0);
                 brush.SetColor(&rgba(pal.track, pal.track_alpha));
                 rt.FillRoundedRectangle(&rrect(inset, bar_y, inset + bw, bar_y + bar_h, 0.6), &brush);
@@ -700,10 +714,11 @@ impl PillRenderer {
             .collect();
         let curve = build_spark_curve(&samples, sx, sy0, spark_w, sh);
         if curve.idle {
+            if curve.start.x >= curve.end_x { return; }
             brush.SetColor(&rgba(line_col, 0.22));
             rt.DrawLine(
-                pt(sx, curve.baseline_y),
-                pt(sx + spark_w, curve.baseline_y),
+                pt(curve.start.x, curve.baseline_y),
+                pt(curve.end_x, curve.baseline_y),
                 brush,
                 1.0,
                 self.round_stroke.as_ref(),
@@ -867,8 +882,8 @@ impl PillRenderer {
             let by = capsule_y + capsule_h - 5.2;
             brush.SetColor(&rgba(pal.track, pal.track_alpha));
             rt.FillRoundedRectangle(&rrect(x, by, x + bw, by + bh, 1.1), brush);
-            if frac > 0.005 {
-                let fw = (bw * frac.clamp(0.0, 1.0)).max(3.0);
+            if frac > 0.0 {
+                let fw = bw * frac.clamp(0.0, 1.0);
                 brush.SetColor(&rgba(disp.accent_rgb, 0.92));
                 rt.FillRoundedRectangle(&rrect(x, by, x + fw, by + bh, 1.1), brush);
             }

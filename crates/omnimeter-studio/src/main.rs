@@ -32,10 +32,11 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::sidebar::SidebarToggleButton;
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     actions, canvas, div, px, size, App, Bounds, ClipboardItem, Context, Div, ElementId, Entity,
@@ -78,7 +79,26 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
 
+static STUDIO_NAVIGATION: std::sync::Mutex<Option<StudioPage>> = std::sync::Mutex::new(None);
+
 actions!(omnimeter_studio, [QuitStudio]);
+
+pub(crate) const STUDIO_CONTENT_MAX: f32 = 1100.0;
+
+pub(crate) fn page_spacing(width: f32) -> (Pixels, Pixels) {
+    let scale = ((width - 560.0) / 580.0).clamp(0.0, 1.0);
+    (px((16.0 + 16.0 * scale).round()), px((14.0 + 10.0 * scale).round()))
+}
+
+fn studio_sidebar_width(expansion: f32) -> f32 {
+    64.0 + (216.0 - 64.0) * expansion
+}
+
+fn accent_icon(icon: IconName, accent: Hsla, size: f32) -> Div {
+    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center()
+        .rounded_lg().bg(accent.opacity(0.13))
+        .child(Icon::new(icon).size(px(size * 0.53)).text_color(accent))
+}
 
 /// Raised surface panel for primary grouped sections (Settings rows, preview strips, dialogs).
 pub(crate) fn surface_card(cx: &App) -> Div {
@@ -103,7 +123,8 @@ pub(crate) fn hairline_panel(cx: &App) -> Div {
 
 /// Editorial page header strip placed directly on canvas above a subtle 1px hairline.
 pub(crate) fn page_header(
-    eyebrow: &str,
+    description: &str,
+    icon: IconName,
     title: impl Into<String>,
     right: gpui_kit::AnyElement,
     cx: &App,
@@ -112,16 +133,17 @@ pub(crate) fn page_header(
         .w_full()
         .pb_4()
         .justify_between()
-        .items_end()
+        .items_center()
         .flex_wrap()
         .gap_3()
         .border_b_1()
-        .border_color(cx.theme().border.opacity(0.75))
+        .border_color(cx.theme().border)
         .child(
-            v_flex()
-                .gap_0p5()
-                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(eyebrow.to_string()))
-                .child(div().text_xl().font_semibold().text_color(cx.theme().foreground).child(title.into())),
+            h_flex().gap_3().items_center().min_w_0()
+                .child(accent_icon(icon, cx.theme().primary, 44.0))
+                .child(v_flex().gap_0p5().min_w_0()
+                    .child(div().text_size(px(26.)).line_height(px(32.)).font_semibold().text_color(cx.theme().foreground).child(title.into()))
+                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(description.to_string()))),
         )
         .child(right)
 }
@@ -518,23 +540,32 @@ pub(crate) fn is_telemetry_service_running() -> (bool, bool) {
     }
 }
 
-pub(crate) fn manage_service_elevated(install: bool) -> Result<(), String> {
-    let exe = omnimeter_core::sys::exe_path()
+fn run_service_action(args: PCWSTR, require_local: bool) -> Result<(), String> {
+    let local_exe = omnimeter_core::sys::exe_path()
         .parent()
         .map(|d| d.join(SERVICE_EXE))
         .unwrap_or_else(|| SERVICE_EXE.into());
-    if install && !exe.exists() {
+    let installed_exe = std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map(|p| std::path::PathBuf::from(p).join("OmniMeter").join(SERVICE_EXE));
+    let exe = if local_exe.exists() {
+        local_exe
+    } else if !require_local && installed_exe.as_ref().is_some_and(|p| p.exists()) {
+        installed_exe.unwrap()
+    } else {
+        local_exe
+    };
+    if require_local && !exe.exists() {
         return Err(format!("Service binary missing: {}", exe.display()));
     }
     let file = HSTRING::from(exe.as_os_str());
-    let args = if install { w!("--install") } else { w!("--uninstall") };
     unsafe {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: w!("runas"),
             lpFile: PCWSTR(file.as_ptr()),
-            lpParameters: PCWSTR(args.as_ptr()),
+            lpParameters: args,
             nShow: 0,
             ..Default::default()
         };
@@ -545,16 +576,26 @@ pub(crate) fn manage_service_elevated(install: bool) -> Result<(), String> {
             let _ = GetExitCodeProcess(info.hProcess, &mut code);
             let _ = CloseHandle(info.hProcess);
             if code != 0 {
-                return Err(format!("Service setup exited with code {code}"));
+                return Err(format!("Service command exited with code {code}"));
             }
         }
     }
     Ok(())
 }
 
+pub(crate) fn manage_service_elevated(install: bool) -> Result<(), String> {
+    let args = if install { w!("--install") } else { w!("--uninstall") };
+    run_service_action(args, install)
+}
+
+pub(crate) fn start_service_elevated() -> Result<(), String> {
+    run_service_action(w!("--start"), false)
+}
+
 pub(crate) struct OmniStudio {
     pub(crate) page: StudioPage,
     pub(crate) cfg: Config,
+    saved_cfg: Config,
     pub(crate) cfg_mtime: Option<SystemTime>,
     pub(crate) pending_ping_sync: bool,
     pub(crate) sidebar_collapsed: bool,
@@ -568,6 +609,7 @@ pub(crate) struct OmniStudio {
     palette_last_refresh: Instant,
     root_focus: FocusHandle,
     pending_root_focus: bool,
+    pending_navigation: Option<StudioPage>,
     pub(crate) pending_palette_focus: bool,
     pub(crate) palette_cmd: Entity<CommandState>,
     pub(crate) reader: Option<BusReader>,
@@ -582,16 +624,21 @@ pub(crate) struct OmniStudio {
     pub(crate) activity_table: Entity<TableState<ActivityTable>>,
     pub(crate) activity_search: Entity<InputState>,
     pub(crate) socket_search: Entity<InputState>,
+    pub(crate) socket_limit: usize,
     pub(crate) ping_input: Entity<InputState>,
     pub(crate) hist_scale: HistScale,
     pub(crate) hist_anchor: NaiveDate,
     pub(crate) hist_rows: Vec<PeriodRow>,
+    history_icons_checked: Option<Instant>,
+    pub(crate) history_day_total: Option<(u64, u64)>,
     pub(crate) hist_apps: Vec<AppHistoryRow>,
+    captured_period_bytes: u64,
     pub(crate) adapters: Vec<Adapter>,
     pub(crate) sockets: Vec<TcpSocketRow>,
     pub(crate) pid_names: HashMap<u32, String>,
     pub(crate) svc_installed: bool,
     pub(crate) svc_running: bool,
+    pub(crate) service_busy: bool,
     pub(crate) proc_mon: Option<ProcessMonitor>,
     diagnostics_busy: bool,
     pub(crate) proc_snapshot: Vec<ProcessEntry>,
@@ -603,6 +650,13 @@ pub(crate) struct OmniStudio {
     pub(crate) palette_inspect: Option<PaletteInspect>,
     pub(crate) designer_preview_hover: bool,
     pub(crate) designer_preview_dark: bool,
+    pub(crate) pill_backdrop_dark: bool,
+    pub(crate) pill_studio_tab: usize,
+    pub(crate) pill_radius_slider: Entity<SliderState>,
+    applied_pill_radius: u8,
+    settings_section: pages::SettingsSection,
+    quota_usage: Vec<omnimeter_core::limits::Usage>,
+    quota_checked: Option<Instant>,
     pub(crate) confirm_clear_history: bool,
     pub(crate) battery_env: omnimeter_sensors::battery_advisor::BatteryEnvProbe,
     pub(crate) icon_cache: Rc<RefCell<AppIconCache>>,
@@ -631,6 +685,12 @@ impl OmniStudio {
             }
             true
         });
+        cx.observe_window_activation(window, |this, window, cx| {
+            if this.palette_open && !window.is_window_active() {
+                this.close_palette(cx);
+            }
+        })
+        .detach();
 
         let icon_cache = Rc::new(RefCell::new(AppIconCache::default()));
         let activity_table = cx.new(|cx| {
@@ -715,12 +775,27 @@ impl OmniStudio {
         });
 
         let (svc_installed, svc_running) = is_telemetry_service_running();
-        let designer_preview_dark = cfg.theme != omnimeter_core::config::ThemePreset::FluentLight;
+        let designer_preview_dark = cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
+        let applied_pill_radius = cfg.pill_appearance.radius;
+        let pill_radius_slider = cx.new(|_| SliderState::new().min(0.).max(25.).step(1.)
+            .default_value(f32::from(applied_pill_radius)));
+        let sub_radius = cx.subscribe_in(&pill_radius_slider, window, |this, _, event: &SliderEvent, window, cx| {
+            if matches!(event, SliderEvent::Change(_)) {
+                cx.notify();
+            }
+            if let SliderEvent::Release(SliderValue::Single(radius)) = *event {
+                this.cfg.pill_appearance.radius = radius.round() as u8;
+                this.save_and_apply(window, cx);
+                let saved_radius = f32::from(this.cfg.pill_appearance.radius);
+                this.pill_radius_slider.update(cx, |slider, cx| slider.set_value(saved_radius, window, cx));
+            }
+        });
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
 
         let mut studio = Self {
             page: initial_page,
+            saved_cfg: cfg.clone(),
             cfg,
             cfg_mtime,
             pending_ping_sync: false,
@@ -734,6 +809,7 @@ impl OmniStudio {
             palette_anim_last: Instant::now(),
             palette_last_refresh: Instant::now() - Duration::from_secs(10),
             root_focus,
+            pending_navigation: None,
             pending_root_focus: false,
             pending_palette_focus: false,
             palette_cmd,
@@ -749,16 +825,21 @@ impl OmniStudio {
             activity_table,
             activity_search,
             socket_search,
+            socket_limit: 64,
             ping_input,
             hist_scale: HistScale::Month,
             hist_anchor: Local::now().date_naive(),
             hist_rows: Vec::new(),
+            history_icons_checked: None,
+            history_day_total: None,
             hist_apps: Vec::new(),
+            captured_period_bytes: 0,
             adapters: omnimeter_sensors::network::list_adapters(),
             sockets: Vec::new(),
             pid_names: HashMap::new(),
             svc_installed,
             svc_running,
+            service_busy: false,
             proc_mon: Some(ProcessMonitor::default()),
             diagnostics_busy: false,
             proc_snapshot: Vec::new(),
@@ -770,6 +851,13 @@ impl OmniStudio {
             palette_inspect: None,
             designer_preview_hover: false,
             designer_preview_dark,
+            pill_backdrop_dark: true,
+            pill_studio_tab: 0,
+            pill_radius_slider,
+            applied_pill_radius,
+            settings_section: pages::SettingsSection::General,
+            quota_usage: Vec::new(),
+            quota_checked: None,
             confirm_clear_history: false,
             battery_env: Default::default(),
             icon_cache,
@@ -778,7 +866,7 @@ impl OmniStudio {
             prev_narrow: false,
             status_toast: None,
             status_is_err: false,
-            _subs: vec![sub_act, sub_sock, sub_ping, sub_table],
+            _subs: vec![sub_act, sub_sock, sub_ping, sub_table, sub_radius],
         };
         studio.poll_bus(cx);
         studio.scan_battery_env();
@@ -801,8 +889,20 @@ impl OmniStudio {
                             return;
                         }
                     }
+                    if let Ok(mut request)=STUDIO_NAVIGATION.lock() {
+                        if let Some(page)=request.take() {
+                            this.pending_navigation=Some(page);
+                            cx.notify();
+                        }
+                    }
                     this.poll_bus(cx);
                     this.sync_config_from_disk(cx);
+                    if this.page == StudioPage::History && !this.hist_apps.is_empty()
+                        && this.history_icons_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
+                    {
+                        this.history_icons_checked = Some(Instant::now());
+                        this.refresh_history_icons(cx);
+                    }
                     if ticks.is_multiple_of(4) && this.page == StudioPage::Activity && !this.palette_open {
                         this.refresh_activity_snapshot(cx);
                     }
@@ -825,9 +925,21 @@ impl OmniStudio {
         studio
     }
 
+    fn refresh_history_icons(&self, cx: &mut Context<Self>) {
+        cx.spawn(async |view, cx| {
+            let paths = cx.background_spawn(async {
+                ProcessMonitor::default().sample(&[]).into_iter().map(|process| process.path).collect::<Vec<_>>()
+            }).await;
+            let _ = view.update(cx, |this, cx| {
+                this.icon_cache.borrow_mut().set_running_paths(paths);
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn refresh_activity_snapshot(&mut self, cx: &mut Context<Self>) {
         let Some(mut monitor) = self.proc_mon.take() else { return; };
-        let apps = if self.snap.is_fresh() && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting {
+        let apps = if self.snap.is_fresh() && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds {
             self.snap.apps.clone()
         } else { Vec::new() };
         let measured_pids = apps.iter().map(|a| a.pid).collect();
@@ -968,18 +1080,14 @@ impl OmniStudio {
                     .as_secs_f32()
                     .clamp(0.001, 0.05);
                 this.palette_anim_last = now;
-                let tau = if this.palette_open { 0.055 } else { 0.042 };
-                let diff = target - this.palette_t;
-                if diff.abs() <= 0.008 {
-                    this.palette_t = target;
-                    this.palette_animating = false;
-                    if !this.palette_open {
-                        this.finalize_palette_close();
-                    }
-                } else {
-                    let k = 1.0 - (-dt / tau).exp();
-                    this.palette_t += diff * k;
-                    keep_going = true;
+                let duration = if this.palette_open { 0.16 } else { 0.12 };
+                let delta = dt / duration;
+                this.palette_t = if this.palette_open { (this.palette_t + delta).min(1.0) }
+                    else { (this.palette_t - delta).max(0.0) };
+                this.palette_animating = this.palette_t != target;
+                keep_going = this.palette_animating;
+                if !this.palette_open && !keep_going {
+                    this.finalize_palette_close();
                 }
                 cx.notify();
             });
@@ -1036,6 +1144,10 @@ impl OmniStudio {
 
     fn handle_palette_confirm(&mut self, act: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
         match act {
+            PaletteAction::Error(m) => {
+                self.status_toast=Some(m);
+                self.status_is_err=true;
+            }
             PaletteAction::Message(m) => {
                 self.status_toast = Some(m);
                 self.status_is_err = false;
@@ -1055,7 +1167,7 @@ impl OmniStudio {
             }
             PaletteAction::CycleTheme => {
                 self.cfg.theme = next_theme_preset(self.cfg.theme);
-                self.designer_preview_dark = self.cfg.theme != config::ThemePreset::FluentLight;
+                self.designer_preview_dark = self.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
                 theme_engine::apply_preset(self.cfg.theme, Some(window), cx);
                 self.close_palette(cx);
                 self.status_toast = Some(format!("Theme switched to {:?}", self.cfg.theme));
@@ -1101,6 +1213,14 @@ impl OmniStudio {
             PaletteAction::QuitAll => {
                 shutdown_all_processes();
                 cx.quit();
+            }
+            PaletteAction::FindTaskToEnd => {
+                self.status_is_err = false;
+                self.status_toast = Some("Type an app name after end, then choose the matching task.".into());
+                self.palette_cmd.update(cx, |state, cx| {
+                    state.set_query("end ", window, cx);
+                    state.focus(window, cx);
+                });
             }
             PaletteAction::KillAllByName(name) => {
                 match processes::terminate_all_by_name(&name) {
@@ -1214,6 +1334,62 @@ impl OmniStudio {
         cx.notify();
     }
 
+    pub(crate) fn launch_agent(&mut self) {
+        let launch = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe.with_file_name("omnimeter.exe"))
+                .arg("--background")
+                .spawn()
+        });
+        self.status_is_err = launch.is_err();
+        self.status_toast = Some(match launch {
+            Ok(_) => "Background agent started".into(),
+            Err(e) => format!("Could not start the agent: {e}"),
+        });
+    }
+
+    pub(crate) fn trigger_service_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        if self.service_busy {
+            return;
+        }
+        self.service_busy = true;
+        self.status_is_err = false;
+        self.status_toast = Some(match action {
+            "start" => "Starting telemetry service...".into(),
+            "uninstall" => "Removing telemetry service...".into(),
+            _ => "Installing telemetry service...".into(),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (res, inst, run) = cx
+                .background_spawn(async move {
+                    let res = match action {
+                        "start" => start_service_elevated(),
+                        "uninstall" => manage_service_elevated(false),
+                        _ => manage_service_elevated(true),
+                    };
+                    let (inst, run) = is_telemetry_service_running();
+                    (res, inst, run)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.service_busy = false;
+                this.svc_installed = inst;
+                this.svc_running = run;
+                this.status_is_err = res.is_err();
+                this.status_toast = Some(match res {
+                    Ok(()) => match action {
+                        "start" => "Telemetry Service started".into(),
+                        "uninstall" => "Telemetry Service removed".into(),
+                        _ => "Telemetry Service installed".into(),
+                    },
+                    Err(e) => e,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn sync_config_from_disk(&mut self, cx: &mut Context<Self>) {
         let Some(disk_mtime) = config_file_mtime() else { return };
         if self.cfg_mtime == Some(disk_mtime) {
@@ -1223,9 +1399,12 @@ impl OmniStudio {
         let next = config::load();
         let theme_changed = next.theme != self.cfg.theme;
         let ping_changed = next.ping_target != self.cfg.ping_target;
+        let previous=self.cfg.clone();
+        self.saved_cfg = next.clone();
         self.cfg = next;
+        self.refresh_config_dependents(&previous,cx);
         if theme_changed {
-            self.designer_preview_dark = self.cfg.theme != omnimeter_core::config::ThemePreset::FluentLight;
+            self.designer_preview_dark = self.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
             theme_engine::apply_preset(self.cfg.theme, None, cx);
         }
         if ping_changed {
@@ -1238,13 +1417,49 @@ impl OmniStudio {
         self.battery_env = omnimeter_sensors::battery_advisor::probe_battery_environment(&self.snap.specs);
     }
 
+    fn refresh_config_dependents(&mut self, previous: &Config, cx: &mut Context<Self>) {
+        if previous.limits != self.cfg.limits {
+            self.quota_checked = None;
+            if self.settings_section == pages::SettingsSection::Quotas { self.refresh_quota_usage(); }
+        }
+        let scope_changed=previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
+        if scope_changed { self.rebuild_live_points(); }
+        if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history { self.reload_history(); }
+        if previous.theme != self.cfg.theme {
+            self.designer_preview_dark=self.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
+        }
+        self.activity_table.update(cx, |table,cx| {
+            let data=table.delegate_mut();
+            data.unit=self.cfg.unit;
+            data.decimals=self.cfg.decimals;
+            if scope_changed { data.measured_pids.clear(); }
+            cx.notify();
+        });
+    }
+
     pub(crate) fn save_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = config::save(&self.cfg) {
-            self.status_toast = Some(format!("Save failed: {e}"));
-        } else {
-            self.cfg_mtime = config_file_mtime();
-            let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
-            theme_engine::apply_preset(self.cfg.theme, Some(window), cx);
+        match config::save_changes(&self.saved_cfg,&self.cfg) {
+            Ok(merged) => {
+                let previous=self.saved_cfg.clone();
+                self.cfg=merged;
+                self.saved_cfg=self.cfg.clone();
+                self.cfg_mtime=config_file_mtime();
+                self.refresh_config_dependents(&previous,cx);
+                let reply=control::send_command(&ControlCommand::ReloadConfig{history_changed:false});
+                self.status_is_err=false;
+                if !reply.is_ok_and(|r|r.ok) {
+                    self.status_toast=Some("Settings saved. The agent will load them when it is available.".into());
+                }
+                theme_engine::apply_preset(self.cfg.theme,Some(window),cx);
+            }
+            Err(e) => {
+                let edited=self.cfg.clone();
+                self.cfg=self.saved_cfg.clone();
+                self.refresh_config_dependents(&edited,cx);
+                theme_engine::apply_preset(self.cfg.theme,Some(window),cx);
+                self.status_is_err=true;
+                self.status_toast=Some(format!("Settings were not saved: {e}"));
+            }
         }
         cx.notify();
     }
@@ -1279,7 +1494,7 @@ impl OmniStudio {
                         continue;
                     }
                     if s.pid == 0 {
-                        names.insert(0, "System Idle".into());
+                        names.insert(0, "No process owner".into());
                         continue;
                     }
                     if s.pid == 4 {
@@ -1321,11 +1536,16 @@ impl OmniStudio {
     }
 
     pub(crate) fn reload_history(&mut self) {
+        self.history_day_total = None;
+        self.captured_period_bytes = 0;
         let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
             self.hist_rows.clear();
             self.hist_apps.clear();
             return;
         };
+        if self.hist_scale == HistScale::Day {
+            self.history_day_total = Some(tsdb::day_totals(&db, &tsdb::day_key(self.hist_anchor)));
+        }
         self.hist_rows = match self.hist_scale {
             HistScale::Day => tsdb::hours_of_day(&db, self.hist_anchor),
             HistScale::Month => tsdb::days_of_month(&db, self.hist_anchor.year(), self.hist_anchor.month()),
@@ -1350,6 +1570,7 @@ impl OmniStudio {
             self.hist_apps.retain(|app| app.total() > 0);
             self.hist_apps.sort_by_key(|app| std::cmp::Reverse(app.total()));
         }
+        self.captured_period_bytes = self.hist_apps.iter().map(|app| app.total()).sum();
         self.hist_apps.truncate(20);
     }
 
@@ -1402,6 +1623,12 @@ impl OmniStudio {
     }
 
     fn poll_bus(&mut self, cx: &mut Context<Self>) {
+        if self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas
+            && self.quota_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+        {
+            self.refresh_quota_usage();
+            cx.notify();
+        }
         let fresh = self.snap.is_fresh();
         if self.was_fresh != fresh {
             self.was_fresh = fresh;
@@ -1436,8 +1663,8 @@ impl OmniStudio {
             .flex_1()
             .min_w_0()
             .px_4()
-            .py_3p5()
-            .gap_1p5()
+            .py_4()
+            .gap_2()
             .child(
                 h_flex()
                     .justify_between()
@@ -1453,11 +1680,12 @@ impl OmniStudio {
                             .truncate()
                             .child(title.to_string()),
                     )
-                    .child(Icon::new(icon).small().flex_shrink_0().text_color(accent)),
+                    .child(accent_icon(icon, accent, 27.0)),
             )
             .child(
                 div()
-                    .text_xl()
+                    .text_size(px(25.))
+                    .line_height(px(30.))
                     .font_features(tabular_nums())
                     .font_semibold()
                     .text_color(cx.theme().foreground)
@@ -1536,7 +1764,7 @@ impl OmniStudio {
         let unit = self.cfg.unit;
         let decimals = self.cfg.decimals;
         let rate_label = |i: usize| rates.map(|r| format::speed(r[i] as f64, unit, decimals).to_string()).unwrap_or_else(|| "Unavailable".into());
-        let ram_pct = if latest.ram_total_bytes > 0 { 100.0 * latest.ram_used_bytes as f32 / latest.ram_total_bytes as f32 } else { 0.0 };
+        let ram_pct = latest.memory_percent();
         let cpu_pct_disp = latest.cpu_pct;
         let gpu_pct_disp = if latest.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { latest.gpu_pct } else { f32::NAN };
         let data: Vec<_> = self.points.iter().cloned().collect();
@@ -1545,21 +1773,26 @@ impl OmniStudio {
         let peak_up = self.points.iter().map(|d| d.up_mb).fold(0.0f64, f64::max);
 
         let ranges = [(60usize, "1m"), (300, "5m"), (900, "15m"), (3600, "1h")];
+        let resolution = match self.live_window_secs {
+            0..=60 => "1 s buckets",
+            61..=300 => "5 s averages",
+            301..=900 => "15 s averages",
+            _ => "1 min averages",
+        };
         let range_ix = ranges.iter().position(|(s, _)| *s == self.live_window_secs).unwrap_or(0);
 
         let cores = &self.snap.core_pcts;
         let core_cols = if vw >= 840.0 { 6 } else { 4 };
         let core_rows: Vec<&[f32]> = cores.chunks(core_cols).take(12).collect();
-        let pad = if vw >= 900.0 { px(24.) } else { px(16.) };
-        let gap = if vw >= 900.0 { px(20.) } else { px(14.) };
+        let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
 
         let scope = if self.cfg.exclude_lan_from_live_speeds { "Internet traffic" } else { "Interface traffic" };
         let down = self.kpi_cell("Download", rate_label(0), format!("Interface today · {}", format::bytes(self.snap.today_rx)), cx.theme().chart_1, IconName::Download, cx);
         let up = self.kpi_cell("Upload", rate_label(1), format!("Interface today · {}", format::bytes(self.snap.today_tx)), cx.theme().chart_2, IconName::Upload, cx);
-        let latency = if latest.valid_mask & omnimeter_ipc::shm::VALID_PING != 0 { format::latency(latest.ping_ms) } else { "No reply".into() };
+        let latency = latest.ping_for_target(&self.cfg.ping_target).map(format::latency).unwrap_or_else(|| "No recent reply".into());
         let latency_cell = self.kpi_cell("Round trip", latency, self.cfg.ping_target.clone(), cx.theme().chart_3, IconName::Activity, cx);
-        let network_header = if vw >= 620.0 {
+        let network_header = if vw >= 560.0 {
             h_flex()
                 .w_full()
                 .items_stretch()
@@ -1579,10 +1812,10 @@ impl OmniStudio {
             "ov-cpu-ring",
             "CPU COMPUTE",
             cpu_pct_disp,
-            format!("{:.0} MHz", latest.cpu_mhz),
-            format!("{} logical threads", self.snap.core_pcts.len().max(1)),
+            format::ghz(latest.cpu_mhz),
+            if self.snap.specs.cpu_threads > 0 { format!("{} logical threads", self.snap.specs.cpu_threads) } else { "Thread count unavailable".into() },
             if latest.cpu_temp_c > 0.0 {
-                format!("Pkg {:.0}°C · {:.0}W", latest.cpu_temp_c, latest.cpu_power_w)
+                format!("{} · {}", format::temp_c(latest.cpu_temp_c), latest.cpu_temperature_label())
             } else {
                 "Processor Load".into()
             },
@@ -1597,9 +1830,9 @@ impl OmniStudio {
             "ov-ram-ring",
             "MEMORY",
             ram_pct,
-            format!("{ram_used_gb:.1} / {ram_total_gb:.1} GiB"),
-            format!("{} available", format::bytes(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes))),
-            format!("{} MT/s", self.snap.ram_speed_mts),
+            if latest.memory_valid() { format!("{ram_used_gb:.1} / {ram_total_gb:.1} GiB") } else { "Unavailable".into() },
+            if latest.memory_valid() { format!("{} available", format::bytes(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes))) } else { "Waiting for memory reading".into() },
+            if self.snap.ram_speed_mts > 0 { format!("{} MT/s", self.snap.ram_speed_mts) } else { "Memory speed unavailable".into() },
             cx.theme().chart_2,
             IconName::MemoryStick,
             cx,
@@ -1637,7 +1870,7 @@ impl OmniStudio {
             cx,
         );
 
-        let kpi_band = hairline_panel(cx).w_full().overflow_hidden().child(if vw >= 900.0 {
+        let kpi_band = hairline_panel(cx).w_full().overflow_hidden().child(if vw >= 780.0 {
             h_flex()
                 .items_stretch()
                 .child(cpu_cell.border_r_1().border_color(hairline))
@@ -1674,9 +1907,9 @@ impl OmniStudio {
         };
         let peak_dn_disp = peak_dn * scale_factor;
         let peak_up_disp = peak_up * scale_factor;
-        let min_net_ceil = if use_kb { 64.0 } else { 1.0 };
+        let min_net_ceil = 1.0;
         let net_y_ceil = (peak_dn_disp.max(peak_up_disp) * 1.12).max(min_net_ceil);
-        let plot_h = if vw >= 980.0 { 212.0 } else { 196.0 };
+        let plot_h = (vw * 0.23).clamp(170.0, 270.0);
 
         let net_chart = v_flex()
             .gap_2()
@@ -1692,7 +1925,8 @@ impl OmniStudio {
                             .items_center()
                             .min_w_0()
                             .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(scope))
-                            .child(meta_chip(net_unit_lbl, None, cx)),
+                            .child(meta_chip(net_unit_lbl, None, cx))
+                            .when(vw >= 760.0, |header| header.child(meta_chip(resolution, None, cx))),
                     )
                     .child(
                         h_flex()
@@ -1711,6 +1945,7 @@ impl OmniStudio {
                     .pt_1()
                     .child(
                         TelemetryAreaChart::new("ov-net-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
+                            .interactive(!self.palette_open && self.palette_t <= 0.01)
                             .series(
                                 ChartSeries::new("Download", cx.theme().chart_1, 2.25, move |d: &ChartPoint| d.down_mb * scale_factor)
                                     .fill_alpha(0.28, 0.01),
@@ -1763,6 +1998,7 @@ impl OmniStudio {
                     .pt_1()
                     .child(
                         TelemetryAreaChart::new("ov-compute-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
+                            .interactive(!self.palette_open && self.palette_t <= 0.01)
                             .series(
                                 ChartSeries::new("CPU", cx.theme().chart_3, 2.25, |d: &ChartPoint| d.cpu_pct)
                                     .fill_alpha(0.26, 0.01),
@@ -1815,13 +2051,13 @@ impl OmniStudio {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(meta_chip(&format!("Peak C{peak_idx:02} · {peak_val:.0}%"), Some(usage_accent(peak_val, cx)), cx))
+                            .when(!cores.is_empty(), |r| r.child(meta_chip(&format!("Peak C{peak_idx:02} · {peak_val:.0}%"), Some(usage_accent(peak_val, cx)), cx)))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_features(tabular_nums())
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("Avg {avg_core:.0}% · {} threads", cores.len())),
+                                    .child(if cores.is_empty() { "Per-core readings unavailable".to_owned() } else { format!("Avg {avg_core:.0}% · {} threads", cores.len()) }),
                             ),
                     ),
             )
@@ -1890,7 +2126,7 @@ impl OmniStudio {
                                     .overflow_hidden()
                                     .child(
                                         div()
-                                            .w(gpui_kit::relative((clamped / 100.0).max(if clamped > 0.5 { 0.04 } else { 0.0 })))
+                                            .w(gpui_kit::relative(clamped / 100.0))
                                             .h_full()
                                             .rounded_full()
                                             .bg(accent),
@@ -1904,7 +2140,7 @@ impl OmniStudio {
 
         // Clean hairline Storage & Power ledger (NO stacked nested boxes!)
         let storage_section = v_flex()
-            .map(|c| if vw >= 1060.0 { c.w(px(360.)) } else { c.w_full() })
+            .map(|c| if vw >= 920.0 { c.w(px(360.)) } else { c.w_full() })
             .flex_shrink_0()
             .gap_3()
             .child(
@@ -2000,11 +2236,11 @@ impl OmniStudio {
                                     .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Battery Health"))
                                     .child(meta_chip(
                                         &format!(
-                                            "{:.1}% · {:.1}/{:.1}Wh · {} cyc",
+                                            "{:.1}% · {:.1}/{:.1}Wh · {}",
                                             latest.battery_health_pct,
                                             latest.battery_full_mwh as f32 / 1000.0,
                                             latest.battery_design_mwh as f32 / 1000.0,
-                                            latest.battery_cycles
+                                            format::battery_cycles(latest.battery_cycles)
                                         ),
                                         Some(health_col),
                                         cx,
@@ -2094,14 +2330,14 @@ impl OmniStudio {
                             })
                             .when(has_health, |r| {
                                 r.child(meta_chip(
-                                    &format!("Bat Health {:.1}% · {} cyc", latest.battery_health_pct, latest.battery_cycles),
+                                    &format!("Bat Health {:.1}% · {}", latest.battery_health_pct, format::battery_cycles(latest.battery_cycles)),
                                     Some(health_col),
                                     cx,
                                 ))
                             })
                             .when(has_bat && latest.battery_voltage_v > 0.1, |r| {
                                 r.child(meta_chip(
-                                    &format!("{:.2}V · {:+.1}W", latest.battery_voltage_v, latest.battery_watts),
+                                    &latest.battery_electrical_text(),
                                     None,
                                     cx,
                                 ))
@@ -2132,13 +2368,14 @@ impl OmniStudio {
 
         v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
             .p(pad)
             .gap(gap)
             // Clean Editorial Header Strip (no box wrapper)
             .child(page_header(
-                "TELEMETRY",
+                "Throughput, latency and system load",
+                IconName::Activity,
                 "Live Monitor",
                 h_flex()
                     .gap_2()
@@ -2172,7 +2409,7 @@ impl OmniStudio {
             .child(kpi_band)
             .child(compute_panel)
             .child(health_strip)
-            .child(if vw >= 1060.0 {
+            .child(if vw >= 920.0 {
                 h_flex()
                     .gap(px(28.))
                     .pt_2()
@@ -2186,8 +2423,7 @@ impl OmniStudio {
     }
 
     fn render_activity(&self, vw: f32, vh: f32, cx: &Context<Self>) -> impl IntoElement {
-        let pad = if vw >= 900.0 { px(24.) } else { px(16.) };
-        let gap = if vw >= 900.0 { px(16.) } else { px(12.) };
+        let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
         let q_len = self.activity_search.read(cx).value().len();
         let shown = self.activity_table.read(cx).delegate().rows_count(cx);
@@ -2223,10 +2459,28 @@ impl OmniStudio {
             None
         };
 
+        use omnimeter_ipc::shm::AppsServiceState;
+        let capture_live = self.snap.is_fresh() && self.snap.apps_state == AppsServiceState::Counting
+            && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds;
+        let capture_status = if capture_live && self.snap.etw_events_lost > 0 {
+            "Capture active · events dropped"
+        } else if capture_live {
+            "Capture active"
+        } else if !self.svc_installed {
+            "Capture service not installed"
+        } else if !self.svc_running {
+            "Capture service stopped"
+        } else if !self.snap.is_fresh() {
+            "Waiting for the agent"
+        } else if self.snap.apps_state == AppsServiceState::Error {
+            "Capture unavailable"
+        } else {
+            "Waiting for traffic counters"
+        };
         let proc_cell = self.kpi_cell(
             "RUNNING PROCESSES",
             format!("{total_procs}"),
-            if self.snap.is_fresh() && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting { format!("{net_procs} with measured traffic") } else { "App traffic unavailable".into() },
+            if capture_live { format!("{net_procs} with measured traffic") } else { "App rates unavailable".into() },
             cx.theme().primary,
             IconName::Layers,
             cx,
@@ -2234,7 +2488,7 @@ impl OmniStudio {
         let ram_cell = self.kpi_cell(
             "PROCESS WORKING SET",
             format::bytes(total_ram),
-            format!("{} / {}", format::bytes(latest.ram_used_bytes), format::bytes(latest.ram_total_bytes)),
+            "Includes memory shared by processes".into(),
             cx.theme().green,
             IconName::MemoryStick,
             cx,
@@ -2259,7 +2513,7 @@ impl OmniStudio {
         let kpi_band = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 1240.0 {
+            .child(if vw >= 950.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()
@@ -2298,48 +2552,46 @@ impl OmniStudio {
 
         v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
             .p(pad)
             .gap(gap)
             .child(page_header(
-                "SYSTEM PROCESSES, SERVICES & ETW TRAFFIC",
+                "Inspect running apps, services and traffic",
+                IconName::Layers,
                 "Apps & Processes",
                 h_flex()
                     .gap_2()
                     .items_center()
                     .flex_wrap()
-                    .child(if self.snap.is_fresh() && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting {
-                        meta_chip(&format!("{shown} shown · ETW live"), Some(cx.theme().green), cx)
-                    } else if self.svc_running {
-                        meta_chip(&format!("{shown} shown · Capture unavailable"), Some(cx.theme().yellow), cx)
-                    } else {
-                        meta_chip(&format!("{shown} shown · Capture off"), Some(cx.theme().primary), cx)
-                    })
+                    .child(meta_chip(&format!("{shown} shown · {capture_status}"),
+                        Some(if capture_live { cx.theme().green } else { cx.theme().yellow }), cx))
                     .child(
                         Button::new("act-open-hud")
                             .outline()
                             .small()
                             .icon(IconName::Command)
-                            .label("Command HUD")
+                            .label("Command Palette")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_palette(cx))),
                     )
-                    .when(!self.svc_installed, |bar| {
+                    .when(!self.svc_installed || !self.svc_running, |bar| {
+                        let action = if !self.svc_installed { "install" } else { "start" };
+                        let label = if self.service_busy {
+                            "Working..."
+                        } else if !self.svc_installed {
+                            "Install ETW Service"
+                        } else {
+                            "Start ETW Service"
+                        };
                         bar.child(
                             Button::new("enable-etw")
                                 .small()
                                 .primary()
                                 .icon(IconName::Shield)
-                                .label("Install ETW Service")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.status_toast = Some(match manage_service_elevated(true) {
-                                        Ok(()) => "Telemetry Service installed".into(),
-                                        Err(e) => e,
-                                    });
-                                    let (inst, run) = is_telemetry_service_running();
-                                    this.svc_installed = inst;
-                                    this.svc_running = run;
-                                    cx.notify();
+                                .label(label)
+                                .disabled(self.service_busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_service_action(action, cx);
                                 })),
                         )
                     })
@@ -2699,7 +2951,7 @@ impl OmniStudio {
                                                 .child(if q_len > 0 {
                                                     "No items match your search"
                                                 } else if self.activity_mode == ActivityTabMode::NetworkActive {
-                                                    "No active network transfers right now"
+                                                    if capture_live { "No measured transfers right now" } else { capture_status }
                                                 } else {
                                                     "Scanning running processes..."
                                                 }),
@@ -2712,8 +2964,10 @@ impl OmniStudio {
                                                     "Clear the filter box or search by name, service ID, or PID."
                                                 } else if self.activity_mode == ActivityTabMode::NetworkActive && !self.svc_installed {
                                                     "Install the Windows Telemetry Service or switch to All Processes."
+                                                } else if self.activity_mode == ActivityTabMode::NetworkActive {
+                                                    if capture_live { "Apps appear here when a transfer is measured." } else { "All Processes still shows CPU and memory usage." }
                                                 } else {
-                                                    "Click a row to inspect details, End Task, or manage services."
+                                                    "Refresh the list to check for changes."
                                                 }),
                                         ),
                                 ),
@@ -2725,6 +2979,20 @@ impl OmniStudio {
 
 impl Render for OmniStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let radius = self.cfg.pill_appearance.radius;
+        if self.applied_pill_radius != radius {
+            self.applied_pill_radius = radius;
+            self.pill_radius_slider.update(cx, |slider, cx| slider.set_value(f32::from(radius), window, cx));
+        }
+        if let Some(page)=self.pending_navigation.take() {
+            self.page=page;
+            self.scroll.reset();
+            if page==StudioPage::History { self.reload_history(); }
+            if page==StudioPage::Activity { self.refresh_activity_snapshot(cx); }
+            if page==StudioPage::Diagnostics { self.refresh_diagnostics(cx); }
+            window.activate_window();
+        }
+
         if self.pending_ping_sync {
             self.pending_ping_sync = false;
             let next_t = self.cfg.ping_target.clone();
@@ -2753,6 +3021,7 @@ impl Render for OmniStudio {
         }
         self.kick_sidebar_anim(window, cx);
         let compact_sidebar = self.sidebar_collapsed;
+        let content_width = (vw - studio_sidebar_width(self.sidebar_t)).min(STUDIO_CONTENT_MAX);
         let dither = self.dither_tex.clone();
         let ambient_accent = cx.theme().primary;
         let latest = self.snap.latest().unwrap_or_default();
@@ -2824,13 +3093,15 @@ impl Render for OmniStudio {
                             .overflow_hidden()
                             .gap_2()
                             .items_center()
-                            .child(brand_mark(18.0, cx.theme().primary))
+                            .h_full()
+                            .child(div().h_full().flex().items_center().child(brand_mark(17.0)))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
                                     .flex_shrink_0()
+                                    .line_height(px(17.0))
                                     .child("OmniMeter"),
                             )
                             .when(vw >= 600.0, |bar| {
@@ -2880,7 +3151,7 @@ impl Render for OmniStudio {
                     .overflow_hidden()
                     .child({
                         let t = self.sidebar_t;
-                        let sidebar_w = 64.0 + (224.0 - 64.0) * t;
+                        let sidebar_w = studio_sidebar_width(t);
                         let label_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
                         let collapsed_pill_alpha = (1.0 - t * 1.35).clamp(0.0, 1.0);
                         let show_labels = t > 0.16;
@@ -2952,7 +3223,7 @@ impl Render for OmniStudio {
                                         .id(("omni-nav-item", pg as usize))
                                         .cursor_pointer()
                                         .w_full()
-                                        .h(px(36.))
+                                        .h(px(40.))
                                         .rounded_lg()
                                         .border_1()
                                         .border_color(row_border)
@@ -3003,7 +3274,7 @@ impl Render for OmniStudio {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .pr(px(10.))
-                                                    .text_xs()
+                                                    .text_sm()
                                                     .when(active, |d| d.font_semibold())
                                                     .when(!active, |d| d.font_medium())
                                                     .text_color(text_col)
@@ -3045,7 +3316,7 @@ impl Render for OmniStudio {
                                                 .text_color(cx.theme().muted_foreground.opacity(label_alpha))
                                                 .whitespace_nowrap()
                                                 .truncate()
-                                                .child("SYSTEM STUDIO"),
+                                                .child("WORKSPACE"),
                                         )
                                     })
                                     .child(
@@ -3068,7 +3339,7 @@ impl Render for OmniStudio {
                                             ),
                                     ),
                             )
-                            .child(render_group("Observatory", telemetry_nav.to_vec(), cx))
+                            .child(render_group("Monitoring", telemetry_nav.to_vec(), cx))
                             .child(div().h(px(8.)))
                             .child(render_group("Studio", studio_nav.to_vec(), cx))
                             .child(div().flex_1())
@@ -3138,7 +3409,7 @@ impl Render for OmniStudio {
                                                     .gap_1p5()
                                                     .items_center()
                                                     .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(sync_col))
-                                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(if fresh { "Live Sync" } else { "Standby" })),
+                                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(if fresh { "Live telemetry" } else { "Standby" })),
                                             )
                                             .child(
                                                 div()
@@ -3150,7 +3421,7 @@ impl Render for OmniStudio {
                                                     .font_features(tabular_nums())
                                                     .font_medium()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(if fresh && latest.valid_mask & omnimeter_ipc::shm::VALID_PING != 0 { format::latency(latest.ping_ms) } else { "—".into() }),
+                                                    .child(latest.ping_for_target(&self.cfg.ping_target).filter(|_| fresh).map(format::latency).unwrap_or_else(|| "—".into())),
                                             ),
                                     )
                                     .child(
@@ -3248,31 +3519,32 @@ impl Render for OmniStudio {
                                             .w_full()
                                             .min_h_full()
                                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                                                this.scroll.on_wheel(ev, window, cx, |s| &mut s.scroll);
+                                                if this.cfg.animations {
+                                                    this.scroll.on_wheel(ev, window, cx, |s| &mut s.scroll);
+                                                }
                                             }))
                                             .map(|this| match self.page {
-                                                StudioPage::Overview | StudioPage::Hardware if !fresh => this.child(
-                                                    v_flex().p_6().gap_3().items_start()
+                                                StudioPage::Overview if !fresh => this.child(
+                                                    surface_card(cx).m_6().max_w(px(580.)).items_start()
+                                                        .child(accent_icon(IconName::Activity, cx.theme().yellow, 42.0))
                                                         .child(div().text_2xl().font_semibold().child(if self.snap.samples.is_empty() { "Waiting for telemetry" } else { "Telemetry interrupted" }))
                                                         .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Studio will resume live readings when the agent publishes a sample."))
                                                         .child(h_flex().gap_2().flex_wrap()
                                                             .child(Button::new("offline-start").primary().small().label("Start agent")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                                    let launch = std::env::current_exe().and_then(|exe| std::process::Command::new(exe.with_file_name("omnimeter.exe")).arg("--background").spawn());
-                                                                    this.status_is_err = launch.is_err();
-                                                                    this.status_toast = launch.err().map(|e| format!("Could not start the agent: {e}"));
+                                                                    this.launch_agent();
                                                                     cx.notify();
                                                                 })))
                                                             .child(Button::new("offline-history").outline().small().label("View usage history")
                                                             .on_click(cx.listener(|this, _, _, cx| { this.page = StudioPage::History; this.reload_history(); cx.notify(); }))))
                                                 ),
-                                                StudioPage::Overview => this.child(self.render_overview(vw, cx)),
-                                                StudioPage::Activity => this.child(self.render_activity(vw, vh, cx)),
-                                                StudioPage::Hardware => this.child(self.render_hardware(vw, cx)),
-                                                StudioPage::History => this.child(self.render_history(vw, cx)),
-                                                StudioPage::Diagnostics => this.child(self.render_diagnostics(vw, cx)),
-                                                StudioPage::Designer => this.child(self.render_designer(vw, cx)),
-                                                StudioPage::Settings => this.child(self.render_settings(vw, cx)),
+                                                StudioPage::Overview => this.child(self.render_overview(content_width, cx)),
+                                                StudioPage::Activity => this.child(self.render_activity(content_width, vh, cx)),
+                                                StudioPage::Hardware => this.child(self.render_hardware(content_width, cx)),
+                                                StudioPage::History => this.child(self.render_history(content_width, cx)),
+                                                StudioPage::Diagnostics => this.child(self.render_diagnostics(content_width, cx)),
+                                                StudioPage::Designer => this.child(self.render_designer(content_width, cx)),
+                                                StudioPage::Settings => this.child(self.render_settings(content_width, cx)),
                                             }),
                                     ),
                             )
@@ -3288,32 +3560,34 @@ impl Render for OmniStudio {
             )
             // Global In-Window Command Palette Modal Overlay (Smooth fade/slide open & close; Ctrl+K, Esc, backdrop, or [X])
             .when(self.palette_open || self.palette_t > 0.01, |root| {
-                let ease = 1.0 - (1.0 - self.palette_t.clamp(0.0, 1.0)).powi(3);
-                let modal_w = (vw - 48.0).clamp(400.0, 720.0);
-                let modal_h = (vh - 72.0).clamp(450.0, 580.0);
+                let t = self.palette_t.clamp(0.0, 1.0);
+                let ease = t * t * (3.0 - 2.0 * t);
+                let modal_w = (vw - 32.0).clamp(400.0, 760.0);
+                let modal_h = (vh - 56.0).clamp(360.0, 620.0);
                 let view_insp = cx.entity().clone();
                 let view_query = cx.entity().clone();
                 root.child(
                     div()
                         .id("palette-backdrop")
+                        .occlude()
                         .absolute()
-                        .top(px(34.))
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
+                        .inset_0()
                         .bg(cx.theme().background.opacity(0.68 * ease))
                         .flex()
                         .justify_center()
                         .items_start()
-                        .pt(px(14.0 + 18.0 * ease))
-                        .on_click(cx.listener(|this, _, _, cx| this.close_palette(cx)))
+                        .pt(px(58.0 + 8.0 * (1.0 - ease)))
                         .child(
                             div()
                                 .id("palette-dialog-box")
                                 .w(px(modal_w))
                                 .h(px(modal_h))
                                 .opacity(ease.max(0.02))
-                                .on_click(|_, _, _| {})
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    if this.palette_open {
+                                        this.close_palette(cx);
+                                    }
+                                }))
                                 .child(build_palette_panel(
                                     PalettePanelData {
                                         cmd_state: &self.palette_cmd,
@@ -3344,6 +3618,16 @@ impl Render for OmniStudio {
                         ),
                 )
             })
+            .when(latest.storage_status != 0, |root| root.child(
+                div().px_4().py_2().text_sm().text_color(cx.theme().red)
+                    .child(if latest.storage_status == 2 {
+                        "History storage unavailable. History recording is paused until space or access is restored."
+                    } else if latest.storage_status == 3 {
+                        "Some history records need recovery. New history is saving. See the .pending folder in the data directory."
+                    } else {
+                        "History writes are pending. OmniMeter is retrying storage."
+                    })
+            ))
             // Clean Status Notification Bar
             .when_some(self.status_toast.clone(), |this, msg| {
                 let dot_col = if self.status_is_err { cx.theme().red } else { cx.theme().green };
@@ -3375,6 +3659,35 @@ impl Render for OmniStudio {
     }
 }
 
+fn set_windows_icon(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        for (slot, x, y) in [(ICON_SMALL, SM_CXSMICON, SM_CYSMICON), (ICON_BIG, SM_CXICON, SM_CYICON)] {
+            // Integer resource ID 1 is the shared icon embedded in all OmniMeter executables.
+            let resource = PCWSTR(std::ptr::without_provenance(1));
+            if let Ok(icon) = LoadImageW(module, resource, IMAGE_ICON,
+                GetSystemMetricsForDpi(x, dpi), GetSystemMetricsForDpi(y, dpi), LR_SHARED)
+            {
+                SendMessageW(hwnd, WM_SETICON, WPARAM(slot as usize), LPARAM(icon.0 as isize));
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_hud = args.iter().any(|a| a == "--hud");
@@ -3385,8 +3698,38 @@ fn main() {
         .map(|s| StudioPage::from_name(s))
         .unwrap_or(StudioPage::Overview);
 
+    let instance_lock = if !is_hud {
+        omnimeter_ipc::locking::SharedLock::new(&format!("Local\\OmniMeter.Studio{}",omnimeter_ipc::instance_suffix()))
+    } else { None };
+    let _instance_guard = if !is_hud {
+        let Some(lock)=instance_lock.as_ref() else {
+            omnimeter_core::sys::log("Could not open Studio instance lock");
+            return;
+        };
+        match lock.acquire() {
+            Some(guard)=>Some(guard),
+            None=>{
+                for _ in 0..20 {
+                    if control::request_studio(page).is_ok_and(|r|r.ok) { return; }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                omnimeter_core::sys::log("Existing Studio did not accept navigation");
+                return;
+            }
+        }
+    } else { None };
+    if !is_hud {
+        control::spawn_studio_server(|page| {
+            match STUDIO_NAVIGATION.lock() {
+                Ok(mut pending)=>{*pending=Some(page);control::ControlReply::ok("Studio navigation requested")}
+                Err(_)=>control::ControlReply::err("Studio navigation unavailable"),
+            }
+        });
+    }
+
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
+        cx.set_app_identity(omnimeter_core::sys::APP_USER_MODEL_ID, "OmniMeter");
         let _ = cx.text_system().add_fonts(
             omnimeter_core::fonts::bundled_fonts()
                 .into_iter()
@@ -3426,6 +3769,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::centered(None, size(px(710.), px(580.)), cx)),
                 window_min_size: Some(size(px(480.), px(440.))),
                 kind: WindowKind::PopUp,
+                window_background: gpui_kit::WindowBackgroundAppearance::Transparent,
                 titlebar: None,
                 focus: true,
                 ..Default::default()
@@ -3433,8 +3777,22 @@ fn main() {
             let _ = gpui_kit::open_window(opts, cx, |window, cx| {
                 window.activate_window();
                 window.set_window_title(HUD_WINDOW_TITLE);
+                set_windows_icon(window);
                 theme_engine::apply_preset(cfg.theme, Some(window), cx);
                 let view = cx.new(|cx| RaycastHud::new(snap, window, cx));
+                view.update(cx, |view, cx| {
+                    cx.observe_window_activation(window, |view, window, cx| {
+                        if !window.is_window_active() {
+                            view.start_close(window, cx);
+                        }
+                    })
+                    .detach();
+                    view.load_initial_results(cx);
+                });
+                let close_view = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    close_view.update(cx, |view, cx| view.start_close(window, cx)).is_err()
+                });
                 let weak = view.downgrade();
                 cx.spawn(async move |cx| {
                     let mut reader = BusReader::open();
@@ -3469,6 +3827,7 @@ fn main() {
             let _ = gpui_kit::open_window(opts, cx, |window, cx| {
                 window.activate_window();
                 window.set_window_title("OmniMeter");
+                set_windows_icon(window);
                 theme_engine::apply_preset(cfg.theme, Some(window), cx);
                 cx.new(|cx| OmniStudio::new(page, window, cx))
             });

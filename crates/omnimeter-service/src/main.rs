@@ -106,6 +106,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--install") => std::process::exit(scm::install() as i32),
+        Some("--start") => std::process::exit(scm::start() as i32),
         Some("--uninstall") => std::process::exit(scm::uninstall() as i32),
         Some("--run") => {
             let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(15);

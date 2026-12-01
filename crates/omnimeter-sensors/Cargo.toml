@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 omnimeter-core = { workspace = true }
 omnimeter-ipc = { workspace = true }
-windows = { workspace = true }
+windows = { workspace = true, features = ["Wdk_Graphics_Direct3D", "Win32_System_Wmi"] }

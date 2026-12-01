@@ -186,7 +186,6 @@ pub struct NetSampler {
 }
 
 const REFRESH_EVERY: Duration = Duration::from_secs(6);
-const MAX_PLAUSIBLE: f64 = 12.5e9; // 100 Gbit/s sanity guard
 
 impl Default for NetSampler {
     fn default() -> Self {
@@ -274,10 +273,15 @@ impl NetSampler {
         for &luid in &self.active {
             let Some((r, t)) = counters(luid) else { self.prev.remove(&luid); continue };
             if let Some(&(pr, pt, prev_at)) = self.prev.get(&luid) {
-                let adapter_dt = now.duration_since(prev_at).as_secs_f64().max(0.05);
-                let dr = r.saturating_sub(pr);
-                let dt_ = t.saturating_sub(pt);
-                if (dr as f64) / adapter_dt < MAX_PLAUSIBLE && (dt_ as f64) / adapter_dt < MAX_PLAUSIBLE {
+                let adapter_dt = now.duration_since(prev_at).as_secs_f64();
+                if r < pr || t < pt {
+                    // A reset invalidates this interval; the new counters are the next baseline.
+                    self.prev.insert(luid, (r, t, now));
+                    continue;
+                }
+                let dr = r - pr;
+                let dt_ = t - pt;
+                if adapter_dt > 0.0 {
                     observed += 1;
                     reading.down_bps += dr as f64 / adapter_dt;
                     reading.rx += dr;
@@ -306,5 +310,53 @@ pub fn selection_label(sel: &Connection, active: &[&Adapter]) -> (String, String
             Some(a) => (a.name.clone(), a.description.clone()),
             None => ("No connection".into(), "Waiting for a network".into()),
         },
+    }
+}
+
+#[cfg(test)]
+mod live_counter_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a connected Windows network adapter"]
+    fn selected_adapter_bytes_match_windows_counter_bounds() {
+        let adapter = list_adapters()
+            .into_iter()
+            .find(|a| a.up && matches!(a.kind, AdapterKind::Ethernet | AdapterKind::WiFi))
+            .expect("active adapter");
+        let selection = Connection::Adapter {
+            id: adapter.id,
+            name: adapter.name,
+        };
+        let mut sampler = NetSampler::new();
+        let mut before = counters(adapter.luid).unwrap();
+        assert!(!sampler.sample(&selection).measured);
+        let mut after = counters(adapter.luid).unwrap();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_secs(1));
+            let next_before = counters(adapter.luid).unwrap();
+            let sample = sampler.sample(&selection);
+            let next_after = counters(adapter.luid).unwrap();
+            assert!(sample.measured);
+            for (label, delta, low, high) in [
+                (
+                    "rx",
+                    sample.rx,
+                    next_before.0.saturating_sub(after.0),
+                    next_after.0 - before.0,
+                ),
+                (
+                    "tx",
+                    sample.tx,
+                    next_before.1.saturating_sub(after.1),
+                    next_after.1 - before.1,
+                ),
+            ] {
+                println!("{label}: {delta} bytes, Windows bounds {low}..={high}");
+                assert!((low..=high).contains(&delta));
+            }
+            before = next_before;
+            after = next_after;
+        }
     }
 }

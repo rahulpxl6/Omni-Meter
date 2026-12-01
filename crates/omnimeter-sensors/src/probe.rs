@@ -17,6 +17,7 @@ use windows::Win32::NetworkManagement::WiFi::{
 pub struct ProbeStatus {
     pub target: String,
     pub attempt: u64,
+    pub timestamp_ms: i64,
     pub completed: Option<std::time::Instant>,
     pub replied: bool,
     pub rtt_ms: f32,
@@ -27,6 +28,26 @@ pub struct ProbeStatus {
     pub wifi_link_mbps: u32,
 }
 
+/// Mean absolute RTT change for consecutive answered attempts in the window.
+pub fn reply_jitter(attempts: &[f32]) -> Option<f32> {
+    let mut sum = 0.0;
+    let mut count = 0;
+    for pair in attempts.windows(2) {
+        if pair[0].is_finite() && pair[1].is_finite() {
+            sum += (pair[1] - pair[0]).abs();
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f32)
+}
+
+#[cfg(test)]
+#[test]
+fn jitter_requires_adjacent_replies() {
+    assert_eq!(reply_jitter(&[1.0, f32::NAN, 9.0]), None);
+    assert_eq!(reply_jitter(&[5.0, 5.0, f32::NAN, 12.0, 16.0]), Some(2.0));
+}
+
 pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
     let status = Arc::new(Mutex::new(ProbeStatus::default()));
     let out = status.clone();
@@ -34,7 +55,7 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
         .name("omnimeter-net-probe".into())
         .spawn(move || {
             let mut rtts: VecDeque<f32> = VecDeque::with_capacity(20);
-            let mut ok_hist: VecDeque<bool> = VecDeque::with_capacity(20);
+
             let mut tick = 0u64;
             let mut last_target = String::new();
             loop {
@@ -42,41 +63,25 @@ pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
                 let host = target.lock().map(|s| s.trim().to_owned()).unwrap_or_default();
                 if host != last_target {
                     rtts.clear();
-                    ok_hist.clear();
+
                     last_target.clone_from(&host);
                 }
                 let ip = (host.as_str(), 0).to_socket_addrs().ok().and_then(|mut addresses| {
                     addresses.find_map(|a| match a.ip() { IpAddr::V4(v4) => Some(v4), _ => None })
                 });
                 let ping = ip.and_then(|addr| icmp_ping(addr, 900));
-                ok_hist.push_back(ping.is_some());
-                if ok_hist.len() > 20 {
-                    ok_hist.pop_front();
-                }
-                if let Some(ms) = ping {
-                    rtts.push_back(ms);
-                    if rtts.len() > 20 {
-                        rtts.pop_front();
-                    }
-                }
-                let jitter = if rtts.len() >= 2 {
-                    let diffs: f32 = rtts.iter().zip(rtts.iter().skip(1)).map(|(a, b)| (a - b).abs()).sum();
-                    diffs / (rtts.len() - 1) as f32
-                } else {
-                    0.0
-                };
-                let losses = ok_hist.iter().filter(|&&ok| !ok).count();
-                let loss_pct = if ok_hist.is_empty() {
-                    0.0
-                } else {
-                    (losses as f32 / ok_hist.len() as f32) * 100.0
-                };
+                rtts.push_back(ping.unwrap_or(f32::NAN));
+                if rtts.len() > 20 { rtts.pop_front(); }
+                let jitter = reply_jitter(rtts.make_contiguous()).unwrap_or(f32::NAN);
+                let losses = rtts.iter().filter(|rtt| !rtt.is_finite()).count();
+                let loss_pct = losses as f32 * 100.0 / rtts.len() as f32;
                 let wifi = if tick % 3 == 1 { query_wifi() } else { None };
                 if let Ok(mut st) = out.lock() {
                     st.replied = ping.is_some();
                     st.rtt_ms = ping.unwrap_or(0.0);
                     st.target = host;
                     st.attempt = tick;
+                    st.timestamp_ms = chrono::Utc::now().timestamp_millis();
                     st.completed = Some(std::time::Instant::now());
                     st.jitter_ms = jitter;
                     st.loss_pct = loss_pct;

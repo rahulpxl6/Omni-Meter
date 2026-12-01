@@ -47,7 +47,10 @@ pub struct AppTracker {
     generation: Option<u64>,
     prev: HashMap<(u32, u64, u64), PrevFlow>,
     prev_adapters: HashMap<u64, ByteCounters>,
-    prev_sample: Option<Instant>,
+    prev_sample_ms: Option<i64>,
+    live_scope: Option<(Connection, Vec<u64>, bool)>,
+    last_live: Vec<LiveApp>,
+    last_wan_rates: Option<[f32; 2]>,
     own_session: u32,
     stale_since: Option<Instant>,
     pub state: AppsServiceState,
@@ -73,7 +76,10 @@ impl AppTracker {
             generation: None,
             prev: HashMap::new(),
             prev_adapters: HashMap::new(),
-            prev_sample: None,
+            prev_sample_ms: None,
+            live_scope: None,
+            last_live: Vec::new(),
+            last_wan_rates: None,
             own_session,
             stale_since: None,
             state: AppsServiceState::Off,
@@ -91,18 +97,18 @@ impl AppTracker {
             return AppTraffic::default();
         };
         if !reader.read(&mut self.snap) {
-            self.prev_sample = None;
+            self.prev_sample_ms = None;
             self.state = AppsServiceState::Error;
             return AppTraffic::default();
         }
         if self.snap.error != 0 {
-            self.prev_sample = None;
+            self.prev_sample_ms = None;
             self.state = AppsServiceState::Error;
             return AppTraffic::default();
         }
         if !self.snap.is_fresh() {
             self.state = AppsServiceState::Error;
-            self.prev_sample = None;
+            self.prev_sample_ms = None;
             let since = *self.stale_since.get_or_insert_with(Instant::now);
             if since.elapsed() > Duration::from_secs(10) {
                 self.reader = None;
@@ -113,19 +119,41 @@ impl AppTracker {
         self.stale_since = None;
         self.state = AppsServiceState::Counting;
         self.events_lost = self.snap.events_lost;
+        self.consume_snapshot(conn, luids, internet_only)
+    }
 
+    fn consume_snapshot(&mut self, conn: &Connection, luids: &[u64], internet_only: bool) -> AppTraffic {
         let now = Instant::now();
-        let counting = self.generation == Some(self.snap.generation) && self.prev_sample.is_some();
-        if self.generation.is_some_and(|g| g != self.snap.generation) {
+        let same_generation = self.generation == Some(self.snap.generation);
+        let same_scope = self.live_scope.as_ref().is_some_and(|(previous, adapters, wan)| {
+            previous == conn && adapters == luids && *wan == internet_only
+        });
+        let updated_ms = self.snap.updated_ms;
+        if same_generation && same_scope && self.prev_sample_ms == Some(updated_ms) {
+            return AppTraffic {
+                wan_rates: self.last_wan_rates,
+                live: self.last_live.clone(),
+                ..AppTraffic::default()
+            };
+        }
+        if !same_generation {
             self.prev.clear();
             self.prev_adapters.clear();
         }
         self.generation = Some(self.snap.generation);
-        let dt = self
-            .prev_sample
-            .replace(now)
-            .map_or(1.0, |p| now.duration_since(p).as_secs_f64())
-            .max(0.05);
+        let previous_ms = self.prev_sample_ms.replace(updated_ms);
+        let same_adapter_selection = self.live_scope.as_ref().is_some_and(|(previous, adapters, _)| {
+            previous == conn && adapters == luids
+        });
+        if !same_scope {
+            self.live_scope = Some((conn.clone(), luids.to_vec(), internet_only));
+        }
+        let elapsed = previous_ms.map_or(0, |previous| updated_ms.saturating_sub(previous));
+        let counting = same_generation && same_adapter_selection && (1..=5000).contains(&elapsed);
+        // A delayed update within one archive minute still has exact cumulative bytes.
+        let same_minute = previous_ms.is_some_and(|ms| ms.div_euclid(60_000) == updated_ms.div_euclid(60_000));
+        let archive = counting || (same_generation && same_adapter_selection && elapsed > 0 && same_minute);
+        let dt = if counting { elapsed as f64 / 1000.0 } else { 1.0 };
 
         let include_unresolved = matches!(conn, Connection::All) && !luids.is_empty();
         let mut wan_rx = 0u64;
@@ -135,14 +163,14 @@ impl AppTracker {
                 .prev_adapters
                 .insert(a.luid, a.internet)
                 .unwrap_or_default();
-            if counting && (luids.contains(&a.luid) || (a.luid == 0 && include_unresolved)) {
+            if archive && (luids.contains(&a.luid) || (a.luid == 0 && include_unresolved)) {
                 let d = a.internet.since(prior);
                 wan_rx += d.rx;
                 wan_tx += d.tx;
             }
         }
-        let wan_speeds =
-            counting.then_some([(wan_rx as f64 / dt) as f32, (wan_tx as f64 / dt) as f32]);
+        let wan_speeds = (counting && !luids.is_empty())
+            .then_some([(wan_rx as f64 / dt) as f32, (wan_tx as f64 / dt) as f32]);
 
         let mut by_pid: HashMap<u32, LiveApp> = HashMap::new();
         let mut history = Vec::new();
@@ -156,13 +184,13 @@ impl AppTracker {
                     seen: now,
                 },
             );
-            let d_tot = if counting {
+            let d_tot = if archive {
                 f.total
                     .since(prior.as_ref().map_or(ByteCounters::default(), |p| p.total))
             } else {
                 ByteCounters::default()
             };
-            let d_net = if counting {
+            let d_net = if archive {
                 f.internet.since(
                     prior
                         .as_ref()
@@ -192,6 +220,7 @@ impl AppTracker {
                 wan_tx: d_net.tx,
                 ..Default::default()
             });
+            if !counting { continue; }
             let entry = by_pid.entry(f.pid).or_insert_with(|| LiveApp {
                 key,
                 pid: f.pid,
@@ -208,6 +237,8 @@ impl AppTracker {
         let mut apps: Vec<LiveApp> = by_pid.into_values().collect();
         apps.sort_by(|a, b| (b.down_bps + b.up_bps).total_cmp(&(a.down_bps + a.up_bps)));
         apps.truncate(omnimeter_ipc::shm::LIVE_APPS_CAP);
+        self.last_live.clone_from(&apps);
+        self.last_wan_rates = wan_speeds;
         AppTraffic {
             wan_rates: wan_speeds,
             wan_bytes: ByteCounters {
@@ -265,5 +296,47 @@ fn process_ram_bytes(pid: u32) -> u64 {
         .is_ok();
         let _ = CloseHandle(h);
         if ok { pmc.WorkingSetSize as u64 } else { 0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnimeter_ipc::service_table::AdapterCounters;
+
+    #[test]
+    fn rates_use_capture_interval_and_duplicate_reads_do_not_add_bytes() {
+        let mut tracker = AppTracker::new();
+        tracker.snap.generation = 1;
+        tracker.snap.updated_ms = 1000;
+        tracker.snap.adapters.push(AdapterCounters {
+            luid: 7,
+            internet: ByteCounters { rx: 100, tx: 10 },
+        });
+        let scope = Connection::Auto;
+        assert!(tracker.consume_snapshot(&scope, &[7], true).wan_rates.is_none());
+
+        tracker.snap.updated_ms = 3000;
+        tracker.snap.adapters[0].internet.rx = 4100;
+        let new = tracker.consume_snapshot(&scope, &[7], true);
+        assert_eq!(new.wan_rates, Some([2000.0, 0.0]));
+        assert_eq!(new.wan_bytes.rx, 4000);
+        let repeated = tracker.consume_snapshot(&scope, &[7], true);
+        assert_eq!(repeated.wan_rates, new.wan_rates);
+        assert_eq!(repeated.wan_bytes.rx, 0);
+
+        tracker.snap.updated_ms = 11000;
+        tracker.snap.adapters[0].internet.rx += 8192;
+        let delayed = tracker.consume_snapshot(&scope, &[7], true);
+        assert_eq!(delayed.wan_bytes.rx, 8192);
+        assert!(delayed.wan_rates.is_none());
+        assert_eq!(tracker.consume_snapshot(&scope, &[7], true).wan_bytes.rx, 0);
+        tracker.snap.updated_ms = 12000;
+        tracker.snap.adapters[0].internet.rx += 500;
+        assert_eq!(tracker.consume_snapshot(&scope, &[7], false).wan_bytes.rx, 500);
+
+        assert!(tracker.consume_snapshot(&scope, &[8], true).wan_rates.is_none());
+        tracker.snap.updated_ms = 4000;
+        assert!(tracker.consume_snapshot(&scope, &[], true).wan_rates.is_none());
     }
 }
