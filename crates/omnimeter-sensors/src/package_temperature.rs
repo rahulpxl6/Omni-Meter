@@ -10,7 +10,7 @@ use windows::Win32::System::Wmi::{
 };
 
 pub struct CpuPackageReader {
-    value: Arc<Mutex<Option<(Instant, f32)>>>,
+    value: Arc<Mutex<Option<(Instant, f32, u32)>>>,
     _stop: mpsc::Sender<()>,
 }
 
@@ -25,15 +25,17 @@ impl CpuPackageReader {
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
                     return;
                 }
-                let mut service: Option<IWbemServices> = None;
+                let mut service: Option<(IWbemServices, u32)> = None;
                 loop {
                     let started = Instant::now();
                     if service.is_none() {
                         service = connect();
                     }
-                    let reading = service.as_ref().and_then(read);
+                    let reading = service
+                        .as_ref()
+                        .and_then(|(svc, src)| read(svc).map(|c| (c, *src)));
                     if let Ok(mut slot) = output.lock() {
-                        *slot = reading.map(|c| (started, c));
+                        *slot = reading.map(|(c, src)| (started, c, src));
                     }
                     if reading.is_none() {
                         service = None;
@@ -54,12 +56,18 @@ impl CpuPackageReader {
     }
 
     pub fn latest(&self) -> Option<(f32, i64)> {
-        let (at, temp) = (*self.value.lock().ok()?)?;
+        let (temp, ts, _) = self.latest_with_source()?;
+        Some((temp, ts))
+    }
+
+    pub fn latest_with_source(&self) -> Option<(f32, i64, u32)> {
+        let (at, temp, src) = (*self.value.lock().ok()?)?;
         let age = at.elapsed();
         (age < Duration::from_secs(5)).then(|| {
             (
                 temp,
                 chrono::Utc::now().timestamp_millis() - age.as_millis() as i64,
+                src,
             )
         })
     }
@@ -71,26 +79,32 @@ impl Default for CpuPackageReader {
     }
 }
 
-fn connect() -> Option<IWbemServices> {
+fn connect() -> Option<(IWbemServices, u32)> {
     unsafe {
         let locator: IWbemLocator =
             CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
-        locator
-            .ConnectServer(
-                &BSTR::from(r"ROOT\LibreHardwareMonitor"),
+        for (ns, code) in [
+            (r"ROOT\LibreHardwareMonitor", 2u32),
+            (r"ROOT\OpenHardwareMonitor", 3u32),
+        ] {
+            if let Ok(svc) = locator.ConnectServer(
+                &BSTR::from(ns),
                 None,
                 None,
                 None,
                 0,
                 None,
                 None,
-            )
-            .ok()
+            ) {
+                return Some((svc, code));
+            }
+        }
+        None
     }
 }
 
 fn read(service: &IWbemServices) -> Option<f32> {
-    let query = "SELECT Parent,Name,Value FROM Sensor WHERE SensorType='Temperature' AND (Name='CPU Package' OR Name='Core (Tctl/Tdie)')";
+    let query = "SELECT Parent,Name,Value FROM Sensor WHERE SensorType='Temperature' AND (Name='CPU Package' OR Name='CPU Package (PECI)' OR Name='Core (Tctl/Tdie)')";
     unsafe {
         let rows = service
             .ExecQuery(
@@ -132,7 +146,7 @@ fn read(service: &IWbemServices) -> Option<f32> {
 fn is_package(parent: &str, name: &str) -> bool {
     matches!(
         (parent, name),
-        ("/intelcpu/0", "CPU Package") | ("/amdcpu/0", "Core (Tctl/Tdie)")
+        ("/intelcpu/0", "CPU Package" | "CPU Package (PECI)") | ("/amdcpu/0", "Core (Tctl/Tdie)")
     )
 }
 
@@ -140,6 +154,7 @@ fn is_package(parent: &str, name: &str) -> bool {
 #[test]
 fn recognizes_only_package_sensors_on_the_primary_cpu() {
     assert!(is_package("/intelcpu/0", "CPU Package"));
+    assert!(is_package("/intelcpu/0", "CPU Package (PECI)"));
     assert!(is_package("/amdcpu/0", "Core (Tctl/Tdie)"));
     assert!(!is_package("/intelcpu/0", "Core Max"));
     assert!(!is_package("/gpu-nvidia/0", "CPU Package"));

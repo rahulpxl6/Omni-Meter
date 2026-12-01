@@ -126,10 +126,10 @@ impl Sampler {
                     let mut package_source = u32::from(therm_r.cpu_temp_c > 0.0);
                     if package_source == 0 {
                         let reader = package_reader.get_or_insert_with(omnimeter_sensors::package_temperature::CpuPackageReader::new);
-                        if let Some((temp, observed)) = reader.latest() {
+                        if let Some((temp, observed, src)) = reader.latest_with_source() {
                             therm_r.cpu_temp_c = temp;
                             package_timestamp = observed;
-                            package_source = 2;
+                            package_source = src;
                         }
                     }
                     if now - disk.temperature_timestamp_ms > 15000 {

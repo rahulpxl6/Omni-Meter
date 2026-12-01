@@ -131,6 +131,7 @@ pub(super) fn live_series(
                 })
                 .unwrap_or_default();
             ChartPoint {
+                ts_ms: ts,
                 t,
                 down_mb: b.mean(0),
                 up_mb: b.mean(1),

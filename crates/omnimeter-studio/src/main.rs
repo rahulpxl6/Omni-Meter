@@ -23,7 +23,7 @@ mod theme_engine;
 use app_icons::AppIconCache;
 use brand::{brand_mark, studio_app_icon, tabular_nums, usage_accent};
 use charts::{ChartSeries, TelemetryAreaChart};
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::CommandState;
@@ -40,9 +40,9 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizabl
 use gpui_kit::prelude::*;
 use gpui_kit::{
     actions, canvas, div, px, size, App, Bounds, ClipboardItem, Context, Div, ElementId, Entity,
-    FocusHandle, Hsla, IntoElement, KeyBinding, Keystroke, ParentElement, Pixels, Point, Render,
-    RenderImage, ScrollEvent, Stateful, Styled, Subscription, Window, WindowBounds, WindowKind,
-    WindowOptions,
+    FocusHandle, Hsla, IntoElement, KeyBinding, Keystroke, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, Stateful, Styled,
+    Subscription, Window, WindowBounds, WindowKind, WindowOptions,
 };
 use hud::{
     build_app_groups, build_palette_panel, next_theme_preset, AppGroupSummary, CloseHud,
@@ -56,12 +56,13 @@ use omnimeter_ipc::service_table::{SERVICE_EXE, SERVICE_NAME};
 use omnimeter_ipc::shm::{BusReader, BusSnapshot, StudioPage};
 use omnimeter_sensors::network::{self, Adapter};
 use omnimeter_sensors::processes::{
-    self, ProcessEntry, ProcessMonitor, ServiceAction, ServiceEntry, ServiceState,
+    self, summarize_self_cost, OmniSelfCost, ProcessEntry, ProcessMonitor, ServiceAction,
+    ServiceEntry, ServiceState,
 };
 use omnimeter_sensors::sockets::{self, TcpSocketRow};
 use omnimeter_storage::{self as tsdb, AppHistoryRow, PeriodRow};
 use smol::Timer;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -208,11 +209,33 @@ pub(crate) fn shutdown_all_processes() {
 
 #[derive(Clone)]
 pub(crate) struct ChartPoint {
+    ts_ms: i64,
     t: String,
     down_mb: f64,
     up_mb: f64,
     cpu_pct: f64,
     gpu_pct: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PinnedSpike {
+    pub(crate) index: usize,
+    pub(crate) ts_ms: i64,
+    pub(crate) label: String,
+    pub(crate) down_bps: f64,
+    pub(crate) up_bps: f64,
+    pub(crate) scope: &'static str,
+    pub(crate) adapter: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketFilter {
+    All,
+    TcpV4,
+    TcpV6,
+    Udp,
+    Established,
+    Listening,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -625,9 +648,14 @@ pub(crate) struct OmniStudio {
     pub(crate) activity_search: Entity<InputState>,
     pub(crate) socket_search: Entity<InputState>,
     pub(crate) socket_limit: usize,
+    pub(crate) socket_filter: SocketFilter,
+    pub(crate) selected_socket: Option<TcpSocketRow>,
+    pub(crate) rdns_cache: HashMap<String, String>,
+    pub(crate) rdns_busy: bool,
     pub(crate) ping_input: Entity<InputState>,
     pub(crate) hist_scale: HistScale,
     pub(crate) hist_anchor: NaiveDate,
+    pub(crate) hist_pinned_hour: Option<u32>,
     pub(crate) hist_rows: Vec<PeriodRow>,
     history_icons_checked: Option<Instant>,
     pub(crate) history_day_total: Option<(u64, u64)>,
@@ -642,6 +670,18 @@ pub(crate) struct OmniStudio {
     display_cpu: f32,
     display_ram: f32,
     display_gpu: f32,
+    pub(crate) display_cpu_temp: f32,
+    pub(crate) display_gpu_temp: f32,
+    pub(crate) display_soc_temp: f32,
+    pub(crate) display_board_temp: f32,
+    pub(crate) display_bat_temp: f32,
+    pub(crate) display_bat_health: f32,
+    metric_animating: bool,
+    pub(crate) pinned_spike: Option<PinnedSpike>,
+    pub(crate) net_chart_hit: Rc<(Cell<Bounds<Pixels>>, Cell<f32>)>,
+    pub(crate) self_cost: OmniSelfCost,
+    self_cost_checked: Option<Instant>,
+    pub(crate) last_render_ms: f32,
     pub(crate) proc_mon: Option<ProcessMonitor>,
     diagnostics_busy: bool,
     pub(crate) proc_snapshot: Vec<ProcessEntry>,
@@ -829,9 +869,14 @@ impl OmniStudio {
             activity_search,
             socket_search,
             socket_limit: 64,
+            socket_filter: SocketFilter::All,
+            selected_socket: None,
+            rdns_cache: HashMap::new(),
+            rdns_busy: false,
             ping_input,
             hist_scale: HistScale::Month,
             hist_anchor: Local::now().date_naive(),
+            hist_pinned_hour: None,
             hist_rows: Vec::new(),
             history_icons_checked: None,
             history_day_total: None,
@@ -846,6 +891,18 @@ impl OmniStudio {
             display_cpu: 0.0,
             display_ram: 0.0,
             display_gpu: 0.0,
+            display_cpu_temp: 0.0,
+            display_gpu_temp: 0.0,
+            display_soc_temp: 0.0,
+            display_board_temp: 0.0,
+            display_bat_temp: 0.0,
+            display_bat_health: 0.0,
+            metric_animating: false,
+            pinned_spike: None,
+            net_chart_hit: Rc::new((Cell::new(Bounds::default()), Cell::new(36.0))),
+            self_cost: OmniSelfCost::default(),
+            self_cost_checked: None,
+            last_render_ms: 0.0,
             proc_mon: Some(ProcessMonitor::default()),
             diagnostics_busy: false,
             proc_snapshot: Vec::new(),
@@ -1541,6 +1598,102 @@ impl OmniStudio {
         }).detach();
     }
 
+    pub(crate) fn jump_to_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = StudioPage::Activity;
+        self.activity_mode = ActivityTabMode::AllProcesses;
+        self.selected_pid = Some(pid);
+        self.selected_service = None;
+        self.scroll.reset();
+        self.activity_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
+        self.activity_table.update(cx, |t, cx| {
+            t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
+            t.delegate_mut().set_filter(pid.to_string());
+            t.refresh(cx);
+        });
+        self.refresh_activity_snapshot(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_socket_host(&mut self, ip: String, cx: &mut Context<Self>) {
+        if self.rdns_busy || ip == "*" || ip == "0.0.0.0" || ip == "::" || self.rdns_cache.contains_key(&ip) {
+            return;
+        }
+        self.rdns_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ip_key = ip.clone();
+            let resolved = cx
+                .background_spawn(async move { sockets::reverse_dns(&ip) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.rdns_busy = false;
+                this.rdns_cache
+                    .insert(ip_key, resolved.unwrap_or_else(|| "No PTR record".into()));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_self_cost(&mut self, cx: &mut Context<Self>) {
+        self.self_cost_checked = Some(Instant::now());
+        if let Some(mut monitor) = self.proc_mon.take() {
+            cx.spawn(async move |this, cx| {
+                let (monitor, cost) = cx
+                    .background_spawn(async move {
+                        let procs = monitor.sample(&[]);
+                        let cost = summarize_self_cost(&procs);
+                        (monitor, cost)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.proc_mon = Some(monitor);
+                    this.self_cost = cost;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn pin_chart_index(&mut self, ix: usize) {
+        let Some(pt) = self.points.get(ix) else { return };
+        let scope = if self.cfg.exclude_lan_from_live_speeds {
+            "Internet traffic"
+        } else {
+            "Interface traffic"
+        };
+        let adapter = if self.snap.iface_name.is_empty() {
+            "Active adapter".to_string()
+        } else {
+            self.snap.iface_name.clone()
+        };
+        self.pinned_spike = Some(PinnedSpike {
+            index: ix,
+            ts_ms: pt.ts_ms,
+            label: pt.t.clone(),
+            down_bps: if pt.down_mb.is_finite() { pt.down_mb * MB } else { 0.0 },
+            up_bps: if pt.up_mb.is_finite() { pt.up_mb * MB } else { 0.0 },
+            scope,
+            adapter,
+        });
+    }
+
+    pub(crate) fn open_pinned_spike_in_history(&mut self) {
+        let (date, hour) = self
+            .pinned_spike
+            .as_ref()
+            .and_then(|s| Local.timestamp_millis_opt(s.ts_ms).single())
+            .map(|dt| (dt.date_naive(), Some(dt.hour())))
+            .unwrap_or_else(|| (Local::now().date_naive(), None));
+        self.page = StudioPage::History;
+        self.hist_scale = HistScale::Day;
+        self.hist_anchor = date;
+        self.hist_pinned_hour = hour;
+        self.scroll.reset();
+        self.reload_history();
+    }
+
     pub(crate) fn reload_history(&mut self) {
         self.history_day_total = None;
         self.captured_period_bytes = 0;
@@ -1634,6 +1787,11 @@ impl OmniStudio {
         {
             self.refresh_quota_usage();
             cx.notify();
+        }
+        if self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Maintenance
+            && self.self_cost_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.refresh_self_cost(cx);
         }
         let fresh = self.snap.is_fresh();
         if self.was_fresh != fresh {
@@ -1764,23 +1922,8 @@ impl OmniStudio {
             )
     }
 
-    fn render_overview(&mut self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
+    fn render_overview(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
         let latest = self.snap.latest().unwrap_or_default();
-        let ram_target = if latest.memory_valid() && latest.ram_total_bytes > 0 {
-            (latest.ram_used_bytes as f64 / latest.ram_total_bytes as f64 * 100.0) as f32
-        } else {
-            f32::NAN
-        };
-        let ease_val = |cur: &mut f32, target: f32| {
-            if !self.cfg.animations || !target.is_finite() || !cur.is_finite() {
-                *cur = target;
-            } else {
-                *cur += (target - *cur) * 0.25;
-            }
-        };
-        ease_val(&mut self.display_cpu, if (latest.valid_mask & omnimeter_ipc::shm::VALID_CPU) != 0 { latest.cpu_pct } else { f32::NAN });
-        ease_val(&mut self.display_ram, ram_target);
-        ease_val(&mut self.display_gpu, if (latest.valid_mask & omnimeter_ipc::shm::VALID_GPU) != 0 { latest.gpu_pct } else { f32::NAN });
         let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds);
         let unit = self.cfg.unit;
         let decimals = self.cfg.decimals;
@@ -1947,6 +2090,24 @@ impl OmniStudio {
         let net_y_ceil = (peak_dn_disp.max(peak_up_disp) * 1.12).max(min_net_ceil);
         let plot_h = (vw * 0.23).clamp(170.0, 270.0);
 
+        let pinned_ix = self.pinned_spike.as_ref().and_then(|pin| {
+            self.points
+                .iter()
+                .position(|p| p.ts_ms == pin.ts_ms)
+                .or(Some(pin.index).filter(|&i| i < data.len()))
+        });
+        let peak_ix = self
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
+            .max_by(|(_, a), (_, b)| {
+                let ta = a.down_mb.max(0.0) + a.up_mb.max(0.0);
+                let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
+                ta.total_cmp(&tb)
+            })
+            .map(|(i, _)| i);
+        let chart_pts_len = data.len();
         let net_chart = v_flex()
             .gap_2()
             .child(
@@ -1972,6 +2133,19 @@ impl OmniStudio {
                                 .child(meta_chip(&format!("Peak ↓ {:.1}", peak_dn_disp), Some(cx.theme().chart_1), cx))
                                 .child(meta_chip(&format!("Peak ↑ {:.1}", peak_up_disp), Some(cx.theme().chart_2), cx)))
                             .when(!has_traffic, |row| row.child(meta_chip("No samples in this window", None, cx)))
+                            .when_some(peak_ix, |row, ix| {
+                                row.child(
+                                    Button::new("ov-pin-peak")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::Crosshair)
+                                        .label("Pin Peak")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pin_chart_index(ix);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("ov-inspect-history")
                                     .xsmall()
@@ -1979,24 +2153,88 @@ impl OmniStudio {
                                     .icon(IconName::CalendarDays)
                                     .label("Inspect in History")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = StudioPage::History;
-                                        this.hist_scale = HistScale::Day;
-                                        this.hist_anchor = Local::now().date_naive();
-                                        this.scroll.reset();
-                                        this.reload_history();
+                                        this.open_pinned_spike_in_history();
                                         cx.notify();
                                     })),
                             ),
                     ),
             )
+            .when_some(self.pinned_spike.clone(), |col, spike| {
+                col.child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .bg(cx.theme().primary.opacity(0.08))
+                        .border_1()
+                        .border_color(cx.theme().primary.opacity(0.32))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .text_xs()
+                                .child(Icon::new(IconName::Crosshair).xsmall().text_color(cx.theme().primary))
+                                .child(div().font_semibold().text_color(cx.theme().foreground).child(format!("Pinned {}", spike.label)))
+                                .child(meta_chip(&format!("↓ {}", format::speed(spike.down_bps, unit, decimals)), Some(cx.theme().chart_1), cx))
+                                .child(meta_chip(&format!("↑ {}", format::speed(spike.up_bps, unit, decimals)), Some(cx.theme().chart_2), cx))
+                                .child(div().text_color(cx.theme().muted_foreground).child(format!("{} · {}", spike.scope, spike.adapter))),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Button::new("pin-open-hist")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Open in History")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_pinned_spike_in_history();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pin-clear")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pinned_spike = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
+                    .id("ov-net-chart-hit")
+                    .cursor_pointer()
                     .w_full()
                     .h(px(plot_h))
                     .pt_1()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
+                        let plot_left = bounds.left().as_f32() + y_gap;
+                        let plot_w = (bounds.size.width.as_f32() - y_gap).max(1.0);
+                        let rel_x = ev.position.x.as_f32() - plot_left;
+                        if rel_x >= 0.0 && rel_x <= plot_w && chart_pts_len > 0 {
+                            let frac = (rel_x / plot_w).clamp(0.0, 1.0);
+                            let ix = (frac * chart_pts_len.saturating_sub(1) as f32).round() as usize;
+                            this.pin_chart_index(ix);
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         TelemetryAreaChart::new("ov-net-chart", data.clone(), |d: &ChartPoint| d.t.clone().into())
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
+                            .pinned_index(pinned_ix)
+                            .track_layout(self.net_chart_hit.clone())
                             .series(
                                 ChartSeries::new("Download", cx.theme().chart_1, 2.25, move |d: &ChartPoint| d.down_mb * scale_factor)
                                     .fill_alpha(0.28, 0.01),
@@ -3062,7 +3300,46 @@ impl Render for OmniStudio {
             window.focus(&self.root_focus, cx);
         }
         self.kick_palette_anim(window, cx);
-
+        let render_started = Instant::now();
+        let latest_for_ease = self.snap.latest().unwrap_or_default();
+        let ram_target = if latest_for_ease.memory_valid() && latest_for_ease.ram_total_bytes > 0 {
+            (latest_for_ease.ram_used_bytes as f64 / latest_for_ease.ram_total_bytes as f64 * 100.0) as f32
+        } else {
+            f32::NAN
+        };
+        let mut anim_needs_frame = false;
+        let ease_step = |cur: &mut f32, target: f32, anim_on: bool, need_next: &mut bool| {
+            if !anim_on || !target.is_finite() || !cur.is_finite() {
+                *cur = target;
+            } else {
+                let diff = target - *cur;
+                if diff.abs() <= 0.15 {
+                    *cur = target;
+                } else {
+                    *cur += diff * 0.28;
+                    *need_next = true;
+                }
+            }
+        };
+        ease_step(&mut self.display_cpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_CPU) != 0 { latest_for_ease.cpu_pct } else { f32::NAN }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_ram, ram_target, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_gpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_GPU) != 0 { latest_for_ease.gpu_pct } else { f32::NAN }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_cpu_temp, if latest_for_ease.cpu_temp_c > 0.0 { latest_for_ease.cpu_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_gpu_temp, if latest_for_ease.gpu_temp_c > 0.0 { latest_for_ease.gpu_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_soc_temp, if latest_for_ease.soc_temp_c > 0.0 { latest_for_ease.soc_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_board_temp, if latest_for_ease.board_temp_c > 0.0 { latest_for_ease.board_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_bat_temp, if latest_for_ease.battery_temp_c > 0.0 { latest_for_ease.battery_temp_c } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
+        ease_step(&mut self.display_bat_health, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0 { latest_for_ease.battery_health_pct } else { 0.0 }, self.cfg.animations, &mut anim_needs_frame);
+        if anim_needs_frame && !self.metric_animating {
+            self.metric_animating = true;
+            let view = cx.entity().clone();
+            window.on_next_frame(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.metric_animating = false;
+                    cx.notify();
+                });
+            });
+        }
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let is_narrow = vw < 860.0;
@@ -3109,7 +3386,7 @@ impl Render for OmniStudio {
             format!("{} · {}", if fresh { "Live" } else { "Standby" }, self.snap.iface_name)
         };
 
-        v_flex()
+        let root_el = v_flex()
             .id("studio-root")
             .track_focus(&self.root_focus)
             .size_full()
@@ -3706,7 +3983,9 @@ impl Render for OmniStudio {
                             cx.notify();
                         }))),
                 )
-            })
+            });
+        self.last_render_ms = render_started.elapsed().as_secs_f32() * 1000.0;
+        root_el
     }
 }
 

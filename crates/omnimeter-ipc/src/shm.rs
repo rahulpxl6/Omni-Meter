@@ -238,6 +238,7 @@ impl TelemetrySample {
         match self.cpu_temperature_source {
             1 => "AMD CPU sensor",
             2 => "LibreHardwareMonitor CPU sensor",
+            3 => "OpenHardwareMonitor CPU sensor",
             _ => "CPU sensor unavailable",
         }
     }

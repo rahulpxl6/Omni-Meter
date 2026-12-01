@@ -87,6 +87,7 @@ END
             assert!(status.success(), "windres failed");
             println!("cargo:rustc-link-arg-bins={}", obj.display());
         }
+        emit_no_default_manifest_spec(&out_dir);
     } else if let Some(rc) = find_tool("rc.exe") {
         let res = out_dir.join("studio_res.res");
         let status = Command::new(rc)
@@ -97,5 +98,36 @@ END
             .expect("run rc");
         assert!(status.success(), "rc.exe failed");
         println!("cargo:rustc-link-arg-bins={}", res.display());
+    }
+}
+
+fn emit_no_default_manifest_spec(out_dir: &Path) {
+    let gcc = find_tool("x86_64-w64-mingw32-gcc.exe").or_else(|| find_tool("gcc.exe"));
+    let Some(gcc) = gcc else { return };
+    let Ok(out) = Command::new(gcc).arg("-dumpspecs").output() else { return };
+    if !out.status.success() {
+        return;
+    }
+    let specs = String::from_utf8_lossy(&out.stdout);
+    let mut lines = specs.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == "*endfile:" {
+            let mut body = Vec::new();
+            for next in lines.by_ref() {
+                if next.trim().is_empty() || next.starts_with('*') {
+                    break;
+                }
+                let cleaned = next.replace("%{!shared:%:if-exists(default-manifest.o%s)}", "");
+                body.push(cleaned);
+            }
+            if !body.is_empty() {
+                let spec_path = out_dir.join("no_default_manifest.specs");
+                let content = format!("*endfile:\n{}\n\n", body.join("\n"));
+                if fs::write(&spec_path, content).is_ok() {
+                    println!("cargo:rustc-link-arg-bins=-specs={}", spec_path.display());
+                }
+            }
+            break;
+        }
     }
 }

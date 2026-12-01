@@ -1,15 +1,18 @@
 //! Active IPv4/IPv6 TCP & UDP socket inspector via `GetExtendedTcpTable` / `GetExtendedUdpTable`.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
     MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
     TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
-use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows::Win32::Networking::WinSock::{
+    GetNameInfoW, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
+    NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA, socklen_t,
+};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TcpSocketRow {
     pub pid: u32,
     pub proto: &'static str,
@@ -166,4 +169,78 @@ pub fn list_all_sockets() -> Vec<TcpSocketRow> {
     all.extend(list_tcp_v6());
     all.extend(list_udp_v4());
     all
+}
+
+/// Resolves a numeric IPv4/IPv6 string to its PTR hostname using WinSock `GetNameInfoW`.
+pub fn reverse_dns(ip: &str) -> Option<String> {
+    let parsed: IpAddr = ip.parse().ok()?;
+    if parsed.is_unspecified() {
+        return None;
+    }
+    if parsed.is_loopback() {
+        return Some("localhost".into());
+    }
+    unsafe {
+        let mut wsa = WSADATA::default();
+        if WSAStartup(0x0202, &mut wsa) != 0 {
+            return None;
+        }
+        let mut host = [0u16; 256];
+        let rc = match parsed {
+            IpAddr::V4(v4) => {
+                let mut sa = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: 0,
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(v4.octets()),
+                        },
+                    },
+                    sin_zero: [0; 8],
+                };
+                GetNameInfoW(
+                    &mut sa as *mut SOCKADDR_IN as *const SOCKADDR,
+                    socklen_t(std::mem::size_of::<SOCKADDR_IN>() as i32),
+                    Some(&mut host),
+                    None,
+                    NI_NAMEREQD as i32,
+                )
+            }
+            IpAddr::V6(v6) => {
+                let mut sa6 = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: 0,
+                    sin6_flowinfo: 0,
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: v6.octets(),
+                        },
+                    },
+                    Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+                };
+                GetNameInfoW(
+                    &mut sa6 as *mut SOCKADDR_IN6 as *const SOCKADDR,
+                    socklen_t(std::mem::size_of::<SOCKADDR_IN6>() as i32),
+                    Some(&mut host),
+                    None,
+                    NI_NAMEREQD as i32,
+                )
+            }
+        };
+        if rc != 0 {
+            return None;
+        }
+        let end = host.iter().position(|&c| c == 0).unwrap_or(host.len());
+        let name = String::from_utf16_lossy(&host[..end]).trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reverse_dns_handles_unspecified_and_loopback() {
+    assert_eq!(reverse_dns("0.0.0.0"), None);
+    assert_eq!(reverse_dns("::"), None);
+    assert_eq!(reverse_dns("127.0.0.1").as_deref(), Some("localhost"));
+    assert_eq!(reverse_dns("::1").as_deref(), Some("localhost"));
 }

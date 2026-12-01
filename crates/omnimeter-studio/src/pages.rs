@@ -7,7 +7,7 @@ use crate::pill_preview::render_pill_simulation;
 use crate::theme_engine::switch_active_color;
 use crate::{
     hairline_panel, inset_well, interactive_card, meta_chip, page_header, page_spacing,
-    surface_card, HistScale, OmniStudio, STUDIO_CONTENT_MAX,
+    surface_card, HistScale, OmniStudio, SocketFilter, STUDIO_CONTENT_MAX,
 };
 use chrono::{Datelike, Local, NaiveDate};
 use gpui_kit::assets::IconName;
@@ -20,7 +20,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, hsla, px, App, Context, Div, ElementId, IntoElement, ParentElement, Styled};
+use gpui_kit::{div, hsla, px, App, ClipboardItem, Context, Div, ElementId, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
     self, Config, Connection, MeterLayout, MetricChip, MultiMonitorMode, PaletteShortcut, PillGrouping, PillShadow, PillShape, PillSpacing, Placement,
     ThemePreset, FONT_CHOICES,
@@ -372,7 +372,8 @@ impl OmniStudio {
                                     .small()
                                     .icon(IconName::ChevronLeft)
                                     .disabled(!can_step_prev)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hist_pinned_hour = None;
                                         this.step_history(-1);
                                         cx.notify();
                                     })),
@@ -384,7 +385,8 @@ impl OmniStudio {
                                     .small()
                                     .icon(IconName::ChevronRight)
                                     .disabled(!can_step_next)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hist_pinned_hour = None;
                                         this.step_history(1);
                                         cx.notify();
                                     })),
@@ -396,7 +398,7 @@ impl OmniStudio {
                             .when(is_current_period && self.hist_scale == HistScale::Day, |b| b.primary())
                             .when(!(is_current_period && self.hist_scale == HistScale::Day), |b| b.outline())
                             .label("Today")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 let now = Local::now().date_naive();
                                 if this.hist_scale == HistScale::All
                                     || (this.hist_scale == HistScale::Month
@@ -406,6 +408,7 @@ impl OmniStudio {
                                     this.hist_scale = HistScale::Day;
                                 }
                                 this.hist_anchor = now;
+                                this.hist_pinned_hour = None;
                                 this.reload_history();
                                 cx.notify();
                             })),
@@ -416,12 +419,70 @@ impl OmniStudio {
                             .small()
                             .icon(IconName::Download)
                             .label("Export CSV")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
                                     let out = config::data_dir().join("omnimeter-export.csv");
                                     match tsdb::export_days_csv(&db, &out) {
-                                        Ok(n) => this.status_toast = Some(format!("Exported {n} rows to {}", out.display())),
-                                        Err(e) => this.status_toast = Some(format!("Export error: {e}")),
+                                        Ok(n) => {
+                                            this.status_is_err = false;
+                                            this.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
+                                        }
+                                        Err(e) => {
+                                            this.status_is_err = true;
+                                            this.status_toast = Some(format!("Export error: {e}"));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("export-json")
+                            .outline()
+                            .small()
+                            .icon(IconName::FileText)
+                            .label("Export JSON")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let out = config::data_dir().join("omnimeter-history-export.json");
+                                let payload = serde_json::json!({
+                                    "scale": match this.hist_scale {
+                                        HistScale::Day => "day",
+                                        HistScale::Month => "month",
+                                        HistScale::Year => "year",
+                                        HistScale::All => "all",
+                                    },
+                                    "anchor": this.hist_anchor.format("%Y-%m-%d").to_string(),
+                                    "quota_unit": if this.cfg.limits.decimal_gb { "GB" } else { "GiB" },
+                                    "total_rx_bytes": total_rx,
+                                    "total_tx_bytes": total_tx,
+                                    "buckets": this.hist_rows.iter().map(|r| serde_json::json!({
+                                        "key": r.key,
+                                        "rx_bytes": r.rx,
+                                        "tx_bytes": r.tx,
+                                        "wan_rx_bytes": r.wan_rx,
+                                        "wan_tx_bytes": r.wan_tx,
+                                    })).collect::<Vec<_>>(),
+                                    "top_apps": this.hist_apps.iter().map(|a| serde_json::json!({
+                                        "name": a.name,
+                                        "key": a.key,
+                                        "rx_bytes": a.rx,
+                                        "tx_bytes": a.tx,
+                                        "wan_rx_bytes": a.wan_rx,
+                                        "wan_tx_bytes": a.wan_tx,
+                                    })).collect::<Vec<_>>(),
+                                });
+                                match serde_json::to_string_pretty(&payload)
+                                    .map_err(std::io::Error::other)
+                                    .and_then(|s| std::fs::write(&out, s))
+                                {
+                                    Ok(()) => {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(out.to_string_lossy().to_string()));
+                                        this.status_is_err = false;
+                                        this.status_toast = Some(format!("Exported JSON & copied path: {}", out.display()));
+                                    }
+                                    Err(e) => {
+                                        this.status_is_err = true;
+                                        this.status_toast = Some(format!("JSON export failed: {e}"));
                                     }
                                 }
                                 cx.notify();
@@ -435,6 +496,7 @@ impl OmniStudio {
                             .on_click(cx.listener(move |this, ix: &usize, _, cx| {
                                 if let Some(&(s, _)) = scales.get(*ix) {
                                     this.hist_scale = s;
+                                    this.hist_pinned_hour = None;
                                     this.reload_history();
                                     cx.notify();
                                 }
@@ -484,12 +546,24 @@ impl OmniStudio {
                             .justify_between()
                             .items_center()
                             .gap_2()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(match self.hist_scale {
-                                HistScale::Day => "Hourly Wire Traffic",
-                                HistScale::Month => "Daily Wire Traffic",
-                                HistScale::Year => "Monthly Wire Traffic",
-                                HistScale::All => "Annual Wire Traffic",
-                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(match self.hist_scale {
+                                        HistScale::Day => "Hourly Wire Traffic",
+                                        HistScale::Month => "Daily Wire Traffic",
+                                        HistScale::Year => "Monthly Wire Traffic",
+                                        HistScale::All => "Annual Wire Traffic",
+                                    }))
+                                    .when_some(self.hist_pinned_hour.filter(|_| self.hist_scale == HistScale::Day), |row, hr| {
+                                        row.child(meta_chip(&format!("Pinned {hr:02}:00"), Some(cx.theme().primary), cx))
+                                            .child(Button::new("hist-clear-pin").xsmall().ghost().label("Clear").on_click(cx.listener(|this, _, _, cx| {
+                                                this.hist_pinned_hour = None;
+                                                cx.notify();
+                                            })))
+                                    }),
+                            )
                             .child(
                                 h_flex()
                                     .gap_1p5()
@@ -509,6 +583,14 @@ impl OmniStudio {
                             .child("No traffic recorded for this period yet.")
                             .into_any_element()
                     } else {
+                        let pinned_hour_ix = if self.hist_scale == HistScale::Day {
+                            self.hist_pinned_hour.and_then(|hr| {
+                                let needle = format!("{hr:02}");
+                                self.hist_rows.iter().position(|r| r.key == needle || r.key.ends_with(&format!(" {needle}")))
+                            })
+                        } else {
+                            None
+                        };
                         div()
                             .w_full()
                             .h(px(228.))
@@ -521,6 +603,7 @@ impl OmniStudio {
                                 |v| format::bytes(v.max(0.0) as u64).into(),
                             )
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
+                            .pinned_index(pinned_hour_ix)
                             .tooltip_title(|b| b.full_period.clone().into()))
                             .into_any_element()
                     }),
@@ -777,14 +860,30 @@ impl OmniStudio {
         };
 
         let sock_q = self.socket_search.read(cx).value().trim().to_ascii_lowercase();
+        let sock_filter = self.socket_filter;
         let mut filtered_sockets: Vec<_> = self
             .sockets
             .iter()
+            .filter(|s| match sock_filter {
+                SocketFilter::All => true,
+                SocketFilter::TcpV4 => s.proto == "TCPv4",
+                SocketFilter::TcpV6 => s.proto == "TCPv6",
+                SocketFilter::Udp => s.proto == "UDPv4",
+                SocketFilter::Established => s.state == "ESTABLISHED",
+                SocketFilter::Listening => s.state == "LISTEN",
+            })
             .filter(|s| {
                 if sock_q.is_empty() {
                     return true;
                 }
+                let pname = self
+                    .pid_names
+                    .get(&s.pid)
+                    .map(|n| n.to_ascii_lowercase())
+                    .unwrap_or_default();
                 s.pid.to_string().contains(&sock_q)
+                    || pname.contains(&sock_q)
+                    || s.proto.to_ascii_lowercase().contains(&sock_q)
                     || s.local_addr.to_ascii_lowercase().contains(&sock_q)
                     || s.remote_addr.to_ascii_lowercase().contains(&sock_q)
                     || s.local_port.to_string().contains(&sock_q)
@@ -1100,7 +1199,7 @@ impl OmniStudio {
                         })
                     })),
             )
-            // Sockets table (with Process Name + PID + clean blank remote for unbound listeners)
+            // Sockets table (Protocol/State filters + Process Name + PID + Selected Inspector + Jump-to-PID)
             .child(
                 v_flex()
                     .gap_2()
@@ -1114,6 +1213,7 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
+                                    .flex_wrap()
                                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Active Network Connections"))
                                     .child(meta_chip(&format!("{} of {} matches", filtered_sockets.len(), matched_sockets), None, cx)),
                             )
@@ -1126,6 +1226,132 @@ impl OmniStudio {
                                 ),
                             ),
                     )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .items_center()
+                            .children([
+                                (SocketFilter::All, "All", "sf-all"),
+                                (SocketFilter::TcpV4, "TCPv4", "sf-tcp4"),
+                                (SocketFilter::TcpV6, "TCPv6", "sf-tcp6"),
+                                (SocketFilter::Udp, "UDP", "sf-udp"),
+                                (SocketFilter::Established, "Established", "sf-est"),
+                                (SocketFilter::Listening, "Listening", "sf-lst"),
+                            ].into_iter().map(|(flt, lbl, id)| {
+                                let on = self.socket_filter == flt;
+                                Button::new(id)
+                                    .xsmall()
+                                    .when(on, |b| b.primary())
+                                    .when(!on, |b| b.outline())
+                                    .label(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.socket_filter = flt;
+                                        this.socket_limit = 64;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .when_some(self.selected_socket.clone(), |col, sel| {
+                        let proc_label = self
+                            .pid_names
+                            .get(&sel.pid)
+                            .cloned()
+                            .unwrap_or_else(|| "Service / Protected".into());
+                        let has_remote = sel.remote_addr != "*"
+                            && sel.remote_addr != "0.0.0.0"
+                            && sel.remote_addr != "::";
+                        let remote_disp = if !has_remote && sel.remote_port == 0 {
+                            "Unbound / Any".to_string()
+                        } else {
+                            format!("{}:{}", sel.remote_addr, sel.remote_port)
+                        };
+                        let rdns = self.rdns_cache.get(&sel.remote_addr).cloned();
+                        let remote_ip = sel.remote_addr.clone();
+                        let pid_jump = sel.pid;
+                        let copy_txt = format!(
+                            "{} (PID {}) · {} · Local {}:{} -> Remote {}",
+                            proc_label, sel.pid, sel.proto, sel.local_addr, sel.local_port, remote_disp
+                        );
+                        col.child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2p5()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .rounded_lg()
+                                .bg(cx.theme().primary.opacity(0.08))
+                                .border_1()
+                                .border_color(cx.theme().primary.opacity(0.35))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .text_xs()
+                                        .child(meta_chip(sel.proto, Some(cx.theme().primary), cx))
+                                        .child(div().font_semibold().text_color(cx.theme().foreground).child(format!("{proc_label} · PID {}", sel.pid)))
+                                        .child(div().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(format!("{}:{} → {}", sel.local_addr, sel.local_port, remote_disp)))
+                                        .when_some(rdns, |r, host| r.child(meta_chip(&host, Some(cx.theme().chart_2), cx))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .when(has_remote && !self.rdns_cache.contains_key(&remote_ip), |r| {
+                                            let ip = remote_ip.clone();
+                                            r.child(
+                                                Button::new("sock-rdns")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .disabled(self.rdns_busy)
+                                                    .label(if self.rdns_busy { "Resolving…" } else { "Resolve Host" })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.resolve_socket_host(ip.clone(), cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("sock-copy")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Copy)
+                                                .label("Copy")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
+                                                    this.status_is_err = false;
+                                                    this.status_toast = Some("Copied socket endpoint details".into());
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .when(pid_jump > 0, |r| {
+                                            r.child(
+                                                Button::new("sock-jump-pid")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .icon(IconName::Layers)
+                                                    .label("Inspect in Apps")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.jump_to_pid(pid_jump, window, cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("sock-deselect")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Close")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_socket = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
@@ -1141,11 +1367,12 @@ impl OmniStudio {
                                     .font_medium()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(div().w(px(148.)).child("PROCESS · PID"))
+                                    .child(div().w(px(64.)).child("PROTO"))
                                     .child(div().flex_1().min_w_0().child("LOCAL ENDPOINT"))
                                     .child(div().flex_1().min_w_0().child("REMOTE ENDPOINT"))
                                     .child(div().w(px(108.)).text_right().child("STATE")),
                             )
-                            .children(filtered_sockets.into_iter().map(|s| {
+                            .children(filtered_sockets.into_iter().enumerate().map(|(i, s)| {
                                 let proc_name = self
                                     .pid_names
                                     .get(&s.pid)
@@ -1154,21 +1381,33 @@ impl OmniStudio {
                                 let st_dot = match s.state {
                                     "ESTABLISHED" => Some(cx.theme().green),
                                     "LISTEN" => Some(cx.theme().blue),
+                                    "UDP" => Some(cx.theme().chart_2),
                                     _ => Some(cx.theme().yellow),
                                 };
-                                let remote = if s.remote_addr == "0.0.0.0" && s.remote_port == 0 {
+                                let remote = if (s.remote_addr == "0.0.0.0" || s.remote_addr == "*" || s.remote_addr == "::") && s.remote_port == 0 {
                                     "—".to_string()
                                 } else {
                                     format!("{}:{}", s.remote_addr, s.remote_port)
                                 };
+                                let is_sel = self.selected_socket.as_ref() == Some(s);
+                                let row_clone = s.clone();
+                                let hover_bg = cx.theme().secondary_hover;
                                 h_flex()
+                                    .id(("sock-row", i))
+                                    .cursor_pointer()
                                     .py_2()
                                     .px_4()
                                     .gap_2()
                                     .items_center()
                                     .text_xs()
+                                    .when(is_sel, |r| r.bg(cx.theme().primary.opacity(0.10)))
+                                    .hover(move |r| r.bg(hover_bg))
                                     .border_b_1()
                                     .border_color(hairline.opacity(0.45))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_socket = Some(row_clone.clone());
+                                        cx.notify();
+                                    }))
                                     .child(
                                         h_flex()
                                             .w(px(148.))
@@ -1184,6 +1423,7 @@ impl OmniStudio {
                                                     .child(format!("{}", s.pid)),
                                             ),
                                     )
+                                    .child(div().w(px(64.)).child(meta_chip(s.proto, None, cx)))
                                     .child(
                                         div()
                                             .flex_1()
@@ -1386,29 +1626,35 @@ impl OmniStudio {
                 .to_string()
         };
 
-        // Compact Thermal sensor bars
-        let mut thermal_rows: Vec<(String, String, f32, gpui_kit::Hsla)> = Vec::new();
+        // Compact Thermal sensor bars (with eased progress fill when animations are active)
+        let mut thermal_rows: Vec<(String, String, f32, f32, gpui_kit::Hsla)> = Vec::new();
         if latest.cpu_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_cpu_temp > 0.0 { self.display_cpu_temp } else { latest.cpu_temp_c };
             thermal_rows.push((
                 "CPU sensor".into(),
                 latest.cpu_temperature_label().into(),
                 latest.cpu_temp_c,
+                disp,
                 temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx),
             ));
         }
         if latest.soc_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_soc_temp > 0.0 { self.display_soc_temp } else { latest.soc_temp_c };
             thermal_rows.push((
                 "SoC Fabric".into(),
                 "Uncore".into(),
                 latest.soc_temp_c,
+                disp,
                 temp_accent(latest.soc_temp_c, self.cfg.alerts.cpu_temp_c, cx),
             ));
         }
         if latest.gpu_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_gpu_temp > 0.0 { self.display_gpu_temp } else { latest.gpu_temp_c };
             thermal_rows.push((
                 "GPU temperature".into(),
                 compact_hw(&gpu0.name),
                 latest.gpu_temp_c,
+                disp,
                 temp_accent(latest.gpu_temp_c, self.cfg.alerts.gpu_temp_c, cx),
             ));
         }
@@ -1417,14 +1663,17 @@ impl OmniStudio {
                 "GPU Hotspot".into(),
                 "Junction".into(),
                 latest.gpu_hotspot_c,
+                latest.gpu_hotspot_c,
                 temp_accent(latest.gpu_hotspot_c, self.cfg.alerts.gpu_temp_c + 10.0, cx),
             ));
         }
         if latest.board_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_board_temp > 0.0 { self.display_board_temp } else { latest.board_temp_c };
             thermal_rows.push((
                 "ACPI thermal zone".into(),
                 "Hottest reported zone".into(),
                 latest.board_temp_c,
+                disp,
                 temp_accent(latest.board_temp_c, self.cfg.alerts.cpu_temp_c, cx),
             ));
         }
@@ -1435,15 +1684,18 @@ impl OmniStudio {
                     format!("Drive {}", d.mount),
                     model_short.to_string(),
                     d.temp_c,
+                    d.temp_c,
                     temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx),
                 ));
             }
         }
         if latest.battery_temp_c > 0.0 {
+            let disp = if self.cfg.animations && self.display_bat_temp > 0.0 { self.display_bat_temp } else { latest.battery_temp_c };
             thermal_rows.push((
                 "Battery".into(),
                 specs.battery_name.clone(),
                 latest.battery_temp_c,
+                disp,
                 temp_accent(latest.battery_temp_c, 45.0, cx),
             ));
         }
@@ -1514,8 +1766,8 @@ impl OmniStudio {
             .when(thermal_rows.is_empty(), |col| {
                 col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No thermal sensors exposed."))
             })
-            .children(thermal_rows.into_iter().enumerate().map(|(i, (label, sub, temp_c, col))| {
-                let norm = ((temp_c - 20.0) / 80.0 * 100.0).clamp(0.0, 100.0);
+            .children(thermal_rows.into_iter().enumerate().map(|(i, (label, sub, temp_c, disp_c, col))| {
+                let norm = ((disp_c - 20.0) / 80.0 * 100.0).clamp(0.0, 100.0);
                 let tip_body = sensor_tip(&label, temp_c);
                 let tip_title = label.clone();
                 v_flex()
@@ -1667,7 +1919,9 @@ impl OmniStudio {
                                         cx,
                                     )),
                             )
-                            .child(Progress::new("hw-bat-health").xsmall().color(bat_health_col).value(latest.battery_health_pct.clamp(0.0, 100.0))),
+                            .child(Progress::new("hw-bat-health").xsmall().color(bat_health_col).value(
+                                (if self.cfg.animations && self.display_bat_health > 0.0 { self.display_bat_health } else { latest.battery_health_pct }).clamp(0.0, 100.0)
+                            )),
                     )
                 })
                 .child(row(
@@ -1991,10 +2245,12 @@ impl OmniStudio {
             cx.theme().red
         };
         let cap_chip_lbl = match scan.cap_status {
-            ChargeCapStatus::SuspectedCap80 => Some(("Possible charge limit", cx.theme().green)),
-            ChargeCapStatus::UncappedFullOnAc => Some(("100% charge on AC", cx.theme().yellow)),
+            ChargeCapStatus::ConfirmedCap(cap) => Some((format!("OEM {cap}% cap active"), cx.theme().green)),
+            ChargeCapStatus::SuspectedCap80 => Some(("Possible charge limit".into(), cx.theme().green)),
+            ChargeCapStatus::UncappedFullOnAc => Some(("100% charge on AC".into(), cx.theme().yellow)),
             ChargeCapStatus::NormalCycling | ChargeCapStatus::Unknown => None,
         };
+        let cap_chip_lbl: Option<(String, gpui_kit::Hsla)> = cap_chip_lbl;
         let advisor_panel = hairline_panel(cx)
             .w_full()
             .p_3p5()
@@ -2015,7 +2271,7 @@ impl OmniStudio {
                             .flex_wrap()
                             .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Battery Longevity Analyzer"))
                             .child(meta_chip(&if has_health { format!("Estimate {}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
-                            .when_some(cap_chip_lbl, |row, (lbl, col)| row.child(meta_chip(lbl, Some(col), cx)))
+                            .when_some(cap_chip_lbl, |row, (lbl, col)| row.child(meta_chip(&lbl, Some(col), cx)))
                             .when_some(scan.oem_app_name.clone(), |row, app| row.child(meta_chip(&format!("{app} Installed"), Some(cx.theme().primary), cx)))
                             .child(hw_tip_badge(
                                 "hw-tip-advisor",
@@ -2036,7 +2292,7 @@ impl OmniStudio {
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
                                     .label("Scan")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.scan_battery_env();
                                         this.status_toast = Some("Battery health & OEM power state scanned".into());
                                         this.status_is_err = false;
@@ -2049,7 +2305,7 @@ impl OmniStudio {
                                     .xsmall()
                                     .icon(IconName::FileText)
                                     .label("Battery Report")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         let dir = config::data_dir();
                                         match execute_battery_fix(&BatteryFixAction::GenerateBatteryReport, &dir) {
                                             Ok(msg) => {
@@ -2070,7 +2326,7 @@ impl OmniStudio {
                                     .xsmall()
                                     .icon(IconName::ExternalLink)
                                     .label("Power Settings")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         let dir = config::data_dir();
                                         let _ = execute_battery_fix(&BatteryFixAction::OpenWindowsBatterySettings, &dir);
                                         this.status_toast = Some("Opened Windows Power & Battery Settings".into());
@@ -2206,7 +2462,7 @@ impl OmniStudio {
                                             .primary()
                                             .small()
                                             .label("Start agent")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.launch_agent();
                                                 cx.notify();
                                             })),
@@ -2677,7 +2933,7 @@ impl OmniStudio {
                                 .when(self.designer_preview_hover, |b| b.primary())
                                 .when(!self.designer_preview_hover, |b| b.outline())
                                 .label(if self.designer_preview_hover { "State: Hovered" } else { "State: Rest" })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.designer_preview_hover = !this.designer_preview_hover;
                                     cx.notify();
                                 })),
@@ -2688,7 +2944,7 @@ impl OmniStudio {
                             .small()
                             .outline()
                             .label(if sim_dark { "Pill preview: Dark" } else { "Pill preview: Light" })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.designer_preview_dark = !this.designer_preview_dark;
                                 cx.notify();
                             })),
@@ -2705,6 +2961,8 @@ impl OmniStudio {
                         h_flex()
                             .justify_between()
                             .items_center()
+                            .flex_wrap()
+                            .gap_2()
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -2714,11 +2972,22 @@ impl OmniStudio {
                                         if !live_preview { "Pill preview · Waiting for live readings" } else if is_floating { "Floating pill preview" } else { "Taskbar pill preview" }
                                     )),
                             )
-                            .child(meta_chip(
-                                &format!("{preview_width:.0} px wide"),
-                                None,
-                                cx,
-                            )),
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(!is_floating && live_preview && latest.pill_dock_no_space == 0, |row| {
+                                        row.child(meta_chip("Docked · Fitting on taskbar", Some(cx.theme().green), cx))
+                                    })
+                                    .when(!is_floating && live_preview && latest.pill_dock_no_space == 1, |row| {
+                                        row.child(meta_chip("Docked · Hidden (taskbar full)", Some(cx.theme().yellow), cx))
+                                    })
+                                    .child(meta_chip(
+                                        &format!("{preview_width:.0} px wide"),
+                                        None,
+                                        cx,
+                                    )),
+                            ),
                     )
                     .when(is_floating, |card| card.child(h_flex().justify_end().child(Button::new("pill-preview-backdrop").small().outline()
                         .label(if self.pill_backdrop_dark { "Backdrop: Dark" } else { "Backdrop: Light" })
@@ -2733,8 +3002,54 @@ impl OmniStudio {
                         cx,
                     ))
                     .when(!is_floating && live_preview && latest.pill_dock_no_space == 1, |card| {
-                        card.child(div().text_sm().text_color(cx.theme().yellow)
-                            .child("The pill group cannot fit on one or more taskbars. Try Compact spacing, fewer metrics, or Floating placement."))
+                        card.child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .flex_wrap()
+                                .justify_between()
+                                .items_center()
+                                .rounded_lg()
+                                .bg(cx.theme().yellow.opacity(0.10))
+                                .border_1()
+                                .border_color(cx.theme().yellow.opacity(0.40))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(220.))
+                                        .gap_0p5()
+                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Taskbar Dock Paused to Avoid Overlapping Icons"))
+                                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child("No free interval fits the pill width on the active taskbar. Switch to Floating mode or tighten spacing/metrics.")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new("dock-fix-float")
+                                                .xsmall()
+                                                .primary()
+                                                .label("Switch to Floating")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.placement = Placement::Floating;
+                                                    this.save_and_apply(window, cx);
+                                                })),
+                                        )
+                                        .when(self.cfg.pill_appearance.spacing != PillSpacing::Compact, |row| {
+                                            row.child(
+                                                Button::new("dock-fix-compact")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Compact Spacing")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.cfg.pill_appearance.spacing = PillSpacing::Compact;
+                                                        this.save_and_apply(window, cx);
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        )
                     }),
             )
             .child(TabBar::new("pill-studio-sections").segmented().selected_index(self.pill_studio_tab)
@@ -3046,7 +3361,7 @@ impl OmniStudio {
                                             .small()
                                             .icon(IconName::Bell)
                                             .label("Test Alert")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.status_toast = Some(match control::send_command(&ControlCommand::TestAlert) {
                                                     Ok(_) => "Dispatched Windows test toast alert".into(),
                                                     Err(e) => e,
@@ -3353,6 +3668,28 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
+                            .child(settings_row(
+                                "OmniMeter Self-Cost",
+                                &format!(
+                                    "Agent {} ({:.1}%) · Studio {} ({:.1}%) · Service {} · UI build {:.2} ms",
+                                    format::bytes(self.self_cost.agent_ram_bytes),
+                                    self.self_cost.agent_cpu_pct,
+                                    format::bytes(self.self_cost.studio_ram_bytes),
+                                    self.self_cost.studio_cpu_pct,
+                                    format::bytes(self.self_cost.service_ram_bytes),
+                                    self.last_render_ms,
+                                ),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(meta_chip(&format!("Total {}", format::bytes(self.self_cost.total_ram_bytes())), Some(cx.theme().primary), cx))
+                                    .child(Button::new("self-cost-refresh").outline().small().icon(IconName::RefreshCw).label("Measure Now").on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_self_cost(cx);
+                                    })))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
                             .child(
                                 h_flex()
                                     .p_4()
@@ -3416,13 +3753,20 @@ impl OmniStudio {
                                                     .small()
                                                     .icon(IconName::FileText)
                                                     .label("Export Diagnostics")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
                                                         let out = omnimeter_core::config::data_dir().join("omnimeter-diagnostics.txt");
                                                         let mut report = format!(
-                                                            "OmniMeter Diagnostics v{}\nService installed: {}, running: {}\nSystem: {} {}\nOS: {}\nCPU: {} ({}C/{}T)\nRAM: {}\nGPUs:\n",
+                                                            "OmniMeter Diagnostics v{}\nService installed: {}, running: {}\nSelf-Cost: Agent {} ({:.1}% CPU), Studio {} ({:.1}% CPU, {:.2}ms render), Service {} ({:.1}% CPU)\nSystem: {} {}\nOS: {}\nCPU: {} ({}C/{}T)\nRAM: {}\nGPUs:\n",
                                                             env!("CARGO_PKG_VERSION"),
                                                             this.svc_installed,
                                                             this.svc_running,
+                                                            format::bytes(this.self_cost.agent_ram_bytes),
+                                                            this.self_cost.agent_cpu_pct,
+                                                            format::bytes(this.self_cost.studio_ram_bytes),
+                                                            this.self_cost.studio_cpu_pct,
+                                                            this.last_render_ms,
+                                                            format::bytes(this.self_cost.service_ram_bytes),
+                                                            this.self_cost.service_cpu_pct,
                                                             this.snap.specs.system_manufacturer,
                                                             this.snap.specs.system_model,
                                                             this.snap.specs.os_version,
@@ -3471,7 +3815,7 @@ impl OmniStudio {
                                                         .small()
                                                         .icon(IconName::Trash)
                                                         .label("Clear History")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.confirm_clear_history = true;
                                                             cx.notify();
                                                         })),
@@ -3483,7 +3827,7 @@ impl OmniStudio {
                                                         .danger()
                                                         .small()
                                                         .label("Confirm Delete All History")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.confirm_clear_history = false;
                                                             match tsdb::open_writer(&config::db_path()) {
                                                                 Ok(db) => match tsdb::clear_history(&db) {
@@ -3504,7 +3848,7 @@ impl OmniStudio {
                                                         .outline()
                                                         .small()
                                                         .label("Cancel")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.confirm_clear_history = false;
                                                             cx.notify();
                                                         })),

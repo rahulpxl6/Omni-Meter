@@ -706,6 +706,45 @@ pub fn open_file_location(path: &str) {
         .spawn();
 }
 
+/// Summarizes OmniMeter's own CPU and working-set footprint from sampled process entries.
+#[derive(Clone, Debug, Default)]
+pub struct OmniSelfCost {
+    pub agent_ram_bytes: u64,
+    pub agent_cpu_pct: f32,
+    pub studio_ram_bytes: u64,
+    pub studio_cpu_pct: f32,
+    pub service_ram_bytes: u64,
+    pub service_cpu_pct: f32,
+}
+
+impl OmniSelfCost {
+    pub fn total_ram_bytes(&self) -> u64 {
+        self.agent_ram_bytes + self.studio_ram_bytes + self.service_ram_bytes
+    }
+
+    pub fn total_cpu_pct(&self) -> f32 {
+        self.agent_cpu_pct + self.studio_cpu_pct + self.service_cpu_pct
+    }
+}
+
+pub fn summarize_self_cost(procs: &[ProcessEntry]) -> OmniSelfCost {
+    let mut cost = OmniSelfCost::default();
+    for p in procs {
+        let low = p.name.to_ascii_lowercase();
+        if low == "omnimeter.exe" {
+            cost.agent_ram_bytes += p.ram_bytes;
+            cost.agent_cpu_pct += p.cpu_pct;
+        } else if low == "omnimeter-studio.exe" {
+            cost.studio_ram_bytes += p.ram_bytes;
+            cost.studio_cpu_pct += p.cpu_pct;
+        } else if low == "omnimeter-service.exe" {
+            cost.service_ram_bytes += p.ram_bytes;
+            cost.service_cpu_pct += p.cpu_pct;
+        }
+    }
+    cost
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

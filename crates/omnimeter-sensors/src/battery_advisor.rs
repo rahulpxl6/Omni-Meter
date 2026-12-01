@@ -14,8 +14,8 @@ use std::process::Command;
 use windows::core::{w, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::System::Power::{PowerGetActiveScheme, PowerSetActiveScheme};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -81,6 +81,7 @@ impl OemBrand {
 pub enum ChargeCapStatus {
     Unknown,
     UncappedFullOnAc,
+    ConfirmedCap(u8),
     SuspectedCap80,
     NormalCycling,
 }
@@ -121,6 +122,7 @@ pub struct BatteryEnvProbe {
     pub oem_brand: Option<OemBrand>,
     pub oem_app_name: Option<String>,
     pub oem_aumid: Option<String>,
+    pub oem_charge_limit_pct: Option<u8>,
     pub active_plan_guid: Option<GUID>,
 }
 
@@ -155,6 +157,7 @@ impl Default for BatteryScanReport {
 pub fn probe_battery_environment(specs: &SystemSpecs) -> BatteryEnvProbe {
     let brand = OemBrand::detect(&specs.system_manufacturer);
     let (oem_app_name, oem_aumid) = detect_oem_package(brand);
+    let oem_charge_limit_pct = detect_oem_charge_limit(brand);
     let active_plan_guid = unsafe {
         let mut ptr: *mut GUID = std::ptr::null_mut();
         if PowerGetActiveScheme(None, &mut ptr).is_ok() && !ptr.is_null() {
@@ -169,6 +172,7 @@ pub fn probe_battery_environment(specs: &SystemSpecs) -> BatteryEnvProbe {
         oem_brand: Some(brand),
         oem_app_name,
         oem_aumid,
+        oem_charge_limit_pct,
         active_plan_guid,
     }
 }
@@ -229,7 +233,9 @@ pub fn analyze_battery_health(
     let wear_per_100 = (has_health && cycles >= 10)
         .then(|| (wear_pct / cycles as f32) * 100.0);
 
-    let cap_status = if ac_online && (58.0..=83.0).contains(&soc) && !charging && sample.battery_watts.abs() < 0.6 {
+    let cap_status = if let Some(cap) = env.oem_charge_limit_pct.filter(|&c| (50..=90).contains(&c)) {
+        ChargeCapStatus::ConfirmedCap(cap)
+    } else if ac_online && (58.0..=83.0).contains(&soc) && !charging && sample.battery_watts.abs() < 0.6 {
         ChargeCapStatus::SuspectedCap80
     } else if ac_online && soc >= 94.0 {
         ChargeCapStatus::UncappedFullOnAc
@@ -244,7 +250,7 @@ pub fn analyze_battery_health(
     };
     if cap_status == ChargeCapStatus::UncappedFullOnAc {
         score -= 10.0;
-    } else if cap_status == ChargeCapStatus::SuspectedCap80 {
+    } else if matches!(cap_status, ChargeCapStatus::SuspectedCap80 | ChargeCapStatus::ConfirmedCap(_)) {
         score = (score + 4.0).min(100.0);
     }
     if sample.board_temp_c >= 55.0 || sample.battery_temp_c >= 36.0 {
@@ -299,6 +305,19 @@ pub fn analyze_battery_health(
                 } else {
                     BatteryFixAction::OpenWindowsBatterySettings
                 }),
+            });
+        }
+        ChargeCapStatus::ConfirmedCap(cap) => {
+            findings.push(BatteryFinding {
+                id: "cap-oem-confirmed",
+                severity: BatteryHealthSeverity::Optimal,
+                title: format!("OEM {cap}% Charge Limit Active (Now {soc:.0}%)"),
+                summary: format!("Verified via {oem_tool_title} configuration."),
+                tooltip: format!(
+                    "Stopping full-time AC float at ~{cap}% substantially lowers Li-Ion cathode voltage stress and calendar wear."
+                ),
+                action_label: None,
+                action: None,
             });
         }
         ChargeCapStatus::SuspectedCap80 => {
@@ -557,6 +576,92 @@ fn find_pkg_subkey(root: HKEY, subkey: &str, prefix: &str) -> Option<String> {
     }
 }
 
+fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+    unsafe {
+        let sub_w = HSTRING::from(subkey);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, &sub_w, 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let val_w = HSTRING::from(value_name);
+        let mut reg_type = Default::default();
+        let mut data = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            &val_w,
+            None,
+            Some(&mut reg_type),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        (ok && reg_type == REG_DWORD && size == 4).then_some(data)
+    }
+}
+
+/// Probes read-only OEM battery charge-threshold settings (ASUS / Lenovo / Dell) where published in registry.
+pub fn detect_oem_charge_limit(brand: OemBrand) -> Option<u8> {
+    match brand {
+        OemBrand::Asus => {
+            let care = read_reg_dword(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\ASUS\ASUS System Control Interface\AsusOptimization\ScreenXpert",
+                "BatteryCare",
+            );
+            let smart = read_reg_dword(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\ASUS\ASUS System Control Interface\AsusOptimization\ASUS Keyboard Hotkeys",
+                "ChargingSmart",
+            );
+            let rate = read_reg_dword(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\ASUS\ASUS System Control Interface\AsusOptimization\ASUS Keyboard Hotkeys",
+                "ChargingRate",
+            );
+            if care == Some(1) || smart == Some(1) {
+                let pct = rate.filter(|&r| (50..=95).contains(&r)).unwrap_or(80) as u8;
+                return Some(pct);
+            }
+            if care == Some(0) && smart == Some(0) {
+                return Some(100);
+            }
+            None
+        }
+        OemBrand::Lenovo => {
+            for sub in [
+                r"SOFTWARE\Lenovo\BatteryGauge",
+                r"SOFTWARE\Lenovo\ImController\PluginData\IdeaNotebookPlugin",
+            ] {
+                if read_reg_dword(HKEY_LOCAL_MACHINE, sub, "ConservationMode") == Some(1) {
+                    return Some(80);
+                }
+            }
+            if let Some(stop) = read_reg_dword(HKEY_CURRENT_USER, r"Software\Lenovo\Vantage", "ChargeStopThreshold") {
+                if (50..=95).contains(&stop) {
+                    return Some(stop as u8);
+                }
+            }
+            None
+        }
+        OemBrand::Dell => {
+            for sub in [
+                r"SOFTWARE\Dell\PowerManager",
+                r"SOFTWARE\WOW6432Node\Dell\CommandPowerManager",
+            ] {
+                if let Some(stop) = read_reg_dword(HKEY_LOCAL_MACHINE, sub, "CustomChargeStop") {
+                    if (50..=95).contains(&stop) {
+                        return Some(stop as u8);
+                    }
+                }
+            }
+            None
+        }
+        OemBrand::Hp | OemBrand::Generic => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +690,7 @@ mod tests {
             oem_brand: Some(OemBrand::Asus),
             oem_app_name: Some("MyASUS".into()),
             oem_aumid: Some("B9ECED6F.ASUSPCAssistant_qmba6cd70vzyy!App".into()),
+            oem_charge_limit_pct: None,
             active_plan_guid: None,
         };
         let report = analyze_battery_health(&sample, &specs, &env);
@@ -620,5 +726,35 @@ mod tests {
         assert_eq!(report.cap_status, ChargeCapStatus::SuspectedCap80);
         assert!(report.score >= 95);
         assert!(report.findings.iter().any(|f| f.id == "cap-80-active"));
+    }
+
+    #[test]
+    fn confirms_explicit_oem_charge_limit() {
+        let sample = TelemetrySample {
+            valid_mask: VALID_BATTERY | VALID_BATTERY_HEALTH,
+            battery_pct: 79.0,
+            battery_ac_online: 1,
+            battery_charging: 0,
+            battery_health_pct: 90.0,
+            battery_design_mwh: 50_000,
+            battery_full_mwh: 45_000,
+            battery_cycles: 40,
+            ..Default::default()
+        };
+        let specs = SystemSpecs {
+            system_manufacturer: "ASUSTeK COMPUTER INC.".into(),
+            power_plan: "Balanced".into(),
+            ..Default::default()
+        };
+        let env = BatteryEnvProbe {
+            oem_brand: Some(OemBrand::Asus),
+            oem_app_name: Some("MyASUS".into()),
+            oem_aumid: None,
+            oem_charge_limit_pct: Some(80),
+            active_plan_guid: None,
+        };
+        let report = analyze_battery_health(&sample, &specs, &env);
+        assert_eq!(report.cap_status, ChargeCapStatus::ConfirmedCap(80));
+        assert!(report.findings.iter().any(|f| f.id == "cap-oem-confirmed"));
     }
 }

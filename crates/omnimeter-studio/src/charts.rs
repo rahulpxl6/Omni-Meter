@@ -130,6 +130,7 @@ impl<T: 'static> ChartSeries<T> {
 }
 
 type TooltipValueFn<T> = Rc<dyn Fn(&T, usize, f64) -> SharedString>;
+type ChartLayoutOut = Rc<(std::cell::Cell<Bounds<Pixels>>, std::cell::Cell<f32>)>;
 type PointChartScales = (ScalePoint<usize>, ScaleLinear<f64>, (f64, f64, f32, f32));
 type BandChartScales = (ScaleBand<usize>, ScaleLinear<f64>, (f64, f64, f32, f32));
 
@@ -149,6 +150,8 @@ pub struct TelemetryAreaChart<T: 'static> {
     x_tick_count: Option<usize>,
     reference_lines: Vec<f64>,
     y_label_gap: f32,
+    pinned_index: Option<usize>,
+    bounds_out: Option<ChartLayoutOut>,
 }
 
 impl<T: 'static> TelemetryAreaChart<T> {
@@ -180,11 +183,26 @@ impl<T: 'static> TelemetryAreaChart<T> {
             x_tick_count: Some(5),
             reference_lines: Vec::new(),
             y_label_gap: MIN_VALUE_AXIS_GAP,
+            pinned_index: None,
+            bounds_out: None,
         }
     }
 
     pub fn interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
+        self
+    }
+
+    pub fn pinned_index(mut self, idx: Option<usize>) -> Self {
+        self.pinned_index = idx;
+        self
+    }
+
+    pub fn track_layout(
+        mut self,
+        out: ChartLayoutOut,
+    ) -> Self {
+        self.bounds_out = Some(out);
         self
     }
 
@@ -323,6 +341,10 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
             max_w = max_w.max(tw);
         }
         self.y_label_gap = max_w;
+        if let Some(out) = &self.bounds_out {
+            out.0.set(bounds);
+            out.1.set(max_w);
+        }
         vec![]
     }
 
@@ -468,6 +490,32 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                     window.paint_path(path, s.stroke);
                 }
             }
+
+            // Paint pinned marker hairline + dots if user pinned a spike
+            if let Some(pin_ix) = self.pinned_index.filter(|&i| i < data_ref.len()) {
+                if let Some(tx) = x_scale.tick_at(pin_ix) {
+                    let pin_x = bounds.left() + px(tx);
+                    let mut line_b = PathBuilder::stroke(px(1.5));
+                    line_b.move_to(point(pin_x, px(min_y_px)));
+                    line_b.line_to(point(pin_x, px(base_y_px)));
+                    if let Ok(p) = line_b.build() {
+                        window.paint_path(p, cx.theme().primary.opacity(0.75));
+                    }
+                    let d = &data_ref[pin_ix];
+                    for s in series_refs {
+                        let v = (s.y)(d);
+                        if v.is_finite() {
+                            if let Some(py) = y_scale.tick(&v) {
+                                let center = bounds.origin + point(px(tx), px(py));
+                                window.paint_quad(
+                                    fill(Bounds::new(center - point(px(4.), px(4.)), size(px(8.), px(8.))), s.stroke)
+                                        .corner_radii(Corners::all(px(4.))),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         });
 
         // Paint Y-axis labels in left gutter aligned exactly to domain ticks
@@ -559,6 +607,7 @@ pub struct StackedTrafficChart<T: 'static> {
     y_label_gap: f32,
     hover_index: Option<usize>,
     hover_focus: f32,
+    pinned_index: Option<usize>,
 }
 
 impl<T: 'static> StackedTrafficChart<T> {
@@ -586,11 +635,17 @@ impl<T: 'static> StackedTrafficChart<T> {
             y_label_gap: MIN_VALUE_AXIS_GAP,
             hover_index: None,
             hover_focus: 0.0,
+            pinned_index: None,
         }
     }
 
     pub fn interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
+        self
+    }
+
+    pub fn pinned_index(mut self, idx: Option<usize>) -> Self {
+        self.pinned_index = idx;
         self
     }
 
@@ -717,8 +772,14 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let tx_color = cx.theme().chart_2;
         let rx_fn = &self.rx;
         let tx_fn = &self.tx;
-        let hover_ix = self.hover_index;
-        let hover_focus = self.hover_focus;
+        let hover_ix = self.hover_index.or(self.pinned_index);
+        let hover_focus = if self.hover_index.is_some() {
+            self.hover_focus
+        } else if self.pinned_index.is_some() {
+            0.78
+        } else {
+            0.0
+        };
 
         let alpha_for = move |i: usize| -> f32 {
             match hover_ix {
