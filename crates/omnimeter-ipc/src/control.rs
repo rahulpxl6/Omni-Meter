@@ -44,6 +44,9 @@ pub enum ControlCommand {
     ToggleOsd,
     ForceAdapterRefresh,
     TestAlert,
+    StartFocus { minutes: u32 },
+    StopFocus,
+    ToggleScreenTracking,
     QuitAll,
 }
 

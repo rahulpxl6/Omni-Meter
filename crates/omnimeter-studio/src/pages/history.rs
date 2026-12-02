@@ -806,6 +806,11 @@ impl OmniStudio {
                                     .map(|folder| format!("· {folder}"))
                             })
                             .flatten();
+                        let today_focus = self
+                            .today_app_focus
+                            .get(&crate::app_icons::dos_device_path(&a.key).unwrap_or_else(|| a.key.clone()).to_lowercase())
+                            .copied()
+                            .unwrap_or(0);
                         let is_selected = self.hist_selected_app.as_ref().is_some_and(|(k, _)| k == &a.key);
                         let hover_bg = cx.theme().secondary_hover;
                         v_flex()
@@ -850,6 +855,9 @@ impl OmniStudio {
                                             .gap_1p5()
                                             .items_center()
                                             .flex_shrink_0()
+                                            .when(today_focus > 0, |row| {
+                                                row.child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx))
+                                            })
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::bytes_with_unit(a.total(), dec)))
                                             .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
                                             .child(
@@ -958,6 +966,20 @@ impl OmniStudio {
                                     h_flex()
                                         .gap_1p5()
                                         .items_center()
+                                        .child(
+                                            Button::new("hist-drill-st")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Monitor)
+                                                .label("Open in Screen Time")
+                                                .on_click({
+                                                    let st_key = sel_key.clone();
+                                                    let st_name = sel_name.clone();
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.jump_to_screentime_app(st_key.clone(), st_name.clone(), cx);
+                                                    })
+                                                }),
+                                        )
                                         .child(
                                             Button::new("hist-drill-activity")
                                                 .xsmall()

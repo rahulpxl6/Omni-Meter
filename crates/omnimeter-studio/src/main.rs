@@ -94,6 +94,7 @@ actions!(
         SwitchTab5,
         SwitchTab6,
         SwitchTab7,
+        SwitchTab8,
         FocusSearch
     ]
 );
@@ -285,6 +286,7 @@ pub(crate) enum AppSortCol {
     Up,
     Disk,
     Today,
+    ScreenTime,
     Ram,
     Pid,
     SvcId,
@@ -305,6 +307,7 @@ pub(crate) struct ActivityTable {
     all_svcs: Vec<ServiceEntry>,
     svcs: Vec<ServiceEntry>,
     pub(crate) today_app_bytes: HashMap<String, (u64, u64)>,
+    pub(crate) today_app_focus: HashMap<String, u64>,
     filter: String,
     columns: Vec<Column>,
     col_widths: HashMap<String, f32>,
@@ -405,6 +408,14 @@ impl ActivityTable {
                     }
                 }
             }
+            (ActivityTabMode::ByApp, "screen") => {
+                for g in &self.groups {
+                    let secs = self.lookup_focus(&g.path);
+                    if secs > 0 {
+                        max_w = max_w.max(Self::est_text_px(&format::duration_secs(secs), 8.2));
+                    }
+                }
+            }
             (ActivityTabMode::ByApp, "ram") => {
                 for g in &self.groups {
                     max_w = max_w.max(Self::est_text_px(&format::bytes_with_unit(g.total_ram, self.decimal_gb), 8.2));
@@ -479,6 +490,7 @@ impl ActivityTable {
         ];
         if grouped {
             specs.push(("today", "App today ↓ / ↑", 188.0, 245.0));
+            specs.push(("screen", "Screen time", 104.0, 145.0));
         }
         specs.push(("ram", "Memory", 96.0, 128.0));
         specs.push(("pid", if grouped { "Instances" } else { "PID" }, if grouped { 112.0 } else { 82.0 }, if grouped { 140.0 } else { 112.0 }));
@@ -605,6 +617,7 @@ impl ActivityTable {
             all_svcs: Vec::new(),
             svcs: Vec::new(),
             today_app_bytes: HashMap::new(),
+            today_app_focus: HashMap::new(),
             filter: String::new(),
             columns,
             col_widths,
@@ -701,6 +714,10 @@ impl ActivityTable {
         self.today_app_bytes.get(&path.to_lowercase()).copied().unwrap_or_default()
     }
 
+    fn lookup_focus(&self, path: &str) -> u64 {
+        self.today_app_focus.get(&path.to_lowercase()).copied().unwrap_or(0)
+    }
+
     fn row_matches_query(q: &str, fields: &[&str]) -> bool {
         if q.is_empty() {
             return true;
@@ -762,6 +779,7 @@ impl ActivityTable {
                     AppSortCol::Up => a.up_bps.total_cmp(&b.up_bps),
                     AppSortCol::Disk => a.disk_bps.total_cmp(&b.disk_bps),
                     AppSortCol::Today => lookup(a).cmp(&lookup(b)),
+                    AppSortCol::ScreenTime => self.lookup_focus(&a.path).cmp(&self.lookup_focus(&b.path)),
                     AppSortCol::Ram => a.total_ram.cmp(&b.total_ram),
                     AppSortCol::Pid => a.count.cmp(&b.count),
                     _ => a.total_ram.cmp(&b.total_ram),
@@ -840,7 +858,7 @@ impl TableDelegate for ActivityTable {
                 _ => AppSortCol::Pid,
             }
         } else {
-            let col_ix = if self.mode != ActivityTabMode::ByApp && col_ix >= 5 { col_ix + 1 } else { col_ix };
+            let col_ix = if self.mode != ActivityTabMode::ByApp && col_ix >= 5 { col_ix + 2 } else { col_ix };
             match col_ix {
                 0 => AppSortCol::Name,
                 1 => AppSortCol::Cpu,
@@ -848,7 +866,8 @@ impl TableDelegate for ActivityTable {
                 3 => AppSortCol::Up,
                 4 => AppSortCol::Disk,
                 5 => AppSortCol::Today,
-                6 => AppSortCol::Ram,
+                6 => AppSortCol::ScreenTime,
+                7 => AppSortCol::Ram,
                 _ => AppSortCol::Pid,
             }
         };
@@ -940,8 +959,9 @@ impl TableDelegate for ActivityTable {
                 .into_any_element();
         }
 
-        let col_ix = if count_opt.is_none() && col_ix >= 5 { col_ix + 1 } else { col_ix };
+        let col_ix = if count_opt.is_none() && col_ix >= 5 { col_ix + 2 } else { col_ix };
         let today = if col_ix == 5 { self.lookup_today(&path) } else { (0, 0) };
+        let focus_secs = if col_ix == 6 { self.lookup_focus(&path) } else { 0 };
         let (label, color) = match col_ix {
             1 => (
                 format!("{cpu_pct:.1}%"),
@@ -996,13 +1016,20 @@ impl TableDelegate for ActivityTable {
                     )
                 }
             }
-            6 => (format::bytes_with_unit(ram_bytes, self.decimal_gb), cx.theme().foreground),
+            6 => {
+                if focus_secs == 0 {
+                    ("—".into(), cx.theme().muted_foreground)
+                } else {
+                    (format::duration_secs(focus_secs), cx.theme().foreground)
+                }
+            }
+            7 => (format::bytes_with_unit(ram_bytes, self.decimal_gb), cx.theme().foreground),
             _ => (id_label, cx.theme().muted_foreground),
         };
         div()
             .text_sm()
             .map(|d| {
-                if col_ix == 7 && count_opt.is_none() {
+                if col_ix == 8 && count_opt.is_none() {
                     d.font_family(cx.theme().mono_font_family.clone())
                 } else {
                     d.font_features(tabular_nums()).font_medium()
@@ -1161,6 +1188,23 @@ pub(crate) struct OmniStudio {
     pub(crate) hist_refreshed_at: Instant,
     pub(crate) hist_apps: Vec<AppHistoryRow>,
     captured_period_bytes: u64,
+    pub(crate) st_scale: HistScale,
+    pub(crate) st_anchor: NaiveDate,
+    pub(crate) st_pinned_hour: Option<u32>,
+    pub(crate) st_hour_apps: Vec<tsdb::AppFocusRow>,
+    pub(crate) st_selected_app: Option<(String, String)>,
+    pub(crate) st_app_series: Vec<(String, u64, u64, u64, u64)>,
+    pub(crate) st_bar_hit: Rc<RefCell<Option<charts::BandHitTest>>>,
+    pub(crate) st_rows: Vec<tsdb::FocusPeriodRow>,
+    pub(crate) st_apps: Vec<tsdb::AppFocusRow>,
+    pub(crate) st_contexts: Vec<tsdb::ContextFocusRow>,
+    pub(crate) st_day_total: tsdb::FocusDayTotals,
+    pub(crate) st_db_today: (String, u64, u64),
+    pub(crate) st_refreshed_at: Instant,
+    st_busy: bool,
+    pub(crate) st_apps_tab: usize,
+    pub(crate) st_category_filter: Option<config::AppCategory>,
+    pub(crate) st_apps_scroll: smooth_scroll::SmoothScroll,
     pub(crate) adapters: Vec<Adapter>,
     pub(crate) show_all_adapters: bool,
     pub(crate) sockets: Vec<TcpSocketRow>,
@@ -1198,6 +1242,7 @@ pub(crate) struct OmniStudio {
     pub(crate) proc_sparklines: HashMap<u32, (VecDeque<f32>, VecDeque<f64>)>,
     pub(crate) app_groups: Vec<AppGroupSummary>,
     pub(crate) today_app_bytes: HashMap<String, (u64, u64)>,
+    pub(crate) today_app_focus: HashMap<String, u64>,
     today_apps_checked: Option<Instant>,
     pub(crate) svc_snapshot: Vec<ServiceEntry>,
     pub(crate) startup_items: Vec<processes::StartupEntry>,
@@ -1694,6 +1739,23 @@ impl OmniStudio {
             hist_refreshed_at: Instant::now() - Duration::from_secs(60),
             hist_apps: Vec::new(),
             captured_period_bytes: 0,
+            st_scale: HistScale::Day,
+            st_anchor: Local::now().date_naive(),
+            st_pinned_hour: None,
+            st_hour_apps: Vec::new(),
+            st_selected_app: None,
+            st_app_series: Vec::new(),
+            st_bar_hit: Rc::new(RefCell::new(None)),
+            st_rows: Vec::new(),
+            st_apps: Vec::new(),
+            st_contexts: Vec::new(),
+            st_day_total: tsdb::FocusDayTotals::default(),
+            st_db_today: (String::new(), 0, 0),
+            st_refreshed_at: Instant::now() - Duration::from_secs(60),
+            st_busy: false,
+            st_apps_tab: 0,
+            st_category_filter: None,
+            st_apps_scroll: smooth_scroll::SmoothScroll::new(),
             adapters: omnimeter_sensors::network::list_adapters(),
             show_all_adapters: false,
             sockets: Vec::new(),
@@ -1731,6 +1793,7 @@ impl OmniStudio {
             proc_sparklines: HashMap::new(),
             app_groups: Vec::new(),
             today_app_bytes: HashMap::new(),
+            today_app_focus: HashMap::new(),
             today_apps_checked: None,
             svc_snapshot: Vec::new(),
             startup_items: Vec::new(),
@@ -1803,6 +1866,7 @@ impl OmniStudio {
         studio.poll_bus(cx);
         studio.scan_battery_env_async(cx);
         studio.reload_history_async(cx);
+        studio.reload_screentime_async(cx);
         studio.refresh_service_status_async(cx);
         if initial_page == StudioPage::Diagnostics {
             studio.refresh_diagnostics(cx);
@@ -1852,7 +1916,8 @@ impl OmniStudio {
                         return;
                     }
                     this.poll_bus(cx);
-                    if this.page == StudioPage::History && !this.hist_apps.is_empty()
+                    if matches!(this.page, StudioPage::History | StudioPage::ScreenTime)
+                        && (!this.hist_apps.is_empty() || !this.st_apps.is_empty())
                         && this.history_icons_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
                     {
                         this.history_icons_checked = Some(Instant::now());
@@ -1921,7 +1986,7 @@ impl OmniStudio {
             || self.today_apps_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         let exclude_lan_hist = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
-            let (monitor, procs, services, groups, today_map) = cx.background_spawn(async move {
+            let (monitor, procs, services, groups, today_maps) = cx.background_spawn(async move {
                 let mut procs = monitor.sample(&apps);
                 procs.sort_by(|a,b| {
                     let active = |p: &ProcessEntry| p.down_bps + p.up_bps > 128.0;
@@ -1929,14 +1994,15 @@ impl OmniStudio {
                 });
                 let groups = build_app_groups(&procs);
                 let services = include_services.then(processes::list_services);
-                let today_map = refresh_today.then(|| load_today_app_map(exclude_lan_hist));
-                (monitor, procs, services, groups, today_map)
+                let today_maps = refresh_today.then(|| (load_today_app_map(exclude_lan_hist), load_today_app_focus_map()));
+                (monitor, procs, services, groups, today_maps)
             }).await;
             let _ = this.update(cx, |this,cx| {
                 this.proc_mon = Some(monitor);
                 if let Some(rows) = services { this.svc_snapshot = rows; }
-                if let Some(map) = today_map {
+                if let Some((map, focus_map)) = today_maps {
                     this.today_app_bytes = map;
+                    this.today_app_focus = focus_map;
                     this.today_apps_checked = Some(Instant::now());
                 }
                 this.app_groups = groups.clone();
@@ -1981,6 +2047,7 @@ impl OmniStudio {
                 }
                 let services = this.svc_snapshot.clone();
                 let today_bytes = this.today_app_bytes.clone();
+                let today_focus = this.today_app_focus.clone();
                 this.activity_table.update(cx, |t, cx| {
                     let table = t.delegate_mut();
                     table.measured_pids = measured_pids;
@@ -1992,6 +2059,7 @@ impl OmniStudio {
                     table.decimals = this.cfg.decimals;
                     table.decimal_gb = this.cfg.limits.decimal_gb;
                     table.today_app_bytes = today_bytes;
+                    table.today_app_focus = today_focus;
                     if fmt_changed {
                         table.auto_widths.clear();
                     }
@@ -2268,7 +2336,7 @@ impl OmniStudio {
             PaletteAction::Message(cmd_id)
                 if matches!(
                     cmd_id.as_str(),
-                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data"
+                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data" | "start_focus" | "stop_focus" | "toggle_tracking" | "toggle_site_ctx"
                 ) =>
             {
                 let quick = PaletteAction::Message(cmd_id);
@@ -3656,6 +3724,7 @@ impl OmniStudio {
             StudioPage::Settings => {
                 self.settings_section = match key.as_str() {
                     "monitoring" | "alerts" => pages::SettingsSection::Monitoring,
+                    "wellbeing" | "screen_time" | "screentime" | "focus" => pages::SettingsSection::Wellbeing,
                     "quotas" | "limits" | "data_limits" => pages::SettingsSection::Quotas,
                     "maintenance" | "service" => pages::SettingsSection::Maintenance,
                     _ => pages::SettingsSection::General,
@@ -3703,6 +3772,8 @@ impl OmniStudio {
         if page == StudioPage::History {
             self.reload_history_async(cx);
             self.refresh_quota_usage();
+        } else if page == StudioPage::ScreenTime {
+            self.reload_screentime_async(cx);
         } else if page == StudioPage::Diagnostics {
             self.refresh_diagnostics(cx);
         } else if page == StudioPage::Activity {
@@ -3769,7 +3840,7 @@ impl OmniStudio {
                 .background_spawn(async move {
                     let today_key_s = tsdb::day_key(Local::now().date_naive());
                     let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-                        return (None, Vec::new(), Vec::new(), 0, (today_key_s, 0, 0), None, None);
+                        return (None, Vec::new(), Vec::new(), 0, (today_key_s, 0, 0), None, None, HashMap::new());
                     };
                     let today_db = tsdb::day_totals(&db, &today_key_s);
                     let day_total = if scale == HistScale::Day {
@@ -3809,7 +3880,8 @@ impl OmniStudio {
                     apps.truncate(20);
                     let hour_apps = pinned_hour.map(|hr| query_hour_apps_from_conn(&db, anchor, hr, exclude_lan));
                     let app_series = selected_app_key.as_deref().map(|key| tsdb::app_history_series(&db, key, 30));
-                    (day_total, rows, apps, captured, (today_key_s, today_db.0, today_db.1), hour_apps, app_series)
+                    let focus_map = load_today_app_focus_map();
+                    (day_total, rows, apps, captured, (today_key_s, today_db.0, today_db.1), hour_apps, app_series, focus_map)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -3827,7 +3899,294 @@ impl OmniStudio {
                         this.hist_app_series = app_series;
                     }
                 }
+                this.today_app_focus = res.7;
                 this.hist_refreshed_at = Instant::now();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_screentime_bar_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.st_rows.get(ix).cloned() else {
+            return;
+        };
+        match self.st_scale {
+            HistScale::Day => {
+                let tail = row.key.split_whitespace().last().unwrap_or(&row.key);
+                if let Ok(hr) = tail.parse::<u32>() {
+                    if self.st_pinned_hour == Some(hr) {
+                        self.st_pinned_hour = None;
+                        self.st_hour_apps.clear();
+                    } else {
+                        self.st_pinned_hour = Some(hr);
+                        self.load_st_hour_apps_async(self.st_anchor, hr, cx);
+                    }
+                    self.st_apps_scroll.reset();
+                    cx.notify();
+                }
+            }
+            HistScale::Month => {
+                if let Ok(d) = NaiveDate::parse_from_str(&row.key, "%Y-%m-%d") {
+                    self.st_anchor = d;
+                    self.st_scale = HistScale::Day;
+                    self.st_pinned_hour = None;
+                    self.st_hour_apps.clear();
+                    self.st_apps_scroll.reset();
+                    self.reload_screentime_async(cx);
+                    cx.notify();
+                }
+            }
+            HistScale::Year => {
+                if let Ok(d) = NaiveDate::parse_from_str(&format!("{}-01", row.key), "%Y-%m-%d") {
+                    self.st_anchor = d;
+                    self.st_scale = HistScale::Month;
+                    self.st_pinned_hour = None;
+                    self.st_hour_apps.clear();
+                    self.st_apps_scroll.reset();
+                    self.reload_screentime_async(cx);
+                    cx.notify();
+                }
+            }
+            HistScale::All => {
+                if let Ok(yr) = row.key.trim().parse::<i32>() {
+                    if let Some(d) = NaiveDate::from_ymd_opt(yr, 1, 1) {
+                        self.st_anchor = d;
+                        self.st_scale = HistScale::Year;
+                        self.st_pinned_hour = None;
+                        self.st_hour_apps.clear();
+                        self.st_apps_scroll.reset();
+                        self.reload_screentime_async(cx);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_st_hour_apps_async(&mut self, day: NaiveDate, hour: u32, cx: &mut Context<Self>) {
+        let Some(first_ts) = day.and_hms_opt(hour.min(23), 0, 0).and_then(|dt| dt.and_local_timezone(Local).earliest()).map(|dt| dt.timestamp()) else {
+            return;
+        };
+        let last_ts = first_ts + 3599;
+        cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_spawn(async move {
+                    tsdb::open_readonly(&config::db_path())
+                        .map(|db| tsdb::focus_apps_for_hour(&db, first_ts, last_ts))
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.st_scale == HistScale::Day
+                    && this.st_anchor == day
+                    && this.st_pinned_hour == Some(hour)
+                {
+                    this.st_hour_apps = apps;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_st_app_series_async(&mut self, app_key: String, app_name: String, cx: &mut Context<Self>) {
+        self.st_selected_app = Some((app_key.clone(), app_name));
+        self.st_app_series.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let series = cx
+                .background_spawn(async move {
+                    tsdb::open_readonly(&config::db_path())
+                        .map(|db| tsdb::focus_app_history_series(&db, &app_key, 30))
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.st_app_series = series;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn jump_to_screentime_app(&mut self, app_key: String, app_name: String, cx: &mut Context<Self>) {
+        self.st_scale = HistScale::Day;
+        self.st_anchor = Local::now().date_naive();
+        self.st_pinned_hour = None;
+        self.st_apps_tab = 0;
+        self.navigate_to_page(StudioPage::ScreenTime, cx);
+        self.load_st_app_series_async(app_key, app_name, cx);
+    }
+
+    pub(crate) fn send_wellbeing_control(&mut self, cmd: ControlCommand, toast: String, cx: &mut Context<Self>) {
+        match &cmd {
+            ControlCommand::StartFocus { minutes } => {
+                self.snap.screen.focus_active = true;
+                self.snap.screen.focus_total_secs = minutes.saturating_mul(60);
+                self.snap.screen.focus_remaining_secs = self.snap.screen.focus_total_secs;
+            }
+            ControlCommand::StopFocus => {
+                self.snap.screen.focus_active = false;
+                self.snap.screen.focus_remaining_secs = 0;
+            }
+            ControlCommand::ToggleScreenTracking => {
+                self.cfg.wellbeing.paused = !self.cfg.wellbeing.paused;
+                self.snap.screen.tracking_paused = self.cfg.wellbeing.paused;
+            }
+            _ => {}
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(async move { control::send_command(&cmd) }).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(reply) if reply.ok => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(toast);
+                    }
+                    Ok(reply) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(reply.message);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Agent command failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn export_screentime_csv_async(&mut self, out: std::path::PathBuf, mode: u8, cx: &mut Context<Self>) {
+        let (from, to) = match self.st_scale {
+            HistScale::Day => {
+                let k = tsdb::day_key(self.st_anchor);
+                (k.clone(), k)
+            }
+            HistScale::Month => tsdb::month_bounds(self.st_anchor.year(), self.st_anchor.month()),
+            HistScale::Year => (format!("{:04}-01-01", self.st_anchor.year()), format!("{:04}-12-31", self.st_anchor.year())),
+            HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
+                    let count = match mode {
+                        1 => tsdb::export_focus_apps_csv(&db, &out, &from, &to),
+                        2 => tsdb::export_focus_contexts_csv(&db, &out, &from, &to),
+                        _ => tsdb::export_focus_range_csv(&db, &out, &from, &to),
+                    }
+                    .map_err(|e| e.to_string())?;
+                    Ok::<(usize, std::path::PathBuf), String>((count, out))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((n, p)) => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!("Exported {n} CSV rows to {}", p.display()));
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("CSV export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_screentime_async(&mut self, cx: &mut Context<Self>) {
+        if self.st_busy {
+            return;
+        }
+        self.st_busy = true;
+        let scale = self.st_scale;
+        let anchor = self.st_anchor;
+        let pinned_hour = (scale == HistScale::Day).then_some(self.st_pinned_hour).flatten();
+        let selected_app_key = self.st_selected_app.as_ref().map(|(k, _)| k.clone());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let today_key_s = tsdb::day_key(Local::now().date_naive());
+                    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+                        return (
+                            tsdb::FocusDayTotals::default(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            (today_key_s, 0, 0),
+                            None,
+                            None,
+                        );
+                    };
+                    let today_db = tsdb::focus_day_totals(&db, &today_key_s);
+                    let day_total = if scale == HistScale::Day {
+                        if tsdb::day_key(anchor) == today_key_s {
+                            today_db.clone()
+                        } else {
+                            tsdb::focus_day_totals(&db, &tsdb::day_key(anchor))
+                        }
+                    } else {
+                        tsdb::FocusDayTotals::default()
+                    };
+                    let rows = match scale {
+                        HistScale::Day => tsdb::focus_hours_of_day(&db, anchor),
+                        HistScale::Month => tsdb::focus_days_of_month(&db, anchor.year(), anchor.month()),
+                        HistScale::Year => tsdb::focus_months_of_year(&db, anchor.year()),
+                        HistScale::All => tsdb::focus_years_summary(&db),
+                    };
+                    let (from, to) = match scale {
+                        HistScale::Day => {
+                            let k = tsdb::day_key(anchor);
+                            (k.clone(), k)
+                        }
+                        HistScale::Month => tsdb::month_bounds(anchor.year(), anchor.month()),
+                        HistScale::Year => (format!("{:04}-01-01", anchor.year()), format!("{:04}-12-31", anchor.year())),
+                        HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+                    };
+                    let mut apps = tsdb::focus_apps_between(&db, &from, &to);
+                    apps.truncate(40);
+                    let mut contexts = tsdb::focus_contexts_between(&db, &from, &to);
+                    contexts.truncate(40);
+                    let hour_apps = pinned_hour.and_then(|hr| {
+                        let first_ts = anchor.and_hms_opt(hr.min(23), 0, 0)?.and_local_timezone(Local).earliest()?.timestamp();
+                        Some(tsdb::focus_apps_for_hour(&db, first_ts, first_ts + 3599))
+                    });
+                    let app_series = selected_app_key
+                        .as_deref()
+                        .map(|key| tsdb::focus_app_history_series(&db, key, 30));
+                    (
+                        day_total,
+                        rows,
+                        apps,
+                        contexts,
+                        (today_key_s, today_db.active_secs, today_db.battery_secs),
+                        hour_apps,
+                        app_series,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.st_busy = false;
+                this.st_day_total = res.0;
+                this.st_rows = res.1;
+                this.st_apps = res.2;
+                this.st_contexts = res.3;
+                this.st_db_today = res.4;
+                if let Some(hour_apps) = res.5 {
+                    this.st_hour_apps = hour_apps;
+                }
+                if let Some(series) = res.6 {
+                    if this.st_selected_app.is_some() {
+                        this.st_app_series = series;
+                    }
+                }
+                this.st_refreshed_at = Instant::now();
                 cx.notify();
             });
         })
@@ -4000,6 +4359,9 @@ impl OmniStudio {
                 self.reload_history_async(cx);
                 self.refresh_quota_usage();
                 cx.notify();
+            } else if self.page == StudioPage::ScreenTime {
+                self.reload_screentime_async(cx);
+                cx.notify();
             }
         }
         if self.page == StudioPage::History
@@ -4007,6 +4369,12 @@ impl OmniStudio {
             && self.hist_refreshed_at.elapsed() >= Duration::from_secs(2)
         {
             self.reload_history_async(cx);
+        }
+        if self.page == StudioPage::ScreenTime
+            && !self.st_busy
+            && self.st_refreshed_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.reload_screentime_async(cx);
         }
         if self.page == StudioPage::Overview && self.live_window_secs > 60 {
             self.maybe_reload_recent_minutes_async(false, cx);
@@ -4380,6 +4748,7 @@ impl Render for OmniStudio {
             (StudioPage::Activity, "Apps & Processes", IconName::Layers),
             (StudioPage::Hardware, "System & Health", IconName::Cpu),
             (StudioPage::History, "Usage History", IconName::CalendarDays),
+            (StudioPage::ScreenTime, "Screen Time", IconName::Monitor),
             (StudioPage::Diagnostics, "Network & Ping", IconName::Network),
         ];
         let studio_nav = [
@@ -4392,6 +4761,7 @@ impl Render for OmniStudio {
             StudioPage::Activity => "Apps & Processes",
             StudioPage::Hardware => "System & Health",
             StudioPage::History => "Usage History",
+            StudioPage::ScreenTime => "Screen Time",
             StudioPage::Diagnostics => "Network & Ping",
             StudioPage::Designer => "Pill Studio",
             StudioPage::Settings => "Preferences",
@@ -4525,6 +4895,11 @@ impl Render for OmniStudio {
                 this.navigate_to_page(StudioPage::Settings, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &SwitchTab8, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.navigate_to_page(StudioPage::ScreenTime, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {
                 if this.palette_open { this.close_palette(cx); }
                 if this.page == StudioPage::Diagnostics {
@@ -4559,6 +4934,7 @@ impl Render for OmniStudio {
                     || this.selected_socket.is_some()
                     || this.pinned_spike.is_some()
                     || this.hist_pinned_hour.is_some()
+                    || this.st_pinned_hour.is_some()
                 {
                     this.selected_pid = None;
                     this.selected_service = None;
@@ -4566,6 +4942,7 @@ impl Render for OmniStudio {
                     this.selected_socket = None;
                     this.pinned_spike = None;
                     this.hist_pinned_hour = None;
+                    this.st_pinned_hour = None;
                     this.activity_table.update(cx, |t, cx| t.clear_selection(cx));
                     cx.notify();
                 } else if this.page == StudioPage::Activity && !this.activity_search.read(cx).value().is_empty() {
@@ -4737,6 +5114,48 @@ impl Render for OmniStudio {
                                                     .font_medium()
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(format!("Today {today}")),
+                                            ),
+                                    );
+                                }
+                                if fresh && (self.snap.screen.focus_active || self.snap.screen.today_secs > 0) {
+                                    let (screen_lbl, screen_col) = if self.snap.screen.focus_active {
+                                        (
+                                            format!("Focus {}", format::countdown_secs(self.snap.screen.focus_remaining_secs)),
+                                            cx.theme().green,
+                                        )
+                                    } else {
+                                        (
+                                            format!("Screen {}", format::duration_compact(self.snap.screen.today_secs)),
+                                            cx.theme().muted_foreground,
+                                        )
+                                    };
+                                    bar = bar.child(
+                                        h_flex()
+                                            .id("hdr-screen-pill")
+                                            .h(px(22.))
+                                            .px_2()
+                                            .items_center()
+                                            .rounded_md()
+                                            .bg(cx.theme().secondary.opacity(0.45))
+                                            .border_1()
+                                            .border_color(cx.theme().border.opacity(0.55))
+                                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                                            .cursor_pointer()
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Today's active Screen Time & Focus · Click for Screen Time")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.navigate_to_page(StudioPage::ScreenTime, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_features(tabular_nums())
+                                                    .font_medium()
+                                                    .text_color(screen_col)
+                                                    .child(screen_lbl),
                                             ),
                                     );
                                 }
@@ -5218,6 +5637,7 @@ impl Render for OmniStudio {
                                                     StudioPage::Activity => this.child(self.render_activity(content_width, vh, cx)),
                                                     StudioPage::Hardware => this.child(self.render_hardware(content_width, cx)),
                                                     StudioPage::History => this.child(self.render_history(content_width, cx)),
+                                                    StudioPage::ScreenTime => this.child(self.render_screentime(content_width, cx)),
                                                     StudioPage::Diagnostics => this.child(self.render_diagnostics(content_width, cx)),
                                                     StudioPage::Designer => this,
                                                     StudioPage::Settings => this.child(self.render_settings(content_width, cx)),
@@ -5577,6 +5997,7 @@ fn main() {
             KeyBinding::new("ctrl-5", SwitchTab5, None),
             KeyBinding::new("ctrl-6", SwitchTab6, None),
             KeyBinding::new("ctrl-7", SwitchTab7, None),
+            KeyBinding::new("ctrl-8", SwitchTab8, None),
             KeyBinding::new("ctrl-f", FocusSearch, None),
         ]);
 
@@ -5719,6 +6140,22 @@ fn load_today_app_map(exclude_lan: bool) -> HashMap<String, (u64, u64)> {
     map
 }
 
+fn load_today_app_focus_map() -> HashMap<String, u64> {
+    let mut map: HashMap<String, u64> = HashMap::new();
+    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+        return map;
+    };
+    let k = tsdb::day_key(Local::now().date_naive());
+    for (raw_key, secs) in tsdb::today_app_focus_map(&db, &k) {
+        if secs == 0 {
+            continue;
+        }
+        let path = crate::app_icons::dos_device_path(&raw_key).unwrap_or(raw_key);
+        map.entry(path.to_lowercase()).and_modify(|e| *e += secs).or_insert(secs);
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::{build_app_groups, clamp_rect_to_displays, ActivityTabMode, ActivityTable, ProcessEntry};
@@ -5749,7 +6186,8 @@ mod tests {
         let mut table = ActivityTable::new(cache);
         assert_eq!(table.columns.len(), 7);
         table.set_mode(ActivityTabMode::ByApp);
-        table.save_column_widths(&[325.0, 80.0, 110.0, 105.0, 115.0, 170.0, 100.0, 95.0]);
+        assert_eq!(table.columns.len(), 9);
+        table.save_column_widths(&[325.0, 80.0, 110.0, 105.0, 115.0, 170.0, 120.0, 100.0, 95.0]);
 
         table.set_mode(ActivityTabMode::Services);
         assert_eq!(table.columns.len(), 4);
@@ -5758,7 +6196,8 @@ mod tests {
         table.set_mode(ActivityTabMode::ByApp);
         assert_eq!(table.columns[0].width.as_f32(), 325.0);
         assert_eq!(table.columns[5].width.as_f32(), 170.0);
-        assert_eq!(table.columns[7].width.as_f32(), 95.0);
+        assert_eq!(table.columns[6].width.as_f32(), 120.0);
+        assert_eq!(table.columns[8].width.as_f32(), 95.0);
 
         table.set_mode(ActivityTabMode::Services);
         assert_eq!(table.columns[0].width.as_f32(), 360.0);
@@ -5804,19 +6243,21 @@ mod tests {
             r"c:\apps\language_server_windows_x64.exe".into(),
             (847 * 1_048_576, 2_700 * 1_048_576),
         );
-        table.set_viewport_width(980.0);
+        table.today_app_focus.insert(r"c:\apps\language_server_windows_x64.exe".into(), 3665);
+        table.set_viewport_width(1100.0);
         table.set_data(procs, groups, Vec::new());
 
-        // Process tab fills the full 980px viewport via expanded Application / Process column.
+        // Process tab fills the full 1100px viewport via expanded Application / Process column.
         let proc_sum: f32 = table.columns.iter().map(|c| c.width.as_f32()).sum();
-        assert!((proc_sum - 980.0).abs() <= 2.0, "expected full width, got {proc_sum}");
+        assert!((proc_sum - 1100.0).abs() <= 2.0, "expected full width, got {proc_sum}");
         assert!(table.columns[0].width.as_f32() >= 340.0);
         assert!(table.columns[1].width.as_f32() >= 76.0);
 
-        // ByApp tab gives Today and Instances enough width for multi-unit strings without truncation.
+        // ByApp tab gives Today, Screen Time, and Instances enough width for multi-unit strings without truncation.
         table.set_mode(ActivityTabMode::ByApp);
         assert!(table.columns[5].width.as_f32() >= 188.0);
-        assert!(table.columns[7].width.as_f32() >= 112.0);
+        assert!(table.columns[6].width.as_f32() >= 104.0);
+        assert!(table.columns[8].width.as_f32() >= 112.0);
         assert_eq!(
             table.selection_row(None, Some("language_server_windows_x64.exe"), None),
             Some(0)

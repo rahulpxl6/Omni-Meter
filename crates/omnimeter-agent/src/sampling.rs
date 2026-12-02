@@ -18,6 +18,7 @@ use omnimeter_sensors::{
     specs,
     storage::DiskSampler,
     thermal::ThermalSampler,
+    wellbeing::{self, ForegroundSample},
 };
 use std::sync::{
     Arc, Mutex, mpsc,
@@ -43,6 +44,7 @@ pub(super) struct Frame {
     pub lost: u64,
     pub label: (String, String),
     pub oem_charge_limit_pct: u32,
+    pub foreground: ForegroundSample,
 }
 
 #[derive(Clone, Default)]
@@ -153,7 +155,7 @@ impl Sampler {
                 let mut apps = AppTracker::new();
                 let mut disk_io = ProcessIoSampler::default();
                 let ram_speed = memory::sample(None).speed_mts;
-                let (hw_shared, wake_hw) = spawn_hw_worker(throttled);
+                let (hw_shared, wake_hw) = spawn_hw_worker(Arc::clone(&throttled));
                 let mut tick = 0u64;
 
                 while let Ok((cfg, refresh)) = queue.recv() {
@@ -410,6 +412,22 @@ impl Sampler {
                         _pad_tail: 0,
                     };
                     let label = network::selection_label(&cfg.connection, &net.active());
+                    let foreground = if demo {
+                        ForegroundSample {
+                            app_key: r"c:\program files\brave\brave.exe".into(),
+                            app_name: "Brave".into(),
+                            app_file: r"C:\Program Files\Brave\brave.exe".into(),
+                            context: "GitHub".into(),
+                            ..Default::default()
+                        }
+                    } else if cfg.wellbeing.enabled && !cfg.wellbeing.paused && !throttled.load(Ordering::Acquire) {
+                        wellbeing::sample_foreground(
+                            cfg.wellbeing.track_window_context,
+                            cfg.wellbeing.count_media_while_idle,
+                        )
+                    } else {
+                        ForegroundSample::default()
+                    };
                     let frame = Frame {
                         sample,
                         net: net_r,
@@ -424,6 +442,7 @@ impl Sampler {
                         lost: apps.events_lost,
                         label,
                         oem_charge_limit_pct: hw.oem_charge_limit_pct,
+                        foreground,
                     };
                     if output.send(frame).is_err() {
                         break;

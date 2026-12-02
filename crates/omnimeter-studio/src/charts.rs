@@ -701,6 +701,7 @@ impl BandHitTest {
 /// rich Down + Up + Total tooltips.
 pub struct StackedTrafficChart<T: 'static> {
     stacked: bool,
+    custom_axis: bool,
     series_labels: (&'static str, Option<&'static str>),
     fixed_max: Option<f64>,
     interactive: bool,
@@ -734,6 +735,7 @@ impl<T: 'static> StackedTrafficChart<T> {
         let band_rc: Rc<dyn Fn(&T) -> SharedString> = Rc::new(band);
         Self {
             stacked: true,
+            custom_axis: false,
             series_labels: ("Download", Some("Upload")),
             fixed_max: None,
             interactive: true,
@@ -780,6 +782,15 @@ impl<T: 'static> StackedTrafficChart<T> {
 
     pub fn independent_series(mut self, first: &'static str, second: Option<&'static str>, fixed_max: Option<f64>) -> Self {
         self.stacked = false;
+        self.custom_axis = true;
+        self.series_labels = (first, second);
+        self.fixed_max = fixed_max;
+        self
+    }
+
+    pub fn stacked_series(mut self, first: &'static str, second: Option<&'static str>, fixed_max: Option<f64>) -> Self {
+        self.stacked = true;
+        self.custom_axis = true;
         self.series_labels = (first, second);
         self.fixed_max = fixed_max;
         self
@@ -795,7 +806,7 @@ impl<T: 'static> StackedTrafficChart<T> {
             let second = (self.tx)(d).max(0.0);
             mx = mx.max(if self.stacked { first + second } else { first.max(second) });
         }
-        (mx * 1.12).max(if self.stacked { 1024.0 } else { 1.0 })
+        (mx * 1.12).max(if !self.custom_axis && self.stacked { 1024.0 } else { 60.0 })
     }
 
     fn scales(&self, bounds: Bounds<Pixels>) -> Option<BandChartScales> {
@@ -1031,7 +1042,11 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let y_labels = ticks
             .into_iter()
             .map(|(val, y)| {
-                let txt = if self.stacked { format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb) } else { (self.format_bytes)(val) };
+                let txt = if self.custom_axis || !self.stacked {
+                    (self.format_bytes)(val.max(0.0))
+                } else {
+                    format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb)
+                };
                 let top = (y - TEXT_SIZE / 2.0).clamp(0.0, (height - TEXT_SIZE).max(0.0));
                 Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color).align(TextAlign::Right)
             })

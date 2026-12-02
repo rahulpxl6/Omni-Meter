@@ -107,7 +107,13 @@ impl OmniStudio {
             },
             if has_health {
                 let wear = (100.0 - latest.battery_health_pct).max(0.0);
-                format!("{:.1}/{:.1} Wh · {} cyc · {:.0}% wear", latest.battery_full_mwh as f32 / 1000.0, latest.battery_design_mwh as f32 / 1000.0, latest.battery_cycles, wear)
+                let base = format!("{:.1}/{:.1} Wh · {} cyc · {:.0}% wear", latest.battery_full_mwh as f32 / 1000.0, latest.battery_design_mwh as f32 / 1000.0, latest.battery_cycles, wear);
+                if self.snap.screen.today_secs > 0 {
+                    let ac_secs = self.snap.screen.today_secs.saturating_sub(self.snap.screen.battery_secs);
+                    format!("{base} · Screen Bat {} / AC {}", format::duration_compact(self.snap.screen.battery_secs), format::duration_compact(ac_secs))
+                } else {
+                    base
+                }
             } else if has_bat {
                 if latest.battery_ac_online != 0 { "AC Connected".into() } else { "On Battery".into() }
             } else {

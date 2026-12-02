@@ -585,6 +585,7 @@ impl OmniStudio {
             (MetricChip::Gpu, "GPU Load & Temp", IconName::Flame),
             (MetricChip::Disk, "Storage Read/Write", IconName::HardDrive),
             (MetricChip::Battery, "Battery Level", IconName::BatteryCharging),
+            (MetricChip::Focus, "Screen Time & Focus", IconName::Monitor),
         ];
 
         let sim_dark = self.designer_preview_dark;
@@ -1339,7 +1340,7 @@ impl OmniStudio {
                                 .items_center()
                                 .pt_1()
                                 .child(meta_chip("Gaming OSD v2 live preview", Some(cx.theme().chart_2), cx))
-                                .child(render_osd_preview(&preview_cfg, &latest, 0.95)),
+                                .child(render_osd_preview(&preview_cfg, &self.snap, &latest, 0.95)),
                         )
                     })
                     .when(!is_floating && live_preview && latest.pill_dock_no_space == 1, |card| {

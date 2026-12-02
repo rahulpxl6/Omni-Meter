@@ -22,7 +22,7 @@ pub const MAX_DISKS: usize = 8;
 pub const MAX_CORES: usize = 128;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 5;
+const BUS_VERSION: u32 = 6;
 
 pub const VALID_BATTERY_REMAINING: u32 = 1 << 13;
 pub const VALID_BATTERY_POWER: u32 = 1 << 12;
@@ -59,6 +59,7 @@ pub enum StudioPage {
     Designer = 5,
     Settings = 6,
     Hardware = 7,
+    ScreenTime = 8,
 }
 
 impl StudioPage {
@@ -66,6 +67,7 @@ impl StudioPage {
         match name.to_ascii_lowercase().as_str() {
             "activity" | "apps" => Self::Activity,
             "history" => Self::History,
+            "screentime" | "screen_time" | "wellbeing" | "focus" => Self::ScreenTime,
             "diagnostics" | "net" => Self::Diagnostics,
             "hardware" | "health" | "specs" | "system" => Self::Hardware,
             "designer" => Self::Designer,
@@ -79,6 +81,7 @@ impl StudioPage {
             Self::Overview => "overview",
             Self::Activity => "activity",
             Self::History => "history",
+            Self::ScreenTime => "screentime",
             Self::Diagnostics => "diagnostics",
             Self::Hardware => "hardware",
             Self::Designer => "designer",
@@ -469,6 +472,46 @@ impl Default for PodSystemSpecs {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct PodScreenTime {
+    today_secs: u64,
+    battery_secs: u64,
+    longest_streak_secs: u64,
+    switches: u32,
+    current_session_secs: u32,
+    focus_active: u32,
+    focus_remaining_secs: u32,
+    focus_total_secs: u32,
+    focus_sessions_today: u32,
+    tracking_paused: u32,
+    eye_break_in_secs: u32,
+    fg_app_key: [u16; 260],
+    fg_app_name: [u16; 64],
+    fg_context: [u16; 96],
+}
+
+impl Default for PodScreenTime {
+    fn default() -> Self {
+        Self {
+            today_secs: 0,
+            battery_secs: 0,
+            longest_streak_secs: 0,
+            switches: 0,
+            current_session_secs: 0,
+            focus_active: 0,
+            focus_remaining_secs: 0,
+            focus_total_secs: 0,
+            focus_sessions_today: 0,
+            tracking_paused: 0,
+            eye_break_in_secs: 0,
+            fg_app_key: [0; 260],
+            fg_app_name: [0; 64],
+            fg_context: [0; 96],
+        }
+    }
+}
+
+#[repr(C)]
 struct LiveBusLayout {
     magic: u32,
     version: u32,
@@ -505,6 +548,7 @@ struct LiveBusLayout {
     wifi_phy: [u16; 16],
     gateway_ip: [u16; 48],
     specs: PodSystemSpecs,
+    screen: PodScreenTime,
     core_pcts: [f32; MAX_CORES],
     gpus: [PodGpuInfo; MAX_GPUS],
     disks: [PodDiskInfo; MAX_DISKS],
@@ -603,6 +647,24 @@ impl Default for LiveDisk {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ScreenTimeSnapshot {
+    pub today_secs: u64,
+    pub battery_secs: u64,
+    pub longest_streak_secs: u64,
+    pub switches: u32,
+    pub current_session_secs: u32,
+    pub focus_active: bool,
+    pub focus_remaining_secs: u32,
+    pub focus_total_secs: u32,
+    pub focus_sessions_today: u32,
+    pub tracking_paused: bool,
+    pub eye_break_in_secs: u32,
+    pub fg_app_key: String,
+    pub fg_app_name: String,
+    pub fg_context: String,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct BusSnapshot {
     pub generation: u64,
     pub head: u64,
@@ -631,6 +693,7 @@ pub struct BusSnapshot {
     pub ram_commit_limit_bytes: u64,
     pub ram_speed_mts: u32,
     pub specs: SystemSpecs,
+    pub screen: ScreenTimeSnapshot,
     pub core_pcts: Vec<f32>,
     pub gpus: Vec<LiveGpu>,
     pub disks: Vec<LiveDisk>,
@@ -680,6 +743,7 @@ pub struct PublishPayload<'a> {
     pub ram_commit_limit_bytes: u64,
     pub ram_speed_mts: u32,
     pub specs: &'a SystemSpecs,
+    pub screen: &'a ScreenTimeSnapshot,
     pub core_pcts: &'a [f32],
     pub gpus: &'a [LiveGpu],
     pub disks: &'a [LiveDisk],
@@ -687,7 +751,7 @@ pub struct PublishPayload<'a> {
 }
 
 fn mapping_name() -> HSTRING {
-    HSTRING::from(format!("Local\\OmniMeter.Bus.v5{}", instance_suffix()))
+    HSTRING::from(format!("Local\\OmniMeter.Bus.v6{}", instance_suffix()))
 }
 
 struct Mapping {
@@ -796,6 +860,7 @@ impl BusWriter {
             bus.wifi_phy.fill(0);
             bus.gateway_ip.fill(0);
             bus.specs = PodSystemSpecs::default();
+            bus.screen = PodScreenTime::default();
             bus.seq.store(writing.wrapping_add(1), Ordering::Release);
         }
         drop(guard);
@@ -862,6 +927,21 @@ impl BusWriter {
         bus.specs.l3_cache_kb = p.specs.l3_cache_kb;
         bus.specs.cpu_base_mhz = p.specs.cpu_base_mhz;
         bus.specs.uptime_secs = p.specs.uptime_secs;
+
+        bus.screen.today_secs = p.screen.today_secs;
+        bus.screen.battery_secs = p.screen.battery_secs;
+        bus.screen.longest_streak_secs = p.screen.longest_streak_secs;
+        bus.screen.switches = p.screen.switches;
+        bus.screen.current_session_secs = p.screen.current_session_secs;
+        bus.screen.focus_active = u32::from(p.screen.focus_active);
+        bus.screen.focus_remaining_secs = p.screen.focus_remaining_secs;
+        bus.screen.focus_total_secs = p.screen.focus_total_secs;
+        bus.screen.focus_sessions_today = p.screen.focus_sessions_today;
+        bus.screen.tracking_paused = u32::from(p.screen.tracking_paused);
+        bus.screen.eye_break_in_secs = p.screen.eye_break_in_secs;
+        set_wide(&mut bus.screen.fg_app_key, &p.screen.fg_app_key);
+        set_wide(&mut bus.screen.fg_app_name, &p.screen.fg_app_name);
+        set_wide(&mut bus.screen.fg_context, &p.screen.fg_context);
 
         let nc = p.core_pcts.len().min(MAX_CORES);
         bus.core_pcts[..nc].copy_from_slice(&p.core_pcts[..nc]);
@@ -1068,6 +1148,23 @@ impl BusReader {
                     cpu_base_mhz: sp.cpu_base_mhz,
                     uptime_secs: sp.uptime_secs,
                 };
+                let sc = std::ptr::read_volatile(&bus.screen);
+                candidate.screen = ScreenTimeSnapshot {
+                    today_secs: sc.today_secs,
+                    battery_secs: sc.battery_secs,
+                    longest_streak_secs: sc.longest_streak_secs,
+                    switches: sc.switches,
+                    current_session_secs: sc.current_session_secs,
+                    focus_active: sc.focus_active != 0,
+                    focus_remaining_secs: sc.focus_remaining_secs,
+                    focus_total_secs: sc.focus_total_secs,
+                    focus_sessions_today: sc.focus_sessions_today,
+                    tracking_paused: sc.tracking_paused != 0,
+                    eye_break_in_secs: sc.eye_break_in_secs,
+                    fg_app_key: get_wide(&sc.fg_app_key),
+                    fg_app_name: get_wide(&sc.fg_app_name),
+                    fg_context: get_wide(&sc.fg_context),
+                };
 
                 let nc = (std::ptr::read_volatile(&bus.core_count) as usize).min(MAX_CORES);
                 candidate.core_pcts.clear();
@@ -1185,6 +1282,17 @@ mod tests {
             cpu_brand: "AMD Ryzen 5 5600H".into(),
             ..Default::default()
         };
+        let screen = ScreenTimeSnapshot {
+            today_secs: 3725,
+            battery_secs: 1200,
+            switches: 18,
+            fg_app_key: r"c:\program files\brave\brave.exe".into(),
+            fg_app_name: "Brave".into(),
+            fg_context: "GitHub".into(),
+            focus_active: true,
+            focus_remaining_secs: 900,
+            ..Default::default()
+        };
         let payload = PublishPayload {
             sample,
             today_rx: 5000,
@@ -1211,6 +1319,7 @@ mod tests {
             ram_commit_limit_bytes: 32_000_000_000,
             ram_speed_mts: 6000,
             specs: &specs,
+            screen: &screen,
             core_pcts: &[10.0, 65.0],
             gpus: &[LiveGpu {
                 name: "RTX 4080".into(),
@@ -1242,6 +1351,9 @@ mod tests {
         assert_eq!(snap.samples.len(), 1);
         assert_eq!(snap.samples[0].display_net_speeds(true), [900.0, 400.0]);
         assert_eq!(snap.oem_charge_limit_pct, 80);
+        assert_eq!(snap.screen.today_secs, 3725);
+        assert_eq!(snap.screen.fg_context, "GitHub");
+        assert!(snap.screen.focus_active);
         assert_eq!(snap.gpus[0].name, "RTX 4080");
         assert_eq!(snap.disks[0].mount, "C:");
         assert_eq!(snap.disks[0].physical_index, 0);

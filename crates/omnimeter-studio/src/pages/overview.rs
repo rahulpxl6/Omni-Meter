@@ -14,6 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled};
 use omnimeter_core::config::MB;
 use omnimeter_core::format;
+use omnimeter_ipc::control::ControlCommand;
 use omnimeter_ipc::shm::StudioPage;
 
 impl OmniStudio {
@@ -994,6 +995,98 @@ impl OmniStudio {
         .collect::<Vec<_>>()
         .join(" · ");
 
+        let screen_active = self.snap.is_fresh() && !self.snap.screen.fg_app_name.is_empty();
+        let focus_active = self.snap.is_fresh() && self.snap.screen.focus_active;
+        let focus_mins = self.cfg.wellbeing.focus_minutes.clamp(1, 240);
+        let wellbeing_strip = hairline_panel(cx)
+            .w_full()
+            .px_4()
+            .py_2p5()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .min_w_0()
+                            .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Digital Wellbeing"))
+                            .child(meta_chip(
+                                &format!("Today {}", format::duration_secs(self.snap.screen.today_secs)),
+                                Some(cx.theme().primary),
+                                cx,
+                            ))
+                            .when(screen_active, |r| {
+                                let label = if !self.snap.screen.fg_context.is_empty() {
+                                    format!("{} · {}", self.snap.screen.fg_app_name, self.snap.screen.fg_context)
+                                } else {
+                                    self.snap.screen.fg_app_name.clone()
+                                };
+                                r.child(meta_chip(&label, Some(cx.theme().chart_2), cx))
+                            })
+                            .when(focus_active, |r| {
+                                r.child(meta_chip(
+                                    &format!("Focus {}", format::countdown_secs(self.snap.screen.focus_remaining_secs)),
+                                    Some(cx.theme().green),
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_wrap()
+                            .when(!focus_active, |r| {
+                                r.child(
+                                    Button::new("ov-focus-start")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::Play)
+                                        .label(format!("Focus {focus_mins}m"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.send_wellbeing_control(
+                                                ControlCommand::StartFocus { minutes: focus_mins },
+                                                format!("Started {focus_mins}m Focus session"),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(focus_active, |r| {
+                                r.child(
+                                    Button::new("ov-focus-stop")
+                                        .xsmall()
+                                        .danger()
+                                        .icon(IconName::Square)
+                                        .label("Stop Focus")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.send_wellbeing_control(
+                                                ControlCommand::StopFocus,
+                                                "Focus session stopped".into(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("ov-open-st")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Monitor)
+                                    .label("Screen Time")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_to_page(StudioPage::ScreenTime, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+
         let health_strip = hairline_panel(cx)
             .w_full()
             .px_4()
@@ -1115,6 +1208,7 @@ impl OmniStudio {
             .when_some(self.quota_banner(cx), |col, banner| col.child(banner))
             .child(network_panel)
             .child(kpi_band)
+            .child(wellbeing_strip)
             .child(compute_panel)
             .child(health_strip)
             .child(if vw >= 920.0 {

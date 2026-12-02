@@ -29,13 +29,14 @@ fn rgb_hsla(rgb: [u8; 3], a: f32) -> Hsla {
     .into()
 }
 
-fn live_values_from_sample(latest: &TelemetrySample, cfg: &Config) -> PillLiveValues {
+fn live_values_from_sample(latest: &TelemetrySample, snap: &BusSnapshot, cfg: &Config) -> PillLiveValues {
     let ram_used_gb = if latest.memory_valid() {
         format::gigabytes_value(latest.ram_used_bytes, cfg.limits.decimal_gb) as f32
     } else {
         f32::NAN
     };
     let ram_total_gb = format::gigabytes_value(latest.ram_total_bytes, cfg.limits.decimal_gb) as f32;
+    let screen_secs = if snap.is_fresh() { snap.screen.today_secs } else { 3 * 3600 + 42 * 60 };
     PillLiveValues {
         ping_ms: latest.ping_for_target(&cfg.ping_target).unwrap_or(f32::NAN),
         cpu_pct: latest.cpu_pct,
@@ -49,6 +50,12 @@ fn live_values_from_sample(latest: &TelemetrySample, cfg: &Config) -> PillLiveVa
         disk_bps: latest.disk_read_bps + latest.disk_write_bps,
         battery_pct: latest.measured_battery_pct(),
         fps: latest.fps,
+        screen_secs,
+        focus_active: snap.is_fresh() && snap.screen.focus_active,
+        focus_remaining_secs: snap.screen.focus_remaining_secs,
+        focus_total_secs: snap.screen.focus_total_secs,
+        daily_screen_limit_secs: u64::from(cfg.wellbeing.daily_screen_limit_mins) * 60,
+        tracking_paused: cfg.wellbeing.paused || (snap.is_fresh() && snap.screen.tracking_paused),
     }
 }
 
@@ -181,7 +188,7 @@ fn render_capsule(
     let is_floating = style.floating;
     let z = style.zoom.clamp(1.0, 2.0);
     let m: PillMetrics = PillMetrics::compute(cfg, chips, is_floating, None);
-    let live = live_values_from_sample(latest, cfg);
+    let live = live_values_from_sample(latest, snap, cfg);
     let [dn, up] = latest.display_net_speeds(cfg.exclude_lan_from_live_speeds);
     let dn_fmt = format::speed_with_base(dn as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
     let up_fmt = format::speed_with_base(up as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
@@ -430,6 +437,7 @@ fn preview_theme(selected: ThemePreset, _dark: bool) -> ThemePreset {
 
 pub(crate) fn render_osd_preview(
     cfg: &Config,
+    snap: &BusSnapshot,
     latest: &TelemetrySample,
     zoom: f32,
 ) -> AnyElement {
@@ -518,6 +526,15 @@ pub(crate) fn render_osd_preview(
                 },
                 rgb_hsla([118, 224, 174], 1.0),
             )),
+            MetricChip::Focus => {
+                let (tag, val) = if snap.is_fresh() && snap.screen.focus_active {
+                    ("FOC", format::countdown_secs(snap.screen.focus_remaining_secs))
+                } else {
+                    let secs = if snap.is_fresh() { snap.screen.today_secs } else { 3 * 3600 + 42 * 60 };
+                    ("TIME", format::duration_compact(secs))
+                };
+                items.push((tag, val, rgb_hsla([238, 240, 246], 1.0)));
+            }
         }
     }
 

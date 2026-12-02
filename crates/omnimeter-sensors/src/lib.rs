@@ -22,3 +22,4 @@ pub mod sockets;
 pub mod specs;
 pub mod storage;
 pub mod thermal;
+pub mod wellbeing;

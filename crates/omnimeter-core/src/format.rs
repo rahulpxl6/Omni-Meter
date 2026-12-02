@@ -213,6 +213,55 @@ pub fn battery_cycles(count: u32) -> String {
     if count == 0 { "Cycles unavailable".into() } else { format!("{count} cycles") }
 }
 
+pub fn duration_secs(secs: u64) -> String {
+    if secs == 0 {
+        return "0m".into();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let total_mins = secs / 60;
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h == 0 {
+        format!("{m}m")
+    } else if m == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h {m:02}m")
+    }
+}
+
+pub fn duration_compact(secs: u64) -> String {
+    if secs == 0 {
+        return "0m".into();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let total_mins = secs / 60;
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h == 0 {
+        format!("{m}m")
+    } else if m == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h{m:02}")
+    }
+}
+
+pub fn countdown_secs(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +279,13 @@ mod tests {
         assert_eq!(ram_summary_with_unit("16.00 GiB DDR4-3200 SODIMM · 2/2 slots", true), "17.18 GB DDR4-3200 SODIMM · 2/2 slots");
         assert_eq!(ghz(4850.0), "4.85 GHz");
         assert_eq!(temp_c(62.4), "62°C");
+        assert_eq!(duration_secs(0), "0m");
+        assert_eq!(duration_secs(45), "45s");
+        assert_eq!(duration_secs(600), "10m");
+        assert_eq!(duration_secs(3600), "1h");
+        assert_eq!(duration_secs(7500), "2h 05m");
+        assert_eq!(duration_compact(7500), "2h05");
+        assert_eq!(countdown_secs(125), "02:05");
+        assert_eq!(countdown_secs(3665), "1:01:05");
     }
 }

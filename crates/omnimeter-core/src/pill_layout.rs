@@ -377,6 +377,7 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
             MetricChip::Cpu | MetricChip::Gpu => (fs * 4.8).max(48.0),
             MetricChip::Ram | MetricChip::Battery => (fs * 4.8).max(49.0),
             MetricChip::Disk => (fs * 5.6).max(60.0),
+            MetricChip::Focus => (fs * 5.4).max(56.0),
         };
     }
 
@@ -408,6 +409,7 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
         MetricChip::Ram => if single_chip { fs * 3.45 } else if dense { fs * 3.30 } else { fs * 3.55 },
         MetricChip::Battery => if single_chip { fs * 3.45 } else if dense { fs * 3.25 } else { fs * 3.50 },
         MetricChip::Disk => if single_chip { fs * 4.00 } else if dense { fs * 3.80 } else { fs * 4.05 },
+        MetricChip::Focus => if single_chip { fs * 3.95 } else if dense { fs * 3.70 } else { fs * 3.95 },
     }
 }
 
@@ -583,6 +585,12 @@ pub struct PillLiveValues {
     pub disk_bps: f32,
     pub battery_pct: f32,
     pub fps: f32,
+    pub screen_secs: u64,
+    pub focus_active: bool,
+    pub focus_remaining_secs: u32,
+    pub focus_total_secs: u32,
+    pub daily_screen_limit_secs: u64,
+    pub tracking_paused: bool,
 }
 
 /// Produces identical chip text, bar progress, and semantic colors for Agent and Studio Preview.
@@ -735,6 +743,59 @@ pub fn chip_display(
                 bar_fraction: live.battery_pct.is_finite().then_some((live.battery_pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
+            }
+        }
+        MetricChip::Focus => {
+            if live.focus_active {
+                let frac = (live.focus_total_secs > 0).then(|| {
+                    (1.0 - live.focus_remaining_secs as f32 / live.focus_total_secs as f32).clamp(0.0, 1.0)
+                });
+                ChipDisplay {
+                    label: "FOCUS",
+                    inline_label: "FCS",
+                    value: format::countdown_secs(live.focus_remaining_secs),
+                    temp_text: None,
+                    value_rgb: pal.ink,
+                    temp_rgb: None,
+                    bar_fraction: frac,
+                    accent_rgb: pal.ok_dot,
+                    status_dot_rgb: Some(pal.ok_dot),
+                }
+            } else {
+                let frac = (live.daily_screen_limit_secs > 0).then(|| {
+                    (live.screen_secs as f32 / live.daily_screen_limit_secs as f32).clamp(0.0, 1.0)
+                });
+                let sev = frac.map_or(heat::Severity::Normal, |f| {
+                    if f >= 1.0 {
+                        heat::Severity::Critical
+                    } else if f >= 0.8 {
+                        heat::Severity::Warning
+                    } else {
+                        heat::Severity::Normal
+                    }
+                });
+                let dot = if live.tracking_paused {
+                    Some(pal.muted)
+                } else if frac.is_some_and(|f| f >= 1.0) {
+                    Some(pal.crit_dot)
+                } else {
+                    None
+                };
+                ChipDisplay {
+                    label: "TIME",
+                    inline_label: "TM",
+                    value: if live.tracking_paused {
+                        "Paused".into()
+                    } else {
+                        format::duration_compact(live.screen_secs)
+                    },
+                    temp_text: None,
+                    value_rgb: heat::severity_color(sev, pal.ink, dark),
+                    temp_rgb: None,
+                    bar_fraction: frac,
+                    accent_rgb: heat::severity_color(sev, pal.up_accent, dark),
+                    status_dot_rgb: dot,
+                }
             }
         }
     }
@@ -916,6 +977,7 @@ mod tests {
                     MetricChip::Gpu,
                     MetricChip::Disk,
                     MetricChip::Battery,
+                    MetricChip::Focus,
                 ],
                 ..Default::default()
             };

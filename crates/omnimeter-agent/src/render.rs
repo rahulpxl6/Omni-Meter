@@ -64,6 +64,12 @@ pub struct PillScene<'a> {
     pub disk_bps: f32,
     pub battery_pct: f32,
     pub fps: f32,
+    pub screen_secs: u64,
+    pub focus_active: bool,
+    pub focus_remaining_secs: u32,
+    pub focus_total_secs: u32,
+    pub daily_screen_limit_secs: u64,
+    pub tracking_paused: bool,
     pub alert_active: bool,
     pub limit_fraction: Option<f32>,
     pub spark_down: &'a VecDeque<f32>,
@@ -88,6 +94,12 @@ impl<'a> PillScene<'a> {
             disk_bps: self.disk_bps,
             battery_pct: self.battery_pct,
             fps: self.fps,
+            screen_secs: self.screen_secs,
+            focus_active: self.focus_active,
+            focus_remaining_secs: self.focus_remaining_secs,
+            focus_total_secs: self.focus_total_secs,
+            daily_screen_limit_secs: self.daily_screen_limit_secs,
+            tracking_paused: self.tracking_paused,
         }
     }
 }
@@ -108,6 +120,9 @@ pub struct OsdScene<'a> {
     pub down_bps: f64,
     pub up_bps: f64,
     pub ping_ms: f32,
+    pub screen_secs: u64,
+    pub focus_active: bool,
+    pub focus_remaining_secs: u32,
     pub dark: bool,
 }
 
@@ -1046,6 +1061,14 @@ impl PillRenderer {
                             let val = if s.battery_pct.is_finite() { format!("{:.0}%", s.battery_pct) } else { "—".into() };
                             segs.push(("BAT", val, [118, 224, 174]));
                         }
+                        MetricChip::Focus => {
+                            let (tag, val) = if s.focus_active {
+                                ("FOC", format::countdown_secs(s.focus_remaining_secs))
+                            } else {
+                                ("TIME", format::duration_compact(s.screen_secs))
+                            };
+                            segs.push((tag, val, [238, 240, 246]));
+                        }
                     }
                 }
                 let mut x = 11.0;
@@ -1120,6 +1143,12 @@ mod tests {
                     disk_bps: 3_200_000.0,
                     battery_pct: 92.0,
                     fps: f32::NAN,
+                    screen_secs: 3720,
+                    focus_active: false,
+                    focus_remaining_secs: 0,
+                    focus_total_secs: 0,
+                    daily_screen_limit_secs: 0,
+                    tracking_paused: false,
                     alert_active: false,
                     limit_fraction: Some(0.35),
                     spark_down: &spark,
@@ -1208,6 +1237,12 @@ mod tests {
                 disk_bps: 88_800_000.0,
                 battery_pct: 80.0,
                 fps: f32::NAN,
+                screen_secs: 3720,
+                focus_active: false,
+                focus_remaining_secs: 0,
+                focus_total_secs: 0,
+                daily_screen_limit_secs: 0,
+                tracking_paused: false,
                 alert_active: false,
                 limit_fraction: None,
                 spark_down: &spark,

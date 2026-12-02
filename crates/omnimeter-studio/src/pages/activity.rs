@@ -250,10 +250,12 @@ impl OmniStudio {
                                 let groups = this.app_groups.clone();
                                 let svcs = this.svc_snapshot.clone();
                                 let today_map = this.today_app_bytes.clone();
+                                let today_focus_map = this.today_app_focus.clone();
                                 this.activity_table.update(cx, |t, cx| {
                                     t.clear_selection(cx);
                                     t.delegate_mut().set_mode(next);
                                     t.delegate_mut().today_app_bytes = today_map;
+                                    t.delegate_mut().today_app_focus = today_focus_map;
                                     t.delegate_mut().set_data(procs, groups, svcs);
                                     t.refresh(cx);
                                 });
@@ -319,6 +321,19 @@ impl OmniStudio {
                 let path_open = p.path.clone();
                 let path_copy = p.path.clone();
                 let p_insp = p.clone();
+                let app_cat = self.cfg.wellbeing.category_for(&p.path, &p.name);
+                let today_focus = if has_path {
+                    self.today_app_focus.get(&p.path.to_lowercase()).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let app_limit = if has_path {
+                    self.cfg.wellbeing.app_limit_for(&p.path).cloned()
+                } else {
+                    None
+                };
+                let st_key = p.path.clone();
+                let st_name = p.name.clone();
                 col.child(
                     hairline_panel(cx)
                         .px_4()
@@ -348,7 +363,16 @@ impl OmniStudio {
                                                         .items_center()
                                                         .flex_wrap()
                                                         .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(p.name.clone()))
-                                                        .child(div().flex_shrink_0().child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes_with_unit(p.ram_bytes, self.cfg.limits.decimal_gb)), None, cx))),
+                                                        .child(div().flex_shrink_0().child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes_with_unit(p.ram_bytes, self.cfg.limits.decimal_gb)), None, cx)))
+                                                        .child(div().flex_shrink_0().child(meta_chip(app_cat.label(), None, cx)))
+                                                        .when(today_focus > 0, |r| {
+                                                            r.child(div().flex_shrink_0().child(meta_chip(&format!("Screen {}", format::duration_secs(today_focus)), Some(cx.theme().primary), cx)))
+                                                        })
+                                                        .when_some(app_limit, |r, rule| {
+                                                            let cap_s = u64::from(rule.daily_mins) * 60;
+                                                            let over = today_focus >= cap_s;
+                                                            r.child(div().flex_shrink_0().child(meta_chip(&format!("Cap {}", format::duration_compact(cap_s)), Some(if over { cx.theme().red } else { cx.theme().yellow }), cx)))
+                                                        }),
                                                 )
                                                 .when(has_path, |v| {
                                                     v.child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(p.path.clone()))
@@ -609,6 +633,18 @@ impl OmniStudio {
                                             this.jump_to_diagnostics_pid(pid, window, cx);
                                         })),
                                 )
+                                .when(has_path, |row| {
+                                    row.child(
+                                        Button::new("sel-screen-time")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Monitor)
+                                            .label("Screen Time")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.jump_to_screentime_app(st_key.clone(), st_name.clone(), cx);
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("sel-inspect-pal")
                                         .outline()

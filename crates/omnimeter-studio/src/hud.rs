@@ -196,6 +196,33 @@ pub(crate) fn execute_quick_action(act: &PaletteAction) -> Option<PaletteAction>
             "refresh_net" => {
                 Some(command_feedback(control::send_command(&ControlCommand::ForceAdapterRefresh)))
             }
+            "start_focus" => {
+                let mins = omnimeter_core::config::load().wellbeing.focus_minutes.clamp(1, 240);
+                Some(command_feedback(control::send_command(&ControlCommand::StartFocus { minutes: mins })))
+            }
+            "stop_focus" => {
+                Some(command_feedback(control::send_command(&ControlCommand::StopFocus)))
+            }
+            "toggle_tracking" => {
+                Some(command_feedback(control::send_command(&ControlCommand::ToggleScreenTracking)))
+            }
+            "toggle_site_ctx" => {
+                let orig = omnimeter_core::config::load();
+                let mut edited = orig.clone();
+                edited.wellbeing.track_window_context = !edited.wellbeing.track_window_context;
+                let msg = if edited.wellbeing.track_window_context {
+                    "Website & workspace tracking enabled"
+                } else {
+                    "Website & workspace tracking disabled (exe-only privacy mode)"
+                };
+                match omnimeter_core::config::save_changes(&orig, &edited) {
+                    Ok(_) => {
+                        let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
+                        Some(PaletteAction::Message(msg.into()))
+                    }
+                    Err(e) => Some(PaletteAction::Error(format!("Could not save setting: {e}"))),
+                }
+            }
             "open_data" => {
                 let _ = std::process::Command::new("explorer.exe")
                     .arg(omnimeter_core::config::data_dir())
@@ -369,7 +396,7 @@ fn build_palette_entries(
 
     // Helper: Primary Page Navigation items with shortcut badges
     type NavSpec<'a> = (StudioPage, IconName, &'a str, &'a str, &'a str, &'a [&'a str]);
-    let nav_specs: [NavSpec<'_>; 7] = [
+    let nav_specs: [NavSpec<'_>; 8] = [
         (
             StudioPage::Overview,
             IconName::Activity,
@@ -403,6 +430,14 @@ fn build_palette_entries(
             &["history", "calendar", "archive", "backup", "export", "csv"],
         ),
         (
+            StudioPage::ScreenTime,
+            IconName::Monitor,
+            "Screen Time",
+            "App screen time, sites, focus timer & limits",
+            "Ctrl+8",
+            &["screen time", "wellbeing", "focus", "pomodoro", "limits", "websites", "sites"],
+        ),
+        (
             StudioPage::Diagnostics,
             IconName::Network,
             "Network & Ping",
@@ -428,12 +463,13 @@ fn build_palette_entries(
         ),
     ];
     type SubNavSpec<'a> = (StudioPage, &'static str, IconName, &'a str, &'a str, &'a [&'a str]);
-    let sub_nav_specs: [SubNavSpec<'_>; 7] = [
+    let sub_nav_specs: [SubNavSpec<'_>; 8] = [
         (StudioPage::Designer, "appearance", IconName::Palette, "Pill Studio → Appearance", "Shape, corner radius, spacing & opacity", &["appearance", "shape", "radius", "spacing", "opacity"]),
         (StudioPage::Designer, "metrics", IconName::SlidersHorizontal, "Pill Studio → Metrics", "Choose metric chips, order, placement & click action", &["metrics", "chips", "placement", "floating", "dock", "click", "click action"]),
         (StudioPage::Designer, "themes", IconName::Palette, "Pill Studio → Themes", "Accent color presets & custom swatch palette", &["themes", "colors", "presets", "swatch", "heatmap"]),
         (StudioPage::Settings, "general", IconName::Settings, "Preferences → General", "Startup, speed & GB/GiB units, hotkeys & tray icon", &["general", "startup", "hotkey", "shortcut", "tray", "gb", "gib", "units"]),
         (StudioPage::Settings, "monitoring", IconName::Activity, "Preferences → Monitoring", "Gaming OSD corner/metrics, alert thresholds & LAN filter", &["monitoring", "alerts", "thresholds", "osd", "corner", "temperature", "battery"]),
+        (StudioPage::Settings, "wellbeing", IconName::Monitor, "Preferences → Wellbeing", "Screen Time tracking, sites/workspaces toggle, focus & bedtime", &["wellbeing", "screen time", "focus", "bedtime", "eye rest", "sites", "idle"]),
         (StudioPage::Settings, "quotas", IconName::Database, "Preferences → Data limits", "Daily/weekly/monthly caps, billing day & quota alerts", &["quotas", "data limits", "limits", "cap", "billing"]),
         (StudioPage::Settings, "maintenance", IconName::HardDrive, "Preferences → Maintenance", "Backup, restore, self-cost & ETW capture service", &["maintenance", "backup", "restore", "etw", "self-cost", "reset"]),
     ];
@@ -494,8 +530,20 @@ fn build_palette_entries(
     };
 
     // Helper: System & Quick Actions
+    let focus_active = data.snap.is_fresh() && data.snap.screen.focus_active;
+    let tracking_paused = data.cfg.wellbeing.paused || (data.snap.is_fresh() && data.snap.screen.tracking_paused);
+    let focus_title = if focus_active { "Stop Focus Session" } else { "Start Focus Session" };
+    let focus_sub = if focus_active {
+        format!("End active focus countdown ({} remaining)", format::countdown_secs(data.snap.screen.focus_remaining_secs))
+    } else {
+        format!("Start a {}m distraction-free Focus timer", data.cfg.wellbeing.focus_minutes.clamp(1, 240))
+    };
+    let focus_cmd_id = if focus_active { "stop_focus" } else { "start_focus" };
+    let track_title = if tracking_paused { "Resume Screen Time Tracking" } else { "Pause Screen Time Tracking" };
+    let site_badge = if data.cfg.wellbeing.track_window_context { "Sites On" } else { "Exe Only" };
+
     type CmdSpec<'a> = (IconName, &'a str, &'a str, &'a str, &'a [&'a str], PaletteAction);
-    let cmd_specs: [CmdSpec<'_>; 17] = [
+    let cmd_specs: [CmdSpec<'_>; 20] = [
         (
             IconName::CircleX,
             "End Task…",
@@ -503,6 +551,30 @@ fn build_palette_entries(
             "end <app>",
             &["end", "kill", "stop", "terminate", "task"],
             PaletteAction::FindTaskToEnd,
+        ),
+        (
+            IconName::Flame,
+            focus_title,
+            focus_sub.as_str(),
+            "Focus",
+            &["focus", "pomodoro", "timer", "session", "wellbeing"],
+            PaletteAction::Message(focus_cmd_id.into()),
+        ),
+        (
+            IconName::Monitor,
+            track_title,
+            "Toggle private pause for Screen Time recording",
+            if tracking_paused { "Paused" } else { "Active" },
+            &["screen time", "pause", "resume", "tracking", "privacy", "wellbeing"],
+            PaletteAction::Message("toggle_tracking".into()),
+        ),
+        (
+            IconName::AppWindow,
+            "Toggle Website & Workspace Contexts",
+            "Switch between site/workspace grouping vs executable-only tracking",
+            site_badge,
+            &["websites", "sites", "titles", "context", "privacy", "screen time"],
+            PaletteAction::Message("toggle_site_ctx".into()),
         ),
         (
             IconName::Zap,
@@ -988,7 +1060,15 @@ fn render_inspector(
                                         false,
                                         cx,
                                     ),
-                                ),
+                                )
+                                .child(info_cell("Category & Limit", {
+                                    let cat = cfg.wellbeing.category_for(&p.path, &p.name).label();
+                                    if let Some(rule) = cfg.wellbeing.app_limit_for(&p.path) {
+                                        format!("{cat} · Cap {} ({})", format::duration_compact(u64::from(rule.daily_mins) * 60), rule.action.label())
+                                    } else {
+                                        format!("{cat} · No daily limit")
+                                    }
+                                }, false, cx)),
                         )
                         .child(info_cell("Executable Image Path", path_disp, true, cx)),
                 )
@@ -1364,7 +1444,14 @@ pub(crate) fn build_palette_panel(
                     .child(hud_stat_chip("↓", speed(0), Some(cx.theme().chart_1), cx))
                     .child(hud_stat_chip("↑", speed(1), Some(cx.theme().chart_2), cx))
                     .child(hud_stat_chip("CPU", if fresh && latest.cpu_pct.is_finite() { format::percent(latest.cpu_pct) } else { "—".into() }, None, cx))
-                    .child(hud_stat_chip("RAM", if fresh && latest.memory_valid() { format!("{ram_gb:.1} {ram_unit}") } else { "—".into() }, None, cx)))
+                    .child(hud_stat_chip("RAM", if fresh && latest.memory_valid() { format!("{ram_gb:.1} {ram_unit}") } else { "—".into() }, None, cx))
+                    .when(fresh && (data.snap.screen.focus_active || data.snap.screen.today_secs > 0), |row| {
+                        if data.snap.screen.focus_active {
+                            row.child(hud_stat_chip("Focus", format::countdown_secs(data.snap.screen.focus_remaining_secs), Some(cx.theme().green), cx))
+                        } else {
+                            row.child(hud_stat_chip("Screen", format::duration_compact(data.snap.screen.today_secs), Some(cx.theme().primary), cx))
+                        }
+                    }))
                 .when_some(
                     data.pending_kill.filter(|_| data.inspect.is_none()).cloned(),
                     |panel, kill_target| {
@@ -1729,7 +1816,7 @@ impl RaycastHud {
             PaletteAction::Message(cmd_id)
                 if matches!(
                     cmd_id.as_str(),
-                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data"
+                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data" | "start_focus" | "stop_focus" | "toggle_tracking" | "toggle_site_ctx"
                 ) =>
             {
                 let quick = PaletteAction::Message(cmd_id);
@@ -2329,6 +2416,9 @@ impl Render for RaycastHud {
             }))
             .on_action(cx.listener(|this, _: &crate::SwitchTab7, window, cx| {
                 this.execute(PaletteAction::Navigate(StudioPage::Settings), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab8, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::ScreenTime), window, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::FocusSearch, window, cx| {
                 this.execute(PaletteAction::Navigate(StudioPage::Activity), window, cx);

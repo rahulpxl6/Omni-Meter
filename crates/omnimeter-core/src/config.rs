@@ -274,6 +274,7 @@ pub enum MetricChip {
     Gpu,
     Disk,
     Battery,
+    Focus,
 }
 
 impl MetricChip {
@@ -286,6 +287,7 @@ impl MetricChip {
             Self::Gpu => "gpu",
             Self::Disk => "disk",
             Self::Battery => "battery",
+            Self::Focus => "focus",
         }
     }
 
@@ -298,6 +300,7 @@ impl MetricChip {
             Self::Gpu => "GPU",
             Self::Disk => "Disk I/O",
             Self::Battery => "Battery",
+            Self::Focus => "Screen Time",
         }
     }
 }
@@ -624,6 +627,272 @@ impl Default for AlertRules {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppCategory {
+    WorkDev,
+    Browsers,
+    Communication,
+    Media,
+    Gaming,
+    Utilities,
+    #[default]
+    Other,
+}
+
+impl AppCategory {
+    pub const ALL: [Self; 7] = [
+        Self::WorkDev,
+        Self::Browsers,
+        Self::Communication,
+        Self::Media,
+        Self::Gaming,
+        Self::Utilities,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkDev => "Work & Dev",
+            Self::Browsers => "Browsers",
+            Self::Communication => "Communication",
+            Self::Media => "Media",
+            Self::Gaming => "Gaming",
+            Self::Utilities => "Utilities",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::WorkDev => "work_dev",
+            Self::Browsers => "browsers",
+            Self::Communication => "communication",
+            Self::Media => "media",
+            Self::Gaming => "gaming",
+            Self::Utilities => "utilities",
+            Self::Other => "other",
+        }
+    }
+
+    /// Hue in `[0.0, 1.0)` matching OmniMeter's palette accents.
+    pub fn hue(self) -> f32 {
+        match self {
+            Self::WorkDev => 214.0 / 360.0,
+            Self::Browsers => 188.0 / 360.0,
+            Self::Communication => 160.0 / 360.0,
+            Self::Media => 332.0 / 360.0,
+            Self::Gaming => 268.0 / 360.0,
+            Self::Utilities => 36.0 / 360.0,
+            Self::Other => 220.0 / 360.0,
+        }
+    }
+
+    pub fn classify(app_key: &str, name: &str) -> Self {
+        let exe = app_key.rsplit(['\\', '/']).next().unwrap_or(app_key).to_ascii_lowercase();
+        let low_name = name.to_ascii_lowercase();
+        let path_low = app_key.to_ascii_lowercase();
+        if matches!(
+            exe.as_str(),
+            "chrome.exe" | "msedge.exe" | "brave.exe" | "firefox.exe" | "opera.exe"
+                | "opera_gx.exe" | "vivaldi.exe" | "arc.exe" | "tor.exe" | "zen.exe"
+                | "waterfox.exe" | "librewolf.exe"
+        ) {
+            return Self::Browsers;
+        }
+        if matches!(
+            exe.as_str(),
+            "code.exe" | "cursor.exe" | "windsurf.exe" | "antigravity.exe" | "devenv.exe"
+                | "rider64.exe" | "idea64.exe" | "clion64.exe" | "pycharm64.exe"
+                | "rustrover64.exe" | "webstorm64.exe" | "sublime_text.exe" | "notepad++.exe"
+                | "windowsterminal.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe"
+                | "wezterm-gui.exe" | "alacritty.exe" | "wt.exe" | "dbeaver.exe"
+                | "postman.exe" | "docker desktop.exe" | "figma.exe" | "obsidian.exe"
+                | "notion.exe" | "winword.exe" | "excel.exe" | "powerpnt.exe" | "onenote.exe"
+        ) || path_low.contains("jetbrains")
+            || path_low.contains("microsoft vs code")
+        {
+            return Self::WorkDev;
+        }
+        if matches!(
+            exe.as_str(),
+            "discord.exe" | "slack.exe" | "ms-teams.exe" | "teams.exe" | "telegram.exe"
+                | "whatsapp.root.exe" | "whatsapp.exe" | "signal.exe" | "zoom.exe"
+                | "olk.exe" | "outlook.exe" | "thunderbird.exe" | "skype.exe"
+        ) || low_name.contains("whatsapp")
+            || low_name.contains("discord")
+            || low_name.contains("slack")
+            || low_name.contains("telegram")
+        {
+            return Self::Communication;
+        }
+        if matches!(
+            exe.as_str(),
+            "spotify.exe" | "vlc.exe" | "mpv.exe" | "mpc-hc64.exe" | "music.ui.exe"
+                | "video.ui.exe" | "audacity.exe" | "obs64.exe" | "stremio.exe"
+                | "netflix.exe" | "itunes.exe" | "applemusic.exe"
+        ) || low_name.contains("spotify")
+            || low_name.contains("media player")
+        {
+            return Self::Media;
+        }
+        if matches!(
+            exe.as_str(),
+            "steam.exe" | "steamwebhelper.exe" | "epicgameslauncher.exe" | "riotclientservices.exe"
+                | "valorant.exe" | "leagueclient.exe" | "minecraft.exe" | "xboxpcapp.exe"
+                | "battle.net.exe" | "eaapp.exe" | "upc.exe"
+        ) || path_low.contains(r"\steamapps\")
+            || path_low.contains(r"\epic games\")
+            || path_low.contains(r"\riot games\")
+        {
+            return Self::Gaming;
+        }
+        if matches!(
+            exe.as_str(),
+            "explorer.exe" | "taskmgr.exe" | "systemsettings.exe" | "control.exe"
+                | "regedit.exe" | "omnimeter-studio.exe" | "omnimeter.exe" | "notepad.exe"
+                | "calc.exe" | "calculatorapp.exe" | "snippingtool.exe" | "powertoys.exe"
+                | "everything.exe" | "7zfm.exe"
+        ) {
+            return Self::Utilities;
+        }
+        Self::Other
+    }
+
+    pub fn classify_context(context: &str) -> Self {
+        let low = context.to_ascii_lowercase();
+        if low.contains("youtube")
+            || low.contains("netflix")
+            || low.contains("twitch")
+            || low.contains("spotify")
+            || low.contains("prime video")
+            || low.contains("disney+")
+            || low.contains("soundcloud")
+        {
+            Self::Media
+        } else if low.contains("github")
+            || low.contains("gitlab")
+            || low.contains("stackoverflow")
+            || low.contains("localhost")
+            || low.contains("docs")
+            || low.contains("figma")
+            || low.contains("linear")
+            || low.contains("jira")
+            || low.contains("notion")
+            || low.contains("chatgpt")
+            || low.contains("claude")
+            || low.contains("gemini")
+            || low.contains("vercel")
+        {
+            Self::WorkDev
+        } else if low.contains("whatsapp")
+            || low.contains("discord")
+            || low.contains("slack")
+            || low.contains("gmail")
+            || low.contains("outlook")
+            || low.contains("mail")
+            || low.contains("teams")
+            || low.contains("reddit")
+            || low.contains("x / twitter")
+            || low.contains("linkedin")
+        {
+            Self::Communication
+        } else {
+            Self::Browsers
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitAction {
+    #[default]
+    Notify,
+    Nudge,
+    Minimize,
+}
+
+impl LimitAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Notify => "Notify once",
+            Self::Nudge => "Repeat nudge (15m)",
+            Self::Minimize => "Auto-minimize",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppLimitRule {
+    pub daily_mins: u32,
+    pub action: LimitAction,
+}
+
+impl Default for AppLimitRule {
+    fn default() -> Self {
+        Self {
+            daily_mins: 60,
+            action: LimitAction::Notify,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WellbeingConfig {
+    pub enabled: bool,
+    pub paused: bool,
+    pub track_window_context: bool,
+    pub idle_threshold_secs: u32,
+    pub count_media_while_idle: bool,
+    pub focus_minutes: u32,
+    pub eye_rest_interval_mins: u32,
+    pub bedtime_enabled: bool,
+    pub bedtime_start_hour: u8,
+    pub bedtime_end_hour: u8,
+    pub daily_screen_limit_mins: u32,
+    pub daily_limit_action: LimitAction,
+    pub app_limits: BTreeMap<String, AppLimitRule>,
+    pub category_overrides: BTreeMap<String, AppCategory>,
+}
+
+impl Default for WellbeingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paused: false,
+            track_window_context: true,
+            idle_threshold_secs: 120,
+            count_media_while_idle: true,
+            focus_minutes: 25,
+            eye_rest_interval_mins: 20,
+            bedtime_enabled: false,
+            bedtime_start_hour: 23,
+            bedtime_end_hour: 7,
+            daily_screen_limit_mins: 0,
+            daily_limit_action: LimitAction::Notify,
+            app_limits: BTreeMap::new(),
+            category_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl WellbeingConfig {
+    pub fn category_for(&self, app_key: &str, name: &str) -> AppCategory {
+        self.category_overrides
+            .get(&app_key.to_ascii_lowercase())
+            .copied()
+            .unwrap_or_else(|| AppCategory::classify(app_key, name))
+    }
+
+    pub fn app_limit_for(&self, app_key: &str) -> Option<&AppLimitRule> {
+        self.app_limits
+            .get(&app_key.to_ascii_lowercase())
+            .filter(|r| r.daily_mins > 0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -679,6 +948,7 @@ pub struct Config {
     pub studio_sidebar_collapsed: bool,
     pub limits: Limits,
     pub alerts: AlertRules,
+    pub wellbeing: WellbeingConfig,
 }
 
 impl Default for Config {
@@ -735,6 +1005,7 @@ impl Default for Config {
             studio_sidebar_collapsed: false,
             limits: Limits::default(),
             alerts: AlertRules::default(),
+            wellbeing: WellbeingConfig::default(),
         }
     }
 }
@@ -967,6 +1238,28 @@ fn sanitize(mut c: Config) -> Config {
     h.busy = h.busy.max(1024.0);
     h.heavy = h.heavy.max(h.busy * 1.01);
     h.extreme = h.extreme.max(h.heavy * 1.01);
+    c.wellbeing.idle_threshold_secs = c.wellbeing.idle_threshold_secs.clamp(30, 1800);
+    c.wellbeing.focus_minutes = c.wellbeing.focus_minutes.clamp(1, 180);
+    c.wellbeing.eye_rest_interval_mins = c.wellbeing.eye_rest_interval_mins.min(240);
+    c.wellbeing.bedtime_start_hour = c.wellbeing.bedtime_start_hour.min(23);
+    c.wellbeing.bedtime_end_hour = c.wellbeing.bedtime_end_hour.min(23);
+    c.wellbeing.daily_screen_limit_mins = c.wellbeing.daily_screen_limit_mins.min(1440);
+    c.wellbeing.app_limits = c
+        .wellbeing
+        .app_limits
+        .into_iter()
+        .filter(|(_, v)| v.daily_mins > 0)
+        .map(|(k, mut v)| {
+            v.daily_mins = v.daily_mins.clamp(1, 1440);
+            (k.to_ascii_lowercase(), v)
+        })
+        .collect();
+    c.wellbeing.category_overrides = c
+        .wellbeing
+        .category_overrides
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
     c
 }
 
@@ -1247,5 +1540,28 @@ mod tests {
         cfg.custom_theme.accent_rgb = 0xAA11_2233;
         let sanitized = sanitize(cfg);
         assert_eq!(sanitized.custom_theme.accent_rgb, 0x112233);
+    }
+
+    #[test]
+    fn wellbeing_defaults_classify_and_sanitize() {
+        assert_eq!(AppCategory::classify(r"C:\Program Files\Brave\brave.exe", "Brave"), AppCategory::Browsers);
+        assert_eq!(AppCategory::classify(r"C:\Apps\VSCode\Code.exe", "Code"), AppCategory::WorkDev);
+        assert_eq!(AppCategory::classify(r"D:\Steam\steamapps\common\Game\g.exe", "Game"), AppCategory::Gaming);
+        assert_eq!(AppCategory::classify_context("YouTube"), AppCategory::Media);
+        assert_eq!(AppCategory::classify_context("GitHub"), AppCategory::WorkDev);
+
+        let mut cfg = Config::default();
+        assert!(cfg.wellbeing.enabled);
+        assert!(cfg.wellbeing.track_window_context);
+        assert_eq!(cfg.wellbeing.idle_threshold_secs, 120);
+        cfg.wellbeing.idle_threshold_secs = 5;
+        cfg.wellbeing.focus_minutes = 999;
+        cfg.wellbeing.app_limits.insert("C:\\Apps\\Brave.EXE".into(), AppLimitRule { daily_mins: 60, action: LimitAction::Nudge });
+        cfg.wellbeing.app_limits.insert("zero.exe".into(), AppLimitRule { daily_mins: 0, action: LimitAction::Notify });
+        let s = sanitize(cfg);
+        assert_eq!(s.wellbeing.idle_threshold_secs, 30);
+        assert_eq!(s.wellbeing.focus_minutes, 180);
+        assert!(s.wellbeing.app_limits.contains_key(r"c:\apps\brave.exe"));
+        assert!(!s.wellbeing.app_limits.contains_key("zero.exe"));
     }
 }

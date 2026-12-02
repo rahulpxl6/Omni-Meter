@@ -30,8 +30,8 @@ fn hourly_app_archive_starts_at_local_midnight() {
 }
 use omnimeter_core::anim::{RowState, Track};
 use omnimeter_core::config::{
-    self, Config, MetricChip, MultiMonitorMode, OsdCorner, OsdShortcut, PaletteShortcut,
-    PillClickAction, PillGrouping, Placement,
+    self, Config, LimitAction, MetricChip, MultiMonitorMode, OsdCorner, OsdShortcut,
+    PaletteShortcut, PillClickAction, PillGrouping, Placement,
 };
 use omnimeter_core::limits;
 use omnimeter_core::sys::{self, APP_USER_MODEL_ID};
@@ -39,7 +39,8 @@ use omnimeter_core::{format, i18n};
 use omnimeter_ipc::control::{self, ControlCommand, ControlReply};
 use omnimeter_ipc::instance_suffix;
 use omnimeter_ipc::shm::{
-    BusWriter, LiveApp, PublishPayload, StudioPage, TelemetrySample, VALID_PING,
+    BusWriter, LiveApp, PublishPayload, ScreenTimeSnapshot, StudioPage, TelemetrySample,
+    VALID_BATTERY, VALID_PING,
 };
 use omnimeter_sensors::memory;
 use omnimeter_sensors::network::NetReading;
@@ -47,7 +48,7 @@ use omnimeter_sensors::probe;
 use omnimeter_storage::{self as tsdb, AlertEventRow, MinuteRecord, WriteMsg};
 use render::{OsdScene, PillRenderer, PillScene};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -89,6 +90,9 @@ pub const WM_APP_TEST_ALERT: u32 = WM_APP + 6;
 pub const WM_APP_ALERT_CLICK: u32 = WM_APP + 14;
 const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
 const WM_APP_SAMPLE: u32 = WM_APP + 7;
+const WM_APP_START_FOCUS: u32 = WM_APP + 8;
+const WM_APP_STOP_FOCUS: u32 = WM_APP + 9;
+const WM_APP_TOGGLE_TRACKING: u32 = WM_APP + 10;
 const WM_APP_TASKBAR_LAYOUT: u32 = WM_APP + 13;
 const TIMER_TICK: usize = 1;
 const TIMER_ANIM: usize = 2;
@@ -150,6 +154,7 @@ fn build_scene<'a>(
     alert_active: bool,
     limit_fraction: Option<f32>,
     spark_down: &'a VecDeque<f32>,
+    screen: &ScreenTimeSnapshot,
     dark: bool,
     hover: f32,
     floating: bool,
@@ -179,6 +184,12 @@ fn build_scene<'a>(
         disk_bps: sample.disk_read_bps + sample.disk_write_bps,
         battery_pct: sample.measured_battery_pct(),
         fps: sample.fps,
+        screen_secs: screen.today_secs,
+        focus_active: screen.focus_active,
+        focus_remaining_secs: screen.focus_remaining_secs,
+        focus_total_secs: screen.focus_total_secs,
+        daily_screen_limit_secs: u64::from(cfg.wellbeing.daily_screen_limit_mins) * 60,
+        tracking_paused: screen.tracking_paused,
         alert_active,
         limit_fraction,
         spark_down,
@@ -205,6 +216,111 @@ struct Totals {
     this_month: (u64, u64),
     week_before: (u64, u64),
     period_before: (u64, u64),
+}
+
+struct WellbeingRuntime {
+    day: String,
+    today_active_secs: u64,
+    today_battery_secs: u64,
+    today_switches: u32,
+    longest_streak_secs: u64,
+    app_today_secs: HashMap<String, u64>,
+    current_app_key: String,
+    current_app_name: String,
+    current_context: String,
+    current_session_secs: u32,
+    eye_active_secs: u32,
+    eye_idle_reset_secs: u32,
+    focus_until: Option<Instant>,
+    focus_total_secs: u32,
+    focus_sessions_today: u32,
+    daily_notified_80: bool,
+    daily_notified_100: bool,
+    bedtime_notified: bool,
+    app_limit_80: HashSet<String>,
+    app_limit_100: HashSet<String>,
+    app_last_nudge: HashMap<String, Instant>,
+    daily_last_nudge: Option<Instant>,
+    last_tick_at: Instant,
+    pending_focus: tsdb::FocusMinute,
+    pending_apps: HashMap<String, tsdb::FocusAppDelta>,
+    pending_contexts: HashMap<(String, String), tsdb::FocusContextDelta>,
+}
+
+impl WellbeingRuntime {
+    fn new(now: chrono::DateTime<Local>) -> Self {
+        let day = now.format("%Y-%m-%d").to_string();
+        let hour = local_hour_start(now);
+        Self {
+            day: day.clone(),
+            today_active_secs: 0,
+            today_battery_secs: 0,
+            today_switches: 0,
+            longest_streak_secs: 0,
+            app_today_secs: HashMap::new(),
+            current_app_key: String::new(),
+            current_app_name: String::new(),
+            current_context: String::new(),
+            current_session_secs: 0,
+            eye_active_secs: 0,
+            eye_idle_reset_secs: 0,
+            focus_until: None,
+            focus_total_secs: 0,
+            focus_sessions_today: 0,
+            daily_notified_80: false,
+            daily_notified_100: false,
+            bedtime_notified: false,
+            app_limit_80: HashSet::new(),
+            app_limit_100: HashSet::new(),
+            app_last_nudge: HashMap::new(),
+            daily_last_nudge: None,
+            last_tick_at: Instant::now(),
+            pending_focus: tsdb::FocusMinute {
+                hour,
+                day,
+                ..Default::default()
+            },
+            pending_apps: HashMap::new(),
+            pending_contexts: HashMap::new(),
+        }
+    }
+
+    fn snapshot(&self, cfg: &Config) -> ScreenTimeSnapshot {
+        let now = Instant::now();
+        let (focus_active, focus_remaining_secs) = match self.focus_until {
+            Some(until) if until > now => (true, until.saturating_duration_since(now).as_secs() as u32),
+            _ => (false, 0),
+        };
+        let eye_break_in_secs = if cfg.wellbeing.eye_rest_interval_mins > 0 {
+            (cfg.wellbeing.eye_rest_interval_mins * 60).saturating_sub(self.eye_active_secs)
+        } else {
+            0
+        };
+        ScreenTimeSnapshot {
+            today_secs: self.today_active_secs,
+            battery_secs: self.today_battery_secs,
+            longest_streak_secs: self.longest_streak_secs,
+            switches: self.today_switches,
+            current_session_secs: self.current_session_secs,
+            focus_active,
+            focus_remaining_secs,
+            focus_total_secs: self.focus_total_secs,
+            focus_sessions_today: self.focus_sessions_today,
+            tracking_paused: !cfg.wellbeing.enabled || cfg.wellbeing.paused,
+            eye_break_in_secs,
+            fg_app_key: self.current_app_key.clone(),
+            fg_app_name: self.current_app_name.clone(),
+            fg_context: self.current_context.clone(),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_focus.active_secs > 0
+            || self.pending_focus.idle_secs > 0
+            || self.pending_focus.switches > 0
+            || !self.pending_apps.is_empty()
+            || !self.pending_contexts.is_empty()
+    }
 }
 
 struct Agent {
@@ -247,6 +363,7 @@ struct Agent {
     cpu_sum: f32,
     cpu_samples: u32,
     totals: Totals,
+    wellbeing: WellbeingRuntime,
     notified: limits::Notified,
     limit_bar: Option<f32>,
     alert_cooldowns: HashMap<&'static str, Instant>,
@@ -329,6 +446,7 @@ impl Agent {
                 week_before: (0, 0),
                 period_before: (0, 0),
             },
+            wellbeing: WellbeingRuntime::new(now),
             notified: limits::Notified::load(),
             limit_bar: None,
             alert_cooldowns: HashMap::new(),
@@ -374,6 +492,17 @@ impl Agent {
             let period = tsdb::day_key(limits::month_start(date, self.cfg.limits.month_starts));
             week_before = tsdb::sum_days(&c, &week, &day);
             period_before = tsdb::sum_days(&c, &period, &day);
+            let focus_today = tsdb::focus_day_totals(&c, &day);
+            let focus_apps = tsdb::today_app_focus_map(&c, &day);
+            self.wellbeing.day = day.clone();
+            self.wellbeing.today_active_secs = focus_today.active_secs.saturating_add(self.wellbeing.pending_focus.active_secs);
+            self.wellbeing.today_battery_secs = focus_today.battery_secs.saturating_add(self.wellbeing.pending_focus.battery_secs);
+            self.wellbeing.today_switches = focus_today.switches.saturating_add(self.wellbeing.pending_focus.switches);
+            self.wellbeing.longest_streak_secs = focus_today.longest_streak_secs.max(self.wellbeing.longest_streak_secs);
+            self.wellbeing.app_today_secs = focus_apps;
+            for app in self.wellbeing.pending_apps.values() {
+                *self.wellbeing.app_today_secs.entry(app.key.clone()).or_insert(0) += app.active_secs;
+            }
         }
         self.totals = Totals {
             day,
@@ -493,6 +622,7 @@ impl Agent {
             self.cpu_sum = 0.0;
             self.cpu_samples = 0;
             self.bucket = MinuteRecord { ts: self.bucket.ts, day: self.bucket.day.clone(), ..Default::default() };
+            self.wellbeing = WellbeingRuntime::new(Local::now());
         }
         if history_changed || prev_billing_day != self.cfg.limits.month_starts { self.load_totals(); }
         self.dark = sys::taskbar_is_dark();
@@ -552,7 +682,10 @@ impl Agent {
         self.last_probe = probe.clone();
         self.last_live_apps.clone_from(&traffic.live);
         if !self.demo && self.writer.status() != 2 {
+            self.account_wellbeing(&frame.foreground, &sample);
             self.account_minute(&net_r, &sample, &traffic, probe.attempt);
+        } else {
+            self.account_wellbeing_demo(&frame.foreground);
         }
 
         let speeds = sample.net_speeds(self.cfg.exclude_lan_from_live_speeds);
@@ -562,6 +695,7 @@ impl Agent {
             self.spark_down.pop_front();
         }
 
+        let screen_snap = self.wellbeing.snapshot(&self.cfg);
         let alert_active_count = u32::from(self.alert_active_until.is_some_and(|u| u > Instant::now()));
         if let Some(bus) = self.bus.as_mut() {
             bus.publish(&PublishPayload {
@@ -590,6 +724,7 @@ impl Agent {
                 ram_commit_limit_bytes: mem_r.commit_limit_bytes,
                 ram_speed_mts: mem_r.speed_mts,
                 specs: &frame.specs,
+                screen: &screen_snap,
                 core_pcts: &frame.cores,
                 gpus: &frame.gpus,
                 disks: &frame.disks,
@@ -616,10 +751,25 @@ impl Agent {
         let tip_down = format::speed_short_with_base(tip_rates[0] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
         let tip_up = format::speed_short_with_base(tip_rates[1] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
         let cpu_lbl = i18n::tr("CPU");
-        let tip = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c.is_finite() {
-            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}% ({:.0}°C)", sample.cpu_pct.max(0.0), sample.cpu_temp_c)
+        let screen = self.wellbeing.snapshot(&self.cfg);
+        let focus_suffix = if screen.focus_active {
+            format!(" · Focus {}", format::countdown_secs(screen.focus_remaining_secs))
+        } else if self.cfg.wellbeing.enabled && !screen.tracking_paused && screen.today_secs > 0 {
+            format!(" · Time {}", format::duration_compact(screen.today_secs))
         } else {
-            format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}%", sample.cpu_pct.max(0.0))
+            String::new()
+        };
+        let tip = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c.is_finite() {
+            format!(
+                "OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}% ({:.0}°C){focus_suffix}",
+                sample.cpu_pct.max(0.0),
+                sample.cpu_temp_c
+            )
+        } else {
+            format!(
+                "OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}%{focus_suffix}",
+                sample.cpu_pct.max(0.0)
+            )
         };
         self.tray.update_tooltip(&tip);
         if self.cfg.limits.notify {
@@ -860,7 +1010,27 @@ impl Agent {
         }
     }
 
+    fn flush_wellbeing(&mut self) {
+        if !self.wellbeing.has_pending() {
+            return;
+        }
+        let next_hour = self.wellbeing.pending_focus.hour;
+        let next_day = self.wellbeing.pending_focus.day.clone();
+        let mut batch = std::mem::replace(
+            &mut self.wellbeing.pending_focus,
+            tsdb::FocusMinute {
+                hour: next_hour,
+                day: next_day,
+                ..Default::default()
+            },
+        );
+        batch.apps = self.wellbeing.pending_apps.drain().map(|(_, v)| v).collect();
+        batch.contexts = self.wellbeing.pending_contexts.drain().map(|(_, v)| v).collect();
+        let _ = self.writer.send(WriteMsg::Focus(batch));
+    }
+
     fn flush_bucket(&mut self) {
+        self.flush_wellbeing();
         if self.bucket.sample_count == 0 {
             self.last_bucket_flush = Instant::now();
             return;
@@ -883,6 +1053,269 @@ impl Agent {
         self.cpu_samples = 0;
         self.ping_samples.clear();
         self.last_bucket_flush = Instant::now();
+    }
+
+    fn account_wellbeing_demo(&mut self, fg: &omnimeter_sensors::wellbeing::ForegroundSample) {
+        let now_inst = Instant::now();
+        let dt = now_inst.saturating_duration_since(self.wellbeing.last_tick_at).as_secs().clamp(1, 5);
+        self.wellbeing.last_tick_at = now_inst;
+        if self.cfg.wellbeing.enabled && !self.cfg.wellbeing.paused && !fg.app_key.is_empty() {
+            self.wellbeing.today_active_secs = self.wellbeing.today_active_secs.saturating_add(dt);
+            self.wellbeing.current_app_key = fg.app_key.clone();
+            self.wellbeing.current_app_name = fg.app_name.clone();
+            self.wellbeing.current_context = fg.context.clone();
+            self.wellbeing.current_session_secs = self.wellbeing.current_session_secs.saturating_add(dt as u32);
+            self.wellbeing.longest_streak_secs = self.wellbeing.longest_streak_secs.max(u64::from(self.wellbeing.current_session_secs));
+        }
+        self.tick_focus_timer();
+    }
+
+    fn tick_focus_timer(&mut self) {
+        if let Some(until) = self.wellbeing.focus_until {
+            if Instant::now() >= until {
+                self.wellbeing.focus_until = None;
+                let mins = (self.wellbeing.focus_total_secs / 60).max(1);
+                self.wellbeing.focus_total_secs = 0;
+                self.wellbeing.focus_sessions_today = self.wellbeing.focus_sessions_today.saturating_add(1);
+                let title = i18n::tr("Focus Session Complete");
+                let msg = format!("Completed {mins}m deep focus session. Great work!");
+                self.last_alert_target = Some((StudioPage::ScreenTime, None));
+                self.record_alert("focus_done", "info", &title, &msg, 0, String::new());
+                self.tray.notify(&title, &msg, false);
+            }
+        }
+    }
+
+    fn account_wellbeing(&mut self, fg: &omnimeter_sensors::wellbeing::ForegroundSample, s: &TelemetrySample) {
+        let now_dt = Local::now();
+        let hour = local_hour_start(now_dt);
+        let day = now_dt.format("%Y-%m-%d").to_string();
+        let now_inst = Instant::now();
+        let dt = now_inst.saturating_duration_since(self.wellbeing.last_tick_at).as_secs().clamp(1, 5);
+        self.wellbeing.last_tick_at = now_inst;
+
+        if self.wellbeing.day != day || self.wellbeing.pending_focus.hour != hour {
+            self.flush_wellbeing();
+            self.wellbeing.pending_focus.hour = hour;
+            self.wellbeing.pending_focus.day = day.clone();
+        }
+        if self.wellbeing.day != day {
+            self.wellbeing.day = day.clone();
+            self.wellbeing.today_active_secs = 0;
+            self.wellbeing.today_battery_secs = 0;
+            self.wellbeing.today_switches = 0;
+            self.wellbeing.longest_streak_secs = 0;
+            self.wellbeing.app_today_secs.clear();
+            self.wellbeing.current_session_secs = 0;
+            self.wellbeing.daily_notified_80 = false;
+            self.wellbeing.daily_notified_100 = false;
+            self.wellbeing.bedtime_notified = false;
+            self.wellbeing.app_limit_80.clear();
+            self.wellbeing.app_limit_100.clear();
+            self.wellbeing.app_last_nudge.clear();
+            self.wellbeing.daily_last_nudge = None;
+            self.wellbeing.focus_sessions_today = 0;
+        }
+
+        self.tick_focus_timer();
+
+        if !self.cfg.wellbeing.enabled || self.cfg.wellbeing.paused || self.session_locked {
+            return;
+        }
+
+        let is_active = !fg.is_shell_idle
+            && !fg.app_key.is_empty()
+            && (fg.idle_secs < self.cfg.wellbeing.idle_threshold_secs
+                || (self.cfg.wellbeing.count_media_while_idle && (fg.media_playing || fg.is_fullscreen)));
+
+        if !is_active {
+            self.wellbeing.pending_focus.idle_secs = self.wellbeing.pending_focus.idle_secs.saturating_add(dt);
+            self.wellbeing.eye_idle_reset_secs = self.wellbeing.eye_idle_reset_secs.saturating_add(dt as u32);
+            if self.wellbeing.eye_idle_reset_secs >= 90 {
+                self.wellbeing.eye_active_secs = 0;
+            }
+            if fg.idle_secs >= self.cfg.wellbeing.idle_threshold_secs {
+                self.wellbeing.current_session_secs = 0;
+            }
+            return;
+        }
+
+        self.wellbeing.eye_idle_reset_secs = 0;
+        let on_battery = (s.valid_mask & VALID_BATTERY) != 0 && s.battery_ac_online == 0;
+        let bat_dt = if on_battery { dt } else { 0 };
+        let hr_u8 = now_dt.hour() as u8;
+        let in_bedtime = self.cfg.wellbeing.bedtime_enabled
+            && is_hour_in_window(hr_u8, self.cfg.wellbeing.bedtime_start_hour, self.cfg.wellbeing.bedtime_end_hour);
+        let late_dt = if in_bedtime { dt } else { 0 };
+
+        let app_switched = !self.wellbeing.current_app_key.is_empty() && self.wellbeing.current_app_key != fg.app_key;
+        let ctx_switched = !fg.context.is_empty()
+            && (self.wellbeing.current_app_key != fg.app_key || self.wellbeing.current_context != fg.context);
+
+        if app_switched || self.wellbeing.current_app_key.is_empty() {
+            self.wellbeing.current_app_key = fg.app_key.clone();
+            self.wellbeing.current_app_name = fg.app_name.clone();
+            if app_switched {
+                self.wellbeing.today_switches = self.wellbeing.today_switches.saturating_add(1);
+                self.wellbeing.pending_focus.switches = self.wellbeing.pending_focus.switches.saturating_add(1);
+                self.wellbeing.current_session_secs = 0;
+            }
+        } else if self.wellbeing.current_app_name.is_empty() {
+            self.wellbeing.current_app_name = fg.app_name.clone();
+        }
+        self.wellbeing.current_context = fg.context.clone();
+
+        self.wellbeing.today_active_secs = self.wellbeing.today_active_secs.saturating_add(dt);
+        self.wellbeing.today_battery_secs = self.wellbeing.today_battery_secs.saturating_add(bat_dt);
+        self.wellbeing.current_session_secs = self.wellbeing.current_session_secs.saturating_add(dt as u32);
+        let cur_streak = u64::from(self.wellbeing.current_session_secs);
+        self.wellbeing.longest_streak_secs = self.wellbeing.longest_streak_secs.max(cur_streak);
+
+        self.wellbeing.pending_focus.active_secs = self.wellbeing.pending_focus.active_secs.saturating_add(dt);
+        self.wellbeing.pending_focus.battery_secs = self.wellbeing.pending_focus.battery_secs.saturating_add(bat_dt);
+        self.wellbeing.pending_focus.late_secs = self.wellbeing.pending_focus.late_secs.saturating_add(late_dt);
+        self.wellbeing.pending_focus.longest_streak_secs = self.wellbeing.pending_focus.longest_streak_secs.max(cur_streak);
+
+        let app_switch_inc = u32::from(app_switched);
+        let app_entry = self.wellbeing.pending_apps.entry(fg.app_key.clone()).or_insert_with(|| tsdb::FocusAppDelta {
+            key: fg.app_key.clone(),
+            name: fg.app_name.clone(),
+            file: fg.app_file.clone(),
+            ..Default::default()
+        });
+        app_entry.active_secs = app_entry.active_secs.saturating_add(dt);
+        app_entry.battery_secs = app_entry.battery_secs.saturating_add(bat_dt);
+        app_entry.late_secs = app_entry.late_secs.saturating_add(late_dt);
+        app_entry.switches = app_entry.switches.saturating_add(app_switch_inc);
+        app_entry.longest_streak_secs = app_entry.longest_streak_secs.max(cur_streak);
+
+        if self.cfg.wellbeing.track_window_context && !fg.context.is_empty() {
+            let ctx_entry = self
+                .wellbeing
+                .pending_contexts
+                .entry((fg.app_key.clone(), fg.context.clone()))
+                .or_insert_with(|| tsdb::FocusContextDelta {
+                    app_key: fg.app_key.clone(),
+                    app_name: fg.app_name.clone(),
+                    app_file: fg.app_file.clone(),
+                    context: fg.context.clone(),
+                    ..Default::default()
+                });
+            ctx_entry.active_secs = ctx_entry.active_secs.saturating_add(dt);
+            ctx_entry.switches = ctx_entry.switches.saturating_add(u32::from(ctx_switched));
+        }
+
+        let app_total = self.wellbeing.app_today_secs.entry(fg.app_key.clone()).or_insert(0);
+        *app_total = app_total.saturating_add(dt);
+        let app_total_val = *app_total;
+
+        // Eye-Rest / Break Reminder
+        if self.cfg.wellbeing.eye_rest_interval_mins > 0 {
+            self.wellbeing.eye_active_secs = self.wellbeing.eye_active_secs.saturating_add(dt as u32);
+            let target_secs = self.cfg.wellbeing.eye_rest_interval_mins * 60;
+            if self.wellbeing.eye_active_secs >= target_secs {
+                self.wellbeing.eye_active_secs = 0;
+                let title = i18n::tr("Eye Rest Reminder");
+                let msg = format!(
+                    "Active for {} without a break — look away 20 ft for 20 seconds.",
+                    format::duration_secs(u64::from(target_secs))
+                );
+                self.last_alert_target = Some((StudioPage::ScreenTime, None));
+                self.record_alert("eye_rest", "info", &title, &msg, 0, String::new());
+                self.tray.notify(&title, &msg, false);
+            }
+        }
+
+        // Bedtime Wind-Down Nudge
+        if in_bedtime && !self.wellbeing.bedtime_notified {
+            self.wellbeing.bedtime_notified = true;
+            let title = i18n::tr("Bedtime Wind-Down");
+            let msg = format!(
+                "Wind-down hours started ({}:00). Today's screen time: {}.",
+                self.cfg.wellbeing.bedtime_start_hour,
+                format::duration_secs(self.wellbeing.today_active_secs)
+            );
+            self.last_alert_target = Some((StudioPage::ScreenTime, None));
+            self.record_alert("bedtime", "info", &title, &msg, 0, String::new());
+            self.tray.notify(&title, &msg, false);
+        }
+
+        // Daily Overall Screen Time Limit
+        if self.cfg.wellbeing.daily_screen_limit_mins > 0 {
+            let cap_secs = u64::from(self.cfg.wellbeing.daily_screen_limit_mins) * 60;
+            if !self.wellbeing.daily_notified_80 && self.wellbeing.today_active_secs * 5 >= cap_secs * 4 && self.wellbeing.today_active_secs < cap_secs {
+                self.wellbeing.daily_notified_80 = true;
+                let title = i18n::tr("Screen Time Limit (80%)");
+                let msg = format!(
+                    "Used {} of {} daily screen goal.",
+                    format::duration_secs(self.wellbeing.today_active_secs),
+                    format::duration_secs(cap_secs)
+                );
+                self.last_alert_target = Some((StudioPage::ScreenTime, None));
+                self.record_alert("screen_limit", "warn", &title, &msg, 0, String::new());
+                self.tray.notify(&title, &msg, false);
+            } else if self.wellbeing.today_active_secs >= cap_secs {
+                let first = !self.wellbeing.daily_notified_100;
+                let due_nudge = self.cfg.wellbeing.daily_limit_action == LimitAction::Nudge
+                    && self.wellbeing.daily_last_nudge.is_none_or(|t| t.elapsed() >= Duration::from_secs(900));
+                if first || due_nudge {
+                    self.wellbeing.daily_notified_100 = true;
+                    self.wellbeing.daily_last_nudge = Some(Instant::now());
+                    let title = i18n::tr("Daily Screen Limit Reached");
+                    let msg = format!(
+                        "Screen time reached {} (limit {}).",
+                        format::duration_secs(self.wellbeing.today_active_secs),
+                        format::duration_secs(cap_secs)
+                    );
+                    self.last_alert_target = Some((StudioPage::ScreenTime, None));
+                    self.record_alert("screen_limit", "crit", &title, &msg, 0, String::new());
+                    self.tray.notify(&title, &msg, true);
+                }
+            }
+        }
+
+        // Per-App Daily Time Limit
+        if let Some(rule) = self.cfg.wellbeing.app_limit_for(&fg.app_key).cloned() {
+            let cap_secs = u64::from(rule.daily_mins) * 60;
+            if !self.wellbeing.app_limit_80.contains(&fg.app_key)
+                && app_total_val * 5 >= cap_secs * 4
+                && app_total_val < cap_secs
+            {
+                self.wellbeing.app_limit_80.insert(fg.app_key.clone());
+                let title = format!("{} · 80% Limit", fg.app_name);
+                let msg = format!(
+                    "{} used today (limit {}).",
+                    format::duration_secs(app_total_val),
+                    format::duration_secs(cap_secs)
+                );
+                self.last_alert_target = Some((StudioPage::ScreenTime, None));
+                self.record_alert("app_limit", "warn", &title, &msg, fg.pid, fg.app_name.clone());
+                self.tray.notify(&title, &msg, false);
+            } else if app_total_val >= cap_secs {
+                let first = self.wellbeing.app_limit_100.insert(fg.app_key.clone());
+                let due_nudge = rule.action == LimitAction::Nudge
+                    && self.wellbeing.app_last_nudge.get(&fg.app_key).is_none_or(|t| t.elapsed() >= Duration::from_secs(900));
+                let due_min = rule.action == LimitAction::Minimize
+                    && self.wellbeing.app_last_nudge.get(&fg.app_key).is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                if first || due_nudge || due_min {
+                    self.wellbeing.app_last_nudge.insert(fg.app_key.clone(), Instant::now());
+                    if rule.action == LimitAction::Minimize {
+                        omnimeter_sensors::wellbeing::minimize_window(fg.hwnd_raw);
+                    }
+                    if first || due_nudge {
+                        let title = format!("{} Limit Reached", fg.app_name);
+                        let msg = format!(
+                            "Reached daily limit of {} ({} used today).",
+                            format::duration_secs(cap_secs),
+                            format::duration_secs(app_total_val)
+                        );
+                        self.last_alert_target = Some((StudioPage::ScreenTime, None));
+                        self.record_alert("app_limit", "crit", &title, &msg, fg.pid, fg.app_name.clone());
+                        self.tray.notify(&title, &msg, true);
+                    }
+                }
+            }
+        }
     }
 
     fn account_minute(&mut self, r: &NetReading, s: &TelemetrySample, traffic: &apps::AppTraffic, probe_attempt: u64) {
@@ -977,6 +1410,7 @@ impl Agent {
         let float_dark = self.pill_env_dark(true);
         let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
         let alert_active = self.alert_active_until.is_some_and(|u| u > Instant::now());
+        let screen_snap = self.wellbeing.snapshot(&self.cfg);
         let fs_mon = active_fullscreen_monitor();
         let tbs = self.taskbars.lock().map(|g| g.clone()).unwrap_or_default();
         let target_tbs: Vec<_> = if floating {
@@ -1044,6 +1478,7 @@ impl Agent {
                             alert_active && chip == MetricChip::Net,
                             if chip == MetricChip::Net { self.limit_bar } else { None },
                             &self.spark_down,
+                            &screen_snap,
                             float_dark,
                             w.hover_t,
                             true,
@@ -1095,6 +1530,7 @@ impl Agent {
                             alert_active,
                             self.limit_bar,
                             &self.spark_down,
+                            &screen_snap,
                             float_dark,
                             w.hover_t,
                             true,
@@ -1185,6 +1621,7 @@ impl Agent {
                         alert_active && chip == MetricChip::Net,
                         if chip == MetricChip::Net { self.limit_bar } else { None },
                         &self.spark_down,
+                        &screen_snap,
                         self.dark,
                         w.hover_t,
                         false,
@@ -1234,6 +1671,7 @@ impl Agent {
                         alert_active,
                         self.limit_bar,
                         &self.spark_down,
+                        &screen_snap,
                         self.dark,
                         w.hover_t,
                         false,
@@ -1277,6 +1715,9 @@ impl Agent {
                     down_bps: speeds[0] as f64,
                     up_bps: speeds[1] as f64,
                     ping_ms: pill_ping,
+                    screen_secs: screen_snap.today_secs,
+                    focus_active: screen_snap.focus_active,
+                    focus_remaining_secs: screen_snap.focus_remaining_secs,
                     dark: true,
                 };
                 if let Ok((dc, ow, oh)) = renderer.draw_osd(&oscene, scale) {
@@ -1669,6 +2110,39 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             });
             LRESULT(0)
         }
+        WM_APP_START_FOCUS => {
+            with(|a| {
+                let mins = (wp.0 as u32).clamp(1, 240);
+                a.wellbeing.focus_total_secs = mins.saturating_mul(60);
+                a.wellbeing.focus_until =
+                    Some(Instant::now() + Duration::from_secs(u64::from(a.wellbeing.focus_total_secs)));
+                a.sampler.request(&a.cfg);
+                a.render_all();
+            });
+            LRESULT(0)
+        }
+        WM_APP_STOP_FOCUS => {
+            with(|a| {
+                a.wellbeing.focus_until = None;
+                a.wellbeing.focus_total_secs = 0;
+                a.sampler.request(&a.cfg);
+                a.render_all();
+            });
+            LRESULT(0)
+        }
+        WM_APP_TOGGLE_TRACKING => {
+            with(|a| {
+                let original = a.cfg.clone();
+                let mut edited = original.clone();
+                edited.wellbeing.paused = !edited.wellbeing.paused;
+                if config::save_changes(&original, &edited).is_ok() {
+                    a.reload_cfg_from_disk(false);
+                    a.sampler.request(&a.cfg);
+                    a.render_all();
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_TOGGLE_OSD => {
             with(|a| {
                 let original=a.cfg.clone();
@@ -1773,7 +2247,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
-    let Some((mut cfg, shortcut_registered, osd_shortcut_registered)) = with(|a| {
+    let Some((mut cfg, shortcut_registered, osd_shortcut_registered, focus_active)) = with(|a| {
         a.menu_open = true;
         for w in &mut a.widgets {
             w.suspend_topmost();
@@ -1781,7 +2255,12 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         if let Some(o) = a.osd.as_mut() {
             o.suspend_topmost();
         }
-        (a.cfg.clone(), a.palette_shortcut_registered, a.osd_shortcut_registered)
+        (
+            a.cfg.clone(),
+            a.palette_shortcut_registered,
+            a.osd_shortcut_registered,
+            a.wellbeing.focus_until.is_some_and(|u| u > Instant::now()),
+        )
     }) else {
         return;
     };
@@ -1823,12 +2302,19 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             add_to(sub_pages, 10, "Live Monitor", None);
             add_to(sub_pages, 11, "Apps && Processes", None);
             add_to(sub_pages, 12, "Usage History", None);
+            add_to(sub_pages, 18, "Screen Time", None);
             add_to(sub_pages, 13, "Network && Ping", None);
             add_to(sub_pages, 16, "System && Health", None);
             add_to(sub_pages, 15, "Preferences", None);
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        if focus_active {
+            add_to(menu, 8, "Stop Focus Session", None);
+        } else {
+            add_to(menu, 8, "Start Focus Session", None);
+        }
+        add_to(menu, 4, "Pause Screen Tracking", Some(cfg.wellbeing.paused));
 
         let pill_menu = add_sub(menu, "Pill quick settings").unwrap_or(menu);
         if let Some(sub_chips) = add_sub(pill_menu, "Visible metrics") {
@@ -1840,6 +2326,7 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
                 (24u32, "GPU Telemetry", config::MetricChip::Gpu),
                 (25u32, "Disk Throughput", config::MetricChip::Disk),
                 (26u32, "Battery / Power", config::MetricChip::Battery),
+                (27u32, "Screen Time / Focus", config::MetricChip::Focus),
             ];
             for (id, label, chip) in chip_items {
                 add_to(sub_chips, id, label, Some(cfg.chips.contains(&chip)));
@@ -1907,10 +2394,24 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             15 => {
                 with(|a| a.open_studio(StudioPage::Settings, false));
             }
+            18 => {
+                with(|a| a.open_studio(StudioPage::ScreenTime, false));
+            }
             17 => {
                 with(|a| a.open_studio_target(StudioPage::Settings, false, None, Some("general")));
             }
-            id @ 20..=26 => {
+            4 => {
+                let _ = PostMessageW(hwnd, WM_APP_TOGGLE_TRACKING, WPARAM(0), LPARAM(0));
+            }
+            8 => {
+                if focus_active {
+                    let _ = PostMessageW(hwnd, WM_APP_STOP_FOCUS, WPARAM(0), LPARAM(0));
+                } else {
+                    let mins = cfg.wellbeing.focus_minutes.clamp(1, 240);
+                    let _ = PostMessageW(hwnd, WM_APP_START_FOCUS, WPARAM(mins as usize), LPARAM(0));
+                }
+            }
+            id @ 20..=27 => {
                 let chip = match id {
                     20 => config::MetricChip::Net,
                     21 => config::MetricChip::Ping,
@@ -1918,7 +2419,8 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
                     23 => config::MetricChip::Ram,
                     24 => config::MetricChip::Gpu,
                     25 => config::MetricChip::Disk,
-                    _ => config::MetricChip::Battery,
+                    26 => config::MetricChip::Battery,
+                    _ => config::MetricChip::Focus,
                 };
                 if let Some(pos) = cfg.chips.iter().position(|c| *c == chip) {
                     if cfg.chips.len() > 1 {
@@ -2136,6 +2638,19 @@ fn main() {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_TEST_ALERT, WPARAM(0), LPARAM(0));
                 ControlReply::ok("Alert requested")
             }
+            ControlCommand::StartFocus { minutes } => {
+                let mins = minutes.clamp(1, 240);
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_START_FOCUS, WPARAM(mins as usize), LPARAM(0));
+                ControlReply::ok(format!("Focus session started ({mins}m)"))
+            }
+            ControlCommand::StopFocus => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_STOP_FOCUS, WPARAM(0), LPARAM(0));
+                ControlReply::ok("Focus session stopped")
+            }
+            ControlCommand::ToggleScreenTracking => {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_TOGGLE_TRACKING, WPARAM(0), LPARAM(0));
+                ControlReply::ok("Screen Time tracking toggled")
+            }
             ControlCommand::QuitAll => {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
                 ControlReply::ok("quitting")
@@ -2157,6 +2672,16 @@ fn main() {
     }
 }
 
+fn is_hour_in_window(hour: u8, start: u8, end: u8) -> bool {
+    if start == end {
+        false
+    } else if start < end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    }
+}
+
 fn pick_top_cpu_app(live: &[omnimeter_ipc::shm::LiveApp]) -> Option<(u32, String, f32)> {
     live.iter()
         .filter(|a| a.cpu_pct.is_finite() && a.cpu_pct >= 0.5)
@@ -2169,8 +2694,20 @@ fn pick_top_cpu_app(live: &[omnimeter_ipc::shm::LiveApp]) -> Option<(u32, String
 
 #[cfg(test)]
 mod tests {
-    use super::pick_top_cpu_app;
+    use super::{is_hour_in_window, pick_top_cpu_app};
     use omnimeter_ipc::shm::LiveApp;
+
+    #[test]
+    fn hour_window_wraps_overnight_cleanly() {
+        assert!(is_hour_in_window(23, 22, 6));
+        assert!(is_hour_in_window(0, 22, 6));
+        assert!(is_hour_in_window(5, 22, 6));
+        assert!(!is_hour_in_window(6, 22, 6));
+        assert!(!is_hour_in_window(14, 22, 6));
+        assert!(is_hour_in_window(10, 9, 17));
+        assert!(!is_hour_in_window(17, 9, 17));
+        assert!(!is_hour_in_window(12, 8, 8));
+    }
 
     #[test]
     fn cpu_alert_picks_highest_cpu_app_not_highest_bandwidth() {

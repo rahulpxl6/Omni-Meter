@@ -15,9 +15,10 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, Sty
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
-    self, BarShows, Config, MetricChip, OsdCorner, OsdShortcut, PaletteShortcut, PaletteSizeMode,
-    MB,
+    self, BarShows, Config, LimitAction, MetricChip, OsdCorner, OsdShortcut, PaletteShortcut,
+    PaletteSizeMode, MB,
 };
+use omnimeter_ipc::shm::StudioPage;
 use omnimeter_core::format::{self, UnitMode};
 use omnimeter_core::limits;
 use omnimeter_ipc::control::{self, ControlCommand};
@@ -58,7 +59,13 @@ impl OmniStudio {
                     .map(|t| if vw < 430.0 { t.xsmall() } else { t.small() })
                     .selected_index(self.settings_section as usize)
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        let sections = [SettingsSection::General, SettingsSection::Monitoring, SettingsSection::Quotas, SettingsSection::Maintenance];
+                        let sections = [
+                            SettingsSection::General,
+                            SettingsSection::Monitoring,
+                            SettingsSection::Wellbeing,
+                            SettingsSection::Quotas,
+                            SettingsSection::Maintenance,
+                        ];
                         if let Some(&section) = sections.get(*ix) {
                             this.settings_section = section;
                             this.confirm_clear_history = false;
@@ -72,6 +79,7 @@ impl OmniStudio {
                     }))
                     .child(Tab::new().label("General"))
                     .child(Tab::new().label("Monitoring"))
+                    .child(Tab::new().label("Wellbeing"))
                     .child(Tab::new().label(if vw < 430.0 { "Limits" } else { "Data limits" }))
                     .child(Tab::new().label("Maintenance"))
                     .into_any_element(),
@@ -356,6 +364,7 @@ impl OmniStudio {
                                             (MetricChip::Ping, "Ping"),
                                             (MetricChip::Disk, "Disk"),
                                             (MetricChip::Battery, "Battery"),
+                                            (MetricChip::Focus, "Screen Time"),
                                         ].into_iter().map(|(chip, label)| {
                                             let selected = self.cfg.osd_chips.contains(&chip);
                                             Button::new(format!("osd-chip-{}", chip.key()))
@@ -1365,6 +1374,235 @@ impl OmniStudio {
                                         )
                                     }),
                             ),
+                    ),
+            ))
+            // Section: Digital Wellbeing & Screen Time
+            .when(self.settings_section == SettingsSection::Wellbeing, |page| page.child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Screen Time & Activity Tracking"))
+                    .child(
+                        hairline_panel(cx)
+                            .overflow_hidden()
+                            .child(settings_row(
+                                "Enable Digital Wellbeing tracking",
+                                "Record foreground active seconds, switches, and focus sessions into local history",
+                                studio_switch("set-wb-enabled", self.cfg.wellbeing.enabled, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.enabled = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Pause Screen Time tracking",
+                                "Temporarily halt foreground logging without clearing existing history",
+                                studio_switch("set-wb-paused", self.cfg.wellbeing.paused, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.paused = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Track websites & editor workspaces",
+                                "Extract normalized sites (e.g. YouTube, GitHub) and IDE workspace names from active window titles",
+                                studio_switch("set-wb-ctx", self.cfg.wellbeing.track_window_context, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.track_window_context = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Count fullscreen & media playback while idle",
+                                "Keep counting active time when watching fullscreen video or active audio streams without mouse input",
+                                studio_switch("set-wb-media", self.cfg.wellbeing.count_media_while_idle, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.count_media_while_idle = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Idle inactivity threshold",
+                                "Stop counting time when keyboard/mouse stays idle beyond this duration",
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children([60u32, 120, 300, 600].into_iter().map(|secs| {
+                                        let active = self.cfg.wellbeing.idle_threshold_secs == secs;
+                                        let b = Button::new(("set-wb-idle", secs as usize)).xsmall();
+                                        let b = if active { b.primary() } else { b.outline() };
+                                        b.label(format::duration_compact(u64::from(secs))).on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.wellbeing.idle_threshold_secs = secs;
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                    }))
+                                    .into_any_element(),
+                                None,
+                                cx,
+                            )),
+                    )
+                    .child(div().mt_2().text_sm().font_semibold().text_color(cx.theme().foreground).child("Focus, Eye Rest & Daily Limits"))
+                    .child(
+                        hairline_panel(cx)
+                            .overflow_hidden()
+                            .child(settings_row(
+                                "Default Focus session length",
+                                "Preset duration started from the tray menu, Command Palette, and Overview quick-launch",
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children([15u32, 25, 45, 60].into_iter().map(|mins| {
+                                        let active = self.cfg.wellbeing.focus_minutes == mins;
+                                        let b = Button::new(("set-wb-foc", mins as usize)).xsmall();
+                                        let b = if active { b.primary() } else { b.outline() };
+                                        b.label(format!("{mins}m")).on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.wellbeing.focus_minutes = mins;
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "20-20-20 Eye-Rest reminder",
+                                "Notify to look away briefly after continuous active screen use",
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children([(0u32, "Off"), (15, "15m"), (20, "20m"), (30, "30m"), (45, "45m")].into_iter().map(|(mins, lbl)| {
+                                        let active = self.cfg.wellbeing.eye_rest_interval_mins == mins;
+                                        let b = Button::new(("set-wb-eye", mins as usize)).xsmall();
+                                        let b = if active { b.primary() } else { b.outline() };
+                                        b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.wellbeing.eye_rest_interval_mins = mins;
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Daily total Screen Time limit",
+                                "Warn when cumulative active screen time reaches your daily cap",
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children([(0u32, "Off"), (120, "2h"), (240, "4h"), (360, "6h"), (480, "8h"), (600, "10h")].into_iter().map(|(mins, lbl)| {
+                                        let active = self.cfg.wellbeing.daily_screen_limit_mins == mins;
+                                        let b = Button::new(("set-wb-cap", mins as usize)).xsmall();
+                                        let b = if active { b.primary() } else { b.outline() };
+                                        b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.wellbeing.daily_screen_limit_mins = mins;
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .when(self.cfg.wellbeing.daily_screen_limit_mins > 0, |panel| {
+                                panel.child(settings_row(
+                                    "Daily cap notification mode",
+                                    "Choose between a single notification or repeating 15-minute reminders once over cap",
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children([LimitAction::Notify, LimitAction::Nudge].into_iter().enumerate().map(|(ix, act)| {
+                                            let active = self.cfg.wellbeing.daily_limit_action == act;
+                                            let b = Button::new(("set-wb-cap-act", ix)).xsmall();
+                                            let b = if active { b.primary() } else { b.outline() };
+                                            b.label(act.label()).on_click(cx.listener(move |this, _, window, cx| {
+                                                this.cfg.wellbeing.daily_limit_action = act;
+                                                this.save_and_apply(window, cx);
+                                            }))
+                                        }))
+                                        .into_any_element(),
+                                    Some(hairline.opacity(0.6)),
+                                    cx,
+                                ))
+                            })
+                            .child(settings_row(
+                                "Bedtime Wind-Down reminder",
+                                "Notify when actively using your PC inside your configured night wind-down window",
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        studio_switch("set-wb-bed", self.cfg.wellbeing.bedtime_enabled, cx)
+                                            .on_click(cx.listener(|this, &v, window, cx| {
+                                                this.cfg.wellbeing.bedtime_enabled = v;
+                                                this.save_and_apply(window, cx);
+                                            })),
+                                    )
+                                    .when(self.cfg.wellbeing.bedtime_enabled, |row| {
+                                        row.child(meta_chip(
+                                            &format!(
+                                                "{:02}:00 – {:02}:00",
+                                                self.cfg.wellbeing.bedtime_start_hour,
+                                                self.cfg.wellbeing.bedtime_end_hour
+                                            ),
+                                            None,
+                                            cx,
+                                        ))
+                                        .child(
+                                            Button::new("set-wb-bed-start")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Start +1h")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.wellbeing.bedtime_start_hour = (this.cfg.wellbeing.bedtime_start_hour + 1) % 24;
+                                                    this.save_and_apply(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("set-wb-bed-end")
+                                                .xsmall()
+                                                .outline()
+                                                .label("End +1h")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.wellbeing.bedtime_end_hour = (this.cfg.wellbeing.bedtime_end_hour + 1) % 24;
+                                                    this.save_and_apply(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Per-app daily limits & category overrides",
+                                &format!(
+                                    "{} app limits · {} custom category mappings configured",
+                                    self.cfg.wellbeing.app_limits.len(),
+                                    self.cfg.wellbeing.category_overrides.len()
+                                ),
+                                Button::new("set-wb-open-st")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::Monitor)
+                                    .label("Open Screen Time")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_to_page(StudioPage::ScreenTime, cx);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                                None,
+                                cx,
+                            )),
                     ),
             ))
     }

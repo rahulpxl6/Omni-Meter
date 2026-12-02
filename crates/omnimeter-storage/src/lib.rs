@@ -111,8 +111,90 @@ pub struct AlertEventRow {
     pub app: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FocusAppDelta {
+    pub key: String,
+    pub name: String,
+    pub file: String,
+    pub active_secs: u64,
+    pub battery_secs: u64,
+    pub late_secs: u64,
+    pub switches: u32,
+    pub longest_streak_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FocusContextDelta {
+    pub app_key: String,
+    pub app_name: String,
+    pub app_file: String,
+    pub context: String,
+    pub active_secs: u64,
+    pub switches: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FocusMinute {
+    pub hour: i64,
+    pub day: String,
+    pub active_secs: u64,
+    pub idle_secs: u64,
+    pub battery_secs: u64,
+    pub late_secs: u64,
+    pub switches: u32,
+    pub longest_streak_secs: u64,
+    pub apps: Vec<FocusAppDelta>,
+    pub contexts: Vec<FocusContextDelta>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusDayTotals {
+    pub active_secs: u64,
+    pub idle_secs: u64,
+    pub battery_secs: u64,
+    pub late_secs: u64,
+    pub switches: u32,
+    pub longest_streak_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FocusPeriodRow {
+    pub key: String,
+    pub active_secs: u64,
+    pub idle_secs: u64,
+    pub battery_secs: u64,
+    pub late_secs: u64,
+    pub switches: u32,
+    pub longest_streak_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AppFocusRow {
+    pub key: String,
+    pub name: String,
+    pub file: String,
+    pub active_secs: u64,
+    pub battery_secs: u64,
+    pub late_secs: u64,
+    pub switches: u32,
+    pub longest_streak_secs: u64,
+    pub net_rx: u64,
+    pub net_tx: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ContextFocusRow {
+    pub app_key: String,
+    pub app_name: String,
+    pub app_file: String,
+    pub context: String,
+    pub active_secs: u64,
+    pub switches: u32,
+}
+
 pub enum WriteMsg {
     Bucket(MinuteRecord, AppMinute),
+    Focus(FocusMinute),
     Alert(AlertEventRow),
     Prune { keep_days: u32 },
     Flush(mpsc::Sender<()>),
@@ -193,6 +275,42 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             pid INTEGER NOT NULL DEFAULT 0,
             app TEXT NOT NULL DEFAULT '');
          CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events(ts DESC);
+         CREATE TABLE IF NOT EXISTS focus_day(
+            day TEXT PRIMARY KEY,
+            active_secs INTEGER NOT NULL DEFAULT 0,
+            idle_secs INTEGER NOT NULL DEFAULT 0,
+            battery_secs INTEGER NOT NULL DEFAULT 0,
+            late_secs INTEGER NOT NULL DEFAULT 0,
+            switches INTEGER NOT NULL DEFAULT 0,
+            longest_streak_secs INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS focus_hour(
+            ts INTEGER PRIMARY KEY,
+            day TEXT NOT NULL,
+            active_secs INTEGER NOT NULL DEFAULT 0,
+            battery_secs INTEGER NOT NULL DEFAULT 0,
+            switches INTEGER NOT NULL DEFAULT 0);
+         CREATE INDEX IF NOT EXISTS idx_focus_hour_day ON focus_hour(day);
+         CREATE TABLE IF NOT EXISTS app_focus_day(
+            day TEXT NOT NULL,
+            app INTEGER NOT NULL,
+            active_secs INTEGER NOT NULL DEFAULT 0,
+            battery_secs INTEGER NOT NULL DEFAULT 0,
+            late_secs INTEGER NOT NULL DEFAULT 0,
+            switches INTEGER NOT NULL DEFAULT 0,
+            longest_streak_secs INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(day, app)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS app_focus_hour(
+            ts INTEGER NOT NULL,
+            app INTEGER NOT NULL,
+            active_secs INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(ts, app)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS context_focus_day(
+            day TEXT NOT NULL,
+            app INTEGER NOT NULL,
+            context TEXT NOT NULL,
+            active_secs INTEGER NOT NULL DEFAULT 0,
+            switches INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(day, app, context)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS meta(
             k TEXT PRIMARY KEY,
             v TEXT NOT NULL);",
@@ -281,6 +399,34 @@ fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<
     }
     tx.execute("DELETE FROM app_hour WHERE app=?1", [src_id])?;
     tx.execute("DELETE FROM app_day WHERE app=?1", [src_id])?;
+    tx.execute(
+        "INSERT INTO app_focus_hour(ts,app,active_secs)
+         SELECT ts,?1,active_secs FROM app_focus_hour WHERE app=?2
+         ON CONFLICT(ts,app) DO UPDATE SET active_secs=active_secs+excluded.active_secs",
+        params![dst_id, src_id],
+    )?;
+    tx.execute(
+        "INSERT INTO app_focus_day(day,app,active_secs,battery_secs,late_secs,switches,longest_streak_secs)
+         SELECT day,?1,active_secs,battery_secs,late_secs,switches,longest_streak_secs FROM app_focus_day WHERE app=?2
+         ON CONFLICT(day,app) DO UPDATE SET
+           active_secs=active_secs+excluded.active_secs,
+           battery_secs=battery_secs+excluded.battery_secs,
+           late_secs=late_secs+excluded.late_secs,
+           switches=switches+excluded.switches,
+           longest_streak_secs=max(longest_streak_secs,excluded.longest_streak_secs)",
+        params![dst_id, src_id],
+    )?;
+    tx.execute(
+        "INSERT INTO context_focus_day(day,app,context,active_secs,switches)
+         SELECT day,?1,context,active_secs,switches FROM context_focus_day WHERE app=?2
+         ON CONFLICT(day,app,context) DO UPDATE SET
+           active_secs=active_secs+excluded.active_secs,
+           switches=switches+excluded.switches",
+        params![dst_id, src_id],
+    )?;
+    tx.execute("DELETE FROM app_focus_hour WHERE app=?1", [src_id])?;
+    tx.execute("DELETE FROM app_focus_day WHERE app=?1", [src_id])?;
+    tx.execute("DELETE FROM context_focus_day WHERE app=?1", [src_id])?;
     tx.execute("DELETE FROM app WHERE id=?1", [src_id])?;
     Ok(())
 }
@@ -491,6 +637,32 @@ fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::Result<()> 
     Ok(())
 }
 
+fn resolve_app_id(
+    st_find: &mut rusqlite::CachedStatement<'_>,
+    st_ins: &mut rusqlite::CachedStatement<'_>,
+    raw_key: &str,
+    name: &str,
+    raw_file: &str,
+) -> rusqlite::Result<i64> {
+    let key = if raw_key.starts_with('\\') {
+        omnimeter_core::sys::canonical_app_key(raw_key)
+    } else {
+        raw_key.to_string()
+    };
+    let file = if raw_file.starts_with('\\') {
+        omnimeter_core::sys::dos_device_path(raw_file).unwrap_or_else(|| raw_file.to_string())
+    } else {
+        raw_file.to_string()
+    };
+    match st_find.query_row(params![key], |row| row.get(0)) {
+        Ok(id) => Ok(id),
+        Err(_) => {
+            st_ins.execute(params![key, name, file])?;
+            st_find.query_row(params![key], |row| row.get(0))
+        }
+    }
+}
+
 pub fn write_apps(c: &mut Connection, m: &AppMinute) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     write_app_rows(&tx, m)?;
@@ -524,23 +696,7 @@ fn write_app_rows(tx: &Connection, m: &AppMinute) -> rusqlite::Result<()> {
             .iter()
             .filter(|r| r.rx + r.tx + r.disk_read + r.disk_write > 0)
         {
-            let key = if r.key.starts_with('\\') {
-                omnimeter_core::sys::canonical_app_key(&r.key)
-            } else {
-                r.key.clone()
-            };
-            let file = if r.file.starts_with('\\') {
-                omnimeter_core::sys::dos_device_path(&r.file).unwrap_or_else(|| r.file.clone())
-            } else {
-                r.file.clone()
-            };
-            let id: i64 = match st_find.query_row(params![key], |row| row.get(0)) {
-                Ok(id) => id,
-                Err(_) => {
-                    st_ins.execute(params![key, r.name, file])?;
-                    st_find.query_row(params![key], |row| row.get(0))?
-                }
-            };
+            let id = resolve_app_id(&mut st_find, &mut st_ins, &r.key, &r.name, &r.file)?;
             st_hour.execute(params![
                 m.hour,
                 id,
@@ -560,6 +716,107 @@ fn write_app_rows(tx: &Connection, m: &AppMinute) -> rusqlite::Result<()> {
                 r.wan_tx as i64,
                 r.disk_read as i64,
                 r.disk_write as i64
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn write_focus(c: &mut Connection, f: &FocusMinute) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    write_focus_rows(&tx, f)?;
+    tx.commit()
+}
+
+fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
+    if f.active_secs == 0 && f.idle_secs == 0 && f.switches == 0 && f.apps.is_empty() && f.contexts.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO focus_day(day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(day) DO UPDATE SET
+           active_secs=active_secs+excluded.active_secs,
+           idle_secs=idle_secs+excluded.idle_secs,
+           battery_secs=battery_secs+excluded.battery_secs,
+           late_secs=late_secs+excluded.late_secs,
+           switches=switches+excluded.switches,
+           longest_streak_secs=max(longest_streak_secs,excluded.longest_streak_secs)",
+        params![
+            f.day,
+            f.active_secs as i64,
+            f.idle_secs as i64,
+            f.battery_secs as i64,
+            f.late_secs as i64,
+            f.switches as i64,
+            f.longest_streak_secs as i64,
+        ],
+    )?;
+    if f.active_secs > 0 || f.switches > 0 {
+        tx.execute(
+            "INSERT INTO focus_hour(ts,day,active_secs,battery_secs,switches)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(ts) DO UPDATE SET
+               active_secs=active_secs+excluded.active_secs,
+               battery_secs=battery_secs+excluded.battery_secs,
+               switches=switches+excluded.switches",
+            params![
+                f.hour,
+                f.day,
+                f.active_secs as i64,
+                f.battery_secs as i64,
+                f.switches as i64,
+            ],
+        )?;
+    }
+    {
+        let mut st_find = tx.prepare_cached("SELECT id FROM app WHERE key=?1")?;
+        let mut st_ins =
+            tx.prepare_cached("INSERT OR IGNORE INTO app(key,name,file) VALUES(?1,?2,?3)")?;
+        let mut st_afh = tx.prepare_cached(
+            "INSERT INTO app_focus_hour(ts,app,active_secs) VALUES(?1,?2,?3)
+             ON CONFLICT(ts,app) DO UPDATE SET active_secs=active_secs+excluded.active_secs",
+        )?;
+        let mut st_afd = tx.prepare_cached(
+            "INSERT INTO app_focus_day(day,app,active_secs,battery_secs,late_secs,switches,longest_streak_secs)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(day,app) DO UPDATE SET
+               active_secs=active_secs+excluded.active_secs,
+               battery_secs=battery_secs+excluded.battery_secs,
+               late_secs=late_secs+excluded.late_secs,
+               switches=switches+excluded.switches,
+               longest_streak_secs=max(longest_streak_secs,excluded.longest_streak_secs)",
+        )?;
+        let mut st_cfd = tx.prepare_cached(
+            "INSERT INTO context_focus_day(day,app,context,active_secs,switches)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(day,app,context) DO UPDATE SET
+               active_secs=active_secs+excluded.active_secs,
+               switches=switches+excluded.switches",
+        )?;
+        for a in f.apps.iter().filter(|a| a.active_secs > 0 || a.switches > 0) {
+            let id = resolve_app_id(&mut st_find, &mut st_ins, &a.key, &a.name, &a.file)?;
+            if a.active_secs > 0 {
+                st_afh.execute(params![f.hour, id, a.active_secs as i64])?;
+            }
+            st_afd.execute(params![
+                f.day,
+                id,
+                a.active_secs as i64,
+                a.battery_secs as i64,
+                a.late_secs as i64,
+                a.switches as i64,
+                a.longest_streak_secs as i64,
+            ])?;
+        }
+        for c in f.contexts.iter().filter(|c| !c.context.is_empty() && (c.active_secs > 0 || c.switches > 0)) {
+            let id = resolve_app_id(&mut st_find, &mut st_ins, &c.app_key, &c.app_name, &c.app_file)?;
+            st_cfd.execute(params![
+                f.day,
+                id,
+                &c.context,
+                c.active_secs as i64,
+                c.switches as i64,
             ])?;
         }
     }
@@ -593,18 +850,29 @@ pub fn prune(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
     removed += c.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])?;
     removed += c.execute("DELETE FROM day WHERE day < ?1", params![cutoff_day])?;
     removed += c.execute("DELETE FROM app_day WHERE day < ?1", params![cutoff_day])?;
+    removed += c.execute("DELETE FROM focus_hour WHERE ts < ?1", params![cutoff])?;
+    removed += c.execute("DELETE FROM app_focus_hour WHERE ts < ?1", params![cutoff])?;
+    removed += c.execute("DELETE FROM focus_day WHERE day < ?1", params![cutoff_day])?;
+    removed += c.execute("DELETE FROM app_focus_day WHERE day < ?1", params![cutoff_day])?;
+    removed += c.execute("DELETE FROM context_focus_day WHERE day < ?1", params![cutoff_day])?;
     let _ = c.execute(
         "DELETE FROM app WHERE id NOT IN (
             SELECT DISTINCT app FROM app_day
             UNION
             SELECT DISTINCT app FROM app_hour
+            UNION
+            SELECT DISTINCT app FROM app_focus_day
+            UNION
+            SELECT DISTINCT app FROM app_focus_hour
+            UNION
+            SELECT DISTINCT app FROM context_focus_day
         )",
         [],
     );
     Ok(removed)
 }
 
-/// Clears all recorded traffic history while preserving schema metadata.
+/// Clears all recorded traffic and screen-time history while preserving schema metadata.
 pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
         "BEGIN;
@@ -612,6 +880,11 @@ pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
          DELETE FROM day;
          DELETE FROM app_hour;
          DELETE FROM app_day;
+         DELETE FROM focus_hour;
+         DELETE FROM focus_day;
+         DELETE FROM app_focus_hour;
+         DELETE FROM app_focus_day;
+         DELETE FROM context_focus_day;
          DELETE FROM app;
          DELETE FROM committed_bucket;
          DELETE FROM alert_events;
@@ -720,10 +993,14 @@ fn restore_archive(
     };
     let tx = dst.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if replace_existing {
-        tx.execute_batch("DELETE FROM minute; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day; DELETE FROM app;")?;
+        tx.execute_batch(
+            "DELETE FROM minute; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day;
+             DELETE FROM focus_hour; DELETE FROM focus_day; DELETE FROM app_focus_hour;
+             DELETE FROM app_focus_day; DELETE FROM context_focus_day; DELETE FROM app;",
+        )?;
     }
     let occupied: std::collections::HashSet<String> = tx.prepare(
-        "SELECT day FROM day UNION SELECT day FROM app_day UNION SELECT COALESCE(q.day,date(m.ts,'unixepoch','localtime')) FROM minute m LEFT JOIN minute_samples q USING(ts) UNION SELECT day FROM minute_samples"
+        "SELECT day FROM day UNION SELECT day FROM app_day UNION SELECT COALESCE(q.day,date(m.ts,'unixepoch','localtime')) FROM minute m LEFT JOIN minute_samples q USING(ts) UNION SELECT day FROM minute_samples UNION SELECT day FROM focus_day"
     )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut id_map = std::collections::HashMap::new();
     let mut apps_imported = 0;
@@ -774,11 +1051,46 @@ fn restore_archive(
             "ts,app,rx,tx",
             ",wan_rx,wan_tx,disk_read,disk_write",
         ),
+        (
+            "focus_day",
+            "day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs",
+            "",
+        ),
+        (
+            "focus_hour",
+            "ts,day,active_secs,battery_secs,switches",
+            "",
+        ),
+        (
+            "app_focus_day",
+            "day,app,active_secs,battery_secs,late_secs,switches,longest_streak_secs",
+            "",
+        ),
+        (
+            "app_focus_hour",
+            "ts,app,active_secs",
+            "",
+        ),
+        (
+            "context_focus_day",
+            "day,app,context,active_secs,switches",
+            "",
+        ),
     ] {
         if table == "minute_samples" && !extended {
             continue;
         }
-        let app_table = table.starts_with("app_");
+        let table_exists: bool = src
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !table_exists {
+            continue;
+        }
+        let app_table = table.starts_with("app_") || table == "context_focus_day";
         if app_table && !has_apps && !v2 {
             continue;
         }
@@ -955,12 +1267,14 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             let directory = path.with_extension("pending");
             let mut conn = None;
             let mut unsaved = std::collections::VecDeque::new();
+            let mut pending_focus = std::collections::VecDeque::new();
             let mut pending_alerts = std::collections::VecDeque::new();
             let mut retention = None;
             let mut acknowledgements = Vec::new();
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(WriteMsg::Bucket(minute, apps)) => unsaved.push_back((minute, apps)),
+                    Ok(WriteMsg::Focus(focus)) => pending_focus.push_back(focus),
                     Ok(WriteMsg::Alert(ev)) => pending_alerts.push_back(ev),
                     Ok(WriteMsg::Prune { keep_days }) => retention = Some(keep_days),
                     Ok(WriteMsg::Flush(ack)) => acknowledgements.push(ack),
@@ -970,6 +1284,7 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                 while let Ok(extra) = rx.try_recv() {
                     match extra {
                         WriteMsg::Bucket(minute, apps) => unsaved.push_back((minute, apps)),
+                        WriteMsg::Focus(focus) => pending_focus.push_back(focus),
                         WriteMsg::Alert(ev) => pending_alerts.push_back(ev),
                         WriteMsg::Prune { keep_days } => retention = Some(keep_days),
                         WriteMsg::Flush(ack) => acknowledgements.push(ack),
@@ -986,6 +1301,14 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         }
                         let db = conn.as_mut().expect("connection initialized");
                         let damaged = drain_buckets(db, &directory)?;
+                        if !pending_focus.is_empty() {
+                            let tx = db.transaction()?;
+                            while let Some(focus) = pending_focus.front() {
+                                write_focus_rows(&tx, focus)?;
+                                pending_focus.pop_front();
+                            }
+                            tx.commit()?;
+                        }
                         while let Some(ev) = pending_alerts.front() {
                             insert_alert_event(db, ev)?;
                             pending_alerts.pop_front();
@@ -1451,6 +1774,372 @@ pub fn export_apps_csv(
     Ok(apps.len())
 }
 
+pub fn focus_day_totals(c: &Connection, day: &str) -> FocusDayTotals {
+    c.query_row(
+        "SELECT active_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
+         FROM focus_day WHERE day=?1",
+        [day],
+        |r| {
+            Ok(FocusDayTotals {
+                active_secs: r.get::<_, i64>(0)?.max(0) as u64,
+                idle_secs: r.get::<_, i64>(1)?.max(0) as u64,
+                battery_secs: r.get::<_, i64>(2)?.max(0) as u64,
+                late_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                switches: r.get::<_, i64>(4)?.max(0) as u32,
+                longest_streak_secs: r.get::<_, i64>(5)?.max(0) as u64,
+            })
+        },
+    )
+    .unwrap_or_default()
+}
+
+pub fn focus_hours_of_day(c: &Connection, date: NaiveDate) -> Vec<FocusPeriodRow> {
+    let from = Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .map(|t| t.timestamp())
+        .unwrap_or(0);
+    let to = date
+        .succ_opt()
+        .and_then(|next| next.and_hms_opt(0, 0, 0))
+        .and_then(|next| Local.from_local_datetime(&next).earliest())
+        .map_or(from + 86_400, |t| t.timestamp());
+    let mut out: Vec<FocusPeriodRow> = (0..24)
+        .map(|h| FocusPeriodRow {
+            key: format!("{h:02}"),
+            ..Default::default()
+        })
+        .collect();
+    let Ok(mut st) = c.prepare(
+        "SELECT ts, active_secs, battery_secs, switches FROM focus_hour WHERE ts >= ?1 AND ts < ?2 ORDER BY ts",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = st.query_map(params![from, to], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?.max(0) as u64,
+            r.get::<_, i64>(2)?.max(0) as u64,
+            r.get::<_, i64>(3)?.max(0) as u32,
+        ))
+    }) {
+        for (ts, active, bat, sw) in rows.flatten() {
+            if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
+                let hr = &mut out[dt.with_timezone(&Local).hour() as usize];
+                hr.active_secs = hr.active_secs.saturating_add(active);
+                hr.battery_secs = hr.battery_secs.saturating_add(bat);
+                hr.switches = hr.switches.saturating_add(sw);
+            }
+        }
+    }
+    out
+}
+
+pub fn focus_days_of_month(c: &Connection, year: i32, month: u32) -> Vec<FocusPeriodRow> {
+    let (a, b) = month_bounds(year, month);
+    let Ok(mut st) = c.prepare(
+        "SELECT day, active_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
+         FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![a, b], |r| {
+        Ok(FocusPeriodRow {
+            key: r.get(0)?,
+            active_secs: r.get::<_, i64>(1)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            switches: r.get::<_, i64>(5)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(6)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn focus_months_of_year(c: &Connection, year: i32) -> Vec<FocusPeriodRow> {
+    let a = format!("{year:04}-01-01");
+    let b = format!("{year:04}-12-31");
+    let Ok(mut st) = c.prepare(
+        "SELECT substr(day,1,7) m, SUM(active_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
+         FROM focus_day WHERE day >= ?1 AND day <= ?2 GROUP BY m ORDER BY m",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![a, b], |r| {
+        Ok(FocusPeriodRow {
+            key: r.get(0)?,
+            active_secs: r.get::<_, i64>(1)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            switches: r.get::<_, i64>(5)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(6)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn focus_years_summary(c: &Connection) -> Vec<FocusPeriodRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT substr(day,1,4) y, SUM(active_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
+         FROM focus_day GROUP BY y ORDER BY y",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([], |r| {
+        Ok(FocusPeriodRow {
+            key: r.get(0)?,
+            active_secs: r.get::<_, i64>(1)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            switches: r.get::<_, i64>(5)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(6)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn focus_apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppFocusRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT a.key, a.name, a.file,
+                SUM(f.active_secs), SUM(f.battery_secs), SUM(f.late_secs),
+                SUM(f.switches), MAX(f.longest_streak_secs),
+                COALESCE(n.rx, 0), COALESCE(n.tx, 0)
+         FROM app_focus_day f
+         JOIN app a ON a.id = f.app
+         LEFT JOIN (
+             SELECT app, SUM(rx) AS rx, SUM(tx) AS tx
+             FROM app_day WHERE day >= ?1 AND day <= ?2 GROUP BY app
+         ) n ON n.app = f.app
+         WHERE f.day >= ?1 AND f.day <= ?2
+         GROUP BY f.app",
+    ) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<AppFocusRow> = st
+        .query_map(params![from_day, to_day], |r| {
+            Ok(AppFocusRow {
+                key: r.get(0)?,
+                name: r.get(1)?,
+                file: r.get(2)?,
+                active_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                battery_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                late_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                switches: r.get::<_, i64>(6)?.max(0) as u32,
+                longest_streak_secs: r.get::<_, i64>(7)?.max(0) as u64,
+                net_rx: r.get::<_, i64>(8)?.max(0) as u64,
+                net_tx: r.get::<_, i64>(9)?.max(0) as u64,
+            })
+        })
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|r| r.active_secs > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+pub fn focus_apps_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64) -> Vec<AppFocusRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT a.key, a.name, a.file, SUM(h.active_secs)
+         FROM app_focus_hour h JOIN app a ON a.id = h.app
+         WHERE h.ts IN (?1, ?2) GROUP BY a.id",
+    ) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<AppFocusRow> = st
+        .query_map(params![first_hour_ts, last_hour_ts], |r| {
+            Ok(AppFocusRow {
+                key: r.get(0)?,
+                name: r.get(1)?,
+                file: r.get(2)?,
+                active_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                ..Default::default()
+            })
+        })
+        .map(|it| it.filter_map(Result::ok).filter(|r| r.active_secs > 0).collect())
+        .unwrap_or_default();
+    rows.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+pub fn focus_contexts_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<ContextFocusRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT a.key, a.name, a.file, c.context, SUM(c.active_secs), SUM(c.switches)
+         FROM context_focus_day c JOIN app a ON a.id = c.app
+         WHERE c.day >= ?1 AND c.day <= ?2
+         GROUP BY c.app, c.context",
+    ) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<ContextFocusRow> = st
+        .query_map(params![from_day, to_day], |r| {
+            Ok(ContextFocusRow {
+                app_key: r.get(0)?,
+                app_name: r.get(1)?,
+                app_file: r.get(2)?,
+                context: r.get(3)?,
+                active_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                switches: r.get::<_, i64>(5)?.max(0) as u32,
+            })
+        })
+        .map(|it| it.filter_map(Result::ok).filter(|r| r.active_secs > 0).collect())
+        .unwrap_or_default();
+    rows.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| a.context.cmp(&b.context)));
+    rows
+}
+
+/// Returns daily `(day, active_secs, battery_secs, net_rx, net_tx)` for one app over recent days.
+pub fn focus_app_history_series(
+    c: &Connection,
+    app_key: &str,
+    days: usize,
+) -> Vec<(String, u64, u64, u64, u64)> {
+    let since = day_key(Local::now().date_naive() - chrono::Duration::days(days as i64));
+    let Ok(mut st) = c.prepare(
+        "SELECT f.day, f.active_secs, f.battery_secs, COALESCE(d.rx, 0), COALESCE(d.tx, 0)
+         FROM app_focus_day f
+         JOIN app a ON a.id = f.app
+         LEFT JOIN app_day d ON d.day = f.day AND d.app = f.app
+         WHERE a.key = ?1 AND f.day >= ?2
+         ORDER BY f.day ASC",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![app_key, since], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?.max(0) as u64,
+            r.get::<_, i64>(2)?.max(0) as u64,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, i64>(4)?.max(0) as u64,
+        ))
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn today_app_focus_map(c: &Connection, day: &str) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(mut st) = c.prepare(
+        "SELECT a.key, a.file, f.active_secs
+         FROM app_focus_day f JOIN app a ON a.id = f.app
+         WHERE f.day = ?1",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = st.query_map([day], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?.max(0) as u64,
+        ))
+    }) {
+        for (key, file, secs) in rows.flatten() {
+            if secs == 0 {
+                continue;
+            }
+            map.insert(key.to_ascii_lowercase(), secs);
+            if !file.is_empty() {
+                map.entry(file.to_ascii_lowercase()).or_insert(secs);
+            }
+        }
+    }
+    map
+}
+
+pub fn export_focus_range_csv(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+) -> std::io::Result<usize> {
+    let mut st = c
+        .prepare("SELECT day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day")
+        .map_err(std::io::Error::other)?;
+    let mut csv = String::from(
+        "day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs\n",
+    );
+    let mut count = 0usize;
+    let rows = st
+        .query_map(params![from_day, to_day], |r| {
+            Ok(format!(
+                "{},{},{},{},{},{},{}\n",
+                csv_escape(&r.get::<_, String>(0)?),
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(std::io::Error::other)?;
+    for line in rows.flatten() {
+        csv.push_str(&line);
+        count += 1;
+    }
+    std::fs::write(out_path, csv)?;
+    Ok(count)
+}
+
+pub fn export_focus_apps_csv(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+) -> std::io::Result<usize> {
+    let apps = focus_apps_between(c, from_day, to_day);
+    let mut csv = String::from(
+        "app_name,exe_path,active_secs,battery_secs,late_secs,switches,longest_streak_secs,net_rx_bytes,net_tx_bytes\n",
+    );
+    for a in &apps {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            csv_escape(&a.name),
+            csv_escape(&a.file),
+            a.active_secs,
+            a.battery_secs,
+            a.late_secs,
+            a.switches,
+            a.longest_streak_secs,
+            a.net_rx,
+            a.net_tx,
+        ));
+    }
+    std::fs::write(out_path, csv)?;
+    Ok(apps.len())
+}
+
+pub fn export_focus_contexts_csv(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+) -> std::io::Result<usize> {
+    let rows = focus_contexts_between(c, from_day, to_day);
+    let mut csv = String::from("host_app,context,exe_path,active_secs,switches\n");
+    for r in &rows {
+        csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            csv_escape(&r.app_name),
+            csv_escape(&r.context),
+            csv_escape(&r.app_file),
+            r.active_secs,
+            r.switches,
+        ));
+    }
+    std::fs::write(out_path, csv)?;
+    Ok(rows.len())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1901,5 +2590,96 @@ mod tests {
             .query_row("SELECT count(*) FROM app WHERE key IN ('c:\\a\\tool.exe','c:\\b\\tool.exe','tool.exe')", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tool_rows, 3);
+    }
+
+    #[test]
+    fn focus_history_round_trip_joins_traffic_and_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("focus.db");
+        let mut c = open_writer(&db_p).unwrap();
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let hour = Local
+            .from_local_datetime(&day.and_hms_opt(14, 0, 0).unwrap())
+            .unwrap()
+            .timestamp();
+
+        write_apps(
+            &mut c,
+            &AppMinute {
+                hour,
+                day: "2026-12-03".into(),
+                rows: vec![AppDelta {
+                    key: r"c:\program files\brave\brave.exe".into(),
+                    name: "Brave".into(),
+                    file: r"C:\Program Files\Brave\brave.exe".into(),
+                    rx: 50_000,
+                    tx: 10_000,
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+
+        write_focus(
+            &mut c,
+            &FocusMinute {
+                hour,
+                day: "2026-12-03".into(),
+                active_secs: 900,
+                idle_secs: 30,
+                battery_secs: 300,
+                late_secs: 0,
+                switches: 4,
+                longest_streak_secs: 420,
+                apps: vec![FocusAppDelta {
+                    key: r"c:\program files\brave\brave.exe".into(),
+                    name: "Brave".into(),
+                    file: r"C:\Program Files\Brave\brave.exe".into(),
+                    active_secs: 900,
+                    battery_secs: 300,
+                    late_secs: 0,
+                    switches: 4,
+                    longest_streak_secs: 420,
+                }],
+                contexts: vec![
+                    FocusContextDelta {
+                        app_key: r"c:\program files\brave\brave.exe".into(),
+                        app_name: "Brave".into(),
+                        app_file: r"C:\Program Files\Brave\brave.exe".into(),
+                        context: "GitHub".into(),
+                        active_secs: 600,
+                        switches: 2,
+                    },
+                    FocusContextDelta {
+                        app_key: r"c:\program files\brave\brave.exe".into(),
+                        app_name: "Brave".into(),
+                        app_file: r"C:\Program Files\Brave\brave.exe".into(),
+                        context: "YouTube".into(),
+                        active_secs: 300,
+                        switches: 2,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let dt = focus_day_totals(&c, "2026-12-03");
+        assert_eq!((dt.active_secs, dt.battery_secs, dt.switches, dt.longest_streak_secs), (900, 300, 4, 420));
+
+        let apps = focus_apps_between(&c, "2026-12-03", "2026-12-03");
+        assert_eq!(apps.len(), 1);
+        assert_eq!((apps[0].active_secs, apps[0].net_rx, apps[0].net_tx), (900, 50_000, 10_000));
+
+        let ctxs = focus_contexts_between(&c, "2026-12-03", "2026-12-03");
+        assert_eq!(ctxs.len(), 2);
+        assert_eq!((ctxs[0].context.as_str(), ctxs[0].active_secs), ("GitHub", 600));
+
+        let hr_apps = focus_apps_for_hour(&c, hour, hour);
+        assert_eq!(hr_apps.len(), 1);
+        assert_eq!(hr_apps[0].active_secs, 900);
+
+        let today_map = today_app_focus_map(&c, "2026-12-03");
+        assert_eq!(today_map.get(r"c:\program files\brave\brave.exe"), Some(&900));
     }
 }

@@ -8,6 +8,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod hardware;
 pub(crate) mod history;
 pub(crate) mod overview;
+pub(crate) mod screentime;
 pub(crate) mod settings;
 
 use crate::brand::tabular_nums;
@@ -31,6 +32,7 @@ use windows::Win32::UI::Shell::{
 pub(crate) enum SettingsSection {
     General,
     Monitoring,
+    Wellbeing,
     Quotas,
     Maintenance,
 }
