@@ -1121,6 +1121,9 @@ impl OmniStudio {
             .flex_1()
             .min_h(px(180.))
             .w_full()
+            .on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .id("designer-body-scroll")

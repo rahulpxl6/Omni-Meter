@@ -117,20 +117,57 @@ impl OmniStudio {
             IconName::BatteryCharging,
             cx,
         );
-        let eff_title = if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0 {
-            latest.battery_power_text()
-        } else if latest.cpu_power_w > 0.0 {
-            format!("{:.1} W", latest.cpu_power_w)
+        let ac_bat_idle = has_bat
+            && latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0
+            && latest.battery_ac_online != 0
+            && latest.battery_charging == 0
+            && latest.battery_watts.abs() < 0.05;
+        let (eff_label, eff_title, eff_sub) = if ac_bat_idle {
+            let volt_part = if latest.battery_voltage_v > 0.1 {
+                format!("{:.2}V · ", latest.battery_voltage_v)
+            } else {
+                String::new()
+            };
+            if latest.cpu_power_w > 0.0 {
+                (
+                    "PACKAGE POWER (AC)",
+                    format!("{:.1} W", latest.cpu_power_w),
+                    format!("{volt_part}Bat idle · {}", specs.power_plan),
+                )
+            } else {
+                (
+                    "BATTERY POWER",
+                    "AC Idle".into(),
+                    format!("0.0 W bat · {volt_part}{}", specs.power_plan),
+                )
+            }
         } else {
-            "Unavailable".into()
-        };
-        let eff_sub = if has_bat && latest.battery_voltage_v > 0.1 {
-            format!("{:.2}V · {} · {}", latest.battery_voltage_v, if latest.battery_ac_online != 0 { "AC" } else { "Bat" }, specs.power_plan)
-        } else {
-            specs.power_plan.clone()
+            let title = if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0 {
+                latest.battery_power_text()
+            } else if latest.cpu_power_w > 0.0 {
+                format!("{:.1} W", latest.cpu_power_w)
+            } else {
+                "Unavailable".into()
+            };
+            let sub = if has_bat && latest.battery_voltage_v > 0.1 {
+                format!(
+                    "{:.2}V · {} · {}",
+                    latest.battery_voltage_v,
+                    if latest.battery_ac_online != 0 { "AC" } else { "Bat" },
+                    specs.power_plan
+                )
+            } else {
+                specs.power_plan.clone()
+            };
+            let lbl = if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER == 0 && latest.cpu_power_w > 0.0 {
+                "CPU POWER"
+            } else {
+                "BATTERY POWER"
+            };
+            (lbl, title, sub)
         };
         let c_eff = self.kpi_cell(
-            if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER == 0 && latest.cpu_power_w > 0.0 { "CPU POWER" } else { "BATTERY POWER" },
+            eff_label,
             eff_title,
             eff_sub,
             cx.theme().primary,

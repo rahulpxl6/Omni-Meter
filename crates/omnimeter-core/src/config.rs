@@ -671,6 +671,7 @@ pub struct Config {
     pub preferred_gpu: String,
     pub theme: ThemePreset,
     pub custom_theme: CustomTheme,
+    #[serde(default, skip_serializing)]
     pub language: String,
     pub keep_minutes_days: u32,
     pub auto_update: bool,

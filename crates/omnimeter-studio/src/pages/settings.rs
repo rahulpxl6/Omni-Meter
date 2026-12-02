@@ -280,28 +280,6 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
-                                "Tray & alert language",
-                                "Applies to the Windows tray menu, pill tooltips, and toast alerts. Studio remains in English.",
-                                h_flex().gap_1p5().flex_wrap().children({
-                                    let active_lang = self.cfg.language.clone();
-                                    omnimeter_core::i18n::choices().into_iter().map(move |(code, label)| {
-                                        let active = active_lang.eq_ignore_ascii_case(&code)
-                                            || (active_lang.is_empty() && code == "en-US");
-                                        let next_code = code.clone();
-                                        Button::new(format!("lang-{code}")).small()
-                                            .when(active, |b| b.primary())
-                                            .when(!active, |b| b.outline())
-                                            .label(label)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.cfg.language = next_code.clone();
-                                                this.save_and_apply(window, cx);
-                                            }))
-                                    })
-                                }).into_any_element(),
-                                Some(hairline.opacity(0.6)),
-                                cx,
-                            ))
-                            .child(settings_row(
                                 "Animate changes",
                                 "Ease pill network speeds and hover effects, and animate Studio panels. The pill respects Windows animation settings.",
                                 studio_switch("set-anim", self.cfg.animations, cx)
@@ -1334,24 +1312,44 @@ impl OmniStudio {
                                                 .label("Confirm Delete All History")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.confirm_clear_history = false;
-                                                    match tsdb::open_writer(&config::db_path()) {
-                                                        Ok(db) => match tsdb::clear_history(&db) {
-                                                            Ok(()) => {
-                                                                this.reload_history_async(cx);
-                                                                let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: true });
-                                                                this.status_is_err = false;
-                                                                this.status_toast = Some("Cleared all recorded traffic history".into());
+                                                    this.status_is_err = false;
+                                                    this.status_toast = Some("Clearing traffic history...".into());
+                                                    cx.spawn(async move |view, cx| {
+                                                        let res = cx
+                                                            .background_spawn(async {
+                                                                tsdb::open_writer(&config::db_path())
+                                                                    .map_err(|e| format!("DB open error: {e}"))
+                                                                    .and_then(|db| {
+                                                                        tsdb::clear_history(&db)
+                                                                            .map_err(|e| format!("Clear failed: {e}"))
+                                                                    })
+                                                                    .map(|()| {
+                                                                        let _ = control::send_command(
+                                                                            &ControlCommand::ReloadConfig {
+                                                                                history_changed: true,
+                                                                            },
+                                                                        );
+                                                                    })
+                                                            })
+                                                            .await;
+                                                        let _ = view.update(cx, |this, cx| {
+                                                            match res {
+                                                                Ok(()) => {
+                                                                    this.reload_history_async(cx);
+                                                                    this.status_is_err = false;
+                                                                    this.status_toast = Some(
+                                                                        "Cleared all recorded traffic history".into(),
+                                                                    );
+                                                                }
+                                                                Err(msg) => {
+                                                                    this.status_is_err = true;
+                                                                    this.status_toast = Some(msg);
+                                                                }
                                                             }
-                                                            Err(e) => {
-                                                                this.status_is_err = true;
-                                                                this.status_toast = Some(format!("Clear failed: {e}"));
-                                                            }
-                                                        },
-                                                        Err(e) => {
-                                                            this.status_is_err = true;
-                                                            this.status_toast = Some(format!("DB open error: {e}"));
-                                                        }
-                                                    }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
                                                     cx.notify();
                                                 })),
                                         )

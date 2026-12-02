@@ -1274,15 +1274,17 @@ impl Agent {
                 });
             });
         }
-        if !hud
-            && control::request_studio_target(&control::StudioNavRequest {
+        if !hud {
+            unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+            if control::request_studio_target(&control::StudioNavRequest {
                 page,
                 filter_pid,
                 section: section.map(ToString::to_string),
             })
             .is_ok()
-        {
-            return;
+            {
+                return;
+            }
         }
         let studio = sys::studio_exe_path();
         let mut cmd = std::process::Command::new(studio);

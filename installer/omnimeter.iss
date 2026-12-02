@@ -46,7 +46,6 @@ Name: "telemetry"; Description: "Install or update the telemetry service for per
 Source: "{#BinaryDir}\omnimeter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinaryDir}\omnimeter-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinaryDir}\omnimeter-service.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\locales\*.json"; DestDir: "{localappdata}\OmniMeter\locales"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\OmniMeter"; Filename: "{app}\omnimeter.exe"; IconFilename: "{app}\omnimeter.exe"; AppUserModelID: "OmniMeter.Desktop.1"

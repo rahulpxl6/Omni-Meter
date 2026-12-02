@@ -1237,6 +1237,7 @@ pub(crate) struct OmniStudio {
     dither_tex: Arc<RenderImage>,
     prev_narrow: bool,
     pub(crate) status_toast: Option<String>,
+    pub(crate) toast_open_folder: Option<std::path::PathBuf>,
     visible_toast: Option<(String, bool)>,
     toast_reveal: f32,
     motion_at: Instant,
@@ -1272,7 +1273,7 @@ impl OmniStudio {
             true
         });
         cx.observe_window_activation(window, |this, window, cx| {
-            if this.palette_open && !window.is_window_active() {
+            if this.palette_open && !window.is_window_active() && !this.service_busy {
                 this.close_palette(cx);
             }
         })
@@ -1319,10 +1320,14 @@ impl OmniStudio {
                 .col_movable(false)
         });
         let activity_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter processes, paths, or PIDs...")
+            InputState::new(window, cx)
+                .placeholder("Filter processes, paths, or PIDs...")
+                .clean_on_escape()
         });
         let socket_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter PID, endpoint, or state...")
+            InputState::new(window, cx)
+                .placeholder("Filter PID, endpoint, or state...")
+                .clean_on_escape()
         });
         let ping_initial = cfg.ping_target.clone();
         let ping_input = cx.new(|cx| {
@@ -1760,6 +1765,7 @@ impl OmniStudio {
             dither_tex: shader_fx::build_bayer_dither_texture(5),
             prev_narrow: is_narrow_init,
             status_toast: None,
+            toast_open_folder: None,
             visible_toast: None,
             toast_reveal: 0.0,
             motion_at: Instant::now(),
@@ -2247,11 +2253,44 @@ impl OmniStudio {
             PaletteAction::Error(m) => {
                 self.status_toast=Some(m);
                 self.status_is_err=true;
+                self.toast_open_folder = None;
+            }
+            PaletteAction::Message(cmd_id)
+                if matches!(
+                    cmd_id.as_str(),
+                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data"
+                ) =>
+            {
+                let quick = PaletteAction::Message(cmd_id);
+                self.close_palette(cx);
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_spawn(async move { crate::hud::execute_quick_action(&quick) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.sync_config_from_disk(cx);
+                        this.toast_open_folder = None;
+                        match res {
+                            Some(PaletteAction::Message(m)) => {
+                                this.status_toast = Some(m);
+                                this.status_is_err = false;
+                            }
+                            Some(PaletteAction::Error(e)) => {
+                                this.status_toast = Some(e);
+                                this.status_is_err = true;
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             PaletteAction::Message(m) => {
                 self.sync_config_from_disk(cx);
                 self.status_toast = Some(m);
                 self.status_is_err = false;
+                self.toast_open_folder = None;
                 self.close_palette(cx);
             }
             PaletteAction::Navigate(pg) => {
@@ -3297,10 +3336,12 @@ impl OmniStudio {
                     Ok((n, out)) => {
                         this.status_is_err = false;
                         this.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
+                        this.toast_open_folder = Some(out);
                     }
                     Err(e) => {
                         this.status_is_err = true;
                         this.status_toast = Some(format!("Export error: {e}"));
+                        this.toast_open_folder = None;
                     }
                 }
                 cx.notify();
@@ -3364,10 +3405,12 @@ impl OmniStudio {
                         this.status_is_err = false;
                         this.status_toast =
                             Some(format!("Exported diagnostics to {}", out.display()));
+                        this.toast_open_folder = Some(out);
                     }
                     Err(e) => {
                         this.status_is_err = true;
                         this.status_toast = Some(format!("Diagnostics export failed: {e}"));
+                        this.toast_open_folder = None;
                     }
                 }
                 cx.notify();
@@ -3642,6 +3685,7 @@ impl OmniStudio {
             self.toast_expires_at = None;
         } else if self.toast_expires_at.is_some_and(|exp| Instant::now() >= exp) {
             self.status_toast = None;
+            self.toast_open_folder = None;
             self.toast_seen_msg = None;
             self.toast_expires_at = None;
             cx.notify();
@@ -4295,10 +4339,19 @@ impl Render for OmniStudio {
             .relative()
             .bg(cx.theme().background)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.palette_open && this.palette_inspect.is_some() && ev.keystroke.key == "backspace" {
-                    this.palette_inspect = None;
+                if this.palette_open && this.pending_kill.is_some() && ev.keystroke.key == "escape" {
                     this.pending_kill = None;
-                    this.pending_palette_focus = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.palette_open && this.palette_inspect.is_some() && ev.keystroke.key == "backspace" {
+                    if this.pending_kill.is_some() {
+                        this.pending_kill = None;
+                    } else {
+                        this.palette_inspect = None;
+                        this.pending_palette_focus = true;
+                    }
                     cx.notify();
                     return;
                 }
@@ -4317,7 +4370,10 @@ impl Render for OmniStudio {
                         || this.custom_accent_hex.focus_handle(cx).is_focused(window)
                         || this.custom_secondary_hex.focus_handle(cx).is_focused(window)
                         || this.custom_surface_hex.focus_handle(cx).is_focused(window);
-                    if !typing {
+                    let focus_ok = window.focused(cx).is_none_or(|h| {
+                        h == this.root_focus || h == this.activity_table.focus_handle(cx)
+                    });
+                    if !typing && focus_ok {
                         match this.page {
                             StudioPage::Overview => this.toggle_live_pause(cx),
                             StudioPage::Activity => this.toggle_activity_pause(cx),
@@ -5183,13 +5239,36 @@ impl Render for OmniStudio {
                                 .min_w_0()
                                 .child(div().truncate().child(msg)),
                         )
-                        .child(Button::new("toast-close").outline().xsmall().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                            this.status_toast = None;
-                            this.status_is_err = false;
-                            this.toast_seen_msg = None;
-                            this.toast_expires_at = None;
-                            cx.notify();
-                        })))),
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_shrink_0()
+                                .when(!is_error && self.toast_open_folder.is_some(), |row| {
+                                    let folder_path = self.toast_open_folder.clone().unwrap();
+                                    row.child(
+                                        Button::new("toast-open-folder")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Open Folder")
+                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                let arg = format!("/select,{}", folder_path.display());
+                                                let _ = std::process::Command::new("explorer.exe")
+                                                    .arg(arg)
+                                                    .spawn();
+                                            })),
+                                    )
+                                })
+                                .child(Button::new("toast-close").outline().xsmall().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                                    this.status_toast = None;
+                                    this.status_is_err = false;
+                                    this.toast_open_folder = None;
+                                    this.toast_seen_msg = None;
+                                    this.toast_expires_at = None;
+                                    cx.notify();
+                                }))),
+                        )),
                 )
             });
         self.last_render_ms = render_started.elapsed().as_secs_f32() * 1000.0;
@@ -5437,7 +5516,7 @@ fn main() {
                 let view = cx.new(|cx| RaycastHud::new(snap, window, cx));
                 view.update(cx, |view, cx| {
                     cx.observe_window_activation(window, |view, window, cx| {
-                        if !window.is_window_active() {
+                        if !window.is_window_active() && !view.is_elevated_busy() {
                             view.start_close(window, cx);
                         }
                     })

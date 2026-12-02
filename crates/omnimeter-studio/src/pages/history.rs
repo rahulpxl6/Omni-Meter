@@ -799,7 +799,11 @@ impl OmniStudio {
                     div()
                         .relative()
                         .w_full()
-                        .when(needs_scroll, |d| d.h(px(344.)))
+                        .when(needs_scroll, |d| {
+                            d.h(px(344.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                                cx.stop_propagation();
+                            }))
+                        })
                         .child(
                             div()
                                 .id("hist-apps-scroll")

@@ -1329,9 +1329,7 @@ pub(crate) fn build_palette_panel(
         .on_query(move |_, _, cx| on_query(cx))
         .on_confirm(move |ix: IndexPath, window, cx| {
             if let Some(raw_act) = confirm_map.get(ix.section).and_then(|s| s.get(ix.row)) {
-                if let Some(resolved) = execute_quick_action(raw_act) {
-                    confirm_cb(resolved, window, cx);
-                }
+                confirm_cb(raw_act.clone(), window, cx);
             }
         })
         .on_cancel(move |window, cx| on_close(window, cx));
@@ -1522,6 +1520,7 @@ pub struct RaycastHud {
     inspect: Option<PaletteInspect>,
     pending_kill: Option<PendingKill>,
     pending_focus: bool,
+    elevated_action_active: bool,
     icon_cache: Rc<RefCell<AppIconCache>>,
     status_msg: Option<String>,
     status_is_err: bool,
@@ -1557,6 +1556,7 @@ impl RaycastHud {
             inspect: None,
             pending_kill: None,
             pending_focus: false,
+            elevated_action_active: false,
             icon_cache: Rc::new(RefCell::new(AppIconCache::default())),
             status_msg: None,
             status_is_err: false,
@@ -1677,11 +1677,68 @@ impl RaycastHud {
         });
     }
 
+    pub(crate) fn is_elevated_busy(&self) -> bool {
+        self.elevated_action_active
+    }
+
+    fn reload_agent_async(&self, fallback_msg: &'static str, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            let ok = cx
+                .background_spawn(async {
+                    control::send_command(&ControlCommand::ReloadConfig {
+                        history_changed: false,
+                    })
+                    .is_ok_and(|r| r.ok)
+                })
+                .await;
+            if !ok {
+                let _ = view.update(cx, |this, cx| {
+                    this.status_msg = Some(fallback_msg.into());
+                    this.status_is_err = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn execute(&mut self, act: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
         match act {
             PaletteAction::Error(m) => {
                 self.status_msg=Some(m);
                 self.status_is_err=true;
+            }
+            PaletteAction::Message(cmd_id)
+                if matches!(
+                    cmd_id.as_str(),
+                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data"
+                ) =>
+            {
+                let quick = PaletteAction::Message(cmd_id);
+                cx.spawn(async move |view, cx| {
+                    let res = cx
+                        .background_spawn(async move { execute_quick_action(&quick) })
+                        .await;
+                    let _ = view.update(cx, |this, cx| {
+                        this.cfg = config::load();
+                        this.cfg_mtime =
+                            std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
+                        match res {
+                            Some(PaletteAction::Message(m)) => {
+                                this.status_msg = Some(m);
+                                this.status_is_err = false;
+                            }
+                            Some(PaletteAction::Error(e)) => {
+                                this.status_msg = Some(e);
+                                this.status_is_err = true;
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
             }
             PaletteAction::Message(m) => {
                 self.cfg = config::load();
@@ -1823,9 +1880,9 @@ impl RaycastHud {
                 match config::save_changes(&original, &cfg) {
                     Ok(merged) => {
                         self.cfg = merged;
-                        let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
                         self.status_msg = Some(msg.into());
                         self.status_is_err = false;
+                        self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
                     }
                     Err(error) => {
                         self.status_msg = Some(format!("Settings were not saved: {error}"));
@@ -1834,6 +1891,7 @@ impl RaycastHud {
                 }
             }
             PaletteAction::ToggleEtwService => {
+                self.elevated_action_active = true;
                 cx.spawn(async move |view, cx| {
                     let res = cx.background_spawn(async move {
                         let (installed, running) = crate::is_telemetry_service_running();
@@ -1850,6 +1908,7 @@ impl RaycastHud {
                         }
                     }).await;
                     let _ = view.update(cx, |this, cx| {
+                        this.elevated_action_active = false;
                         match res {
                             Ok(m) => {
                                 this.status_msg = Some(m.into());
@@ -1880,10 +1939,9 @@ impl RaycastHud {
                 };
                 self.cfg = cfg.clone();
                 theme_engine::apply_theme(cfg.theme, cfg.custom_theme, Some(window), cx);
-                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!("Theme switched to {:?}", cfg.theme));
-                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
+                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
             }
             PaletteAction::ToggleUnits => {
                 let mut cfg = omnimeter_core::config::load();
@@ -1902,13 +1960,12 @@ impl RaycastHud {
                     }
                 };
                 self.cfg = cfg.clone();
-                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!(
                     "Speed units set to {}",
                     if cfg.unit == UnitMode::Bits { "Bits/s" } else { "Bytes/s" }
                 ));
-                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
+                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
             }
             PaletteAction::CyclePaletteSize => {
                 let mut cfg = omnimeter_core::config::load();
@@ -1953,13 +2010,12 @@ impl RaycastHud {
                     }
                 };
                 self.cfg = cfg.clone();
-                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!(
                     "Pill layout set to {}",
                     if cfg.layout == omnimeter_core::config::MeterLayout::Stacked { "Stacked" } else { "Inline" }
                 ));
-                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
+                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
             }
             PaletteAction::ToggleGrouping => {
                 let mut cfg = omnimeter_core::config::load();
@@ -1978,10 +2034,9 @@ impl RaycastHud {
                     }
                 };
                 self.cfg = cfg.clone();
-                let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!("Pill grouping set to {:?}", cfg.pill_grouping));
-                if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }
                 self.status_is_err = false;
+                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
             }
             PaletteAction::QuitAll => {
                 if let PaletteAction::Error(error)=command_feedback(control::send_command(&ControlCommand::QuitAll)) {
@@ -2168,15 +2223,48 @@ impl Render for RaycastHud {
             .relative()
             .opacity(ease.max(0.02))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.inspect.is_some() && ev.keystroke.key == "backspace" {
-                    this.inspect = None;
+                if this.pending_kill.is_some() && ev.keystroke.key == "escape" {
                     this.pending_kill = None;
-                    this.cmd_state.update(cx, |s, cx| s.focus(window, cx));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.inspect.is_some() && ev.keystroke.key == "backspace" {
+                    if this.pending_kill.is_some() {
+                        this.pending_kill = None;
+                    } else {
+                        this.inspect = None;
+                        this.cmd_state.update(cx, |s, cx| s.focus(window, cx));
+                    }
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::QuitStudio, window, cx| {
                 this.start_close(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab1, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Overview), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab2, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Activity), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab3, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Hardware), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab4, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::History), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab5, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Diagnostics), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab6, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Designer), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab7, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Settings), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::FocusSearch, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Activity), window, cx);
             }))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.start_close(window, cx);
