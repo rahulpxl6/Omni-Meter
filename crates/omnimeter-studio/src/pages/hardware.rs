@@ -753,7 +753,7 @@ impl OmniStudio {
             .flex_1()
             .min_w_0()
             .p_4()
-            .gap_2()
+            .gap_1p5()
             .child(
                 h_flex()
                     .flex_wrap()
@@ -770,29 +770,93 @@ impl OmniStudio {
                 let is_active = selected_gpu.is_some_and(|(idx, _)| idx == i);
                 let multi_gpu = self.snap.gpus.len() > 1;
                 let g_name = g.name.clone();
-                let lbl = if is_active { "Primary Display" } else { "Secondary GPU" };
                 let vram_txt = if g.vram_used_bytes != u64::MAX && g.vram_total_bytes > 0 {
-                    format!("VRAM {} / {}", format::sensor_bytes_with_unit(g.vram_used_bytes, dec), format::bytes_with_unit(g.vram_total_bytes, dec))
+                    let base = format!("{} / {}", format::sensor_bytes_with_unit(g.vram_used_bytes, dec), format::bytes_with_unit(g.vram_total_bytes, dec));
+                    if g.shared_used_bytes > 0 && g.shared_used_bytes != u64::MAX {
+                        format!("{base} · {} shared", format::bytes_with_unit(g.shared_used_bytes, dec))
+                    } else {
+                        base
+                    }
                 } else {
-                    format!("VRAM {}", format::bytes_with_unit(g.vram_total_bytes, dec))
+                    format::bytes_with_unit(g.vram_total_bytes, dec)
+                };
+                let mut clock_parts: Vec<String> = Vec::new();
+                if fresh && g.core_mhz > 0 {
+                    clock_parts.push(format!("{} MHz core", g.core_mhz));
+                }
+                if fresh && g.mem_mhz > 0 {
+                    clock_parts.push(format!("{} MHz mem", g.mem_mhz));
+                }
+                if fresh && g.power_w > 0.0 {
+                    clock_parts.push(format!("{:.1} W", g.power_w));
+                }
+                if fresh && g.fan_rpm > 0 {
+                    clock_parts.push(format!("{} RPM", g.fan_rpm));
+                }
+                let clocks_txt = if clock_parts.is_empty() {
+                    "—".to_string()
+                } else {
+                    clock_parts.join(" · ")
+                };
+                let mut engine_parts: Vec<String> = Vec::new();
+                if fresh && g.util_3d_pct >= 0.0 {
+                    engine_parts.push(format!("3D {:.0}%", g.util_3d_pct));
+                }
+                if fresh && g.util_copy_pct >= 0.5 {
+                    engine_parts.push(format!("Copy {:.0}%", g.util_copy_pct));
+                }
+                if fresh && g.util_encode_pct >= 0.5 {
+                    engine_parts.push(format!("Encode {:.0}%", g.util_encode_pct));
+                }
+                if fresh && g.util_decode_pct >= 0.5 {
+                    engine_parts.push(format!("Decode {:.0}%", g.util_decode_pct));
+                }
+                if fresh && g.hotspot_c > 0.0 {
+                    engine_parts.push(format!("Hotspot {}", format::temp_c(g.hotspot_c)));
+                }
+                let engines_txt = if engine_parts.is_empty() {
+                    "—".to_string()
+                } else {
+                    engine_parts.join(" · ")
+                };
+                let gpu_kv = |k: &'static str, val: String, highlight: bool, last: bool| {
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .py_1()
+                        .when(!last, |r| r.border_b_1().border_color(hairline.opacity(0.45)))
+                        .child(div().w(px(64.)).text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child(k))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_right()
+                                .text_xs()
+                                .font_features(tabular_nums())
+                                .truncate()
+                                .map(|d| if highlight { d.font_semibold().text_color(cx.theme().foreground) } else { d.font_medium().text_color(cx.theme().foreground.opacity(0.9)) })
+                                .child(val),
+                        )
                 };
                 v_flex()
-                    .gap_1p5()
+                    .gap_0p5()
                     .py_1p5()
-                    .when(i + 1 < self.snap.gpus.len(), |r| r.border_b_1().border_color(hairline.opacity(0.5)))
+                    .when(i + 1 < self.snap.gpus.len(), |r| r.border_b_1().border_color(hairline.opacity(0.6)))
                     .child(
                         h_flex()
-                            .flex_wrap()
                             .justify_between()
                             .items_center()
                             .gap_2()
+                            .pb_1()
                             .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).truncate().child(compact_hw(&g.name)))
                             .child(
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
                                     .flex_shrink_0()
-                                    .when(is_active, |row| row.child(meta_chip("Active", Some(cx.theme().green), cx)))
+                                    .when(is_active, |row| row.child(meta_chip("Primary · Active", Some(cx.theme().green), cx)))
                                     .when(multi_gpu && !is_active, |row| {
                                         row.child(
                                             Button::new(format!("gpu-pin-{i}"))
@@ -807,41 +871,9 @@ impl OmniStudio {
                                     }),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(lbl))
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(meta_chip(&vram_txt, Some(cx.theme().chart_4), cx))
-                                    .when(g.shared_used_bytes > 0 && g.shared_used_bytes != u64::MAX, |r| {
-                                        r.child(meta_chip(&format!("Shared {}", format::bytes_with_unit(g.shared_used_bytes, dec)), None, cx))
-                                    })
-                                    .when(fresh && g.core_mhz > 0, |r| r.child(meta_chip(&format!("{} MHz", g.core_mhz), None, cx)))
-                                    .when(fresh && g.mem_mhz > 0, |r| r.child(meta_chip(&format!("Mem {} MHz", g.mem_mhz), None, cx)))
-                                    .when(fresh && g.power_w > 0.0, |r| r.child(meta_chip(&format!("{:.1} W", g.power_w), None, cx)))
-                                    .when(fresh && g.fan_rpm > 0, |r| r.child(meta_chip(&format!("{} RPM", g.fan_rpm), None, cx))),
-                            ),
-                    )
-                    .when(fresh && (g.util_3d_pct >= 0.0 || g.util_copy_pct >= 0.0 || g.util_encode_pct >= 0.0 || g.util_decode_pct >= 0.0), |col| {
-                        col.child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .items_center()
-                                .when(g.util_3d_pct >= 0.0, |r| r.child(meta_chip(&format!("3D {:.0}%", g.util_3d_pct), Some(cx.theme().chart_4), cx)))
-                                .when(g.util_copy_pct > 0.0, |r| r.child(meta_chip(&format!("Copy {:.0}%", g.util_copy_pct), None, cx)))
-                                .when(g.util_encode_pct > 0.0, |r| r.child(meta_chip(&format!("Enc {:.0}%", g.util_encode_pct), None, cx)))
-                                .when(g.util_decode_pct > 0.0, |r| r.child(meta_chip(&format!("Dec {:.0}%", g.util_decode_pct), None, cx)))
-                                .when(g.hotspot_c > 0.0, |r| r.child(meta_chip(&format!("Hotspot {}", format::temp_c(g.hotspot_c)), Some(temp_accent(g.hotspot_c, self.cfg.alerts.gpu_temp_c + 10.0, cx)), cx))),
-                        )
-                    })
+                    .child(gpu_kv("VRAM", vram_txt, true, false))
+                    .child(gpu_kv("Clocks", clocks_txt, false, false))
+                    .child(gpu_kv("Engines", engines_txt, false, true))
             }));
 
         let unit_speed = self.cfg.unit;
@@ -851,7 +883,7 @@ impl OmniStudio {
             .flex_1()
             .min_w_0()
             .p_4()
-            .gap_2()
+            .gap_1p5()
             .child(
                 h_flex()
                     .flex_wrap()
@@ -865,17 +897,33 @@ impl OmniStudio {
                     .child(meta_chip(&format!("{disk_count} volumes"), Some(cx.theme().primary), cx)),
             )
             .children(self.snap.disks.iter().enumerate().map(|(i, d)| {
-                let model_short = compact_hw(d.model.trim());
-                let (cap_label, low_space_col, used_pct) = if d.total_bytes > 0 && d.free_bytes <= d.total_bytes {
+                let bus_label = d.bus_type.trim();
+                let raw_model = compact_hw(d.model.trim());
+                let model_clean = if !bus_label.is_empty()
+                    && raw_model.to_ascii_lowercase().starts_with(&bus_label.to_ascii_lowercase())
+                {
+                    raw_model[bus_label.len()..]
+                        .trim_start_matches([' ', '-', '·', ':'])
+                        .trim()
+                        .to_string()
+                } else {
+                    raw_model
+                };
+                let (cap_label, low_space, used_pct) = if d.total_bytes > 0 && d.free_bytes <= d.total_bytes {
                     let free_pct = (d.free_bytes as f64 / d.total_bytes as f64) * 100.0;
-                    let used = 100.0 - free_pct as f32;
+                    let used = (100.0 - free_pct as f32).clamp(0.0, 100.0);
                     (
-                        format!("{} / {} free", format::bytes_with_unit(d.free_bytes, dec), format::bytes_with_unit(d.total_bytes, dec)),
-                        (free_pct < 10.0).then_some(cx.theme().yellow),
-                        used.clamp(0.0, 100.0),
+                        format!(
+                            "{} free of {} ({:.0}% used)",
+                            format::bytes_with_unit(d.free_bytes, dec),
+                            format::bytes_with_unit(d.total_bytes, dec),
+                            used
+                        ),
+                        free_pct < 10.0,
+                        used,
                     )
                 } else {
-                    (format::bytes_with_unit(d.total_bytes, dec), None, 0.0)
+                    (format::bytes_with_unit(d.total_bytes, dec), false, 0.0)
                 };
                 let bar_col = if used_pct >= 90.0 {
                     cx.theme().red
@@ -885,14 +933,33 @@ impl OmniStudio {
                     cx.theme().primary
                 };
                 let rw_total = d.read_bps.max(0.0) + d.write_bps.max(0.0);
-                let bus_label = d.bus_type.trim();
+                let mut health_parts: Vec<String> = Vec::new();
+                if fresh && rw_total > 1024.0 {
+                    health_parts.push(format!(
+                        "R {} · W {}",
+                        format::speed_with_base(d.read_bps.max(0.0) as f64, unit_speed, dec_speed, dec),
+                        format::speed_with_base(d.write_bps.max(0.0) as f64, unit_speed, dec_speed, dec)
+                    ));
+                }
+                if fresh && d.active_pct >= 0.5 {
+                    health_parts.push(format!("Active {:.0}%", d.active_pct));
+                }
+                if fresh && d.latency_ms >= 0.1 {
+                    health_parts.push(format!("{:.1} ms", d.latency_ms));
+                }
+                if fresh && d.wear_pct > 0.0 {
+                    health_parts.push(format!("Wear {:.0}%", d.wear_pct));
+                }
+                let health_txt = health_parts.join(" · ");
+                let model_tip = if model_clean.is_empty() { d.mount.clone() } else { format!("{} · {}", d.mount, model_clean) };
                 v_flex()
+                    .id(format!("hw-disk-row-{i}"))
                     .gap_1p5()
-                    .py_1p5()
+                    .py_2()
                     .when(i + 1 < disk_count, |r| r.border_b_1().border_color(hairline.opacity(0.5)))
+                    .tooltip(move |w, cx| Tooltip::new(model_tip.clone()).build(w, cx))
                     .child(
                         h_flex()
-                            .flex_wrap()
                             .justify_between()
                             .items_center()
                             .gap_2()
@@ -904,42 +971,39 @@ impl OmniStudio {
                                     .min_w_0()
                                     .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).flex_shrink_0().child(d.mount.clone()))
                                     .when(!bus_label.is_empty(), |r| r.child(meta_chip(bus_label, None, cx)))
-                                    .when(!model_short.is_empty(), |r| {
-                                        r.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(model_short))
+                                    .when(!model_clean.is_empty(), |r| {
+                                        r.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(model_clean))
                                     }),
                             )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(meta_chip(&cap_label, low_space_col, cx))
-                                    .when(fresh && d.temp_c > 0.0, |r| {
-                                        r.child(meta_chip(&format::temp_c(d.temp_c), Some(temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))
-                                    }),
-                            ),
+                            .when(fresh && d.temp_c > 0.0, |r| {
+                                r.child(meta_chip(&format::temp_c(d.temp_c), Some(temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))
+                            }),
                     )
-                    .when(fresh && (rw_total > 100.0 || d.active_pct > 0.0 || d.latency_ms > 0.0 || d.wear_pct > 0.0), |col| {
-                        col.child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .items_center()
-                                .when(rw_total > 100.0, |r| {
-                                    r.child(meta_chip(
-                                        &format!("R {} · W {}", format::speed_with_base(d.read_bps.max(0.0) as f64, unit_speed, dec_speed, dec), format::speed_with_base(d.write_bps.max(0.0) as f64, unit_speed, dec_speed, dec)),
-                                        None,
-                                        cx,
-                                    ))
-                                })
-                                .when(d.active_pct > 0.0, |r| r.child(meta_chip(&format!("Active {:.0}%", d.active_pct), Some(cx.theme().chart_1), cx)))
-                                .when(d.latency_ms > 0.0, |r| r.child(meta_chip(&format!("{:.1} ms", d.latency_ms), None, cx)))
-                                .when(d.wear_pct > 0.0, |r| {
-                                    let wear_col = if d.wear_pct >= 80.0 { cx.theme().red } else if d.wear_pct >= 50.0 { cx.theme().yellow } else { cx.theme().green };
-                                    r.child(meta_chip(&format!("Wear {:.0}%", d.wear_pct), Some(wear_col), cx))
-                                }),
-                        )
-                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_features(tabular_nums())
+                            .child(
+                                div()
+                                    .text_color(if low_space { cx.theme().yellow } else { cx.theme().foreground.opacity(0.88) })
+                                    .font_medium()
+                                    .child(cap_label),
+                            )
+                            .when(!health_txt.is_empty(), |r| {
+                                let health_col = if d.wear_pct >= 80.0 {
+                                    cx.theme().red
+                                } else if d.wear_pct >= 50.0 {
+                                    cx.theme().yellow
+                                } else {
+                                    cx.theme().muted_foreground
+                                };
+                                r.child(div().text_color(health_col).child(health_txt))
+                            }),
+                    )
                     .when(d.total_bytes > 0, |r| {
                         r.child(Progress::new(format!("hw-disk-use-{i}")).xsmall().color(bar_col).value(used_pct))
                     })
