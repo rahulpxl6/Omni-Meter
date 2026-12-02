@@ -163,7 +163,7 @@ pub(super) fn pick_open_restore_path() -> Option<PathBuf> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let base: IFileDialog = windows::core::Interface::cast(&dlg).ok()?;
-        let _ = base.SetTitle(w!("Restore OmniMeter Backup or SpeedMeter history.db"));
+        let _ = base.SetTitle(w!("Restore OmniMeter Backup"));
         let filters = [
             COMDLG_FILTERSPEC {
                 pszName: w!("SQLite History Databases (*.db;*.omnibak)"),

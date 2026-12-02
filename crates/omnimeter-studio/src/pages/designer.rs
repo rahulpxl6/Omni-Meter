@@ -159,10 +159,10 @@ impl OmniStudio {
             }
         }
         let preview_width = if is_separate {
-            self.cfg.chips.iter().map(|chip| omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &[*chip], is_floating, None).width).sum::<f32>()
+            self.cfg.chips.iter().map(|chip| omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &[*chip], is_floating, None).capsule_w).sum::<f32>()
                 + omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * self.cfg.chips.len().saturating_sub(1) as f32
         } else {
-            omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &self.cfg.chips, is_floating, None).width
+            omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &self.cfg.chips, is_floating, None).capsule_w
         };
         let has_custom_pos = self.cfg.floating_pos.is_some() || !self.cfg.separate_positions.is_empty();
 

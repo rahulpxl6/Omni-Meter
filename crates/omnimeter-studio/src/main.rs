@@ -336,13 +336,14 @@ impl ActivityTable {
             ("cpu", "CPU", 56.0),
             ("down", "Down/s", 84.0),
             ("up", "Up/s", 84.0),
-            ("disk", "Disk R/W", 84.0),
-            ("today", "Today ↓ / ↑", 164.0),
+            ("disk", "Read/Write I/O", 105.0),
+            ("today", "App today ↓ / ↑", 164.0),
             ("ram", "Memory", 82.0),
             ("pid", if grouped { "Instances" } else { "PID" }, 76.0),
         ];
         proc_specs
             .into_iter()
+            .filter(|(key, _, _)| grouped || *key != "today")
             .map(|(key, title, def_w)| {
                 let w = saved_widths.get(key).copied().unwrap_or(def_w).max(40.0);
                 Column::new(key, title).width(w).sortable()
@@ -443,16 +444,8 @@ impl ActivityTable {
             .flatten()
     }
 
-    fn lookup_today(&self, path: &str, name: &str) -> (u64, u64) {
-        if !path.is_empty() {
-            if let Some(&tot) = self.today_app_bytes.get(&path.to_ascii_lowercase()) {
-                return tot;
-            }
-        }
-        self.today_app_bytes
-            .get(&name.to_ascii_lowercase())
-            .copied()
-            .unwrap_or((0, 0))
+    fn lookup_today(&self, path: &str) -> (u64, u64) {
+        self.today_app_bytes.get(&path.to_lowercase()).copied().unwrap_or_default()
     }
 
     fn row_matches_query(q: &str, fields: &[&str]) -> bool {
@@ -503,16 +496,9 @@ impl ActivityTable {
                 .filter(|g| Self::row_matches_query(q, &[&g.name, &g.path]))
                 .cloned()
                 .collect();
-            let today_map = &self.today_app_bytes;
             let sort_col = self.sort_col;
             let lookup = |g: &AppGroupSummary| -> u64 {
-                let (rx, tx) = if !g.path.is_empty() {
-                    today_map.get(&g.path.to_ascii_lowercase()).copied()
-                } else {
-                    None
-                }
-                .or_else(|| today_map.get(&g.name.to_ascii_lowercase()).copied())
-                .unwrap_or((0, 0));
+                let (rx, tx) = self.lookup_today(&g.path);
                 rx.saturating_add(tx)
             };
             filtered.sort_by(|a, b| {
@@ -550,18 +536,7 @@ impl ActivityTable {
             })
             .cloned()
             .collect();
-        let today_map = &self.today_app_bytes;
         let sort_col = self.sort_col;
-        let lookup = |p: &ProcessEntry| -> u64 {
-            let (rx, tx) = if !p.path.is_empty() {
-                today_map.get(&p.path.to_ascii_lowercase()).copied()
-            } else {
-                None
-            }
-            .or_else(|| today_map.get(&p.name.to_ascii_lowercase()).copied())
-            .unwrap_or((0, 0));
-            rx.saturating_add(tx)
-        };
         filtered.sort_by(|a, b| {
             let ord = match sort_col {
                 AppSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
@@ -569,7 +544,6 @@ impl ActivityTable {
                 AppSortCol::Down => a.down_bps.total_cmp(&b.down_bps),
                 AppSortCol::Up => a.up_bps.total_cmp(&b.up_bps),
                 AppSortCol::Disk => (a.disk_read_bps + a.disk_write_bps).total_cmp(&(b.disk_read_bps + b.disk_write_bps)),
-                AppSortCol::Today => lookup(a).cmp(&lookup(b)),
                 AppSortCol::Ram => a.ram_bytes.cmp(&b.ram_bytes),
                 AppSortCol::Pid => a.pid.cmp(&b.pid),
                 _ => a.ram_bytes.cmp(&b.ram_bytes),
@@ -609,6 +583,7 @@ impl TableDelegate for ActivityTable {
                 _ => AppSortCol::Pid,
             }
         } else {
+            let col_ix = if self.mode != ActivityTabMode::ByApp && col_ix >= 5 { col_ix + 1 } else { col_ix };
             match col_ix {
                 0 => AppSortCol::Name,
                 1 => AppSortCol::Cpu,
@@ -708,7 +683,8 @@ impl TableDelegate for ActivityTable {
                 .into_any_element();
         }
 
-        let today = if col_ix == 5 { self.lookup_today(&path, &name) } else { (0, 0) };
+        let col_ix = if count_opt.is_none() && col_ix >= 5 { col_ix + 1 } else { col_ix };
+        let today = if col_ix == 5 { self.lookup_today(&path) } else { (0, 0) };
         let (label, color) = match col_ix {
             1 => (
                 format!("{cpu_pct:.1}%"),
@@ -994,6 +970,11 @@ pub(crate) struct OmniStudio {
     dither_tex: Arc<RenderImage>,
     prev_narrow: bool,
     pub(crate) status_toast: Option<String>,
+    visible_toast: Option<(String, bool)>,
+    toast_reveal: f32,
+    motion_at: Instant,
+    motion_panel: Option<(u8, usize, u8)>,
+    panel_entered: Instant,
     pub(crate) status_is_err: bool,
     toast_seen_msg: Option<String>,
     toast_expires_at: Option<Instant>,
@@ -1366,6 +1347,11 @@ impl OmniStudio {
             dither_tex: shader_fx::build_bayer_dither_texture(5),
             prev_narrow: is_narrow_init,
             status_toast: None,
+            visible_toast: None,
+            toast_reveal: 0.0,
+            motion_at: Instant::now(),
+            motion_panel: None,
+            panel_entered: Instant::now(),
             status_is_err: false,
             toast_seen_msg: None,
             toast_expires_at: None,
@@ -1720,7 +1706,7 @@ impl OmniStudio {
 
     fn kick_sidebar_anim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = if self.sidebar_collapsed { 0.0 } else { 1.0 };
-        if !self.cfg.animations {
+        if !self.cfg.animations || !omnimeter_core::sys::windows_animations_enabled() {
             if (target - self.sidebar_t).abs() > 1e-4 {
                 self.sidebar_t = target;
             }
@@ -1751,7 +1737,7 @@ impl OmniStudio {
                     this.sidebar_t = target;
                     this.sidebar_animating = false;
                 } else {
-                    let k = 1.0 - (-dt / 0.052).exp();
+                    let k = 1.0 - (-dt / 0.064).exp();
                     this.sidebar_t += diff * k;
                     keep_going = true;
                 }
@@ -2310,7 +2296,7 @@ impl OmniStudio {
         .detach();
     }
 
-    pub(crate) fn check_for_updates_async(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_version_status_async(&mut self, cx: &mut Context<Self>) {
         if self.update_check_busy {
             return;
         }
@@ -2328,7 +2314,7 @@ impl OmniStudio {
                     if svc_ok.1 { "running" } else if svc_ok.0 { "installed" } else { "not installed" }
                 ));
                 this.status_is_err = false;
-                this.status_toast = Some(format!("OmniMeter v{ver} is up to date for local builds"));
+                this.status_toast = Some(format!("Read local status for OmniMeter v{ver}"));
                 cx.notify();
             });
         })
@@ -2590,14 +2576,16 @@ impl OmniStudio {
 
     pub(crate) fn load_hour_apps_async(&mut self, day: NaiveDate, hour: u32, cx: &mut Context<Self>) {
         let Some(ndt) = day.and_hms_opt(hour.min(23), 0, 0) else { return };
-        let Some(hour_ts) = Local.from_local_datetime(&ndt).earliest().map(|dt| dt.timestamp()) else { return };
+        let local_hour = Local.from_local_datetime(&ndt);
+        let Some(first) = local_hour.earliest() else { return };
+        let last = local_hour.latest().unwrap_or(first);
         let exclude_lan = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
             let apps = cx.background_spawn(async move {
                 let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
                     return Vec::new();
                 };
-                let mut rows = tsdb::apps_for_hour(&db, hour_ts);
+                let mut rows = tsdb::apps_for_hour(&db, first.timestamp(), last.timestamp());
                 if exclude_lan {
                     for app in &mut rows {
                         app.rx = app.wan_rx;
@@ -3555,6 +3543,39 @@ impl Render for OmniStudio {
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         self.kick_sidebar_anim(window, cx);
+        let animate_motion = self.cfg.animations && omnimeter_core::sys::windows_animations_enabled();
+        let now = Instant::now();
+        let dt = now.duration_since(self.motion_at).as_secs_f32().clamp(0.001, 0.05);
+        self.motion_at = now;
+        let (subtab, metric) = match self.page {
+            StudioPage::Activity => (self.activity_mode as usize, 0),
+            StudioPage::Designer => (self.pill_studio_tab, 0),
+            StudioPage::Settings => (self.settings_section as usize, 0),
+            StudioPage::History => (self.hist_scale as usize, self.hist_metric as u8),
+            _ => (0, 0),
+        };
+        let panel = (self.page as u8, subtab, metric);
+        if self.motion_panel.replace(panel).is_some_and(|previous| previous != panel) {
+            self.panel_entered = now;
+        }
+        let panel_progress = if animate_motion {
+            (now.duration_since(self.panel_entered).as_secs_f32() / 0.17).min(1.0)
+        } else { 1.0 };
+        let panel_opacity = 1.0 - 0.38 * (1.0 - panel_progress).powi(3);
+        let toast_target = if let Some(msg) = self.status_toast.as_ref().filter(|_| !self.palette_open) {
+            self.visible_toast = Some((msg.clone(), self.status_is_err));
+            1.0
+        } else { 0.0 };
+        if animate_motion {
+            self.toast_reveal += (toast_target - self.toast_reveal) * (1.0 - (-dt / 0.046).exp());
+        }
+        let toast_moving = animate_motion && (toast_target - self.toast_reveal).abs() > 0.012;
+        if !toast_moving { self.toast_reveal = toast_target; }
+        if self.toast_reveal == 0.0 { self.visible_toast = None; }
+        if toast_moving || panel_progress < 1.0 {
+            let view = cx.entity().clone();
+            window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
+        }
         let compact_sidebar = self.sidebar_collapsed;
         let content_width = (vw - studio_sidebar_width(self.sidebar_t)).min(STUDIO_CONTENT_MAX);
         let dither = self.dither_tex.clone();
@@ -4114,6 +4135,7 @@ impl Render for OmniStudio {
                                 let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
                                 div()
                                     .id("rail-status-orb")
+                                    .opacity(((0.72 - t) / 0.22).clamp(0.0, 1.0))
                                     .flex_shrink_0()
                                     .mt(px(if compact_h { 6. } else { 8. }))
                                     .w(px(40.))
@@ -4165,7 +4187,8 @@ impl Render for OmniStudio {
                                     .when(compact_h, |c| c.p_2().gap_1p5())
                                     .when(!compact_h, |c| c.p_2p5().gap_2())
                                     .rounded_xl()
-                                    .bg(cx.theme().muted.opacity(card_alpha))
+                                    .opacity(card_alpha)
+                                    .bg(cx.theme().muted)
                                     .border_1()
                                     .border_color(cx.theme().border.opacity(0.75 * card_alpha))
                                     .child(
@@ -4293,7 +4316,7 @@ impl Render for OmniStudio {
                                 )
                             })
                             .when(self.page == StudioPage::Designer, |host| {
-                                host.child(div().id("designer-host").size_full().child(self.render_designer(content_width, cx)))
+                                host.child(div().id("designer-host").size_full().opacity(panel_opacity).child(self.render_designer(content_width, cx)))
                             })
                             .when(self.page != StudioPage::Designer, |host| {
                                 host.child(
@@ -4306,6 +4329,7 @@ impl Render for OmniStudio {
                                             div()
                                                 .w_full()
                                                 .min_h_full()
+                                                .opacity(panel_opacity)
                                                 .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                                                     if this.cfg.animations {
                                                         this.scroll.on_wheel(ev, window, cx, |s| &mut s.scroll);
@@ -4428,12 +4452,14 @@ impl Render for OmniStudio {
                     })
             ))
             // Clean Status Notification Bar (suppressed while Command Palette modal shows its own inline banner)
-            .when_some((!self.palette_open).then(|| self.status_toast.clone()).flatten(), |this, msg| {
-                let dot_col = if self.status_is_err { cx.theme().red } else { cx.theme().green };
+            .when_some(self.visible_toast.clone(), |this, (msg, is_error)| {
+                let dot_col = if is_error { cx.theme().red } else { cx.theme().green };
                 this.child(
-                    h_flex()
+                    div().h(px(36.0 * self.toast_reveal)).flex_shrink_0().overflow_hidden()
+                    .child(h_flex()
+                        .h(px(36.0))
+                        .opacity(self.toast_reveal)
                         .px_4()
-                        .py_2()
                         .justify_between()
                         .items_center()
                         .border_t_1()
@@ -4446,7 +4472,8 @@ impl Render for OmniStudio {
                                 .gap_2()
                                 .items_center()
                                 .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_col))
-                                .child(msg),
+                                .min_w_0()
+                                .child(div().truncate().child(msg)),
                         )
                         .child(Button::new("toast-close").outline().xsmall().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
                             this.status_toast = None;
@@ -4454,7 +4481,7 @@ impl Render for OmniStudio {
                             this.toast_seen_msg = None;
                             this.toast_expires_at = None;
                             cx.notify();
-                        }))),
+                        })))),
                 )
             });
         self.last_render_ms = render_started.elapsed().as_secs_f32() * 1000.0;
@@ -4771,12 +4798,9 @@ fn load_today_app_map(exclude_lan: bool) -> HashMap<String, (u64, u64)> {
         if rx + tx == 0 {
             continue;
         }
-        let full = app.key.to_ascii_lowercase();
-        let base = app.key.rsplit(['\\', '/']).next().unwrap_or(&app.key).to_ascii_lowercase();
-        map.entry(full.clone()).and_modify(|e| { e.0 += rx; e.1 += tx; }).or_insert((rx, tx));
-        if base != full {
-            map.entry(base).and_modify(|e| { e.0 += rx; e.1 += tx; }).or_insert((rx, tx));
-        }
+        let path = crate::app_icons::dos_device_path(&app.key).unwrap_or(app.key);
+        let key = path.to_lowercase();
+        map.entry(key).and_modify(|e| { e.0 += rx; e.1 += tx; }).or_insert((rx, tx));
     }
     map
 }
@@ -4804,6 +4828,8 @@ mod tests {
     fn activity_table_preserves_resized_column_widths_across_tabs() {
         let cache = Rc::new(RefCell::new(AppIconCache::default()));
         let mut table = ActivityTable::new(cache);
+        assert_eq!(table.columns.len(), 7);
+        table.set_mode(ActivityTabMode::ByApp);
         table.save_column_widths(&[325.0, 80.0, 110.0, 105.0, 115.0, 170.0, 100.0, 95.0]);
 
         table.set_mode(ActivityTabMode::Services);

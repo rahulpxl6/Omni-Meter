@@ -146,6 +146,11 @@ impl AppIconCache {
 
 fn executable_path(path: &str) -> Option<String> {
     if existing_executable(Path::new(path)) { return Some(path.to_owned()); }
+    let translated = dos_device_path(path)?;
+    existing_executable(Path::new(&translated)).then_some(translated)
+}
+
+pub(crate) fn dos_device_path(path: &str) -> Option<String> {
     if !path.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\")) { return None; }
 
     static DRIVES: OnceLock<Vec<(String, String)>> = OnceLock::new();
@@ -158,8 +163,7 @@ fn executable_path(path: &str) -> Option<String> {
             (size > 0).then(|| (omnimeter_core::sys::from_wide(&target), drive))
         }).collect()
     });
-    let translated = translate_device_path(path, drives)?;
-    existing_executable(Path::new(&translated)).then_some(translated)
+    translate_device_path(path, drives)
 }
 
 fn translate_device_path(path: &str, drives: &[(String, String)]) -> Option<String> {

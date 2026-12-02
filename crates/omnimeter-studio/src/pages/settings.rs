@@ -403,8 +403,8 @@ impl OmniStudio {
                                 )),
                             )
                                 .child(div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
-                                    "Overlay hotkey & FPS",
-                                    "Toggle the Gaming OSD globally and display live DXGI Present FPS when available.",
+                                    "Overlay hotkey & present rate",
+                                    "Toggle the Gaming OSD globally and show foreground DXGI Present calls per second when available.",
                                     h_flex()
                                         .gap_2()
                                         .items_center()
@@ -429,7 +429,7 @@ impl OmniStudio {
                                         .child(
                                             studio_switch("osd-fps-toggle", self.cfg.osd_show_fps, cx)
                                                 .disabled(!self.cfg.show_osd)
-                                                .label("Show FPS")
+                                                .label("Show present rate")
                                                 .on_click(cx.listener(|this, &v, window, cx| {
                                                     this.cfg.osd_show_fps = v;
                                                     this.save_and_apply(window, cx);
@@ -1118,36 +1118,33 @@ impl OmniStudio {
                         hairline_panel(cx)
                             .overflow_hidden()
                             .child(settings_row(
-                                "Updates & Version Check",
+                                "Version & service status",
                                 self.update_check_status.as_deref().unwrap_or(
-                                    concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Keep update checks enabled or inspect service state")
+                                    concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Inspect this installation and telemetry service")
                                 ),
                                 h_flex()
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(studio_switch("set-auto-update", self.cfg.auto_update, cx).label("Auto Check").on_click(cx.listener(|this, &v, window, cx| {
-                                        this.cfg.auto_update = v;
-                                        this.save_and_apply(window, cx);
-                                    })))
                                     .child(
                                         Button::new("check-updates-btn")
                                             .outline()
                                             .small()
                                             .disabled(self.update_check_busy)
                                             .icon(IconName::RefreshCw)
-                                            .label(if self.update_check_busy { "Checking..." } else { "Check Now" })
+                                            .label(if self.update_check_busy { "Checking..." } else { "Check status" })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.check_for_updates_async(cx);
+                                                this.check_version_status_async(cx);
                                             })),
                                     )
                                     .into_any_element(),
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
+                            .child(self.telemetry_diagnostics(cx))
                             .child(settings_row(
                                 "Backup & Restore Traffic Archive",
-                                "Export a SQLite snapshot or import missing days from an OmniMeter or SpeedMeter backup. Existing days are kept.",
+                                "Export a SQLite snapshot or import missing days from an OmniMeter backup. Existing days are kept.",
                                 h_flex()
                                     .gap_2()
                                     .flex_wrap()
@@ -1192,27 +1189,6 @@ impl OmniStudio {
                                     .child(Button::new("open-data-dir").outline().small().icon(IconName::HardDrive).label("Open Data Folder").on_click(cx.listener(|_, _, _, _| {
                                         let _ = std::process::Command::new("explorer.exe").arg(config::data_dir()).spawn();
                                     })))
-                                    .when(config::legacy_speedmeter_db().is_some(), |row| {
-                                        row.child(Button::new("import-legacy-db").outline().small().icon(IconName::Database).label("Auto-Import SpeedMeter").on_click(cx.listener(|this, _, _, cx| {
-                                            match tsdb::open_writer(&config::db_path()) {
-                                                Ok(mut db) => match tsdb::import_legacy_speedmeter_if_needed(&mut db) {
-                                                    Ok(true) => {
-                                                        this.reload_history();
-                                                        let _ = control::send_command(&ControlCommand::HistoryImported);
-                                                        this.status_toast = Some("Imported legacy SpeedMeter history into telemetry.db".into());
-                                                    }
-                                                    Ok(false) => {
-                                                        this.status_toast = Some("Already imported or SpeedMeter history.db not found".into());
-                                                    }
-                                                    Err(e) => {
-                                                        this.status_toast = Some(format!("Import error: {e}"));
-                                                    }
-                                                },
-                                                Err(e) => this.status_toast = Some(format!("DB open error: {e}")),
-                                            }
-                                            cx.notify();
-                                        })))
-                                    })
                                     .child({
                                         let action = if self.svc_installed { "uninstall" } else { "install" };
                                         let label = if self.service_busy {
@@ -1386,5 +1362,54 @@ impl OmniStudio {
                             ),
                     ),
             ))
+    }
+}
+
+impl OmniStudio {
+    fn telemetry_diagnostics(&self, cx: &Context<Self>) -> impl IntoElement {
+        use omnimeter_ipc::shm::{
+            AppsServiceState, VALID_BATTERY, VALID_CPU, VALID_DISK_IO, VALID_GPU, VALID_MEMORY,
+        };
+
+        let sample = self.snap.latest().unwrap_or_default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let fresh = self.snap.is_fresh();
+        let gpu_name = omnimeter_sensors::gpu::select_gpu(&self.snap.gpus, &self.cfg.preferred_gpu)
+            .map_or("No graphics adapter detected", |(_, gpu)| gpu.name.as_str());
+        let readings = [
+            ("CPU utilization", "Windows processor counters", sample.valid_mask & VALID_CPU != 0, sample.cpu_timestamp_ms),
+            ("CPU temperature", sample.cpu_temperature_label(), sample.cpu_temp_c > 0.0, sample.thermal_timestamp_ms),
+            ("Memory", "Windows physical memory counters", sample.valid_mask & VALID_MEMORY != 0, sample.memory_timestamp_ms),
+            ("GPU utilization", gpu_name, sample.valid_mask & VALID_GPU != 0, sample.gpu_timestamp_ms),
+            ("Storage throughput", "Windows volume counters", sample.valid_mask & VALID_DISK_IO != 0, sample.disk_timestamp_ms),
+            ("Battery charge", "Windows power status", sample.valid_mask & VALID_BATTERY != 0, sample.timestamp_ms),
+            ("Interface traffic", "Windows network adapter counters", sample.net_speeds(false).is_some(), sample.timestamp_ms),
+            ("Internet latency", "Windows ICMP echo", sample.ping_for_target(&self.cfg.ping_target).is_some(), sample.probe_timestamp_ms),
+        ];
+        let capture = match self.snap.apps_state {
+            _ if !fresh => "Agent telemetry unavailable".into(),
+            AppsServiceState::Counting => format!("Active · {} events lost this capture session", self.snap.etw_events_lost),
+            AppsServiceState::Off => "Capture off".into(),
+            AppsServiceState::Error => "Capture unavailable".into(),
+        };
+        div()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(v_flex().gap_2()
+                .child(div().text_sm().font_semibold().child("Telemetry diagnostics"))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Per-app capture · {capture}")))
+                .children(readings.into_iter().map(|(metric, provider, available, observed)| {
+                    let status = if observed <= 0 || !available {
+                        "Unavailable".into()
+                    } else {
+                        let age = now.saturating_sub(observed).max(0) as f64 / 1000.0;
+                        if fresh { format!("{age:.1}s ago") } else { format!("Stale · {age:.0}s ago") }
+                    };
+                    h_flex().flex_wrap().gap_2().justify_between().text_xs()
+                        .child(div().child(metric))
+                        .child(div().text_color(cx.theme().muted_foreground).child(format!("{provider} · {status}")))
+                })))
     }
 }

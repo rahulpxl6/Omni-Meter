@@ -645,7 +645,7 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
 
         for (i, s) in self.series.iter().enumerate() {
             let v = (s.y)(d);
-            let txt = if !v.is_finite() { "Standby / No sample".into() } else if let Some(fmt) = &self.tooltip_value {
+            let txt = if !v.is_finite() { "No sample".into() } else if let Some(fmt) = &self.tooltip_value {
                 fmt(d, i, v)
             } else {
                 (self.y_tick_format)(v)
@@ -692,6 +692,9 @@ impl BandHitTest {
 /// stacked on top in cool steel-blue `chart_2`) with zero duplicate Y ticks and
 /// rich Down + Up + Total tooltips.
 pub struct StackedTrafficChart<T: 'static> {
+    stacked: bool,
+    series_labels: (&'static str, Option<&'static str>),
+    fixed_max: Option<f64>,
     interactive: bool,
     decimal_gb: bool,
     id: ElementId,
@@ -722,6 +725,9 @@ impl<T: 'static> StackedTrafficChart<T> {
     {
         let band_rc: Rc<dyn Fn(&T) -> SharedString> = Rc::new(band);
         Self {
+            stacked: true,
+            series_labels: ("Download", Some("Upload")),
+            fixed_max: None,
             interactive: true,
             decimal_gb: false,
             id: id.into(),
@@ -764,12 +770,24 @@ impl<T: 'static> StackedTrafficChart<T> {
         self
     }
 
+    pub fn independent_series(mut self, first: &'static str, second: Option<&'static str>, fixed_max: Option<f64>) -> Self {
+        self.stacked = false;
+        self.series_labels = (first, second);
+        self.fixed_max = fixed_max;
+        self
+    }
+
     fn max_total(&self) -> f64 {
+        if let Some(max) = self.fixed_max {
+            return max;
+        }
         let mut mx = 0.0_f64;
         for d in &self.data {
-            mx = mx.max((self.rx)(d).max(0.0) + (self.tx)(d).max(0.0));
+            let first = (self.rx)(d).max(0.0);
+            let second = (self.tx)(d).max(0.0);
+            mx = mx.max(if self.stacked { first + second } else { first.max(second) });
         }
-        (mx * 1.12).max(1024.0)
+        (mx * 1.12).max(if self.stacked { 1024.0 } else { 1.0 })
     }
 
     fn scales(&self, bounds: Bounds<Pixels>) -> Option<BandChartScales> {
@@ -810,7 +828,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let mut max_w = MIN_VALUE_AXIS_GAP;
         for i in 0..5 {
             let val = hi * (1.0 - i as f64 / 4.0);
-            let txt = format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb);
+            let txt = if self.stacked { format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb) } else { (self.format_bytes)(val) };
             max_w = max_w.max(measure_text_width(&txt, px(TEXT_SIZE), window) + TEXT_GAP * 3.0);
         }
         self.y_label_gap = max_w;
@@ -905,11 +923,15 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
             }
         };
 
-        // Paint Download bars (bottom)
+        let stacked = self.stacked;
+        let paired = !stacked && self.series_labels.1.is_some();
+        let bar_width = if paired { bw * 0.46 } else { bw };
+
+        // Independent series share a baseline and have adjacent bars.
         let rx_bar = Bar::new()
             .data(self.data.iter().enumerate())
             .alignment(BarAlignment::Bottom)
-            .band_width(bw)
+            .band_width(bar_width)
             .cross({
                 let bs = band_scale.clone();
                 move |(i, _)| bs.tick(i).map(|x| x + (bs.band_width() - bw) * 0.5)
@@ -939,21 +961,21 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
             });
         rx_bar.paint(&bounds, window, cx);
 
-        // Paint Upload bars (stacked at the measured download height)
+        // Position the second series beside or above the first.
         let tx_bar = Bar::new()
             .data(self.data.iter().enumerate())
             .alignment(BarAlignment::Bottom)
-            .band_width(bw)
+            .band_width(bar_width)
             .cross({
                 let bs = band_scale.clone();
-                move |(i, _)| bs.tick(i).map(|x| x + (bs.band_width() - bw) * 0.5)
+                move |(i, _)| bs.tick(i).map(|x| x + (bs.band_width() - bw) * 0.5 + if paired { bw - bar_width } else { 0.0 })
             })
             .base({
                 let ys = y_scale.clone();
                 let rx_fn = rx_fn.clone();
                 move |(_, d)| {
                     let r = rx_fn(d).max(0.0);
-                    ys.tick(&r).unwrap_or(height)
+                    if stacked { ys.tick(&r).unwrap_or(height) } else { height }
                 }
             })
             .value({
@@ -966,7 +988,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                     if u <= 0.0 {
                         return None;
                     }
-                    let tot = (r + u).min(hi);
+                    let tot = (if stacked { r + u } else { u }).min(hi);
                     ys.tick(&tot)
                 }
             })
@@ -986,7 +1008,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let y_labels = ticks
             .into_iter()
             .map(|(val, y)| {
-                let txt = format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb);
+                let txt = if self.stacked { format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb) } else { (self.format_bytes)(val) };
                 let top = (y - TEXT_SIZE / 2.0).clamp(0.0, (height - TEXT_SIZE).max(0.0));
                 Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color).align(TextAlign::Right)
             })
@@ -1030,9 +1052,11 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                     .height(height),
             )
             .title((self.title)(d))
-            .row(cx.theme().primary, "Download", (self.format_bytes)(rx_v))
-            .row(cx.theme().chart_2, "Upload", (self.format_bytes)(tx_v))
-            .plain_row("Total", (self.format_bytes)(total_v));
+            .row(cx.theme().primary, self.series_labels.0, (self.format_bytes)(rx_v));
+        let tip = if let Some(second) = self.series_labels.1 {
+            tip.row(cx.theme().chart_2, second, (self.format_bytes)(tx_v))
+        } else { tip };
+        let tip = if self.stacked { tip.plain_row("Total", (self.format_bytes)(total_v)) } else { tip };
 
         Some(tip.into_any_element())
     }
@@ -1235,6 +1259,16 @@ mod tests {
             .map(|v| format_axis_bytes_with_unit(v, true).to_string())
             .collect();
         assert_eq!(dec_ticks, vec!["0", "900M", "1.3G", "2G", "3.4G"]);
+    }
+
+    #[test]
+    fn historical_peaks_have_independent_axes_and_baselines() {
+        let chart = super::StackedTrafficChart::new("test", [(100.0, 70.0)], |_| "".into(), |r| r.0, |r| r.1, |v| v.to_string().into())
+            .independent_series("CPU", Some("GPU"), Some(100.0));
+        assert_eq!(chart.max_total(), 100.0);
+        assert!(!chart.stacked);
+        let chart = chart.independent_series("Download", Some("Upload"), None);
+        assert_eq!(chart.max_total(), 100.0 * 1.12);
     }
 
     #[test]

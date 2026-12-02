@@ -411,11 +411,14 @@ fn render_capsule(
         });
 
     let (spread, opacity) = appearance.shadow.style();
-    if is_floating && spread > 0 {
-        let spread = f32::from(spread) * z;
-        div().p(px(spread + 1.0)).child(body.shadow(vec![
-            gpui_kit::BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., opacity)).blur_radius(px(spread)),
-        ])).into_any_element()
+    if is_floating {
+        let padding = (f32::from(omnimeter_core::config::PillShadow::Medium.style().0) + 1.0) * z;
+        div().p(px(padding)).child(body.when(spread > 0, |body| {
+            body.shadow(vec![
+                gpui_kit::BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., opacity))
+                    .blur_radius(px(f32::from(spread) * z)),
+            ])
+        })).into_any_element()
     } else {
         div().px(px(1.)).child(body).into_any_element()
     }
@@ -441,7 +444,7 @@ pub(crate) fn render_osd_preview(
     let mut items: Vec<(&'static str, String, Hsla)> = Vec::new();
     if cfg.osd_show_fps {
         items.push((
-            "FPS",
+            "Present/s",
             format!("{fps_val:.0} · {ft_val:.1}ms"),
             rgb_hsla([96, 224, 148], 1.0),
         ));

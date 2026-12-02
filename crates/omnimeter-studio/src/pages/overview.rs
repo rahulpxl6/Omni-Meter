@@ -147,7 +147,7 @@ impl OmniStudio {
         let ram_sub1 = if latest.memory_valid() {
             let avail = format::bytes_with_unit(latest.ram_total_bytes.saturating_sub(latest.ram_used_bytes), dec);
             if self.snap.ram_standby_bytes > 0 {
-                format!("{avail} free · {} standby", format::bytes_with_unit(self.snap.ram_standby_bytes, dec))
+                format!("{avail} available · {} standby", format::bytes_with_unit(self.snap.ram_standby_bytes, dec))
             } else {
                 format!("{avail} available")
             }
@@ -323,7 +323,6 @@ impl OmniStudio {
             .map(|(i, _)| slice_offset + i);
         let chart_pts_len = view_data.len();
         let crosshair_ix = self.live_crosshair_ix.filter(|&i| i < view_data.len());
-        let crosshair_pt = crosshair_ix.and_then(|i| view_data.get(i));
         let zoom_badge = self.live_scrub_range.and_then(|_| {
             let first = view_data.first()?;
             let last = view_data.last()?;
@@ -355,13 +354,6 @@ impl OmniStudio {
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
-                            .when_some(crosshair_pt, |row, pt| {
-                                row.child(meta_chip(
-                                    &format!("{} · ↓ {} ↑ {}", pt.t, format::speed_with_base(pt.down_mb * MB, unit, decimals, dec), format::speed_with_base(pt.up_mb * MB, unit, decimals, dec)),
-                                    Some(cx.theme().foreground),
-                                    cx,
-                                ))
-                            })
                             .when(self.live_scrub_range.is_some(), |row| {
                                 row.child(
                                     Button::new("ov-reset-zoom")
@@ -377,8 +369,8 @@ impl OmniStudio {
                                 )
                             })
                             .when(has_traffic, |row| row
-                                .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx))
-                                .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx)))
+                                .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx).min_w(px(138.0)).whitespace_nowrap())
+                                .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx).min_w(px(138.0)).whitespace_nowrap()))
                             .when(!has_traffic, |row| row.child(meta_chip("No samples in this window", None, cx)))
                             .when_some(peak_ix, |row, ix| {
                                 row.child(
@@ -550,16 +542,14 @@ impl OmniStudio {
                     ),
             );
 
-        let compute_cpu_chip = if let Some(pt) = crosshair_pt {
-            format!("CPU {:.0}% ({})", pt.cpu_pct, pt.t)
-        } else if latest.cpu_pct.is_finite() {
+        let compute_cpu_chip = if latest.valid_mask & omnimeter_ipc::shm::VALID_CPU != 0
+            && latest.cpu_pct.is_finite()
+        {
             format!("CPU {:.0}%", latest.cpu_pct)
         } else {
             "CPU —".into()
         };
-        let compute_gpu_chip = if let Some(pt) = crosshair_pt {
-            format!("GPU {:.0}%", pt.gpu_pct)
-        } else if gpu_util_raw.is_finite() {
+        let compute_gpu_chip = if gpu_util_raw.is_finite() {
             format!("GPU {:.0}%", gpu_util_raw)
         } else {
             "GPU —".into()

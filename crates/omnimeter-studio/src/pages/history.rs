@@ -524,7 +524,8 @@ impl OmniStudio {
                                     this.on_history_bar_click(ix, cx);
                                 }
                             }))
-                            .child(StackedTrafficChart::new(
+                            .child({
+                            let chart = StackedTrafficChart::new(
                                 format!("hist-bar-{}-{}-{}", scale_ix, metric_ix, self.hist_anchor),
                                 bars,
                                 |b| b.label.clone().into(),
@@ -547,7 +548,14 @@ impl OmniStudio {
                                 } else {
                                     format!("{} · {}", b.full_period, b.extra).into()
                                 }
-                            }))
+                            });
+                            match metric_mode {
+                                HistoryMetric::Network => chart,
+                                HistoryMetric::ComputePeak => chart.independent_series("CPU peak", Some("GPU peak"), Some(100.0)),
+                                HistoryMetric::MaxTemp => chart.independent_series("Peak temperature", None, None),
+                                HistoryMetric::PeakSpeed => chart.independent_series("Download peak", Some("Upload peak"), None),
+                            }
+                            })
                             .into_any_element()
                     }),
             );
