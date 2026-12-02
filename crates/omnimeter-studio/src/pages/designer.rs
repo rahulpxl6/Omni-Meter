@@ -1,6 +1,6 @@
 use super::{hex_hsla, settings_row, stepper_value_badge, studio_switch};
 use crate::brand::tabular_nums;
-use crate::pill_preview::{render_osd_preview, render_pill_simulation};
+use crate::pill_preview::{render_osd_preview, render_pill_simulation, PillPreviewOpts};
 use crate::{
     hairline_panel, interactive_card, meta_chip, page_header, page_spacing,
     OmniStudio, STUDIO_CONTENT_MAX,
@@ -834,11 +834,13 @@ impl OmniStudio {
                                 &preview_cfg,
                                 &self.snap,
                                 &latest,
-                                sim_dark,
-                                self.designer_preview_hover,
-                                self.pill_backdrop_dark,
-                                self.pill_preview_zoom,
-                                limit_fraction,
+                                PillPreviewOpts {
+                                    sim_dark,
+                                    sim_hover: self.designer_preview_hover,
+                                    backdrop_dark: self.pill_backdrop_dark,
+                                    zoom: self.pill_preview_zoom,
+                                    limit_fraction,
+                                },
                                 cx,
                             )
                         }),

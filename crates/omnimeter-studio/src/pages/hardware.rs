@@ -1301,7 +1301,13 @@ struct GroupedDiskThermal {
 }
 
 fn group_disk_thermals(disks: &[omnimeter_ipc::shm::LiveDisk]) -> Vec<GroupedDiskThermal> {
-    let mut groups: Vec<(Result<u32, String>, Vec<String>, String, f32)> = Vec::new();
+    struct DiskGroupAcc {
+        key: Result<u32, String>,
+        mounts: Vec<String>,
+        model: String,
+        temp_c: f32,
+    }
+    let mut groups: Vec<DiskGroupAcc> = Vec::new();
     for d in disks {
         if d.temp_c <= 0.0 {
             continue;
@@ -1312,28 +1318,28 @@ fn group_disk_thermals(disks: &[omnimeter_ipc::shm::LiveDisk]) -> Vec<GroupedDis
         } else {
             Err(model.to_ascii_lowercase())
         };
-        if let Some((_, mounts, g_model, peak_temp)) = groups.iter_mut().find(|(k, ..)| k == &key) {
-            if !d.mount.is_empty() && !mounts.contains(&d.mount) {
-                mounts.push(d.mount.clone());
+        if let Some(g) = groups.iter_mut().find(|g| g.key == key) {
+            if !d.mount.is_empty() && !g.mounts.contains(&d.mount) {
+                g.mounts.push(d.mount.clone());
             }
-            if g_model.is_empty() && !model.is_empty() {
-                *g_model = model;
+            if g.model.is_empty() && !model.is_empty() {
+                g.model = model;
             }
-            *peak_temp = (*peak_temp).max(d.temp_c);
+            g.temp_c = g.temp_c.max(d.temp_c);
         } else {
             let mounts = if d.mount.is_empty() { Vec::new() } else { vec![d.mount.clone()] };
-            groups.push((key, mounts, model, d.temp_c));
+            groups.push(DiskGroupAcc { key, mounts, model, temp_c: d.temp_c });
         }
     }
     groups
         .into_iter()
-        .map(|(_, mounts, model, temp_c)| {
-            let label = match mounts.as_slice() {
+        .map(|g| {
+            let label = match g.mounts.as_slice() {
                 [] => "SSD".into(),
                 [single] => format!("Drive {single}"),
                 many => format!("SSD ({})", many.join(", ")),
             };
-            GroupedDiskThermal { label, model, temp_c }
+            GroupedDiskThermal { label, model: g.model, temp_c: g.temp_c }
         })
         .collect()
 }

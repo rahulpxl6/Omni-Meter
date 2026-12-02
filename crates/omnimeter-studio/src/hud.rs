@@ -372,7 +372,8 @@ fn build_palette_entries(
     let mut actions: Vec<Vec<PaletteAction>> = Vec::new();
 
     // Helper: Primary Page Navigation items with shortcut badges
-    let nav_specs: [(StudioPage, IconName, &str, &str, &str, &[&str]); 7] = [
+    type NavSpec<'a> = (StudioPage, IconName, &'a str, &'a str, &'a str, &'a [&'a str]);
+    let nav_specs: [NavSpec<'_>; 7] = [
         (
             StudioPage::Overview,
             IconName::Activity,
@@ -430,7 +431,8 @@ fn build_palette_entries(
             &["settings", "preferences", "alerts", "quotas", "limits", "service", "config"],
         ),
     ];
-    let sub_nav_specs: [(StudioPage, &'static str, IconName, &str, &str, &[&str]); 7] = [
+    type SubNavSpec<'a> = (StudioPage, &'static str, IconName, &'a str, &'a str, &'a [&'a str]);
+    let sub_nav_specs: [SubNavSpec<'_>; 7] = [
         (StudioPage::Designer, "appearance", IconName::Palette, "Pill Studio → Appearance", "Shape, corner radius, spacing & opacity", &["appearance", "shape", "radius", "spacing", "opacity"]),
         (StudioPage::Designer, "metrics", IconName::SlidersHorizontal, "Pill Studio → Metrics", "Choose metric chips, order, placement & click action", &["metrics", "chips", "placement", "floating", "dock", "click", "click action"]),
         (StudioPage::Designer, "themes", IconName::Palette, "Pill Studio → Themes", "Accent color presets & custom swatch palette", &["themes", "colors", "presets", "swatch", "heatmap"]),
@@ -491,7 +493,8 @@ fn build_palette_entries(
     };
 
     // Helper: System & Quick Actions
-    let cmd_specs: [(IconName, &str, &str, &str, &[&str], PaletteAction); 17] = [
+    type CmdSpec<'a> = (IconName, &'a str, &'a str, &'a str, &'a [&'a str], PaletteAction);
+    let cmd_specs: [CmdSpec<'_>; 17] = [
         (
             IconName::CircleX,
             "End Task…",

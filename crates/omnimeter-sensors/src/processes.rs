@@ -889,9 +889,10 @@ fn read_run_registry_scope(
             }
             let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             let wide_len = (data_len as usize) / 2;
-            let words: Vec<u16> = data_buf[..wide_len * 2]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            let (pairs, _) = data_buf[..wide_len * 2].as_chunks::<2>();
+            let words: Vec<u16> = pairs
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .take_while(|&w| w != 0)
                 .collect();
             let command = String::from_utf16_lossy(&words);
@@ -932,7 +933,7 @@ pub fn list_startup_items() -> Vec<StartupEntry> {
         "Machine (32-bit)",
         &mut out,
     );
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 

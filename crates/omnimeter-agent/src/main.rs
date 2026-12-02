@@ -627,62 +627,71 @@ impl Agent {
                 map.get(key).is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
             };
             let nvme_max = frame.disks.iter().map(|d| d.temp_c).fold(0.0f32, f32::max);
-            let mut candidates: Vec<(&'static str, &'static str, String, String, (StudioPage, Option<&'static str>), u32, String)> = Vec::new();
+            struct AlertCandidate {
+                key: &'static str,
+                sev: &'static str,
+                title: String,
+                msg: String,
+                target: (StudioPage, Option<&'static str>),
+                pid: u32,
+                app: String,
+            }
+            let mut candidates: Vec<AlertCandidate> = Vec::new();
             if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c >= self.cfg.alerts.cpu_temp_c && cooldown_ready(&self.alert_cooldowns, "cpu_temp") {
-                candidates.push((
-                    "cpu_temp",
-                    "crit",
-                    i18n::tr("CPU Thermal Alert"),
-                    format!(
+                candidates.push(AlertCandidate {
+                    key: "cpu_temp",
+                    sev: "crit",
+                    title: i18n::tr("CPU Thermal Alert"),
+                    msg: format!(
                         "Package {:.0}°C >= {:.0}°C",
                         sample.cpu_temp_c, self.cfg.alerts.cpu_temp_c
                     ),
-                    (StudioPage::Hardware, None),
-                    0,
-                    String::new(),
-                ));
+                    target: (StudioPage::Hardware, None),
+                    pid: 0,
+                    app: String::new(),
+                });
             }
             if sample.gpu_temp_c > 0.0 && sample.gpu_temp_c >= self.cfg.alerts.gpu_temp_c && cooldown_ready(&self.alert_cooldowns, "gpu_temp") {
-                candidates.push((
-                    "gpu_temp",
-                    "crit",
-                    i18n::tr("GPU Thermal Alert"),
-                    format!(
+                candidates.push(AlertCandidate {
+                    key: "gpu_temp",
+                    sev: "crit",
+                    title: i18n::tr("GPU Thermal Alert"),
+                    msg: format!(
                         "Graphics core {:.0}°C >= {:.0}°C",
                         sample.gpu_temp_c, self.cfg.alerts.gpu_temp_c
                     ),
-                    (StudioPage::Hardware, None),
-                    0,
-                    String::new(),
-                ));
+                    target: (StudioPage::Hardware, None),
+                    pid: 0,
+                    app: String::new(),
+                });
             }
             if nvme_max > 0.0 && nvme_max >= self.cfg.alerts.nvme_temp_c && cooldown_ready(&self.alert_cooldowns, "nvme_temp") {
-                candidates.push((
-                    "nvme_temp",
-                    "warn",
-                    i18n::tr("Storage Thermal Alert"),
-                    format!(
+                candidates.push(AlertCandidate {
+                    key: "nvme_temp",
+                    sev: "warn",
+                    title: i18n::tr("Storage Thermal Alert"),
+                    msg: format!(
                         "Drive {:.0}°C >= {:.0}°C",
                         nvme_max, self.cfg.alerts.nvme_temp_c
                     ),
-                    (StudioPage::Hardware, None),
-                    0,
-                    String::new(),
-                ));
+                    target: (StudioPage::Hardware, None),
+                    pid: 0,
+                    app: String::new(),
+                });
             }
             if sample.ping_ms.is_finite() && sample.ping_ms >= self.cfg.alerts.high_ping_ms && cooldown_ready(&self.alert_cooldowns, "high_ping") {
-                candidates.push((
-                    "high_ping",
-                    "warn",
-                    i18n::tr("Network Latency Spike"),
-                    format!(
+                candidates.push(AlertCandidate {
+                    key: "high_ping",
+                    sev: "warn",
+                    title: i18n::tr("Network Latency Spike"),
+                    msg: format!(
                         "{}: {:.0} ms (>= {:.0} ms)",
                         self.cfg.ping_target, sample.ping_ms, self.cfg.alerts.high_ping_ms
                     ),
-                    (StudioPage::Diagnostics, None),
-                    0,
-                    String::new(),
-                ));
+                    target: (StudioPage::Diagnostics, None),
+                    pid: 0,
+                    app: String::new(),
+                });
             }
             if self.high_cpu_secs >= self.cfg.alerts.sustained_secs && cooldown_ready(&self.alert_cooldowns, "cpu_sustained") {
                 let top = traffic.live.iter().max_by(|a, b| {
@@ -702,17 +711,17 @@ impl Agent {
                         self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
                     )
                 };
-                candidates.push((
-                    "cpu_sustained",
-                    "warn",
-                    i18n::tr("Sustained CPU Utilization"),
-                    detail,
-                    (StudioPage::Activity, None),
-                    hog_pid,
-                    hog_name,
-                ));
+                candidates.push(AlertCandidate {
+                    key: "cpu_sustained",
+                    sev: "warn",
+                    title: i18n::tr("Sustained CPU Utilization"),
+                    msg: detail,
+                    target: (StudioPage::Activity, None),
+                    pid: hog_pid,
+                    app: hog_name,
+                });
             }
-            for (key, sev, title, msg, target, pid, app) in candidates {
+            for AlertCandidate { key, sev, title, msg, target, pid, app } in candidates {
                 self.alert_cooldowns.insert(key, Instant::now());
                 self.last_alert_target = Some(target);
                 self.record_alert(key, sev, &title, &msg, pid, app);

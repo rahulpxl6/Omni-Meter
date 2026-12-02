@@ -139,8 +139,18 @@ fn paint_pill_spark(
 }
 
 #[derive(Clone, Copy)]
-struct CapsuleFlags {
+struct CapsuleStyle {
     floating: bool,
+    zoom: f32,
+    limit_fraction: Option<f32>,
+}
+
+pub(crate) struct PillPreviewOpts {
+    pub(crate) sim_dark: bool,
+    pub(crate) sim_hover: bool,
+    pub(crate) backdrop_dark: bool,
+    pub(crate) zoom: f32,
+    pub(crate) limit_fraction: Option<f32>,
 }
 
 fn pill_limit_bar_rgb(frac: f32, pal: &PillPalette, dark: bool) -> [u8; 3] {
@@ -165,13 +175,11 @@ fn render_capsule(
     snap: &BusSnapshot,
     latest: &TelemetrySample,
     pal: &PillPalette,
-    flags: CapsuleFlags,
-    zoom: f32,
-    limit_fraction: Option<f32>,
+    style: CapsuleStyle,
 ) -> AnyElement {
     let sim_dark = pal.effective_dark;
-    let is_floating = flags.floating;
-    let z = zoom.clamp(1.0, 2.0);
+    let is_floating = style.floating;
+    let z = style.zoom.clamp(1.0, 2.0);
     let m: PillMetrics = PillMetrics::compute(cfg, chips, is_floating, None);
     let live = live_values_from_sample(latest, cfg);
     let [dn, up] = latest.display_net_speeds(cfg.exclude_lan_from_live_speeds);
@@ -380,7 +388,7 @@ fn render_capsule(
                 })
                 .child(render_slot(slot))
         }))
-        .when_some(limit_fraction, |capsule, frac| {
+        .when_some(style.limit_fraction, |capsule, frac| {
             let bar_col = rgb_hsla(pill_limit_bar_rgb(frac, pal, sim_dark), 0.88);
             let inset_x = ((m.corner_radius * 0.85).max(m.pad_h) - 1.0).max(6.0) * z;
             capsule.child(
@@ -413,14 +421,8 @@ fn render_capsule(
     }
 }
 
-fn preview_theme(selected: ThemePreset, dark: bool) -> ThemePreset {
-    if selected == ThemePreset::System {
-        ThemePreset::System
-    } else if selected.is_dark(dark) == dark {
-        selected
-    } else {
-        selected
-    }
+fn preview_theme(selected: ThemePreset, _dark: bool) -> ThemePreset {
+    selected
 }
 
 pub(crate) fn render_osd_preview(
@@ -539,27 +541,21 @@ pub(crate) fn render_pill_simulation(
     cfg: &Config,
     snap: &BusSnapshot,
     latest: &TelemetrySample,
-    sim_dark: bool,
-    sim_hover: bool,
-    backdrop_dark: bool,
-    zoom: f32,
-    limit_fraction: Option<f32>,
+    opts: PillPreviewOpts,
     cx: &App,
 ) -> Div {
     let is_floating = cfg.placement == Placement::Floating;
     let is_taskbar_left = cfg.placement == Placement::TaskbarLeft;
     let is_separate = cfg.pill_grouping == PillGrouping::Separate;
-    let z = zoom.clamp(1.0, 2.0);
-    let hover_f = if sim_hover { 1.0 } else { 0.0 };
+    let sim_dark = opts.sim_dark;
+    let backdrop_dark = opts.backdrop_dark;
+    let z = opts.zoom.clamp(1.0, 2.0);
+    let hover_f = if opts.sim_hover { 1.0 } else { 0.0 };
     let pal = pill_layout::palette_for_theme(preview_theme(cfg.theme, sim_dark), sim_dark, hover_f, is_floating);
     let shell_pal = pill_layout::palette_for_theme(ThemePreset::System, sim_dark, 0.0, false);
 
     let sim_ink = rgb_hsla(shell_pal.ink, 1.0);
     let sim_muted = rgb_hsla(shell_pal.muted, 1.0);
-
-    let flags = CapsuleFlags {
-        floating: is_floating,
-    };
 
     let pill_cluster = || -> AnyElement {
         if is_separate {
@@ -574,14 +570,27 @@ pub(crate) fn render_pill_simulation(
                         snap,
                         latest,
                         &pal,
-                        flags,
-                        z,
-                        if c == MetricChip::Net { limit_fraction } else { None },
+                        CapsuleStyle {
+                            floating: is_floating,
+                            zoom: z,
+                            limit_fraction: if c == MetricChip::Net { opts.limit_fraction } else { None },
+                        },
                     )
                 }))
                 .into_any_element()
         } else {
-            render_capsule(cfg, &cfg.chips, snap, latest, &pal, flags, z, limit_fraction)
+            render_capsule(
+                cfg,
+                &cfg.chips,
+                snap,
+                latest,
+                &pal,
+                CapsuleStyle {
+                    floating: is_floating,
+                    zoom: z,
+                    limit_fraction: opts.limit_fraction,
+                },
+            )
         }
     };
 

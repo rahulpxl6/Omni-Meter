@@ -3296,7 +3296,7 @@ impl OmniStudio {
         }
         let Some(reader) = self.reader.as_ref() else { return };
         let read_res = if self.live_window_secs <= 300 {
-            let max_tail = (self.live_window_secs as usize + 12).min(3600);
+            let max_tail = (self.live_window_secs + 12).min(3600);
             reader.read_tail_if_changed(self.cursor, max_tail, &mut self.snap)
         } else {
             reader.read_if_changed(self.cursor, &mut self.snap)
