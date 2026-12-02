@@ -959,6 +959,12 @@ pub(crate) struct OmniStudio {
     pub(crate) pill_studio_tab: usize,
     pub(crate) pill_radius_slider: Entity<SliderState>,
     applied_pill_radius: u8,
+    pub(crate) custom_accent_hue_slider: Entity<SliderState>,
+    pub(crate) custom_secondary_hue_slider: Entity<SliderState>,
+    pub(crate) custom_accent_hex: Entity<InputState>,
+    pub(crate) custom_secondary_hex: Entity<InputState>,
+    pub(crate) custom_surface_hex: Entity<InputState>,
+    applied_custom_theme: omnimeter_core::config::CustomTheme,
     settings_section: pages::SettingsSection,
     quota_usage: Vec<omnimeter_core::limits::Usage>,
     quota_checked: Option<Instant>,
@@ -986,7 +992,7 @@ impl OmniStudio {
         let initial_page = initial_req.page;
         let cfg = config::load();
         let cfg_mtime = config_file_mtime();
-        theme_engine::apply_preset(cfg.theme, Some(window), cx);
+        theme_engine::apply_theme(cfg.theme, cfg.custom_theme, Some(window), cx);
         let studio_hwnd = window_hwnd(window).map(|h| h.0 as isize);
 
         // Enforce unified shutdown when Studio window closes unless Keep Background is enabled.
@@ -1187,7 +1193,9 @@ impl OmniStudio {
         });
 
         let (svc_installed, svc_running) = (false, false);
-        let designer_preview_dark = cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
+        let designer_preview_dark = cfg
+            .theme
+            .is_dark_with(omnimeter_core::sys::apps_are_dark(), cfg.custom_theme.dark);
         let applied_pill_radius = cfg.pill_appearance.radius;
         let pill_radius_slider = cx.new(|_| SliderState::new().min(0.).max(25.).step(1.)
             .default_value(f32::from(applied_pill_radius)));
@@ -1202,6 +1210,124 @@ impl OmniStudio {
                 this.pill_radius_slider.update(cx, |slider, cx| slider.set_value(saved_radius, window, cx));
             }
         });
+
+        let applied_custom_theme = cfg.custom_theme.sanitized();
+        let (acc_h, _, _) = config::CustomTheme::rgb_to_hsl(applied_custom_theme.accent_rgb);
+        let (sec_h, _, _) = config::CustomTheme::rgb_to_hsl(applied_custom_theme.secondary_rgb);
+        let custom_accent_hue_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(359.)
+                .step(1.)
+                .default_value(acc_h.round().clamp(0., 359.))
+        });
+        let custom_secondary_hue_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(359.)
+                .step(1.)
+                .default_value(sec_h.round().clamp(0., 359.))
+        });
+        let mut make_hex_input = |initial_rgb: u32| {
+            cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder("#RRGGBB");
+                st.set_value(config::CustomTheme::format_hex(initial_rgb), window, cx);
+                st
+            })
+        };
+        let custom_accent_hex = make_hex_input(applied_custom_theme.accent_rgb);
+        let custom_secondary_hex = make_hex_input(applied_custom_theme.secondary_rgb);
+        let custom_surface_hex = make_hex_input(applied_custom_theme.surface_rgb);
+
+        let hue_to_vivid_rgb = |current_rgb: u32, hue: f32, dark: bool| -> u32 {
+            let (_, cur_s, cur_l) = config::CustomTheme::rgb_to_hsl(current_rgb);
+            let s = if cur_s < 0.22 { 0.82 } else { cur_s.clamp(0.60, 0.94) };
+            let l = if dark {
+                if cur_s < 0.22 { 0.62 } else { cur_l.clamp(0.45, 0.72) }
+            } else {
+                if cur_s < 0.22 { 0.44 } else { cur_l.clamp(0.32, 0.56) }
+            };
+            config::CustomTheme::hsl_to_rgb(hue, s, l)
+        };
+        let sub_custom_acc_hue = cx.subscribe_in(
+            &custom_accent_hue_slider,
+            window,
+            move |this, _, event: &SliderEvent, window, cx| match *event {
+                SliderEvent::Change(SliderValue::Single(h)) => {
+                    let mut next = this.cfg.custom_theme.sanitized();
+                    next.accent_rgb = hue_to_vivid_rgb(next.accent_rgb, h, next.dark);
+                    this.preview_custom_theme_live(next, false, window, cx);
+                }
+                SliderEvent::Release(SliderValue::Single(h)) => {
+                    let mut next = this.cfg.custom_theme.sanitized();
+                    next.accent_rgb = hue_to_vivid_rgb(next.accent_rgb, h, next.dark);
+                    this.preview_custom_theme_live(next, true, window, cx);
+                }
+                _ => {}
+            },
+        );
+        let sub_custom_sec_hue = cx.subscribe_in(
+            &custom_secondary_hue_slider,
+            window,
+            move |this, _, event: &SliderEvent, window, cx| match *event {
+                SliderEvent::Change(SliderValue::Single(h)) => {
+                    let mut next = this.cfg.custom_theme.sanitized();
+                    next.secondary_rgb = hue_to_vivid_rgb(next.secondary_rgb, h, next.dark);
+                    this.preview_custom_theme_live(next, false, window, cx);
+                }
+                SliderEvent::Release(SliderValue::Single(h)) => {
+                    let mut next = this.cfg.custom_theme.sanitized();
+                    next.secondary_rgb = hue_to_vivid_rgb(next.secondary_rgb, h, next.dark);
+                    this.preview_custom_theme_live(next, true, window, cx);
+                }
+                _ => {}
+            },
+        );
+        #[derive(Clone, Copy)]
+        enum HexField { Accent, Secondary, Surface }
+        let subscribe_hex = |entity: &Entity<InputState>, field: HexField, window: &mut Window, cx: &mut Context<Self>| {
+            cx.subscribe_in(entity, window, move |this, inp, ev: &InputEvent, window, cx| {
+                let raw = inp.read(cx).value().to_string();
+                let current_field_rgb = |c: config::CustomTheme| match field {
+                    HexField::Accent => c.accent_rgb,
+                    HexField::Secondary => c.secondary_rgb,
+                    HexField::Surface => c.surface_rgb,
+                };
+                let set_field_rgb = |c: &mut config::CustomTheme, rgb: u32| match field {
+                    HexField::Accent => c.accent_rgb = rgb,
+                    HexField::Secondary => c.secondary_rgb = rgb,
+                    HexField::Surface => c.surface_rgb = rgb,
+                };
+                match ev {
+                    InputEvent::Change => {
+                        let clean = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+                        if clean.len() == 6 {
+                            if let Some(rgb) = config::CustomTheme::parse_hex(clean) {
+                                let mut next = this.cfg.custom_theme.sanitized();
+                                if current_field_rgb(next) != rgb {
+                                    set_field_rgb(&mut next, rgb);
+                                    this.preview_custom_theme_live(next, false, window, cx);
+                                }
+                            }
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        if let Some(rgb) = config::CustomTheme::parse_hex(&raw) {
+                            let mut next = this.cfg.custom_theme.sanitized();
+                            set_field_rgb(&mut next, rgb);
+                            this.preview_custom_theme_live(next, true, window, cx);
+                        } else {
+                            let fallback = config::CustomTheme::format_hex(current_field_rgb(this.cfg.custom_theme));
+                            inp.update(cx, |st, cx| st.set_value(fallback, window, cx));
+                        }
+                    }
+                    _ => {}
+                }
+            })
+        };
+        let sub_custom_acc_hex = subscribe_hex(&custom_accent_hex, HexField::Accent, window, cx);
+        let sub_custom_sec_hex = subscribe_hex(&custom_secondary_hex, HexField::Secondary, window, cx);
+        let sub_custom_surf_hex = subscribe_hex(&custom_surface_hex, HexField::Surface, window, cx);
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
         let is_narrow_init = f32::from(window.viewport_size().width) < 860.0;
@@ -1336,6 +1462,12 @@ impl OmniStudio {
             pill_studio_tab: 0,
             pill_radius_slider,
             applied_pill_radius,
+            custom_accent_hue_slider,
+            custom_secondary_hue_slider,
+            custom_accent_hex,
+            custom_secondary_hex,
+            custom_surface_hex,
+            applied_custom_theme,
             settings_section: pages::SettingsSection::General,
             quota_usage: Vec::new(),
             quota_checked: None,
@@ -1355,7 +1487,18 @@ impl OmniStudio {
             status_is_err: false,
             toast_seen_msg: None,
             toast_expires_at: None,
-            _subs: vec![sub_act, sub_sock, sub_ping, sub_table, sub_radius],
+            _subs: vec![
+                sub_act,
+                sub_sock,
+                sub_ping,
+                sub_table,
+                sub_radius,
+                sub_custom_acc_hue,
+                sub_custom_sec_hue,
+                sub_custom_acc_hex,
+                sub_custom_sec_hex,
+                sub_custom_surf_hex,
+            ],
         };
         studio.apply_nav_section(&initial_req);
         studio.pending_filter_pid = initial_req.filter_pid;
@@ -1867,10 +2010,14 @@ impl OmniStudio {
             }
             PaletteAction::CycleTheme => {
                 self.cfg.theme = next_theme_preset(self.cfg.theme);
-                self.designer_preview_dark = self.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
-                theme_engine::apply_preset(self.cfg.theme, Some(window), cx);
+                self.designer_preview_dark = self
+                    .cfg
+                    .theme
+                    .is_dark_with(omnimeter_core::sys::apps_are_dark(), self.cfg.custom_theme.dark);
+                theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
                 self.close_palette(cx);
-                self.status_toast = Some(format!("Theme switched to {:?}", self.cfg.theme));
+                let name = theme_engine::theme_swatch_for(self.cfg.theme, self.cfg.custom_theme).name;
+                self.status_toast = Some(format!("Theme switched to {name}"));
                 self.status_is_err = false;
                 self.save_and_apply(window, cx);
             }
@@ -2147,15 +2294,19 @@ impl OmniStudio {
         }
         self.cfg_mtime = Some(disk_mtime);
         let next = config::load();
-        let theme_changed = next.theme != self.cfg.theme;
+        let theme_changed =
+            next.theme != self.cfg.theme || next.custom_theme != self.cfg.custom_theme;
         let ping_changed = next.ping_target != self.cfg.ping_target;
         let previous=self.cfg.clone();
         self.saved_cfg = next.clone();
         self.cfg = next;
         self.refresh_config_dependents(&previous,cx);
         if theme_changed {
-            self.designer_preview_dark = self.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
-            theme_engine::apply_preset(self.cfg.theme, None, cx);
+            self.designer_preview_dark = self
+                .cfg
+                .theme
+                .is_dark_with(omnimeter_core::sys::apps_are_dark(), self.cfg.custom_theme.dark);
+            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, None, cx);
         }
         if ping_changed {
             self.pending_ping_sync = true;
@@ -2208,8 +2359,11 @@ impl OmniStudio {
         let scope_changed=previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
         if scope_changed { self.rebuild_live_points(); }
         if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history { self.reload_history(); }
-        if previous.theme != self.cfg.theme {
-            self.designer_preview_dark=self.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
+        if previous.theme != self.cfg.theme || previous.custom_theme != self.cfg.custom_theme {
+            self.designer_preview_dark = self
+                .cfg
+                .theme
+                .is_dark_with(omnimeter_core::sys::apps_are_dark(), self.cfg.custom_theme.dark);
         }
         self.activity_table.update(cx, |table,cx| {
             let data=table.delegate_mut();
@@ -2219,6 +2373,54 @@ impl OmniStudio {
             if scope_changed { data.measured_pids.clear(); }
             cx.notify();
         });
+    }
+
+    pub(crate) fn sync_custom_theme_widgets(
+        &mut self,
+        custom: config::CustomTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let custom = custom.sanitized();
+        self.applied_custom_theme = custom;
+        let (acc_h, _, _) = config::CustomTheme::rgb_to_hsl(custom.accent_rgb);
+        let (sec_h, _, _) = config::CustomTheme::rgb_to_hsl(custom.secondary_rgb);
+        self.custom_accent_hue_slider
+            .update(cx, |s, cx| s.set_value(acc_h.round().clamp(0., 359.), window, cx));
+        self.custom_secondary_hue_slider
+            .update(cx, |s, cx| s.set_value(sec_h.round().clamp(0., 359.), window, cx));
+        if !self.custom_accent_hex.focus_handle(cx).is_focused(window) {
+            let hex = config::CustomTheme::format_hex(custom.accent_rgb);
+            self.custom_accent_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+        }
+        if !self.custom_secondary_hex.focus_handle(cx).is_focused(window) {
+            let hex = config::CustomTheme::format_hex(custom.secondary_rgb);
+            self.custom_secondary_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+        }
+        if !self.custom_surface_hex.focus_handle(cx).is_focused(window) {
+            let hex = config::CustomTheme::format_hex(custom.surface_rgb);
+            self.custom_surface_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+        }
+    }
+
+    pub(crate) fn preview_custom_theme_live(
+        &mut self,
+        next: config::CustomTheme,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = next.sanitized();
+        self.cfg.theme = config::ThemePreset::Custom;
+        self.cfg.custom_theme = next;
+        self.designer_preview_dark = next.dark;
+        self.sync_custom_theme_widgets(next, window, cx);
+        if persist {
+            self.save_and_apply(window, cx);
+        } else {
+            theme_engine::apply_theme(config::ThemePreset::Custom, next, Some(window), cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn save_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2237,13 +2439,13 @@ impl OmniStudio {
                 if !reply.is_ok_and(|r|r.ok) {
                     self.status_toast=Some("Settings saved. The agent will load them when it is available.".into());
                 }
-                theme_engine::apply_preset(self.cfg.theme,Some(window),cx);
+                theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
             }
             Err(e) => {
                 let edited=self.cfg.clone();
                 self.cfg=self.saved_cfg.clone();
                 self.refresh_config_dependents(&edited,cx);
-                theme_engine::apply_preset(self.cfg.theme,Some(window),cx);
+                theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
                 self.status_is_err=true;
                 self.status_toast=Some(format!("Settings were not saved: {e}"));
             }
@@ -3439,6 +3641,10 @@ impl Render for OmniStudio {
             self.applied_pill_radius = radius;
             self.pill_radius_slider.update(cx, |slider, cx| slider.set_value(f32::from(radius), window, cx));
         }
+        let synced_custom = self.cfg.custom_theme.sanitized();
+        if self.applied_custom_theme != synced_custom {
+            self.sync_custom_theme_widgets(synced_custom, window, cx);
+        }
         if let Some(page) = self.pending_navigation.take() {
             self.navigate_to_page(page, cx);
             window.activate_window();
@@ -3651,7 +3857,10 @@ impl Render for OmniStudio {
                     let typing = this.palette_open
                         || this.activity_search.focus_handle(cx).is_focused(window)
                         || this.socket_search.focus_handle(cx).is_focused(window)
-                        || this.ping_input.focus_handle(cx).is_focused(window);
+                        || this.ping_input.focus_handle(cx).is_focused(window)
+                        || this.custom_accent_hex.focus_handle(cx).is_focused(window)
+                        || this.custom_secondary_hex.focus_handle(cx).is_focused(window)
+                        || this.custom_surface_hex.focus_handle(cx).is_focused(window);
                     if !typing {
                         match this.page {
                             StudioPage::Overview => this.toggle_live_pause(cx),
@@ -4729,7 +4938,7 @@ fn main() {
                 window.activate_window();
                 window.set_window_title(HUD_WINDOW_TITLE);
                 set_windows_icon(window);
-                theme_engine::apply_preset(cfg.theme, Some(window), cx);
+                theme_engine::apply_theme(cfg.theme, cfg.custom_theme, Some(window), cx);
                 let view = cx.new(|cx| RaycastHud::new(snap, window, cx));
                 view.update(cx, |view, cx| {
                     cx.observe_window_activation(window, |view, window, cx| {
@@ -4780,7 +4989,7 @@ fn main() {
                 window.activate_window();
                 window.set_window_title("OmniMeter");
                 set_windows_icon(window);
-                theme_engine::apply_preset(cfg.theme, Some(window), cx);
+                theme_engine::apply_theme(cfg.theme, cfg.custom_theme, Some(window), cx);
                 cx.new(|cx| OmniStudio::new(initial_req, window, cx))
             });
         }

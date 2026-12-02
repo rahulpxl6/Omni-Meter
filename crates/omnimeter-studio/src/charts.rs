@@ -150,6 +150,7 @@ pub struct TelemetryAreaChart<T: 'static> {
     tooltip_value: Option<TooltipValueFn<T>>,
     x_tick_count: Option<usize>,
     reference_lines: Vec<f64>,
+    min_y_label_gap: f32,
     y_label_gap: f32,
     pinned_index: Option<usize>,
     crosshair_index: Option<usize>,
@@ -185,6 +186,7 @@ impl<T: 'static> TelemetryAreaChart<T> {
             tooltip_value: None,
             x_tick_count: Some(5),
             reference_lines: Vec::new(),
+            min_y_label_gap: MIN_VALUE_AXIS_GAP,
             y_label_gap: MIN_VALUE_AXIS_GAP,
             pinned_index: None,
             crosshair_index: None,
@@ -267,6 +269,12 @@ impl<T: 'static> TelemetryAreaChart<T> {
         self
     }
 
+    pub fn min_y_label_gap(mut self, gap: f32) -> Self {
+        self.min_y_label_gap = gap.max(MIN_VALUE_AXIS_GAP);
+        self.y_label_gap = self.y_label_gap.max(self.min_y_label_gap);
+        self
+    }
+
     fn value_bounds(&self) -> (f64, f64) {
         if let Some((lo, hi)) = self.y_domain {
             if (hi - lo).abs() > 1e-9 {
@@ -324,7 +332,7 @@ impl<T: 'static> TelemetryAreaChart<T> {
     }
 
     fn position_of(val: f64, (lo, hi, top, bottom): (f64, f64, f32, f32)) -> Option<f32> {
-        if (hi - lo).abs() < 1e-9 {
+        if !val.is_finite() || (hi - lo).abs() < 1e-9 {
             return None;
         }
         Some(bottom - ((val - lo) / (hi - lo)) as f32 * (bottom - top))
@@ -349,7 +357,7 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
         let top_pad = 8.0_f32.min(h * 0.12);
         let (lo, hi) = self.value_bounds();
         let extent = (lo, hi, top_pad, h - 1.0);
-        let mut max_w = MIN_VALUE_AXIS_GAP;
+        let mut max_w = self.min_y_label_gap.max(MIN_VALUE_AXIS_GAP);
         for (val, _) in self.y_ticks(extent) {
             let txt = (self.y_tick_format)(val);
             let tw = measure_text_width(&txt, px(TEXT_SIZE), window) + TEXT_GAP * 3.0;
@@ -1282,6 +1290,25 @@ mod tests {
         assert_eq!(vals, vec![100.0, 75.0, 50.0, 25.0, 0.0]);
         assert!((ys[0] - 8.0).abs() < 1e-3);
         assert!((ys[4] - 189.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn area_chart_respects_min_y_label_gap_and_splits_nan_gaps() {
+        let aligned = TelemetryAreaChart::new("t", vec![0.0_f64, 50.0, 100.0], |_| "".into())
+            .min_y_label_gap(50.0);
+        assert_eq!(aligned.min_y_label_gap, 50.0);
+        assert_eq!(aligned.y_label_gap, 50.0);
+
+        let clamped = TelemetryAreaChart::new("t", vec![0.0_f64, 50.0], |_| "".into())
+            .min_y_label_gap(10.0);
+        assert_eq!(clamped.min_y_label_gap, super::MIN_VALUE_AXIS_GAP);
+        assert_eq!(clamped.y_label_gap, super::MIN_VALUE_AXIS_GAP);
+
+        assert_eq!(
+            TelemetryAreaChart::<f64>::position_of(f64::NAN, (0.0, 100.0, 8.0, 189.0)),
+            None
+        );
+        assert!(TelemetryAreaChart::<f64>::position_of(50.0, (0.0, 100.0, 8.0, 189.0)).is_some());
     }
 
     #[test]

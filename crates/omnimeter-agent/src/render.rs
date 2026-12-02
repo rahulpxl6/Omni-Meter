@@ -9,7 +9,7 @@ use omnimeter_core::fonts;
 use omnimeter_core::format;
 use omnimeter_core::heat;
 use omnimeter_core::pill_layout::{
-    self, build_spark_curve, chip_display, palette_for_theme, PillLiveValues, PillMetrics,
+    self, build_spark_curve, chip_display, palette_for_config, PillLiveValues, PillMetrics,
     PillPalette,
 };
 use omnimeter_core::sys::wide;
@@ -472,7 +472,7 @@ impl PillRenderer {
     fn paint(&self, rt: &ID2D1DCRenderTarget, s: &PillScene, w: f32, h: f32) {
         let Some(fmts) = &self.fmts else { return };
         let m = PillMetrics::compute(s.cfg, s.chips, s.floating, Some(h));
-        let pal = palette_for_theme(s.cfg.theme, s.dark, s.hover, s.floating);
+        let pal = omnimeter_core::pill_layout::palette_for_config(s.cfg, s.dark, s.hover, s.floating);
         let live = s.live_values();
 
         unsafe {
@@ -972,7 +972,7 @@ impl PillRenderer {
         let Some(fmts) = self.fmts.as_ref() else {
             return Ok((dc, w, h));
         };
-        let pal = palette_for_theme(s.cfg.theme, s.dark, 0.0, true);
+        let pal = palette_for_config(s.cfg, s.dark, 0.0, true);
         let dip_w = w as f32 / scale;
         let dip_h = h as f32 / scale;
         let alpha = (f32::from(s.cfg.osd_opacity.clamp(35, 100)) / 100.0).clamp(0.35, 1.0);

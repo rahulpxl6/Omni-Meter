@@ -794,7 +794,7 @@ impl Agent {
             }
         }
 
-        let eff_dark = self.cfg.theme.is_dark(self.dark);
+        let eff_dark = self.cfg.theme.is_dark_with(self.dark, self.cfg.custom_theme.dark);
         if self.cfg.animations && self.motion_ok {
             self.down.retarget(speeds.map_or(f64::NAN, |r| r[0].into()), &self.cfg.heat, eff_dark, ink(eff_dark));
             self.up.retarget(speeds.map_or(f64::NAN, |r| r[1].into()), &self.cfg.heat, eff_dark, ink(eff_dark));
@@ -807,7 +807,7 @@ impl Agent {
 
     fn snap_motion(&mut self) {
         let [down, up] = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
-        let dark = self.cfg.theme.is_dark(self.dark);
+        let dark = self.cfg.theme.is_dark_with(self.dark, self.cfg.custom_theme.dark);
         self.down.snap(down.into(), &self.cfg.heat, dark, ink(dark));
         self.up.snap(up.into(), &self.cfg.heat, dark, ink(dark));
         self.hover_t = u8::from(self.hover).into();
@@ -1401,7 +1401,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let dt = now.duration_since(a.last_frame).as_secs_f32().clamp(0.0, 0.05);
                 a.last_frame = now;
                 let heat = a.cfg.heat.clone();
-                let eff_dark = a.cfg.theme.is_dark(a.dark);
+                let eff_dark = a.cfg.theme.is_dark_with(a.dark, a.cfg.custom_theme.dark);
                 let mut moving = a.down.step(dt, &heat, eff_dark, ink(eff_dark));
                 moving |= a.up.step(dt, &heat, eff_dark, ink(eff_dark));
                 let goal = if a.hover { 1.0 } else { 0.0 };

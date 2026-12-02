@@ -168,15 +168,11 @@ pub(crate) fn build_app_groups(procs: &[ProcessEntry]) -> Vec<AppGroupSummary> {
 }
 
 pub(crate) fn next_theme_preset(cur: ThemePreset) -> ThemePreset {
-    match cur {
-        ThemePreset::ObsidianDither => ThemePreset::CyberHud,
-        ThemePreset::CyberHud => ThemePreset::AuroraTeal,
-        ThemePreset::AuroraTeal => ThemePreset::CobaltDusk,
-        ThemePreset::CobaltDusk => ThemePreset::FluentDark,
-        ThemePreset::FluentDark => ThemePreset::FluentLight,
-        ThemePreset::FluentLight => ThemePreset::System,
-        ThemePreset::System => ThemePreset::ObsidianDither,
-    }
+    let all = ThemePreset::ALL;
+    all.iter()
+        .position(|&t| t == cur)
+        .map(|i| all[(i + 1) % all.len()])
+        .unwrap_or(ThemePreset::ObsidianDither)
 }
 
 fn command_feedback(result: Result<control::ControlReply,String>) -> PaletteAction {
@@ -488,8 +484,13 @@ fn build_palette_entries(
         ThemePreset::AuroraTeal => "Aurora",
         ThemePreset::CobaltDusk => "Cobalt",
         ThemePreset::FluentDark => "Dark",
+        ThemePreset::SolarAmber => "Amber",
+        ThemePreset::CrimsonNoir => "Crimson",
+        ThemePreset::ForestMoss => "Forest",
         ThemePreset::FluentLight => "Light",
+        ThemePreset::GlacierMist => "Glacier",
         ThemePreset::System => "System",
+        ThemePreset::Custom => "Custom",
     };
 
     // Helper: System & Quick Actions
@@ -1596,7 +1597,9 @@ impl RaycastHud {
         let modified = std::fs::metadata(config::config_path()).and_then(|m|m.modified()).ok();
         if modified != self.cfg_mtime {
             let next=config::load();
-            if self.cfg.theme != next.theme { theme_engine::apply_preset(next.theme,None,cx); }
+            if self.cfg.theme != next.theme || self.cfg.custom_theme != next.custom_theme {
+                theme_engine::apply_theme(next.theme, next.custom_theme, None, cx);
+            }
             self.cfg = next;
             self.cfg_mtime = modified;
         }
@@ -1844,7 +1847,7 @@ impl RaycastHud {
                     }
                 };
                 self.cfg = cfg.clone();
-                theme_engine::apply_preset(cfg.theme, Some(window), cx);
+                theme_engine::apply_theme(cfg.theme, cfg.custom_theme, Some(window), cx);
                 let agent_ready=control::send_command(&ControlCommand::ReloadConfig { history_changed: false }).is_ok_and(|reply|reply.ok);
                 self.status_msg = Some(format!("Theme switched to {:?}", cfg.theme));
                 if !agent_ready { self.status_msg=Some("Settings saved. The agent will apply them when available.".into()); }

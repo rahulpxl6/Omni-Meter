@@ -1,19 +1,21 @@
 use super::{hex_hsla, settings_row, stepper_value_badge, studio_switch};
 use crate::brand::tabular_nums;
 use crate::pill_preview::{render_osd_preview, render_pill_simulation, PillPreviewOpts};
+use crate::theme_engine::{dark_theme_swatches, light_and_custom_swatches, ThemeSwatch};
 use crate::{
-    hairline_panel, interactive_card, meta_chip, page_header, page_spacing,
+    hairline_panel, inset_well, interactive_card, meta_chip, page_header, page_spacing,
     OmniStudio, STUDIO_CONTENT_MAX,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::{Slider, SliderValue};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, ClipboardItem, Context, Div, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
-    self, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
+    self, CustomTheme, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
     PillProfilePreset, PillShadow, PillShape, PillSpacing, Placement, ThemePreset, FONT_CHOICES,
 };
 
@@ -125,6 +127,443 @@ impl OmniStudio {
             )
     }
 
+    fn render_theme_section(
+        &self,
+        section_id: &str,
+        title: &'static str,
+        badge: &'static str,
+        swatches: &[ThemeSwatch],
+        cols: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        v_flex()
+            .w_full()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(title))
+                    .child(meta_chip(badge, None, cx)),
+            )
+            .children(swatches.chunks(cols).enumerate().map(|(r_ix, chunk)| {
+                let missing = cols.saturating_sub(chunk.len());
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .gap_3()
+                    .children(chunk.iter().enumerate().map(|(c_ix, swatch)| {
+                        let preset = swatch.preset;
+                        let selected = self.cfg.theme == preset;
+                        let is_system = preset == ThemePreset::System;
+                        let spec_border = cx.theme().foreground.opacity(if selected { 0.24 } else { 0.12 });
+                        let specimen = if is_system {
+                            h_flex()
+                                .w_full()
+                                .h(px(34.))
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(spec_border)
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .h_full()
+                                        .px_2()
+                                        .items_center()
+                                        .gap_1()
+                                        .bg(hex_hsla(swatch.bg_rgb))
+                                        .child(div().w(px(16.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.accent_rgb)))
+                                        .child(div().w(px(8.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .h_full()
+                                        .px_2()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_1()
+                                        .bg(hex_hsla(swatch.card_rgb))
+                                        .child(div().w(px(12.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb))),
+                                )
+                                .into_any_element()
+                        } else {
+                            h_flex()
+                                .w_full()
+                                .h(px(34.))
+                                .px_1p5()
+                                .items_center()
+                                .justify_between()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(spec_border)
+                                .bg(hex_hsla(swatch.bg_rgb))
+                                .child(
+                                    h_flex()
+                                        .h(px(20.))
+                                        .px_2()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .rounded_md()
+                                        .bg(hex_hsla(swatch.card_rgb))
+                                        .child(div().w(px(20.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.accent_rgb)))
+                                        .child(div().w(px(12.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb))),
+                                )
+                                .when(selected, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(cx.theme().primary.opacity(0.20))
+                                            .child(Icon::new(IconName::Check).xsmall().text_color(cx.theme().primary)),
+                                    )
+                                })
+                                .into_any_element()
+                        };
+                        interactive_card(format!("{section_id}-theme-{r_ix}-{c_ix}"), selected, cx)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h(px(110.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.cfg.theme = preset;
+                                this.designer_preview_dark = preset.is_dark_with(
+                                    omnimeter_core::sys::apps_are_dark(),
+                                    this.cfg.custom_theme.dark,
+                                );
+                                this.save_and_apply(window, cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .size_full()
+                                    .justify_between()
+                                    .child(specimen)
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .min_w_0()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .text_color(cx.theme().foreground)
+                                                            .truncate()
+                                                            .child(swatch.name),
+                                                    )
+                                                    .when(selected && is_system, |d| {
+                                                        d.child(Icon::new(IconName::Check).xsmall().text_color(cx.theme().primary))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .truncate()
+                                                    .child(swatch.subtitle),
+                                            ),
+                                    ),
+                            )
+                    }))
+                    .children((0..missing).map(|_| div().flex_1().min_w(px(0.))))
+            }))
+    }
+
+    fn custom_theme_studio_panel(&self, vw: f32, cx: &Context<Self>) -> Div {
+        let custom = self.cfg.custom_theme.sanitized();
+        let active = self.cfg.theme == ThemePreset::Custom;
+        let compact = vw < 680.0;
+        let accent_swatches: [u32; 10] = [
+            0xFF6363, 0x38BDF8, 0x9E77F5, 0x34D399, 0xF5A623,
+            0xFB3768, 0x5CA4FF, 0xFB923C, 0x22C55E, 0xF472B6,
+        ];
+        let surface_swatches: [u32; 6] = if custom.dark {
+            [0x0E1218, 0x111114, 0x0C101E, 0x0A1416, 0x150D11, 0x0B150F]
+        } else {
+            [0xF5F5F7, 0xECF1F8, 0xFAF7F2, 0xEEF6F2, 0xF3F0FA, 0xF8F2F4]
+        };
+
+        #[derive(Clone, Copy)]
+        enum CustomSlot {
+            Accent,
+            Secondary,
+            Surface,
+        }
+        let chip_btn = |id: String, rgb: u32, is_selected: bool, slot: CustomSlot| {
+            let ring_col = if is_selected {
+                cx.theme().foreground
+            } else {
+                cx.theme().border.opacity(0.85)
+            };
+            div()
+                .id(id)
+                .cursor_pointer()
+                .w(px(22.))
+                .h(px(22.))
+                .rounded_md()
+                .border_1()
+                .border_color(ring_col)
+                .bg(hex_hsla(rgb))
+                .when(is_selected, |d| d.border_2())
+                .hover(|s| s.opacity(0.88))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let mut next = this.cfg.custom_theme.sanitized();
+                    match slot {
+                        CustomSlot::Accent => next.accent_rgb = rgb,
+                        CustomSlot::Secondary => next.secondary_rgb = rgb,
+                        CustomSlot::Surface => next.surface_rgb = rgb,
+                    }
+                    this.preview_custom_theme_live(next, true, window, cx);
+                }))
+        };
+
+        let acc_hue = match self.custom_accent_hue_slider.read(cx).value() {
+            SliderValue::Single(v) => v,
+            _ => CustomTheme::rgb_to_hsl(custom.accent_rgb).0,
+        };
+        let sec_hue = match self.custom_secondary_hue_slider.read(cx).value() {
+            SliderValue::Single(v) => v,
+            _ => CustomTheme::rgb_to_hsl(custom.secondary_rgb).0,
+        };
+
+        hairline_panel(cx)
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Custom Theme Studio"))
+                                    .child(meta_chip(
+                                        if active { "Active" } else { "Pick any control to activate" },
+                                        if active { Some(cx.theme().primary) } else { None },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Tune polarity, primary UI & download accent, secondary chart accent, and surface tint live."),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                Button::new("custom-mode-dark")
+                                    .xsmall()
+                                    .when(custom.dark, |b| b.primary())
+                                    .when(!custom.dark, |b| b.outline())
+                                    .label("Dark")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let mut next = this.cfg.custom_theme.sanitized();
+                                        next.dark = true;
+                                        if CustomTheme::rgb_to_hsl(next.surface_rgb).2 >= 0.5 {
+                                            next.surface_rgb = CustomTheme::default_surface(true);
+                                        }
+                                        this.preview_custom_theme_live(next, true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("custom-mode-light")
+                                    .xsmall()
+                                    .when(!custom.dark, |b| b.primary())
+                                    .when(custom.dark, |b| b.outline())
+                                    .label("Light")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let mut next = this.cfg.custom_theme.sanitized();
+                                        next.dark = false;
+                                        if CustomTheme::rgb_to_hsl(next.surface_rgb).2 < 0.5 {
+                                            next.surface_rgb = CustomTheme::default_surface(false);
+                                        }
+                                        this.preview_custom_theme_live(next, true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("custom-theme-randomize")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Randomize")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let nanos = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.subsec_nanos())
+                                            .unwrap_or(137);
+                                        let mut next = this.cfg.custom_theme.sanitized();
+                                        let hue = ((nanos as f32) * 0.618034).rem_euclid(360.0);
+                                        next.accent_rgb = CustomTheme::hsl_to_rgb(
+                                            hue,
+                                            0.84,
+                                            if next.dark { 0.62 } else { 0.44 },
+                                        );
+                                        next.secondary_rgb =
+                                            CustomTheme::complementary_accent(next.accent_rgb, next.dark);
+                                        next.surface_rgb = CustomTheme::hsl_to_rgb(
+                                            hue,
+                                            if next.dark { 0.16 } else { 0.18 },
+                                            if next.dark { 0.06 } else { 0.95 },
+                                        );
+                                        this.preview_custom_theme_live(next, true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("custom-theme-reset")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Reset")
+                                    .disabled(custom == CustomTheme::default() && active)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.preview_custom_theme_live(CustomTheme::default(), true, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                inset_well(cx)
+                    .gap_2p5()
+                    .child(
+                        if compact {
+                            v_flex().w_full().gap_2()
+                        } else {
+                            h_flex().w_full().gap_3().justify_between().items_center()
+                        }
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Primary Accent (Buttons · Download · CPU)"))
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(accent_swatches.into_iter().enumerate().map(|(si, rgb)| {
+                                            chip_btn(
+                                                format!("c-acc-swatch-{si}"),
+                                                rgb,
+                                                custom.accent_rgb == rgb,
+                                                CustomSlot::Accent,
+                                            )
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().w(px(20.)).h(px(20.)).rounded_md().border_1().border_color(cx.theme().border).bg(hex_hsla(custom.accent_rgb)))
+                                .child(div().w(px(126.)).child(Slider::new(&self.custom_accent_hue_slider)))
+                                .child(stepper_value_badge(format!("{acc_hue:.0}°"), cx))
+                                .child(div().w(px(90.)).child(Input::new(&self.custom_accent_hex).small())),
+                        ),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45)))
+                    .child(
+                        if compact {
+                            v_flex().w_full().gap_2()
+                        } else {
+                            h_flex().w_full().gap_3().justify_between().items_center()
+                        }
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Secondary Accent (Charts · Upload · RAM)"))
+                                        .child(
+                                            Button::new("custom-auto-complement")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Auto Complement")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let mut next = this.cfg.custom_theme.sanitized();
+                                                    next.secondary_rgb = CustomTheme::complementary_accent(next.accent_rgb, next.dark);
+                                                    this.preview_custom_theme_live(next, true, window, cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(accent_swatches.into_iter().enumerate().map(|(si, rgb)| {
+                                            chip_btn(
+                                                format!("c-sec-swatch-{si}"),
+                                                rgb,
+                                                custom.secondary_rgb == rgb,
+                                                CustomSlot::Secondary,
+                                            )
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().w(px(20.)).h(px(20.)).rounded_md().border_1().border_color(cx.theme().border).bg(hex_hsla(custom.secondary_rgb)))
+                                .child(div().w(px(126.)).child(Slider::new(&self.custom_secondary_hue_slider)))
+                                .child(stepper_value_badge(format!("{sec_hue:.0}°"), cx))
+                                .child(div().w(px(90.)).child(Input::new(&self.custom_secondary_hex).small())),
+                        ),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45)))
+                    .child(
+                        if compact {
+                            v_flex().w_full().gap_2()
+                        } else {
+                            h_flex().w_full().gap_3().justify_between().items_center()
+                        }
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Surface & Card Base Tint"))
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(surface_swatches.into_iter().enumerate().map(|(si, rgb)| {
+                                            chip_btn(
+                                                format!("c-surf-swatch-{si}"),
+                                                rgb,
+                                                custom.surface_rgb == rgb,
+                                                CustomSlot::Surface,
+                                            )
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().w(px(20.)).h(px(20.)).rounded_md().border_1().border_color(cx.theme().border).bg(hex_hsla(custom.surface_rgb)))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Surface hex"))
+                                .child(div().w(px(90.)).child(Input::new(&self.custom_surface_hex).small())),
+                        ),
+                    ),
+            )
+    }
+
     pub(crate) fn render_designer(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
         let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
@@ -134,7 +573,9 @@ impl OmniStudio {
             cpu_pct: f32::NAN, disk_read_bps: f32::NAN, disk_write_bps: f32::NAN,
             ..Default::default()
         });
-        let swatches = crate::theme_engine::preset_swatches();
+        let custom_theme = self.cfg.custom_theme.sanitized();
+        let dark_swatches = dark_theme_swatches();
+        let light_swatches = light_and_custom_swatches(custom_theme);
 
         let all_chips = [
             (MetricChip::Net, "Network Throughput + Curve", IconName::ArrowDownUp),
@@ -530,14 +971,20 @@ impl OmniStudio {
             );
 
         let zoom_2x = self.pill_preview_zoom > 1.5;
-        let theme_cols = if vw >= 900.0 {
+        let grid_cols = if vw >= 840.0 {
             4
-        } else if vw >= 620.0 {
-            3
-        } else if vw >= 380.0 {
+        } else if vw >= 460.0 {
             2
         } else {
             1
+        };
+        let preset_badge = |p: PillProfilePreset| -> &'static str {
+            match p {
+                PillProfilePreset::MinimalNet => "Inline",
+                PillProfilePreset::DevWorkstation => "Workstation",
+                PillProfilePreset::GamerHud => "HUD + OSD",
+                PillProfilePreset::BatterySaver => "Eco",
+            }
         };
 
         let presets_bar = hairline_panel(cx)
@@ -610,27 +1057,60 @@ impl OmniStudio {
                     ),
             )
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .children(PillProfilePreset::ALL.into_iter().enumerate().map(|(pi, preset)| {
-                        interactive_card(format!("pill-preset-{pi}"), false, cx)
-                            .flex_1()
-                            .min_w(px(160.))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                preset.apply(&mut this.cfg);
-                                this.designer_preview_dark = this.cfg.theme.is_dark(omnimeter_core::sys::apps_are_dark());
-                                this.status_is_err = false;
-                                this.status_toast = Some(format!("Applied {} preset", preset.label()));
-                                this.save_and_apply(window, cx);
+                    .gap_2p5()
+                    .children(PillProfilePreset::ALL.chunks(grid_cols).enumerate().map(|(r_ix, chunk)| {
+                        let missing = grid_cols.saturating_sub(chunk.len());
+                        h_flex()
+                            .w_full()
+                            .items_stretch()
+                            .gap_2p5()
+                            .children(chunk.iter().enumerate().map(|(c_ix, &preset)| {
+                                let pi = r_ix * grid_cols + c_ix;
+                                interactive_card(format!("pill-preset-{pi}"), false, cx)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h(px(102.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        preset.apply(&mut this.cfg);
+                                        this.designer_preview_dark = this.cfg.theme.is_dark_with(
+                                            omnimeter_core::sys::apps_are_dark(),
+                                            this.cfg.custom_theme.dark,
+                                        );
+                                        this.status_is_err = false;
+                                        this.status_toast = Some(format!("Applied {} preset", preset.label()));
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .child(
+                                        v_flex()
+                                            .size_full()
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(cx.theme().foreground)
+                                                            .truncate()
+                                                            .child(preset.label()),
+                                                    )
+                                                    .child(meta_chip(preset_badge(preset), None, cx)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(preset.description()),
+                                            ),
+                                    )
                             }))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(preset.label()))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(preset.description())),
-                            )
+                            .children((0..missing).map(|_| div().flex_1().min_w_0()))
                     })),
             );
 
@@ -649,70 +1129,40 @@ impl OmniStudio {
                     .when(self.pill_studio_tab == 2, |view| {
                         view.child(
                             v_flex()
-                                .gap_2p5()
+                                .w_full()
+                                .gap_4()
                                 .child(
                                     h_flex()
                                         .flex_wrap()
                                         .gap_2()
                                         .justify_between()
                                         .items_center()
-                                        .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Studio and floating pill theme"))
-                                        .child(meta_chip("Syncs Studio + Floating Pill", Some(cx.theme().primary), cx)),
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .child("Studio, Floating Pill & Gaming OSD Theme"),
+                                        )
+                                        .child(meta_chip("Syncs Studio + Floating Pill + OSD", Some(cx.theme().primary), cx)),
                                 )
-                                .children(swatches.chunks(theme_cols).enumerate().map(|(r_ix, chunk)| {
-                                    let missing = theme_cols.saturating_sub(chunk.len());
-                                    h_flex()
-                                        .w_full()
-                                        .items_stretch()
-                                        .gap_3()
-                                        .children(chunk.iter().enumerate().map(|(c_ix, &(preset, name, desc, cols))| {
-                                            let i = r_ix * theme_cols + c_ix;
-                                            let selected = self.cfg.theme == preset;
-                                            interactive_card(format!("theme-card-{i}"), selected, cx)
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h(px(88.))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.cfg.theme = preset;
-                                                    this.designer_preview_dark = preset != ThemePreset::FluentLight
-                                                        && !(preset == ThemePreset::System && !omnimeter_core::sys::apps_are_dark());
-                                                    this.save_and_apply(window, cx);
-                                                }))
-                                                .child(
-                                                    v_flex()
-                                                        .gap_1p5()
-                                                        .size_full()
-                                                        .justify_between()
-                                                        .child(
-                                                            h_flex()
-                                                                .justify_between()
-                                                                .items_center()
-                                                                .child(
-                                                                    h_flex()
-                                                                        .gap_1p5()
-                                                                        .children(cols.into_iter().map(|hex| {
-                                                                            div()
-                                                                                .w(px(11.))
-                                                                                .h(px(11.))
-                                                                                .rounded_full()
-                                                                                .border_1()
-                                                                                .border_color(cx.theme().border)
-                                                                                .bg(hex_hsla(hex))
-                                                                        })),
-                                                                )
-                                                                .when(selected, |d| d.child(Icon::new(IconName::Check).small().text_color(cx.theme().primary))),
-                                                        )
-                                                        .child(
-                                                            v_flex()
-                                                                .gap_0p5()
-                                                                .min_w_0()
-                                                                .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(name))
-                                                                .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(desc)),
-                                                        ),
-                                                )
-                                        }))
-                                        .children((0..missing).map(|_| div().flex_1().min_w_0()))
-                                })),
+                                .child(self.render_theme_section(
+                                    "dark-obs",
+                                    "Dark Observatory",
+                                    "8 dark palettes",
+                                    &dark_swatches,
+                                    grid_cols,
+                                    cx,
+                                ))
+                                .child(self.render_theme_section(
+                                    "light-adapt",
+                                    "Daylight, Adaptive & Custom",
+                                    "4 palettes",
+                                    &light_swatches,
+                                    grid_cols,
+                                    cx,
+                                ))
+                                .child(self.custom_theme_studio_panel(vw, cx)),
                         )
                     })
                     .when(self.pill_studio_tab == 1, |view| {

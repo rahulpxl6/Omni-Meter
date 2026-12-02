@@ -323,6 +323,7 @@ impl OmniStudio {
             .map(|(i, _)| slice_offset + i);
         let chart_pts_len = view_data.len();
         let crosshair_ix = self.live_crosshair_ix.filter(|&i| i < view_data.len());
+        let crosshair_pt = crosshair_ix.and_then(|i| view_data.get(i)).cloned();
         let zoom_badge = self.live_scrub_range.and_then(|_| {
             let first = view_data.first()?;
             let last = view_data.last()?;
@@ -486,6 +487,11 @@ impl OmniStudio {
                             cx.notify();
                         }
                     }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.live_crosshair_ix.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &gpui_kit::MouseUpEvent, _, cx| {
                         let Some(anchor) = this.live_drag_anchor.take() else { return; };
                         let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
@@ -510,6 +516,7 @@ impl OmniStudio {
                     .child(
                         TelemetryAreaChart::new("ov-net-chart", view_data.clone(), |d: &ChartPoint| d.t.clone().into())
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
+                            .min_y_label_gap(50.0)
                             .pinned_index(pinned_ix)
                             .crosshair_index(crosshair_ix)
                             .selection_range(drag_preview_range)
@@ -569,6 +576,11 @@ impl OmniStudio {
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
+                            .when_some(crosshair_pt, |row, pt| {
+                                let cpu_s = if pt.cpu_pct.is_finite() { format!("{:.0}%", pt.cpu_pct) } else { "—".into() };
+                                let gpu_s = if pt.gpu_pct.is_finite() { format!("{:.0}%", pt.gpu_pct) } else { "—".into() };
+                                row.child(meta_chip(&format!("{} · CPU {cpu_s} · GPU {gpu_s}", pt.t), Some(cx.theme().foreground), cx))
+                            })
                             .child(meta_chip(&compute_cpu_chip, Some(cx.theme().chart_3), cx))
                             .child(meta_chip(&compute_gpu_chip, Some(cx.theme().chart_4), cx)),
                     ),
@@ -609,6 +621,11 @@ impl OmniStudio {
                             cx.notify();
                         }
                     }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.live_crosshair_ix.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &gpui_kit::MouseUpEvent, _, cx| {
                         let Some(anchor) = this.live_drag_anchor.take() else { return; };
                         let (bounds, y_gap) = (this.compute_chart_hit.0.get(), this.compute_chart_hit.1.get());
@@ -631,6 +648,7 @@ impl OmniStudio {
                     .child(
                         TelemetryAreaChart::new("ov-compute-chart", view_data, |d: &ChartPoint| d.t.clone().into())
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
+                            .min_y_label_gap(50.0)
                             .pinned_index(pinned_ix)
                             .crosshair_index(crosshair_ix)
                             .selection_range(drag_preview_range)

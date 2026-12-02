@@ -554,7 +554,15 @@ pub(crate) fn render_pill_simulation(
     let backdrop_dark = opts.backdrop_dark;
     let z = opts.zoom.clamp(1.0, 2.0);
     let hover_f = if opts.sim_hover { 1.0 } else { 0.0 };
-    let pal = pill_layout::palette_for_theme(preview_theme(cfg.theme, sim_dark), sim_dark, hover_f, is_floating);
+    let pal = pill_layout::palette_for_config(
+        &Config {
+            theme: preview_theme(cfg.theme, sim_dark),
+            ..cfg.clone()
+        },
+        sim_dark,
+        hover_f,
+        is_floating,
+    );
     let shell_pal = pill_layout::palette_for_theme(ThemePreset::System, sim_dark, 0.0, false);
 
     let sim_ink = rgb_hsla(shell_pal.ink, 1.0);
@@ -755,5 +763,20 @@ mod tests {
         assert_eq!(pill_limit_bar_rgb(0.40, &pal, true), pal.muted);
         assert_eq!(pill_limit_bar_rgb(0.85, &pal, true), ramp.heavy);
         assert_eq!(pill_limit_bar_rgb(1.05, &pal, true), ramp.extreme);
+
+        let custom_cfg = Config {
+            theme: ThemePreset::Custom,
+            custom_theme: omnimeter_core::config::CustomTheme {
+                dark: false,
+                accent_rgb: 0x2563EB,
+                secondary_rgb: 0x059669,
+                surface_rgb: 0xEEF2F7,
+            },
+            ..Config::default()
+        };
+        let custom_pal = pill_layout::palette_for_config(&custom_cfg, true, 0.0, true);
+        assert!(!custom_pal.effective_dark);
+        assert_eq!(custom_pal.down_accent, [37, 99, 235]);
+        assert_eq!(custom_pal.up_accent, [5, 150, 105]);
     }
 }

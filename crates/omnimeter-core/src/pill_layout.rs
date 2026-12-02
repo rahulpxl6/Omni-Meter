@@ -2,7 +2,7 @@
 //! semantic chip formatting, and brand palette constants so Windows Agent Pills
 //! and Studio's Pill Designer preview render 1:1 identically.
 
-use crate::config::{Config, MeterLayout, MetricChip, PillGrouping, PillShape, PillSpacing, ThemePreset};
+use crate::config::{Config, CustomTheme, MeterLayout, MetricChip, PillGrouping, PillShape, PillSpacing, ThemePreset};
 use crate::fonts::resolve_font_families;
 use crate::format;
 use crate::heat;
@@ -42,9 +42,53 @@ pub struct PillPalette {
     pub crit_dot: [u8; 3],
 }
 
+fn clamp_custom_pill_accent(rgb: u32, dark: bool) -> [u8; 3] {
+    let (_, _, l) = CustomTheme::rgb_to_hsl(rgb);
+    let clamped = if dark && l < 0.36 {
+        let (h, s, _) = CustomTheme::rgb_to_hsl(rgb);
+        CustomTheme::hsl_to_rgb(h, s.clamp(0.45, 0.92), 0.56)
+    } else if !dark && l > 0.62 {
+        let (h, s, _) = CustomTheme::rgb_to_hsl(rgb);
+        CustomTheme::hsl_to_rgb(h, s.clamp(0.45, 0.92), 0.42)
+    } else {
+        rgb
+    };
+    let (r, g, b) = CustomTheme::rgb_components(clamped);
+    [r, g, b]
+}
+
+fn clamp_custom_pill_surface(rgb: u32, dark: bool) -> [u8; 3] {
+    let (h, s, _) = CustomTheme::rgb_to_hsl(rgb);
+    let target = CustomTheme::hsl_to_rgb(
+        h,
+        if dark { s.min(0.32) } else { s.min(0.22) },
+        if dark { 0.075 } else { 0.96 },
+    );
+    let (r, g, b) = CustomTheme::rgb_components(target);
+    [r, g, b]
+}
+
+/// Returns harmonized surface, typography, and semantic accent colors for the Pill,
+/// synced with the selected Studio/HUD `ThemePreset` and `CustomTheme`.
+pub fn palette_for_config(cfg: &Config, dark: bool, hover: f32, floating: bool) -> PillPalette {
+    palette_for_theme_with(cfg.theme, cfg.custom_theme, dark, hover, floating)
+}
+
 /// Returns harmonized surface, typography, and semantic accent colors for the Pill,
 /// synced with the selected Studio/HUD `ThemePreset` (in Floating mode and hover chrome).
 pub fn palette_for_theme(theme: ThemePreset, dark: bool, hover: f32, floating: bool) -> PillPalette {
+    palette_for_theme_with(theme, CustomTheme::default(), dark, hover, floating)
+}
+
+/// Resolves a pill palette for `theme`, reading `custom` when `theme == ThemePreset::Custom`.
+pub fn palette_for_theme_with(
+    theme: ThemePreset,
+    custom: CustomTheme,
+    dark: bool,
+    hover: f32,
+    floating: bool,
+) -> PillPalette {
+    let custom = custom.sanitized();
     let resolved = match theme {
         ThemePreset::System => {
             if dark {
@@ -55,7 +99,7 @@ pub fn palette_for_theme(theme: ThemePreset, dark: bool, hover: f32, floating: b
         }
         other => other,
     };
-    let effective_dark = theme.is_dark(dark);
+    let effective_dark = theme.is_dark_with(dark, custom.dark);
     let t = hover.clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
 
@@ -105,6 +149,49 @@ pub fn palette_for_theme(theme: ThemePreset, dark: bool, hover: f32, floating: b
             [118, 184, 255],
             [235, 172, 72],
         ),
+        ThemePreset::SolarAmber => (
+            [17, 15, 12],
+            [245, 166, 35],
+            [245, 166, 35],
+            [56, 189, 248],
+            [245, 166, 35],
+            [56, 189, 248],
+            [251, 113, 133],
+        ),
+        ThemePreset::CrimsonNoir => (
+            [19, 13, 16],
+            [251, 55, 104],
+            [251, 55, 104],
+            [96, 165, 250],
+            [251, 55, 104],
+            [96, 165, 250],
+            [245, 178, 64],
+        ),
+        ThemePreset::ForestMoss => (
+            [12, 20, 16],
+            [52, 211, 153],
+            [52, 211, 153],
+            [251, 191, 36],
+            [52, 211, 153],
+            [251, 191, 36],
+            [74, 212, 232],
+        ),
+        ThemePreset::GlacierMist => (
+            [238, 242, 248],
+            [37, 99, 235],
+            [37, 99, 235],
+            [13, 148, 136],
+            [37, 99, 235],
+            [13, 148, 136],
+            [194, 118, 8],
+        ),
+        ThemePreset::Custom => {
+            let bg = clamp_custom_pill_surface(custom.surface_rgb, effective_dark);
+            let a1 = clamp_custom_pill_accent(custom.accent_rgb, effective_dark);
+            let a2 = clamp_custom_pill_accent(custom.secondary_rgb, effective_dark);
+            let a3 = if effective_dark { [245, 168, 54] } else { [194, 118, 8] };
+            (bg, a1, a1, a2, a1, a2, a3)
+        }
         ThemePreset::FluentLight | ThemePreset::System => (
             [250, 250, 253],
             [20, 22, 28],
