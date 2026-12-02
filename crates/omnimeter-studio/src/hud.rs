@@ -1524,6 +1524,8 @@ pub struct RaycastHud {
     icon_cache: Rc<RefCell<AppIconCache>>,
     status_msg: Option<String>,
     status_is_err: bool,
+    status_seen_msg: Option<String>,
+    status_gen: u64,
     anim_t: f32,
     closing: bool,
     animating: bool,
@@ -1560,6 +1562,8 @@ impl RaycastHud {
             icon_cache: Rc::new(RefCell::new(AppIconCache::default())),
             status_msg: None,
             status_is_err: false,
+            status_seen_msg: None,
+            status_gen: 0,
             anim_t: 0.0,
             closing: false,
             animating: false,
@@ -2058,8 +2062,14 @@ impl RaycastHud {
                 });
             }
             PaletteAction::KillAllByName(name) => {
-                self.pending_kill = Some(PendingKill::AllByName(name));
-                self.status_is_err = false;
+                let target = PendingKill::AllByName(name);
+                if self.pending_kill.as_ref() == Some(&target) {
+                    self.pending_kill = None;
+                    self.confirm_pending_kill(target, cx);
+                } else {
+                    self.pending_kill = Some(target);
+                    self.status_is_err = false;
+                }
             }
             PaletteAction::InspectProcess(p) => {
                 self.inspect = Some(PaletteInspect::Process(p));
@@ -2095,6 +2105,38 @@ impl RaycastHud {
         cx.notify();
     }
 
+    fn confirm_pending_kill(&mut self, target: PendingKill, cx: &mut Context<Self>) {
+        self.pending_kill = None;
+        self.status_is_err = false;
+        cx.spawn(async move |view, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    match target {
+                        PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
+                        PendingKill::Process { pid, tree } => processes::terminate_process(pid, tree),
+                    }
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                match res {
+                    Ok(msg) => {
+                        this.status_msg = Some(msg);
+                        this.status_is_err = false;
+                        this.inspect = None;
+                        this.pending_focus = true;
+                        this.refresh_lists_async(true, cx);
+                    }
+                    Err(e) => {
+                        this.status_msg = Some(e);
+                        this.status_is_err = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_inspect_cmd(&mut self, cmd: PaletteInspectCmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             PaletteInspectCmd::Back => {
@@ -2114,31 +2156,7 @@ impl RaycastHud {
                 self.pending_kill = None;
             }
             PaletteInspectCmd::ConfirmKill(target) => {
-                self.pending_kill = None;
-                cx.spawn(async move |view, cx| {
-                    let res = cx.background_spawn(async move {
-                        match target {
-                            PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
-                            PendingKill::Process { pid, tree } => processes::terminate_process(pid, tree),
-                        }
-                    }).await;
-                    let _ = view.update(cx, |this, cx| {
-                        match res {
-                            Ok(msg) => {
-                                this.status_msg = Some(msg);
-                                this.status_is_err = false;
-                                this.inspect = None;
-                                this.pending_focus = true;
-                                this.refresh_lists_async(true, cx);
-                            }
-                            Err(e) => {
-                                this.status_msg = Some(e);
-                                this.status_is_err = true;
-                            }
-                        }
-                        cx.notify();
-                    });
-                }).detach();
+                self.confirm_pending_kill(target, cx);
             }
             PaletteInspectCmd::OpenPath(path) => {
                 processes::open_file_location(&path);
@@ -2198,6 +2216,24 @@ impl RaycastHud {
 
 impl Render for RaycastHud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.status_msg != self.status_seen_msg {
+            self.status_seen_msg = self.status_msg.clone();
+            self.status_gen = self.status_gen.wrapping_add(1);
+            if self.status_msg.is_some() && !self.status_is_err {
+                let gen_id = self.status_gen;
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+                    let _ = view.update(cx, |this, cx| {
+                        if this.status_gen == gen_id {
+                            this.status_msg = None;
+                            this.status_seen_msg = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
         if self.pending_focus {
             self.pending_focus = false;
             self.cmd_state.update(cx, |s, cx| s.focus(window, cx));
@@ -2223,6 +2259,19 @@ impl Render for RaycastHud {
             .relative()
             .opacity(ease.max(0.02))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.pending_kill.is_some()
+                    && ev.keystroke.key == "enter"
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.platform
+                {
+                    if let Some(target) = this.pending_kill.take() {
+                        this.confirm_pending_kill(target, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 if this.pending_kill.is_some() && ev.keystroke.key == "escape" {
                     this.pending_kill = None;
                     cx.stop_propagation();

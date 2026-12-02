@@ -977,8 +977,8 @@ impl Agent {
                     let slice = [chip];
                     if let Ok((pw, ph)) = renderer.measure(&self.cfg, &slice, true, scale, None) {
                         let gap_px = (omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * scale).round() as i32;
-                        if let Some(&(fx, fy)) = self.cfg.separate_positions.get(chip.key()) {
-                            w.place_floating(fx, fy, pw, ph, floating_topmost);
+                        let (target_x, target_y) = if let Some(&(fx, fy)) = self.cfg.separate_positions.get(chip.key()) {
+                            (fx, fy)
                         } else {
                             if let Some(work) = Widget::work_area_for(cascade_x, cascade_y, pw, ph) {
                                 if cascade_x > origin.0 && cascade_x + pw > work.right - 12 {
@@ -987,13 +987,10 @@ impl Agent {
                                     row_max_h = 0;
                                 }
                             }
-                            w.place_floating(cascade_x, cascade_y, pw, ph, floating_topmost);
-                        }
+                            (cascade_x, cascade_y)
+                        };
                         row_max_h = row_max_h.max(ph);
                         cascade_x += pw + gap_px;
-                        let r = w.screen_rect();
-                        let fs_hidden = fs_mon.is_some_and(|m| rect_on_monitor(r, m));
-                        w.set_visible(!fs_hidden);
                         let scene = build_scene(
                             &self.cfg,
                             &slice,
@@ -1012,6 +1009,18 @@ impl Agent {
                         if let Ok(dc) = renderer.draw(&scene, pw, ph) {
                             let _ = w.present(dc, pw, ph);
                         }
+                        let fs_hidden = fs_mon.is_some_and(|m| {
+                            let work = Widget::work_area_for(target_x, target_y, pw, ph);
+                            let (cx, cy) = work
+                                .map(|wk| (target_x.clamp(wk.left, (wk.right - pw).max(wk.left)), target_y.clamp(wk.top, (wk.bottom - ph).max(wk.top))))
+                                .unwrap_or((target_x, target_y));
+                            rect_on_monitor(RECT { left: cx, top: cy, right: cx + pw, bottom: cy + ph }, m)
+                        });
+                        w.place_floating(target_x, target_y, pw, ph, floating_topmost, !fs_hidden);
+                        w.set_visible(!fs_hidden);
+                        if floating_topmost && !fs_hidden {
+                            w.reassert_topmost();
+                        }
                     }
                 }
             } else {
@@ -1029,15 +1038,10 @@ impl Agent {
                     let dpi = unsafe { GetDpiForWindow(w.hwnd) }.max(96);
                     let scale = dpi as f32 / 96.0;
                     if let Ok((pw, ph)) = renderer.measure(&self.cfg, &chips_list, true, scale, None) {
-                        if let Some((fx, fy)) = self.cfg.floating_pos {
-                            w.place_floating(fx, fy, pw, ph, floating_topmost);
-                        } else {
-                            let (dx, dy) = Widget::default_floating_origin(pw, ph);
-                            w.place_floating(dx, dy, pw, ph, floating_topmost);
-                        }
-                        let r = w.screen_rect();
-                        let fs_hidden = fs_mon.is_some_and(|m| rect_on_monitor(r, m));
-                        w.set_visible(!fs_hidden);
+                        let (target_x, target_y) = self
+                            .cfg
+                            .floating_pos
+                            .unwrap_or_else(|| Widget::default_floating_origin(pw, ph));
                         let scene = build_scene(
                             &self.cfg,
                             &chips_list,
@@ -1055,6 +1059,18 @@ impl Agent {
                         );
                         if let Ok(dc) = renderer.draw(&scene, pw, ph) {
                             let _ = w.present(dc, pw, ph);
+                        }
+                        let fs_hidden = fs_mon.is_some_and(|m| {
+                            let work = Widget::work_area_for(target_x, target_y, pw, ph);
+                            let (cx, cy) = work
+                                .map(|wk| (target_x.clamp(wk.left, (wk.right - pw).max(wk.left)), target_y.clamp(wk.top, (wk.bottom - ph).max(wk.top))))
+                                .unwrap_or((target_x, target_y));
+                            rect_on_monitor(RECT { left: cx, top: cy, right: cx + pw, bottom: cy + ph }, m)
+                        });
+                        w.place_floating(target_x, target_y, pw, ph, floating_topmost, !fs_hidden);
+                        w.set_visible(!fs_hidden);
+                        if floating_topmost && !fs_hidden {
+                            w.reassert_topmost();
                         }
                     }
                 }
@@ -1224,12 +1240,12 @@ impl Agent {
                 };
                 if let Ok((dc, ow, oh)) = renderer.draw_osd(&oscene, scale) {
                     let (ox, oy) = osd_corner_coords(target_mon, self.cfg.osd_corner, ow, oh, scale);
-                    osd.place_floating(ox, oy, ow, oh, true);
+                    let _ = osd.present(dc, ow, oh);
+                    osd.place_floating(ox, oy, ow, oh, true, true);
                     osd.set_visible(true);
                     if fs_mon.is_some() {
                         osd.reassert_topmost();
                     }
-                    let _ = osd.present(dc, ow, oh);
                 }
             }
         } else {

@@ -300,17 +300,21 @@ impl Widget {
         self.rect = Some(r);
     }
 
-    pub fn place_floating(&mut self, x: i32, y: i32, w: i32, h: i32, topmost: bool) {
+    pub fn place_floating(&mut self, x: i32, y: i32, w: i32, h: i32, topmost: bool, show: bool) {
         if self.is_dragging() {
             return;
         }
         let (x, y) = Self::clamp_to_work_area(x, y, w, h);
         let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
-        let stacking_changed = self.topmost != topmost;
-        if self.rect == Some(r) && !stacking_changed {
+        let vis_now = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let stacking_changed = self.topmost != topmost || (show && !vis_now);
+        if self.rect == Some(r) && !stacking_changed && vis_now == show {
             return;
         }
-        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let mut flags = SWP_NOACTIVATE;
+        if show {
+            flags |= SWP_SHOWWINDOW;
+        }
         if !stacking_changed {
             flags |= SWP_NOZORDER;
         }

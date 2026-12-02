@@ -62,8 +62,8 @@ pub enum PillShape {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PillSpacing {
-    Compact,
     #[default]
+    Compact,
     Balanced,
     Spacious,
 }
@@ -577,7 +577,7 @@ impl Default for Limits {
             },
             month_starts: 1,
             download_only: false,
-            decimal_gb: false,
+            decimal_gb: true,
             bar: true,
             bar_shows: BarShows::Closest,
             notify: true,

@@ -2459,8 +2459,14 @@ impl OmniStudio {
                 });
             }
             PaletteAction::KillAllByName(name) => {
-                self.pending_kill = Some(PendingKill::AllByName(name));
-                self.status_is_err = false;
+                let target = PendingKill::AllByName(name);
+                if self.pending_kill.as_ref() == Some(&target) {
+                    self.pending_kill = None;
+                    self.confirm_pending_kill(target, cx);
+                } else {
+                    self.pending_kill = Some(target);
+                    self.status_is_err = false;
+                }
             }
             PaletteAction::InspectProcess(p) => {
                 self.palette_inspect = Some(PaletteInspect::Process(p));
@@ -2494,6 +2500,47 @@ impl OmniStudio {
         cx.notify();
     }
 
+    fn confirm_pending_kill(&mut self, target: PendingKill, cx: &mut Context<Self>) {
+        self.pending_kill = None;
+        let pid_hint = match &target {
+            PendingKill::Process { pid, .. } => Some(*pid),
+            PendingKill::AllByName(_) => None,
+        };
+        self.status_is_err = false;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    match target {
+                        PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
+                        PendingKill::Process { pid, tree } => {
+                            processes::terminate_process(pid, tree)
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(msg) => {
+                        this.status_toast = Some(msg);
+                        this.status_is_err = false;
+                        this.palette_inspect = None;
+                        if pid_hint.is_none() || this.selected_pid == pid_hint {
+                            this.selected_pid = None;
+                        }
+                        this.refresh_activity_snapshot(cx);
+                        this.pending_palette_focus = true;
+                    }
+                    Err(e) => {
+                        this.status_toast = Some(e);
+                        this.status_is_err = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_palette_inspect_cmd(&mut self, cmd: PaletteInspectCmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             PaletteInspectCmd::Back => {
@@ -2513,39 +2560,7 @@ impl OmniStudio {
                 self.pending_kill = None;
             }
             PaletteInspectCmd::ConfirmKill(target) => {
-                self.pending_kill = None;
-                let pid_hint = match &target {
-                    PendingKill::Process { pid, .. } => Some(*pid),
-                    PendingKill::AllByName(_) => None,
-                };
-                self.status_is_err = false;
-                cx.spawn(async move |this, cx| {
-                    let res = cx.background_spawn(async move {
-                        match target {
-                            PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
-                            PendingKill::Process { pid, tree } => processes::terminate_process(pid, tree),
-                        }
-                    }).await;
-                    let _ = this.update(cx, |this, cx| {
-                        match res {
-                            Ok(msg) => {
-                                this.status_toast = Some(msg);
-                                this.status_is_err = false;
-                                this.palette_inspect = None;
-                                if pid_hint.is_none() || this.selected_pid == pid_hint {
-                                    this.selected_pid = None;
-                                }
-                                this.refresh_activity_snapshot(cx);
-                                this.pending_palette_focus = true;
-                            }
-                            Err(e) => {
-                                this.status_toast = Some(e);
-                                this.status_is_err = true;
-                            }
-                        }
-                        cx.notify();
-                    });
-                }).detach();
+                self.confirm_pending_kill(target, cx);
             }
             PaletteInspectCmd::OpenPath(path) => {
                 processes::open_file_location(&path);
@@ -4339,6 +4354,20 @@ impl Render for OmniStudio {
             .relative()
             .bg(cx.theme().background)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.palette_open
+                    && this.pending_kill.is_some()
+                    && ev.keystroke.key == "enter"
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.platform
+                {
+                    if let Some(target) = this.pending_kill.take() {
+                        this.confirm_pending_kill(target, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 if this.palette_open && this.pending_kill.is_some() && ev.keystroke.key == "escape" {
                     this.pending_kill = None;
                     cx.stop_propagation();
