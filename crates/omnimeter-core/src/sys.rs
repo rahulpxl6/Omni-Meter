@@ -93,15 +93,23 @@ pub fn taskbar_centered() -> bool {
         != 0
 }
 
+fn sibling_exe_path(current: &std::path::Path, file_name: &str) -> PathBuf {
+    current
+        .parent()
+        .map(|p| p.join(file_name))
+        .unwrap_or_else(|| PathBuf::from(file_name))
+}
+
 pub fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("omnimeter.exe"))
 }
 
+pub fn agent_exe_path() -> PathBuf {
+    sibling_exe_path(&exe_path(), "omnimeter.exe")
+}
+
 pub fn studio_exe_path() -> PathBuf {
-    exe_path()
-        .parent()
-        .map(|p| p.join("omnimeter-studio.exe"))
-        .unwrap_or_else(|| PathBuf::from("omnimeter-studio.exe"))
+    sibling_exe_path(&exe_path(), "omnimeter-studio.exe")
 }
 
 pub fn register_aumid() {
@@ -109,7 +117,7 @@ pub fn register_aumid() {
         return;
     }
     reg_set_sz(AUMID_KEY, w!("DisplayName"), "OmniMeter");
-    reg_set_sz(AUMID_KEY, w!("IconUri"), &exe_path().display().to_string());
+    reg_set_sz(AUMID_KEY, w!("IconUri"), &agent_exe_path().display().to_string());
 }
 
 pub fn autostart_value() -> Option<String> {
@@ -133,7 +141,7 @@ pub fn set_autostart(enable: bool) {
     if crate::config::is_isolated_instance() {
         return;
     }
-    let cmd = format!("\"{}\" --background", exe_path().display());
+    let cmd = format!("\"{}\" --background", agent_exe_path().display());
     if enable {
         if autostart_value().as_deref() != Some(cmd.as_str()) {
             reg_set_sz(RUN_KEY, RUN_VALUE, &cmd);
@@ -336,5 +344,19 @@ mod tests {
             None
         );
         assert_eq!(canonical_app_key(r"\??\C:\Tools\App.EXE"), r"c:\tools\app.exe");
+    }
+
+    #[test]
+    fn resolves_agent_and_studio_exe_from_either_binary() {
+        let studio = std::path::Path::new(r"C:\Apps\OmniMeter\omnimeter-studio.exe");
+        let agent = std::path::Path::new(r"C:\Apps\OmniMeter\omnimeter.exe");
+        assert_eq!(
+            sibling_exe_path(studio, "omnimeter.exe"),
+            std::path::Path::new(r"C:\Apps\OmniMeter\omnimeter.exe")
+        );
+        assert_eq!(
+            sibling_exe_path(agent, "omnimeter-studio.exe"),
+            std::path::Path::new(r"C:\Apps\OmniMeter\omnimeter-studio.exe")
+        );
     }
 }

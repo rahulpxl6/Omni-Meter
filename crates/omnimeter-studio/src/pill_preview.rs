@@ -434,7 +434,7 @@ pub(crate) fn render_osd_preview(
     zoom: f32,
 ) -> AnyElement {
     let z = zoom.clamp(0.85, 1.4);
-    let alpha = (f32::from(cfg.osd_opacity.clamp(35, 100)) / 100.0 * 0.92).clamp(0.32, 0.96);
+    let alpha = (f32::from(cfg.osd_opacity.clamp(25, 100)) / 100.0 * 0.92).clamp(0.23, 0.96);
     let fps_val = if latest.fps.is_finite() && latest.fps > 0.0 { latest.fps } else { 118.0 };
     let ft_val = if latest.frametime_ms.is_finite() && latest.frametime_ms > 0.0 {
         latest.frametime_ms

@@ -226,13 +226,20 @@ impl OmniStudio {
                 temp_accent(gpu_kpi_temp, self.cfg.alerts.gpu_temp_c, cx),
             ));
         }
-        if latest.gpu_hotspot_c > 0.0 {
+        let gpu_hotspot_val = if gpu0.hotspot_c > 0.0 {
+            gpu0.hotspot_c
+        } else if selected_gpu.is_none_or(|(idx, _)| idx == 0) {
+            latest.gpu_hotspot_c
+        } else {
+            0.0
+        };
+        if gpu_hotspot_val > 0.0 {
             thermal_rows.push((
                 "GPU Hotspot".into(),
                 "Junction".into(),
-                latest.gpu_hotspot_c,
-                latest.gpu_hotspot_c,
-                temp_accent(latest.gpu_hotspot_c, self.cfg.alerts.gpu_temp_c + 10.0, cx),
+                gpu_hotspot_val,
+                gpu_hotspot_val,
+                temp_accent(gpu_hotspot_val, self.cfg.alerts.gpu_temp_c + 10.0, cx),
             ));
         }
         if latest.board_temp_c > 0.0 {

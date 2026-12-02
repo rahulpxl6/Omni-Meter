@@ -975,7 +975,7 @@ impl PillRenderer {
         let pal = palette_for_config(s.cfg, s.dark, 0.0, true);
         let dip_w = w as f32 / scale;
         let dip_h = h as f32 / scale;
-        let alpha = (f32::from(s.cfg.osd_opacity.clamp(35, 100)) / 100.0).clamp(0.35, 1.0);
+        let alpha = (f32::from(s.cfg.osd_opacity.clamp(25, 100)) / 100.0).clamp(0.25, 1.0);
         let res = unsafe {
             rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
             rt.SetDpi(96.0 * scale, 96.0 * scale);

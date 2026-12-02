@@ -1,16 +1,17 @@
 //! Notification-area icon & Windows Toast notifications (`AppUserModelId = OmniMeter.Desktop.1`).
 
-use super::WM_APP_TRAY;
+use super::{WM_APP_ALERT_CLICK, WM_APP_TRAY};
 use omnimeter_core::config::data_dir;
 use omnimeter_core::pill_layout::{BRAND_BG_RGB, BRAND_BORDER_RGB, BRAND_CORAL_RGB};
 use omnimeter_core::sys::APP_USER_MODEL_ID;
 use omnimeter_ipc::set_wide;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, IInspectable, PCWSTR};
 use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{LoadIconMetric, LIM_SMALL};
 use windows::Win32::UI::Shell::{
@@ -18,7 +19,7 @@ use windows::Win32::UI::Shell::{
     NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PostMessageW, HICON};
 
 pub struct Tray {
     hwnd: HWND,
@@ -61,7 +62,7 @@ impl Tray {
     }
 
     pub fn notify(&mut self, title: &str, text: &str, warning: bool) {
-        if send_winrt_toast(title, text, warning).is_ok() {
+        if send_winrt_toast(self.hwnd.0 as isize, title, text, warning).is_ok() {
             return;
         }
         if !self.added {
@@ -250,7 +251,7 @@ fn ensure_toast_logo_uri(warning: bool) -> Option<String> {
     Some(format!("file:///{norm}"))
 }
 
-fn send_winrt_toast(title: &str, body: &str, warning: bool) -> windows::core::Result<()> {
+fn send_winrt_toast(hwnd_raw: isize, title: &str, body: &str, warning: bool) -> windows::core::Result<()> {
     let logo = ensure_toast_logo_uri(warning)
         .map(|u| format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>", xml_escape(&u)))
         .unwrap_or_default();
@@ -260,7 +261,7 @@ fn send_winrt_toast(title: &str, body: &str, warning: bool) -> windows::core::Re
         "OmniMeter Telemetry · System Studio"
     };
     let xml_str = format!(
-        "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\">{logo}<text placement=\"attribution\">{}</text><text>{}</text><text>{}</text></binding></visual></toast>",
+        "<toast duration=\"short\" launch=\"alert\"><visual><binding template=\"ToastGeneric\">{logo}<text placement=\"attribution\">{}</text><text>{}</text><text>{}</text></binding></visual></toast>",
         xml_escape(tag_line),
         xml_escape(title),
         xml_escape(body)
@@ -268,6 +269,21 @@ fn send_winrt_toast(title: &str, body: &str, warning: bool) -> windows::core::Re
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml_str))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
+    if hwnd_raw != 0 {
+        let _ = toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_, _| {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_APP_ALERT_CLICK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                Ok(())
+            },
+        ));
+    }
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))?;
     notifier.Show(&toast)
 }

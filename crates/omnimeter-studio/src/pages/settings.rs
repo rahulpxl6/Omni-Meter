@@ -402,7 +402,7 @@ impl OmniStudio {
                                     cx,
                                 )),
                             )
-                                .child(div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
+                                .child(settings_row(
                                     "Overlay hotkey & present rate",
                                     "Toggle the Gaming OSD globally and show foreground DXGI Present calls per second when available.",
                                     h_flex()
@@ -417,7 +417,6 @@ impl OmniStudio {
                                             let active = self.cfg.osd_shortcut == sc;
                                             Button::new(format!("osd-sc-{sc:?}"))
                                                 .small()
-                                                .disabled(!self.cfg.show_osd)
                                                 .when(active, |b| b.primary())
                                                 .when(!active, |b| b.outline())
                                                 .label(sc.label())
@@ -427,18 +426,22 @@ impl OmniStudio {
                                                 }))
                                         }))
                                         .child(
-                                            studio_switch("osd-fps-toggle", self.cfg.osd_show_fps, cx)
-                                                .disabled(!self.cfg.show_osd)
-                                                .label("Show present rate")
-                                                .on_click(cx.listener(|this, &v, window, cx| {
-                                                    this.cfg.osd_show_fps = v;
-                                                    this.save_and_apply(window, cx);
-                                                })),
+                                            div()
+                                                .when(!self.cfg.show_osd, |el| el.opacity(0.55))
+                                                .child(
+                                                    studio_switch("osd-fps-toggle", self.cfg.osd_show_fps, cx)
+                                                        .disabled(!self.cfg.show_osd)
+                                                        .label("Show present rate")
+                                                        .on_click(cx.listener(|this, &v, window, cx| {
+                                                            this.cfg.osd_show_fps = v;
+                                                            this.save_and_apply(window, cx);
+                                                        })),
+                                                ),
                                         )
                                         .into_any_element(),
                                     Some(hairline.opacity(0.6)),
                                     cx,
-                                )))
+                                ))
                             .child(div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
                                 "Overlay background opacity",
                                 "Adjust Gaming OSD backdrop transparency (25%–100%).",
@@ -492,34 +495,20 @@ impl OmniStudio {
                                                 ("Heavy", 1u8, self.cfg.heat.heavy),
                                                 ("Extreme", 2u8, self.cfg.heat.extreme),
                                             ].into_iter().map(|(lbl, idx, val)| {
-                                                let disp = if self.cfg.unit == UnitMode::Bits {
-                                                    format!("{:.0} Mbps", val * 8.0 / 1_000_000.0)
-                                                } else if self.cfg.limits.decimal_gb {
-                                                    format!("{:.0} MB/s", val / 1_000_000.0)
-                                                } else {
-                                                    format!("{:.0} MiB/s", val / MB)
-                                                };
+                                                let unit_mode = self.cfg.unit;
+                                                let dec_gb = self.cfg.limits.decimal_gb;
+                                                let disp = format_heat_value(val, unit_mode, dec_gb);
                                                 h_flex()
                                                     .gap_1()
                                                     .items_center()
                                                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(lbl))
                                                     .child(Button::new(format!("heat-dec-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).label("−").on_click(cx.listener(move |this, _, window, cx| {
-                                                        let step = if idx == 0 { 0.5 * MB } else { 2.0 * MB };
-                                                        match idx {
-                                                            0 => this.cfg.heat.busy = (this.cfg.heat.busy - step).max(0.5 * MB),
-                                                            1 => this.cfg.heat.heavy = (this.cfg.heat.heavy - step).max(this.cfg.heat.busy + MB),
-                                                            _ => this.cfg.heat.extreme = (this.cfg.heat.extreme - 5.0 * MB).max(this.cfg.heat.heavy + 2.0 * MB),
-                                                        }
+                                                        step_heat_threshold(&mut this.cfg.heat, idx, -1.0, this.cfg.unit, this.cfg.limits.decimal_gb);
                                                         this.save_and_apply(window, cx);
                                                     })))
                                                     .child(stepper_value_badge(disp, cx))
                                                     .child(Button::new(format!("heat-inc-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).label("+").on_click(cx.listener(move |this, _, window, cx| {
-                                                        let step = if idx == 0 { 0.5 * MB } else { 2.0 * MB };
-                                                        match idx {
-                                                            0 => this.cfg.heat.busy = (this.cfg.heat.busy + step).min(this.cfg.heat.heavy - 0.5 * MB),
-                                                            1 => this.cfg.heat.heavy = (this.cfg.heat.heavy + step).min(this.cfg.heat.extreme - MB),
-                                                            _ => this.cfg.heat.extreme = (this.cfg.heat.extreme + 5.0 * MB).min(500.0 * MB),
-                                                        }
+                                                        step_heat_threshold(&mut this.cfg.heat, idx, 1.0, this.cfg.unit, this.cfg.limits.decimal_gb);
                                                         this.save_and_apply(window, cx);
                                                     })))
                                             })),
@@ -1189,6 +1178,19 @@ impl OmniStudio {
                                     .child(Button::new("open-data-dir").outline().small().icon(IconName::HardDrive).label("Open Data Folder").on_click(cx.listener(|_, _, _, _| {
                                         let _ = std::process::Command::new("explorer.exe").arg(config::data_dir()).spawn();
                                     })))
+                                    .when(self.svc_installed && !self.svc_running, |row| {
+                                        row.child(
+                                            Button::new("svc-start-btn")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Play)
+                                                .label(if self.service_busy { "Working..." } else { "Start ETW Service" })
+                                                .disabled(self.service_busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trigger_service_action("start", cx);
+                                                })),
+                                        )
+                                    })
                                     .child({
                                         let action = if self.svc_installed { "uninstall" } else { "install" };
                                         let label = if self.service_busy {
@@ -1287,6 +1289,11 @@ impl OmniStudio {
                                                         studio_sidebar_collapsed: collapsed,
                                                         ..Config::default()
                                                     };
+                                                    this.designer_preview_dark = this.cfg.theme.is_dark_with(
+                                                        omnimeter_core::sys::apps_are_dark(),
+                                                        this.cfg.custom_theme.dark,
+                                                    );
+                                                    this.trace_input.update(cx, |s, cx| s.set_value(this.cfg.ping_target.clone(), window, cx));
                                                     this.save_and_apply(window, cx);
                                                     this.pending_ping_sync = true;
                                                     this.status_is_err = false;
@@ -1411,5 +1418,86 @@ impl OmniStudio {
                         .child(div().child(metric))
                         .child(div().text_color(cx.theme().muted_foreground).child(format!("{provider} · {status}")))
                 })))
+    }
+}
+
+const MBPS_BYTES: f64 = 125_000.0;
+
+fn heat_base_and_steps(idx: u8, unit: UnitMode, decimal_gb: bool) -> (f64, f64, f64, f64) {
+    let base = if unit == UnitMode::Bits {
+        MBPS_BYTES
+    } else if decimal_gb {
+        1_000_000.0
+    } else {
+        MB
+    };
+    match unit {
+        UnitMode::Bits => {
+            let step = match idx {
+                0 => 4.0 * base,
+                1 => 20.0 * base,
+                _ => 50.0 * base,
+            };
+            (base, step, 1.0 * base, 4_000.0 * base)
+        }
+        UnitMode::Bytes => {
+            let step = match idx {
+                0 => 0.5 * base,
+                1 => 2.0 * base,
+                _ => 5.0 * base,
+            };
+            (base, step, 0.5 * base, 500.0 * base)
+        }
+    }
+}
+
+fn step_heat_threshold(heat: &mut config::Heat, idx: u8, dir: f64, unit: UnitMode, decimal_gb: bool) {
+    let (base, step, min_busy, max_extreme) = heat_base_and_steps(idx, unit, decimal_gb);
+    let min_gap = if unit == UnitMode::Bits { 2.0 * base } else { 0.5 * base };
+    let delta = step * dir;
+    match idx {
+        0 => heat.busy = (heat.busy + delta).clamp(min_busy, (heat.heavy - min_gap).max(min_busy)),
+        1 => heat.heavy = (heat.heavy + delta).clamp(heat.busy + min_gap, (heat.extreme - min_gap).max(heat.busy + min_gap)),
+        _ => heat.extreme = (heat.extreme + delta).clamp(heat.heavy + min_gap, max_extreme),
+    }
+}
+
+fn format_heat_value(val: f64, unit: UnitMode, decimal_gb: bool) -> String {
+    let (scaled, suffix) = if unit == UnitMode::Bits {
+        (val / MBPS_BYTES, "Mbps")
+    } else if decimal_gb {
+        (val / 1_000_000.0, "MB/s")
+    } else {
+        (val / MB, "MiB/s")
+    };
+    if (scaled - scaled.round()).abs() < 0.05 {
+        format!("{:.0} {suffix}", scaled.round())
+    } else {
+        format!("{scaled:.1} {suffix}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_heat_steps_and_formats_consistently_across_units() {
+        let mut heat = config::Heat {
+            enabled: true,
+            busy: 8.0 * MBPS_BYTES,
+            heavy: 80.0 * MBPS_BYTES,
+            extreme: 320.0 * MBPS_BYTES,
+        };
+        assert_eq!(format_heat_value(heat.busy, UnitMode::Bits, false), "8 Mbps");
+        step_heat_threshold(&mut heat, 0, 1.0, UnitMode::Bits, false);
+        assert_eq!(format_heat_value(heat.busy, UnitMode::Bits, false), "12 Mbps");
+
+        heat.busy = 1.0 * 1_000_000.0;
+        step_heat_threshold(&mut heat, 0, -1.0, UnitMode::Bytes, true);
+        assert_eq!(format_heat_value(heat.busy, UnitMode::Bytes, true), "0.5 MB/s");
+
+        heat.busy = 1.5 * MB;
+        assert_eq!(format_heat_value(heat.busy, UnitMode::Bytes, false), "1.5 MiB/s");
     }
 }

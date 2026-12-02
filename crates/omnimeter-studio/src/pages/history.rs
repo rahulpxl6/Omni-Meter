@@ -1039,8 +1039,12 @@ impl OmniStudio {
                                     if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
                                         this.hist_anchor = target;
                                         this.hist_scale = HistScale::Day;
+                                        this.hist_pinned_hour = None;
+                                        this.hist_hour_apps.clear();
+                                        this.hist_selected_app = None;
+                                        this.hist_app_series.clear();
                                         this.hist_apps_scroll.reset();
-                                        this.reload_history();
+                                        this.reload_history_async(cx);
                                         cx.notify();
                                     }
                                 }))

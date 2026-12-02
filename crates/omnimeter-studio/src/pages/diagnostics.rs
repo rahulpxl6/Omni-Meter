@@ -529,22 +529,42 @@ impl OmniStudio {
                             .gap_2()
                             .flex_wrap()
                             .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Network Adapters & VPN Tunnels"))
-                            .when(hidden_virtual > 0, |row| {
-                                row.child(
-                                    Button::new("toggle-virtual-adapters")
-                                        .xsmall()
-                                        .outline()
-                                        .label(if self.show_all_adapters {
-                                            "Hide inactive virtual".to_string()
-                                        } else {
-                                            format!("Show inactive virtual ({hidden_virtual})")
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_all_adapters = !this.show_all_adapters;
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .when(matches!(self.cfg.connection, Connection::Adapter { .. }), |row| {
+                                        row.child(
+                                            Button::new("diag-adapter-auto")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Auto Primary")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.connection = Connection::Auto;
+                                                    this.status_is_err = false;
+                                                    this.status_toast = Some("Primary adapter set to Automatic".into());
+                                                    this.save_and_apply(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(hidden_virtual > 0, |row| {
+                                        row.child(
+                                            Button::new("toggle-virtual-adapters")
+                                                .xsmall()
+                                                .outline()
+                                                .label(if self.show_all_adapters {
+                                                    "Hide inactive virtual".to_string()
+                                                } else {
+                                                    format!("Show inactive virtual ({hidden_virtual})")
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_all_adapters = !this.show_all_adapters;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(hairline_panel(cx).overflow_hidden().children(
                         visible_adapters.into_iter().enumerate().map(move |(i, a)| {
@@ -929,7 +949,11 @@ impl OmniStudio {
                                         .border_b_1()
                                         .border_color(hairline.opacity(0.45))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_socket = Some(row_clone.clone());
+                                            this.selected_socket = if this.selected_socket.as_ref() == Some(&row_clone) {
+                                                None
+                                            } else {
+                                                Some(row_clone.clone())
+                                            };
                                             cx.notify();
                                         }))
                                         .child(
@@ -972,7 +996,11 @@ impl OmniStudio {
                                         .border_b_1()
                                         .border_color(hairline.opacity(0.45))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_socket = Some(row_clone.clone());
+                                            this.selected_socket = if this.selected_socket.as_ref() == Some(&row_clone) {
+                                                None
+                                            } else {
+                                                Some(row_clone.clone())
+                                            };
                                             cx.notify();
                                         }))
                                         .child(

@@ -94,8 +94,7 @@ impl OmniStudio {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.page = StudioPage::Diagnostics;
-                this.refresh_diagnostics(cx);
+                this.navigate_to_page(StudioPage::Diagnostics, cx);
                 cx.notify();
             }));
         let network_header = if vw >= 640.0 {
@@ -233,7 +232,7 @@ impl OmniStudio {
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(cx.listener(|this, _, _, cx| {
-            this.page = StudioPage::Hardware;
+            this.navigate_to_page(StudioPage::Hardware, cx);
             cx.notify();
         }));
 
@@ -839,7 +838,7 @@ impl OmniStudio {
                     .border_color(hairline)
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = StudioPage::Hardware;
+                        this.navigate_to_page(StudioPage::Hardware, cx);
                         cx.notify();
                     }))
                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Storage & Power"))
@@ -1029,8 +1028,8 @@ impl OmniStudio {
                                 let lbl = if latest.soc_temp_c > 0.0 { "SoC" } else { "ACPI" };
                                 r.child(meta_chip(&format!("{lbl} {:.0}°C", t), Some(crate::brand::temp_accent(t, self.cfg.alerts.cpu_temp_c, cx)), cx))
                             })
-                            .when(latest.gpu_temp_c > 0.0, |r| {
-                                r.child(meta_chip(&format!("GPU {:.0}°C", latest.gpu_temp_c), Some(crate::brand::temp_accent(latest.gpu_temp_c, self.cfg.alerts.gpu_temp_c, cx)), cx))
+                            .when(gpu_temp_val > 0.0, |r| {
+                                r.child(meta_chip(&format!("GPU {:.0}°C", gpu_temp_val), Some(crate::brand::temp_accent(gpu_temp_val, self.cfg.alerts.gpu_temp_c, cx)), cx))
                             })
                             .when(has_health, |r| {
                                 r.child(meta_chip(
@@ -1063,7 +1062,7 @@ impl OmniStudio {
                                     .icon(IconName::ChevronRight)
                                     .label("Details")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = StudioPage::Hardware;
+                                        this.navigate_to_page(StudioPage::Hardware, cx);
                                         cx.notify();
                                     })),
                             ),

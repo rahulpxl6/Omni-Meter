@@ -906,7 +906,7 @@ fn render_inspector(
     on_cmd: InspectCmdHandler,
     cfg: &config::Config,
     cx: &App,
-) -> Div {
+) -> impl IntoElement {
     let cb_back = on_cmd.clone();
     match target {
         PaletteInspect::Process(p) => {
@@ -933,8 +933,10 @@ fn render_inspector(
             let path_for_open = p.path.clone();
 
             v_flex()
+                .id("insp-proc-scroll")
                 .flex_1()
-                .min_h_0()
+                .min_h(px(0.))
+                .overflow_y_scroll()
                 .p_4()
                 .gap_3p5()
                 .justify_between()
@@ -1120,8 +1122,10 @@ fn render_inspector(
             let cb_copy = on_cmd;
 
             v_flex()
+                .id("insp-svc-scroll")
                 .flex_1()
-                .min_h_0()
+                .min_h(px(0.))
+                .overflow_y_scroll()
                 .p_4()
                 .gap_3p5()
                 .justify_between()
@@ -1511,12 +1515,13 @@ pub struct RaycastHud {
     cfg_mtime: Option<std::time::SystemTime>,
     cmd_state: Entity<CommandState>,
     snap: BusSnapshot,
-    proc_mon: ProcessMonitor,
+    proc_mon: Option<ProcessMonitor>,
     procs: Vec<ProcessEntry>,
     app_groups: Vec<AppGroupSummary>,
     svcs: Vec<ServiceEntry>,
     inspect: Option<PaletteInspect>,
     pending_kill: Option<PendingKill>,
+    pending_focus: bool,
     icon_cache: Rc<RefCell<AppIconCache>>,
     status_msg: Option<String>,
     status_is_err: bool,
@@ -1545,12 +1550,13 @@ impl RaycastHud {
             snap,
             cfg,
             cfg_mtime: std::fs::metadata(config::config_path()).and_then(|m|m.modified()).ok(),
-            proc_mon: ProcessMonitor::default(),
+            proc_mon: None,
             procs: Vec::new(),
             app_groups: Vec::new(),
             svcs: Vec::new(),
             inspect: None,
             pending_kill: None,
+            pending_focus: false,
             icon_cache: Rc::new(RefCell::new(AppIconCache::default())),
             status_msg: None,
             status_is_err: false,
@@ -1562,16 +1568,17 @@ impl RaycastHud {
         }
     }
 
-    pub(crate) fn load_initial_results(&self, cx: &mut Context<Self>) {
+    pub(crate) fn load_initial_results(&mut self, cx: &mut Context<Self>) {
         let apps = self.snap.apps.clone();
         cx.spawn(async move |view, cx| {
             let (monitor, procs, services) = cx.background_spawn(async move {
                 let mut monitor = ProcessMonitor::default();
-                let procs = monitor.sample(&apps);
+                let mut procs = monitor.sample(&apps);
+                sort_hud_procs(&mut procs);
                 (monitor, procs, processes::list_services())
             }).await;
             let _ = view.update(cx, |this, cx| {
-                this.proc_mon = monitor;
+                this.proc_mon = Some(monitor);
                 this.app_groups = build_app_groups(&procs);
                 this.procs = procs;
                 this.svcs = services;
@@ -1580,23 +1587,32 @@ impl RaycastHud {
         }).detach();
     }
 
-    pub fn refresh_lists(&mut self) {
-        self.procs = self.proc_mon.sample(&self.snap.apps);
-        self.procs.sort_by(|a, b| {
-            let a_net = a.down_bps + a.up_bps > 128.0;
-            let b_net = b.down_bps + b.up_bps > 128.0;
-            b_net
-                .cmp(&a_net)
-                .then_with(|| b.ram_bytes.cmp(&a.ram_bytes))
-        });
-        self.app_groups = build_app_groups(&self.procs);
-        self.svcs = processes::list_services();
+    pub fn refresh_lists_async(&mut self, include_services: bool, cx: &mut Context<Self>) {
+        let Some(mut monitor) = self.proc_mon.take() else { return };
+        let apps = self.snap.apps.clone();
+        cx.spawn(async move |view, cx| {
+            let (monitor, procs, svcs) = cx.background_spawn(async move {
+                let mut procs = monitor.sample(&apps);
+                sort_hud_procs(&mut procs);
+                let svcs = include_services.then(processes::list_services);
+                (monitor, procs, svcs)
+            }).await;
+            let _ = view.update(cx, |this, cx| {
+                this.proc_mon = Some(monitor);
+                this.app_groups = build_app_groups(&procs);
+                this.procs = procs;
+                if let Some(svcs) = svcs {
+                    this.svcs = svcs;
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn update_snapshot(&mut self, snap: BusSnapshot, cx: &mut Context<Self>) {
-        let modified = std::fs::metadata(config::config_path()).and_then(|m|m.modified()).ok();
+        let modified = std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
         if modified != self.cfg_mtime {
-            let next=config::load();
+            let next = config::load();
             if self.cfg.theme != next.theme || self.cfg.custom_theme != next.custom_theme {
                 theme_engine::apply_theme(next.theme, next.custom_theme, None, cx);
             }
@@ -1605,16 +1621,7 @@ impl RaycastHud {
         }
         self.snap = snap;
         let _ = self.icon_cache.borrow_mut().drain_loaded();
-        self.procs = self.proc_mon.sample(&self.snap.apps);
-        self.procs.sort_by(|a, b| {
-            let a_net = a.down_bps + a.up_bps > 128.0;
-            let b_net = b.down_bps + b.up_bps > 128.0;
-            b_net
-                .cmp(&a_net)
-                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
-                .then_with(|| b.ram_bytes.cmp(&a.ram_bytes))
-        });
-        self.app_groups = build_app_groups(&self.procs);
+        self.refresh_lists_async(false, cx);
         cx.notify();
     }
 
@@ -1677,6 +1684,8 @@ impl RaycastHud {
                 self.status_is_err=true;
             }
             PaletteAction::Message(m) => {
+                self.cfg = config::load();
+                self.cfg_mtime = std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
                 self.status_msg = Some(m);
                 self.status_is_err = false;
             }
@@ -1714,61 +1723,84 @@ impl RaycastHud {
                 return;
             }
             PaletteAction::PinPeak => {
-                if !control::send_command(&control::open_studio_cmd(StudioPage::Overview, false)).is_ok_and(|r| r.ok) {
+                let cmd = control::open_studio_target_cmd(StudioPage::Overview, false, None, Some("pin_peak"));
+                if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
                     if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).args(["--page", "overview"]).spawn();
+                        let _ = std::process::Command::new(exe)
+                            .args(["--page", "overview", "--section", "pin_peak"])
+                            .spawn();
                     }
                 }
                 self.start_close(window, cx);
                 return;
             }
             PaletteAction::ExportHistoryCsv => {
-                let res = omnimeter_storage::open_readonly(&config::db_path())
-                    .map_err(|e| e.to_string())
-                    .and_then(|db| {
-                        let out = config::data_dir().join("omnimeter-export.csv");
-                        omnimeter_storage::export_days_csv(&db, &out)
-                            .map(|n| (n, out))
+                self.status_is_err = false;
+                self.status_msg = Some("Exporting history CSV...".into());
+                cx.spawn(async move |view, cx| {
+                    let res = cx.background_spawn(async {
+                        omnimeter_storage::open_readonly(&config::db_path())
                             .map_err(|e| e.to_string())
+                            .and_then(|db| {
+                                let out = config::data_dir().join("omnimeter-export.csv");
+                                omnimeter_storage::export_days_csv(&db, &out)
+                                    .map(|n| (n, out))
+                                    .map_err(|e| e.to_string())
+                            })
+                    }).await;
+                    let _ = view.update(cx, |this, cx| {
+                        match res {
+                            Ok((n, out)) => {
+                                this.status_msg = Some(format!("Exported {n} rows to {}", out.display()));
+                                this.status_is_err = false;
+                            }
+                            Err(e) => {
+                                this.status_msg = Some(format!("Export error: {e}"));
+                                this.status_is_err = true;
+                            }
+                        }
+                        cx.notify();
                     });
-                match res {
-                    Ok((n, out)) => {
-                        self.status_msg = Some(format!("Exported {n} rows to {}", out.display()));
-                        self.status_is_err = false;
-                    }
-                    Err(e) => {
-                        self.status_msg = Some(format!("Export error: {e}"));
-                        self.status_is_err = true;
-                    }
-                }
+                }).detach();
             }
             PaletteAction::ExportDiagnosticsJson => {
-                let out = config::data_dir().join("omnimeter-diagnostics-export.json");
-                let adapters = omnimeter_sensors::network::list_adapters();
-                let sockets = omnimeter_sensors::sockets::list_all_sockets();
-                let payload = serde_json::json!({
-                    "exported_at": chrono::Local::now().to_rfc3339(),
-                    "ping_target": self.cfg.ping_target,
-                    "adapters": adapters.iter().map(|a| serde_json::json!({
-                        "name": a.name, "description": a.description, "up": a.up,
-                        "ipv4": a.ipv4, "gateways": a.gateways, "dns_servers": a.dns_servers,
-                        "link_speed_bps": a.link_speed,
-                    })).collect::<Vec<_>>(),
-                    "socket_count": sockets.len(),
-                });
-                match serde_json::to_string_pretty(&payload)
-                    .map_err(std::io::Error::other)
-                    .and_then(|s| std::fs::write(&out, s))
-                {
-                    Ok(()) => {
-                        self.status_msg = Some(format!("Exported diagnostics to {}", out.display()));
-                        self.status_is_err = false;
-                    }
-                    Err(e) => {
-                        self.status_msg = Some(format!("Diagnostics export failed: {e}"));
-                        self.status_is_err = true;
-                    }
-                }
+                let ping_target = self.cfg.ping_target.clone();
+                self.status_is_err = false;
+                self.status_msg = Some("Exporting diagnostics JSON...".into());
+                cx.spawn(async move |view, cx| {
+                    let res = cx.background_spawn(async move {
+                        let out = config::data_dir().join("omnimeter-diagnostics-export.json");
+                        let adapters = omnimeter_sensors::network::list_adapters();
+                        let sockets = omnimeter_sensors::sockets::list_all_sockets();
+                        let payload = serde_json::json!({
+                            "exported_at": chrono::Local::now().to_rfc3339(),
+                            "ping_target": ping_target,
+                            "adapters": adapters.iter().map(|a| serde_json::json!({
+                                "name": a.name, "description": a.description, "up": a.up,
+                                "ipv4": a.ipv4, "gateways": a.gateways, "dns_servers": a.dns_servers,
+                                "link_speed_bps": a.link_speed,
+                            })).collect::<Vec<_>>(),
+                            "socket_count": sockets.len(),
+                        });
+                        serde_json::to_string_pretty(&payload)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| std::fs::write(&out, s).map_err(|e| e.to_string()))
+                            .map(|()| out)
+                    }).await;
+                    let _ = view.update(cx, |this, cx| {
+                        match res {
+                            Ok(out) => {
+                                this.status_msg = Some(format!("Exported diagnostics to {}", out.display()));
+                                this.status_is_err = false;
+                            }
+                            Err(e) => {
+                                this.status_msg = Some(format!("Diagnostics export failed: {e}"));
+                                this.status_is_err = true;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }).detach();
             }
             PaletteAction::ToggleLanExclusion | PaletteAction::ToggleQuotaUnit => {
                 let mut cfg = config::load();
@@ -2041,7 +2073,8 @@ impl RaycastHud {
                                 this.status_msg = Some(msg);
                                 this.status_is_err = false;
                                 this.inspect = None;
-                                this.refresh_lists();
+                                this.pending_focus = true;
+                                this.refresh_lists_async(true, cx);
                             }
                             Err(e) => {
                                 this.status_msg = Some(e);
@@ -2110,6 +2143,10 @@ impl RaycastHud {
 
 impl Render for RaycastHud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            self.cmd_state.update(cx, |s, cx| s.focus(window, cx));
+        }
         let (target_w, target_h) = self.cfg.palette_dimensions(false);
         let target_dims = (target_w.round() as u32, target_h.round() as u32);
         if target_dims != self.last_palette_dims {
@@ -2137,6 +2174,9 @@ impl Render for RaycastHud {
                     this.cmd_state.update(cx, |s, cx| s.focus(window, cx));
                     cx.notify();
                 }
+            }))
+            .on_action(cx.listener(|this, _: &crate::QuitStudio, window, cx| {
+                this.start_close(window, cx);
             }))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.start_close(window, cx);
@@ -2186,6 +2226,17 @@ impl Render for RaycastHud {
                 cx,
             ))
     }
+}
+
+fn sort_hud_procs(procs: &mut [ProcessEntry]) {
+    procs.sort_by(|a, b| {
+        let a_net = a.down_bps + a.up_bps > 128.0;
+        let b_net = b.down_bps + b.up_bps > 128.0;
+        b_net
+            .cmp(&a_net)
+            .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+            .then_with(|| b.ram_bytes.cmp(&a.ram_bytes))
+    });
 }
 
 #[cfg(test)]

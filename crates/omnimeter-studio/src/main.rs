@@ -675,6 +675,28 @@ impl ActivityTable {
             .flatten()
     }
 
+    fn selection_row(
+        &self,
+        selected_pid: Option<u32>,
+        selected_group: Option<&str>,
+        selected_service: Option<&str>,
+    ) -> Option<usize> {
+        match self.mode {
+            ActivityTabMode::ByApp => selected_group.and_then(|grp| {
+                self.groups
+                    .iter()
+                    .position(|g| g.name.eq_ignore_ascii_case(grp))
+            }),
+            ActivityTabMode::Services => {
+                selected_service.and_then(|svc| self.svcs.iter().position(|s| s.name == svc))
+            }
+            ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive => {
+                selected_pid.and_then(|pid| self.procs.iter().position(|p| p.pid == pid))
+            }
+            ActivityTabMode::Startup => None,
+        }
+    }
+
     fn lookup_today(&self, path: &str) -> (u64, u64) {
         self.today_app_bytes.get(&path.to_lowercase()).copied().unwrap_or_default()
     }
@@ -1084,12 +1106,14 @@ pub(crate) struct OmniStudio {
     pending_root_focus: bool,
     pending_navigation: Option<StudioPage>,
     pending_filter_pid: Option<u32>,
+    pending_pin_peak: bool,
     studio_hwnd: Option<isize>,
     window_visible: bool,
     live_points_dirty: bool,
     pending_svc_check: bool,
     bounds_dirty_at: Option<Instant>,
     pub(crate) pending_palette_focus: bool,
+    pub(crate) pending_palette_reset: bool,
     pub(crate) pending_search_focus: Option<StudioPage>,
     pub(crate) palette_cmd: Entity<CommandState>,
     pub(crate) reader: Option<BusReader>,
@@ -1208,6 +1232,7 @@ pub(crate) struct OmniStudio {
     pub(crate) battery_env: omnimeter_sensors::battery_advisor::BatteryEnvProbe,
     pub(crate) icon_cache: Rc<RefCell<AppIconCache>>,
     pub(crate) scroll: smooth_scroll::SmoothScroll,
+    pub(crate) designer_scroll: smooth_scroll::SmoothScroll,
     pub(crate) hist_apps_scroll: smooth_scroll::SmoothScroll,
     dither_tex: Arc<RenderImage>,
     prev_narrow: bool,
@@ -1341,6 +1366,12 @@ impl OmniStudio {
                 }
             }
         });
+        let sub_trace = cx.subscribe_in(&trace_input, window, |this, inp, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let host = inp.read(cx).value().to_string();
+                this.run_traceroute_async(host, cx);
+            }
+        });
 
         let sub_table = cx.subscribe_in(&activity_table, window, |this, tbl, ev: &TableEvent, window, cx| {
             match ev {
@@ -1426,6 +1457,13 @@ impl OmniStudio {
                     tbl.update(cx, |t, _| {
                         t.delegate_mut().save_column_widths(&widths_f32);
                     });
+                }
+                TableEvent::ClearSelection => {
+                    this.selected_pid = None;
+                    this.selected_service = None;
+                    this.selected_app_group = None;
+                    this.pending_kill = None;
+                    cx.notify();
                 }
                 _ => {}
             }
@@ -1590,6 +1628,7 @@ impl OmniStudio {
             root_focus,
             pending_navigation: None,
             pending_filter_pid: None,
+            pending_pin_peak: false,
             studio_hwnd,
             window_visible: !hwnd_is_hidden_or_minimized(studio_hwnd),
             live_points_dirty: false,
@@ -1597,6 +1636,7 @@ impl OmniStudio {
             bounds_dirty_at: None,
             pending_root_focus: false,
             pending_palette_focus: false,
+            pending_palette_reset: false,
             pending_search_focus: None,
             palette_cmd,
             reader: BusReader::open(),
@@ -1715,6 +1755,7 @@ impl OmniStudio {
             battery_env: Default::default(),
             icon_cache,
             scroll: smooth_scroll::SmoothScroll::new(),
+            designer_scroll: smooth_scroll::SmoothScroll::new(),
             hist_apps_scroll: smooth_scroll::SmoothScroll::new(),
             dither_tex: shader_fx::build_bayer_dither_texture(5),
             prev_narrow: is_narrow_init,
@@ -1731,6 +1772,7 @@ impl OmniStudio {
                 sub_act,
                 sub_sock,
                 sub_ping,
+                sub_trace,
                 sub_table,
                 sub_radius,
                 sub_custom_acc_hue,
@@ -1768,10 +1810,16 @@ impl OmniStudio {
                     }
                     if let Ok(mut request) = STUDIO_NAVIGATION.lock() {
                         if let Some(req) = request.take() {
-                            this.apply_nav_request(req, cx);
-                            restore_studio_hwnd(this.studio_hwnd);
-                            this.window_visible = true;
-                            cx.notify();
+                            if req.section.as_deref() == Some("close_palette") {
+                                if this.palette_open {
+                                    this.close_palette(cx);
+                                }
+                            } else {
+                                this.apply_nav_request(req, cx);
+                                restore_studio_hwnd(this.studio_hwnd);
+                                this.window_visible = true;
+                                cx.notify();
+                            }
                         }
                     }
                     if let Some(dirty_at) = this.bounds_dirty_at {
@@ -1808,6 +1856,12 @@ impl OmniStudio {
                     {
                         this.pending_svc_check = false;
                         this.refresh_service_status_async(cx);
+                    }
+                    if ticks.is_multiple_of(6)
+                        && this.cfg.limits.any()
+                        && this.quota_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                    {
+                        this.refresh_quota_usage();
                     }
                     if ticks.is_multiple_of(6) && this.page == StudioPage::Diagnostics {
                         this.refresh_diagnostics(cx);
@@ -1888,6 +1942,27 @@ impl OmniStudio {
                 }
                 this.proc_sparklines.retain(|pid, _| live_pids.contains(pid));
                 this.proc_snapshot = procs.clone();
+                if let Some(svc) = &this.selected_service {
+                    if !this.svc_snapshot.iter().any(|s| s.name == *svc) {
+                        this.selected_service = None;
+                    }
+                }
+                if let Some(grp) = &this.selected_app_group {
+                    if !this.app_groups.iter().any(|g| g.name.eq_ignore_ascii_case(grp)) {
+                        this.selected_app_group = None;
+                    }
+                }
+                if let Some(pid) = this.selected_pid {
+                    if !live_pids.contains(&pid) {
+                        this.selected_pid = this.selected_app_group.as_deref().and_then(|grp| {
+                            this.proc_snapshot
+                                .iter()
+                                .filter(|p| p.name.eq_ignore_ascii_case(grp))
+                                .max_by_key(|p| p.ram_bytes)
+                                .map(|p| p.pid)
+                        });
+                    }
+                }
                 let services = this.svc_snapshot.clone();
                 let today_bytes = this.today_app_bytes.clone();
                 this.activity_table.update(cx, |t, cx| {
@@ -1908,6 +1983,16 @@ impl OmniStudio {
                         t.refresh(cx);
                     } else {
                         cx.notify();
+                    }
+                    let want_row = t.delegate().selection_row(
+                        this.selected_pid,
+                        this.selected_app_group.as_deref(),
+                        this.selected_service.as_deref(),
+                    );
+                    match want_row {
+                        Some(ix) if t.selected_row() != Some(ix) => t.set_selected_row(ix, cx),
+                        None if t.selected_row().is_some() => t.clear_selection(cx),
+                        _ => {}
                     }
                 });
                 cx.notify();
@@ -1994,16 +2079,31 @@ impl OmniStudio {
     }
 
     fn open_palette_with(&mut self, inspect: Option<PaletteInspect>, cx: &mut Context<Self>) {
+        // Close any standalone floating Command HUD so only one palette appears at a time.
+        unsafe {
+            let hud_title = windows::core::HSTRING::from(HUD_WINDOW_TITLE);
+            if let Ok(existing) = FindWindowW(None, &hud_title) {
+                if !existing.is_invalid() && IsWindowVisible(existing).as_bool() {
+                    let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
         if self.palette_open && inspect.is_none() {
             self.pending_palette_focus = true;
             cx.notify();
             return;
         }
+        let fresh_open = !self.palette_open;
         self.palette_open = true;
-        self.status_is_err = false;
+        if fresh_open && inspect.is_none() {
+            self.status_toast = None;
+            self.status_is_err = false;
+            self.pending_palette_reset = true;
+        } else if inspect.is_none() {
+            self.pending_palette_focus = true;
+        }
         self.palette_inspect = inspect;
         self.pending_root_focus = false;
-        self.pending_palette_focus = self.palette_inspect.is_none();
 
         let needs_refresh = self.proc_snapshot.is_empty()
             || self.svc_snapshot.is_empty()
@@ -2033,6 +2133,7 @@ impl OmniStudio {
         self.palette_open = false;
         self.pending_kill = None;
         self.pending_palette_focus = false;
+        self.pending_palette_reset = false;
         self.pending_root_focus = true;
         cx.notify();
     }
@@ -2167,20 +2268,8 @@ impl OmniStudio {
                 self.close_palette(cx);
             }
             PaletteAction::PinPeak => {
-                let peak_ix = self
-                    .points
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
-                    .max_by(|(_, a), (_, b)| {
-                        let ta = a.down_mb.max(0.0) + a.up_mb.max(0.0);
-                        let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
-                        ta.total_cmp(&tb)
-                    })
-                    .map(|(i, _)| i);
-                if let Some(ix) = peak_ix {
-                    self.pin_chart_index(ix);
-                    self.navigate_to_page(StudioPage::Overview, cx);
+                self.navigate_to_page(StudioPage::Overview, cx);
+                if self.pin_peak_traffic() {
                     self.status_toast = Some("Pinned peak traffic interval on Live Monitor".into());
                     self.status_is_err = false;
                 } else {
@@ -2190,11 +2279,11 @@ impl OmniStudio {
                 self.close_palette(cx);
             }
             PaletteAction::ExportHistoryCsv => {
-                self.export_history_csv();
+                self.export_history_csv(cx);
                 self.close_palette(cx);
             }
             PaletteAction::ExportDiagnosticsJson => {
-                self.export_diagnostics_json();
+                self.export_diagnostics_json(cx);
                 self.close_palette(cx);
             }
             PaletteAction::ToggleLanExclusion => {
@@ -2430,9 +2519,8 @@ impl OmniStudio {
             PaletteInspectCmd::FilterInActivity(pid) => {
                 self.close_palette(cx);
                 self.palette_inspect = None;
-                self.page = StudioPage::Activity;
                 self.activity_mode = ActivityTabMode::AllProcesses;
-                self.selected_pid = Some(pid);
+                self.selected_app_group = None;
                 self.selected_service = None;
                 self.activity_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
                 self.activity_table.update(cx, |t, cx| {
@@ -2440,7 +2528,8 @@ impl OmniStudio {
                     t.delegate_mut().set_filter(pid.to_string());
                     t.refresh(cx);
                 });
-                self.refresh_activity_snapshot(cx);
+                self.navigate_to_page(StudioPage::Activity, cx);
+                self.selected_pid = Some(pid);
             }
             PaletteInspectCmd::ControlService { name, action } => {
                 self.status_is_err = false;
@@ -2683,12 +2772,29 @@ impl OmniStudio {
                 if self.cfg.start_with_windows != previous.start_with_windows {
                     omnimeter_core::sys::set_autostart(self.cfg.start_with_windows);
                 }
-                let reply=control::send_command(&ControlCommand::ReloadConfig{history_changed:false});
-                self.status_is_err=false;
-                if !reply.is_ok_and(|r|r.ok) {
-                    self.status_toast=Some("Settings saved. The agent will load them when it is available.".into());
-                }
+                self.status_is_err = false;
                 theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
+                cx.spawn(async move |this, cx| {
+                    let ok = cx
+                        .background_spawn(async {
+                            control::send_command(&ControlCommand::ReloadConfig {
+                                history_changed: false,
+                            })
+                            .is_ok_and(|r| r.ok)
+                        })
+                        .await;
+                    if !ok {
+                        let _ = this.update(cx, |this, cx| {
+                            this.status_is_err = false;
+                            this.status_toast = Some(
+                                "Settings saved. The agent will load them when it is available."
+                                    .into(),
+                            );
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Err(e) => {
                 let edited=self.cfg.clone();
@@ -2905,50 +3011,46 @@ impl OmniStudio {
 
     pub(crate) fn jump_to_activity_app(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         let q = query.trim().to_string();
-        self.page = StudioPage::Activity;
         self.activity_mode = ActivityTabMode::AllProcesses;
         self.selected_pid = None;
         self.selected_service = None;
-        self.pending_kill = None;
-        self.scroll.reset();
+        self.selected_app_group = None;
         self.activity_search.update(cx, |inp, cx| inp.set_value(q.clone(), window, cx));
         self.activity_table.update(cx, |t, cx| {
+            t.clear_selection(cx);
             t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
             t.delegate_mut().set_filter(q);
             t.refresh(cx);
         });
-        self.refresh_activity_snapshot(cx);
+        self.navigate_to_page(StudioPage::Activity, cx);
         cx.notify();
     }
 
     pub(crate) fn jump_to_diagnostics_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = StudioPage::Diagnostics;
         self.socket_filter = SocketFilter::All;
         self.selected_socket = None;
-        self.scroll.reset();
         self.socket_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
-        self.refresh_diagnostics(cx);
+        self.navigate_to_page(StudioPage::Diagnostics, cx);
         cx.notify();
     }
 
     pub(crate) fn open_activity_sorted(&mut self, sort_col: AppSortCol, cx: &mut Context<Self>) {
-        self.page = StudioPage::Activity;
         self.activity_mode = ActivityTabMode::AllProcesses;
         self.selected_pid = None;
         self.selected_service = None;
-        self.pending_kill = None;
-        self.scroll.reset();
+        self.selected_app_group = None;
         let procs = self.proc_snapshot.clone();
         let groups = self.app_groups.clone();
         let svcs = self.svc_snapshot.clone();
         self.activity_table.update(cx, |t, cx| {
+            t.clear_selection(cx);
             let d = t.delegate_mut();
             d.set_mode(ActivityTabMode::AllProcesses);
             d.set_sort(sort_col, ColumnSort::Descending);
             d.set_data(procs, groups, svcs);
             t.refresh(cx);
         });
-        self.refresh_activity_snapshot(cx);
+        self.navigate_to_page(StudioPage::Activity, cx);
         cx.notify();
     }
 
@@ -3115,6 +3217,14 @@ impl OmniStudio {
         let others: Vec<_> = sorted.into_iter().skip(1).collect();
         Some(
             hairline_panel(cx)
+                .id("quota-banner")
+                .cursor_pointer()
+                .hover(|s| s.border_color(cx.theme().foreground.opacity(0.28)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_section = pages::SettingsSection::Quotas;
+                    this.navigate_to_page(StudioPage::Settings, cx);
+                    cx.notify();
+                }))
                 .px_4()
                 .py_3()
                 .gap_2()
@@ -3166,87 +3276,118 @@ impl OmniStudio {
         )
     }
 
-    fn export_history_csv(&mut self) {
-        if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
-            let out = config::data_dir().join("omnimeter-export.csv");
-            match tsdb::export_days_csv(&db, &out) {
-                Ok(n) => {
-                    self.status_is_err = false;
-                    self.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
+    fn export_history_csv(&mut self, cx: &mut Context<Self>) {
+        self.status_is_err = false;
+        self.status_toast = Some("Exporting history CSV...".into());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async {
+                    tsdb::open_readonly(&config::db_path())
+                        .map_err(|e| e.to_string())
+                        .and_then(|db| {
+                            let out = config::data_dir().join("omnimeter-export.csv");
+                            tsdb::export_days_csv(&db, &out)
+                                .map(|n| (n, out))
+                                .map_err(|e| e.to_string())
+                        })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((n, out)) => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Export error: {e}"));
+                    }
                 }
-                Err(e) => {
-                    self.status_is_err = true;
-                    self.status_toast = Some(format!("Export error: {e}"));
-                }
-            }
-        } else {
-            self.status_is_err = true;
-            self.status_toast = Some("Telemetry database unavailable for export".into());
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn export_diagnostics_json(&mut self) {
-        let out = config::data_dir().join("omnimeter-diagnostics-export.json");
-        let adapters = if self.adapters.is_empty() {
-            network::list_adapters()
-        } else {
-            self.adapters.clone()
-        };
-        let sockets = if self.sockets.is_empty() {
-            sockets::list_all_sockets()
-        } else {
-            self.sockets.clone()
-        };
-        let payload = serde_json::json!({
-            "exported_at": Local::now().to_rfc3339(),
-            "ping_target": self.cfg.ping_target,
-            "adapters": adapters.iter().map(|a| serde_json::json!({
-                "name": a.name,
-                "description": a.description,
-                "up": a.up,
-                "ipv4": a.ipv4,
-                "gateways": a.gateways,
-                "dns_servers": a.dns_servers,
-                "link_speed_bps": a.link_speed,
-            })).collect::<Vec<_>>(),
-            "socket_count": sockets.len(),
-            "sockets": sockets.iter().take(256).map(|s| serde_json::json!({
-                "proto": format!("{:?}", s.proto),
-                "local": format!("{}:{}", s.local_addr, s.local_port),
-                "remote": format!("{}:{}", s.remote_addr, s.remote_port),
-                "state": format!("{:?}", s.state),
-                "pid": s.pid,
-                "process": self.pid_names.get(&s.pid),
-            })).collect::<Vec<_>>(),
-        });
-        match serde_json::to_string_pretty(&payload)
-            .map_err(std::io::Error::other)
-            .and_then(|s| std::fs::write(&out, s))
-        {
-            Ok(()) => {
-                self.status_is_err = false;
-                self.status_toast = Some(format!("Exported diagnostics to {}", out.display()));
-            }
-            Err(e) => {
-                self.status_is_err = true;
-                self.status_toast = Some(format!("Diagnostics export failed: {e}"));
-            }
-        }
+    fn export_diagnostics_json(&mut self, cx: &mut Context<Self>) {
+        let ping_target = self.cfg.ping_target.clone();
+        let pid_names = self.pid_names.clone();
+        let cached_adapters = self.adapters.clone();
+        let cached_sockets = self.sockets.clone();
+        self.status_is_err = false;
+        self.status_toast = Some("Exporting diagnostics JSON...".into());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let out = config::data_dir().join("omnimeter-diagnostics-export.json");
+                    let adapters = if cached_adapters.is_empty() {
+                        network::list_adapters()
+                    } else {
+                        cached_adapters
+                    };
+                    let sockets = if cached_sockets.is_empty() {
+                        sockets::list_all_sockets()
+                    } else {
+                        cached_sockets
+                    };
+                    let payload = serde_json::json!({
+                        "exported_at": Local::now().to_rfc3339(),
+                        "ping_target": ping_target,
+                        "adapters": adapters.iter().map(|a| serde_json::json!({
+                            "name": a.name,
+                            "description": a.description,
+                            "up": a.up,
+                            "ipv4": a.ipv4,
+                            "gateways": a.gateways,
+                            "dns_servers": a.dns_servers,
+                            "link_speed_bps": a.link_speed,
+                        })).collect::<Vec<_>>(),
+                        "socket_count": sockets.len(),
+                        "sockets": sockets.iter().take(256).map(|s| serde_json::json!({
+                            "proto": format!("{:?}", s.proto),
+                            "local": format!("{}:{}", s.local_addr, s.local_port),
+                            "remote": format!("{}:{}", s.remote_addr, s.remote_port),
+                            "state": format!("{:?}", s.state),
+                            "pid": s.pid,
+                            "process": pid_names.get(&s.pid),
+                        })).collect::<Vec<_>>(),
+                    });
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| std::fs::write(&out, s).map_err(|e| e.to_string()))
+                        .map(|()| out)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(out) => {
+                        this.status_is_err = false;
+                        this.status_toast =
+                            Some(format!("Exported diagnostics to {}", out.display()));
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Diagnostics export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn jump_to_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = StudioPage::Activity;
         self.activity_mode = ActivityTabMode::AllProcesses;
-        self.selected_pid = Some(pid);
         self.selected_service = None;
-        self.scroll.reset();
+        self.selected_app_group = None;
         self.activity_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
         self.activity_table.update(cx, |t, cx| {
             t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
             t.delegate_mut().set_filter(pid.to_string());
             t.refresh(cx);
         });
-        self.refresh_activity_snapshot(cx);
+        self.navigate_to_page(StudioPage::Activity, cx);
+        self.selected_pid = Some(pid);
         cx.notify();
     }
 
@@ -3319,6 +3460,26 @@ impl OmniStudio {
         });
     }
 
+    fn pin_peak_traffic(&mut self) -> bool {
+        let peak_ix = self
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
+            .max_by(|(_, a), (_, b)| {
+                let ta = a.down_mb.max(0.0) + a.up_mb.max(0.0);
+                let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
+                ta.total_cmp(&tb)
+            })
+            .map(|(i, _)| i);
+        if let Some(ix) = peak_ix {
+            self.pin_chart_index(ix);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn open_pinned_spike_in_history(&mut self, cx: &mut Context<Self>) {
         let pinned_label = self.pinned_spike.as_ref().map(|s| s.label.clone());
         let (date, hour) = self
@@ -3327,24 +3488,21 @@ impl OmniStudio {
             .and_then(|s| Local.timestamp_millis_opt(s.ts_ms).single())
             .map(|dt| (dt.date_naive(), Some(dt.hour())))
             .unwrap_or_else(|| (Local::now().date_naive(), None));
-        self.page = StudioPage::History;
         self.hist_scale = HistScale::Day;
         self.hist_anchor = date;
         self.hist_pinned_hour = hour;
+        self.hist_hour_apps.clear();
         self.hist_selected_app = None;
         self.hist_app_series.clear();
         self.hist_apps_scroll.reset();
-        self.scroll.reset();
-        self.pending_svc_check = false;
-        self.refresh_service_status_async(cx);
-        self.refresh_quota_usage();
-        self.reload_history();
+        self.navigate_to_page(StudioPage::History, cx);
         if let (Some(hr), Some(lbl)) = (hour, pinned_label) {
             self.status_is_err = false;
             self.status_toast = Some(format!(
                 "Inspecting {hr:02}:00–{hr:02}:59 in History from pinned {lbl} spike"
             ));
         }
+        cx.notify();
     }
 
     pub(crate) fn is_ui_visible(&self) -> bool {
@@ -3378,6 +3536,9 @@ impl OmniStudio {
     }
 
     pub(crate) fn capture_window_bounds(&mut self, window: &Window) -> bool {
+        if hwnd_is_hidden_or_minimized(self.studio_hwnd) || window.is_maximized() {
+            return false;
+        }
         let Some(rect) = window_restore_rect(window) else { return false };
         if self.cfg.studio_bounds == Some(rect) {
             return false;
@@ -3403,6 +3564,11 @@ impl OmniStudio {
         let Some(sec) = req.section.as_deref() else { return };
         let key = sec.trim().to_ascii_lowercase();
         match req.page {
+            StudioPage::Overview => {
+                if key == "pin_peak" {
+                    self.pending_pin_peak = true;
+                }
+            }
             StudioPage::Settings => {
                 self.settings_section = match key.as_str() {
                     "monitoring" | "alerts" => pages::SettingsSection::Monitoring,
@@ -3911,6 +4077,17 @@ impl Render for OmniStudio {
             self.navigate_to_page(page, cx);
             window.activate_window();
         }
+        if self.pending_pin_peak {
+            self.pending_pin_peak = false;
+            self.poll_bus(cx);
+            if self.pin_peak_traffic() {
+                self.status_toast = Some("Pinned peak traffic interval on Live Monitor".into());
+                self.status_is_err = false;
+            } else {
+                self.status_toast = Some("No traffic samples to pin yet".into());
+                self.status_is_err = true;
+            }
+        }
         if let Some(pid) = self.pending_filter_pid.take() {
             let pid_text = pid.to_string();
             if self.page == StudioPage::Diagnostics {
@@ -3921,6 +4098,7 @@ impl Render for OmniStudio {
                 self.activity_mode = ActivityTabMode::AllProcesses;
                 self.selected_pid = Some(pid);
                 self.selected_service = None;
+                self.selected_app_group = None;
                 self.activity_search.update(cx, |s, cx| s.set_value(pid_text.clone(), window, cx));
                 self.activity_table.update(cx, |t, cx| {
                     t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
@@ -3935,13 +4113,17 @@ impl Render for OmniStudio {
             let next_t = self.cfg.ping_target.clone();
             self.ping_input.update(cx, |s, cx| s.set_value(next_t, window, cx));
         }
-        if self.pending_palette_focus {
+        if self.pending_palette_reset {
+            self.pending_palette_reset = false;
             self.pending_palette_focus = false;
             self.palette_cmd.update(cx, |s, cx| {
                 s.set_query("", window, cx);
                 s.set_selected_index(None, window, cx);
                 s.focus(window, cx);
             });
+        } else if self.pending_palette_focus {
+            self.pending_palette_focus = false;
+            self.palette_cmd.update(cx, |s, cx| s.focus(window, cx));
         }
         if self.pending_root_focus {
             self.pending_root_focus = false;
@@ -4131,6 +4313,7 @@ impl Render for OmniStudio {
                         || this.activity_search.focus_handle(cx).is_focused(window)
                         || this.socket_search.focus_handle(cx).is_focused(window)
                         || this.ping_input.focus_handle(cx).is_focused(window)
+                        || this.trace_input.focus_handle(cx).is_focused(window)
                         || this.custom_accent_hex.focus_handle(cx).is_focused(window)
                         || this.custom_secondary_hex.focus_handle(cx).is_focused(window)
                         || this.custom_surface_hex.focus_handle(cx).is_focused(window);
@@ -4142,6 +4325,14 @@ impl Render for OmniStudio {
                         }
                     }
                 }
+            }))
+            .on_action(cx.listener(|this, _: &QuitStudio, window, cx| {
+                this.capture_window_bounds(window);
+                this.persist_studio_ui_prefs();
+                if !this.cfg.keep_background_on_close {
+                    shutdown_all_processes();
+                }
+                cx.quit();
             }))
             .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
                 this.toggle_palette(cx);
@@ -4211,18 +4402,28 @@ impl Render for OmniStudio {
                     cx.notify();
                 } else if this.selected_pid.is_some()
                     || this.selected_service.is_some()
+                    || this.selected_app_group.is_some()
                     || this.selected_socket.is_some()
                     || this.pinned_spike.is_some()
                     || this.hist_pinned_hour.is_some()
                 {
                     this.selected_pid = None;
                     this.selected_service = None;
+                    this.selected_app_group = None;
                     this.selected_socket = None;
                     this.pinned_spike = None;
                     this.hist_pinned_hour = None;
+                    this.activity_table.update(cx, |t, cx| t.clear_selection(cx));
                     cx.notify();
                 } else if this.page == StudioPage::Activity && !this.activity_search.read(cx).value().is_empty() {
                     this.activity_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    this.activity_table.update(cx, |t, cx| {
+                        if t.delegate_mut().set_filter(String::new()) {
+                            t.refresh(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    });
                     window.focus(&this.root_focus, cx);
                     cx.notify();
                 } else if this.page == StudioPage::Diagnostics && !this.socket_search.read(cx).value().is_empty() {
@@ -4319,11 +4520,11 @@ impl Render for OmniStudio {
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .when(vw >= 1040.0 && (hdr_quota.is_some() || hdr_today.is_some()), |bar| {
+                            .when(vw >= 1040.0 && (hdr_quota.is_some() || hdr_today.is_some()), |mut bar| {
                                 if let Some(q) = hdr_quota {
                                     let pct = (q.fraction() * 100.0).clamp(0.0, 999.0);
                                     let q_col = if pct >= 95.0 { cx.theme().red } else { cx.theme().yellow };
-                                    bar.child(
+                                    bar = bar.child(
                                         h_flex()
                                             .id("hdr-quota-pill")
                                             .h(px(22.))
@@ -4353,9 +4554,10 @@ impl Render for OmniStudio {
                                                     .text_color(q_col)
                                                     .child(format!("Quota {pct:.0}%")),
                                             ),
-                                    )
-                                } else if let Some(today) = hdr_today {
-                                    bar.child(
+                                    );
+                                }
+                                if let Some(today) = hdr_today {
+                                    bar = bar.child(
                                         h_flex()
                                             .id("hdr-today-pill")
                                             .h(px(22.))
@@ -4383,10 +4585,9 @@ impl Render for OmniStudio {
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(format!("Today {today}")),
                                             ),
-                                    )
-                                } else {
-                                    bar
+                                    );
                                 }
+                                bar
                             })
                             .child(
                                 Button::new("hdr-hud")
@@ -4635,8 +4836,7 @@ impl Render for OmniStudio {
                                         Tooltip::new(if fresh { "Live Sync · Click for Network & Ping" } else { "Standby · Click for Network & Ping" }).build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.page = StudioPage::Diagnostics;
-                                        this.refresh_diagnostics(cx);
+                                        this.navigate_to_page(StudioPage::Diagnostics, cx);
                                         cx.notify();
                                     }))
                                     .child(
@@ -4675,9 +4875,22 @@ impl Render for OmniStudio {
                                     .border_color(cx.theme().border.opacity(0.75 * card_alpha))
                                     .child(
                                         h_flex()
+                                            .id("rail-diag-btn")
+                                            .cursor_pointer()
+                                            .rounded_md()
+                                            .px_1()
+                                            .py_0p5()
                                             .pb_1p5()
                                             .border_b_1()
                                             .border_color(cx.theme().border.opacity(0.55))
+                                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Open Network & Ping").build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.navigate_to_page(StudioPage::Diagnostics, cx);
+                                                cx.notify();
+                                            }))
                                             .justify_between()
                                             .items_center()
                                             .child(
@@ -4753,9 +4966,22 @@ impl Render for OmniStudio {
                                     })
                                     .child(
                                         h_flex()
+                                            .id("rail-hist-btn")
+                                            .cursor_pointer()
+                                            .rounded_md()
+                                            .px_1()
+                                            .py_0p5()
                                             .pt_1p5()
                                             .border_t_1()
                                             .border_color(cx.theme().border.opacity(0.55))
+                                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Open Usage History").build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.navigate_to_page(StudioPage::History, cx);
+                                                cx.notify();
+                                            }))
                                             .justify_between()
                                             .gap_1p5()
                                             .text_size(px(10.5))
@@ -5015,7 +5241,7 @@ fn clamp_rect_to_displays(
     displays: &[(i32, i32, i32, i32)],
 ) -> Option<(i32, i32, i32, i32)> {
     let (sx, sy, sw, sh) = saved;
-    if sw < 640 || sh < 520 || displays.is_empty() {
+    if sw < 320 || sh < 240 || displays.is_empty() {
         return None;
     }
     let sx2 = sx.saturating_add(sw);
@@ -5035,8 +5261,10 @@ fn clamp_rect_to_displays(
             (area > 0, area, -dist_sq)
         })?;
     let (vx, vy, vw, vh) = target;
-    let w = sw.clamp(640, vw.max(640));
-    let h = sh.clamp(520, vh.max(520));
+    let min_w = vw.min(640);
+    let min_h = vh.min(520);
+    let w = sw.clamp(min_w, vw);
+    let h = sh.clamp(min_h, vh);
     let x = sx.clamp(vx, vx.saturating_add((vw - w).max(0)));
     let y = sy.clamp(vy, vy.saturating_add((vh - h).max(0)));
     Some((x, y, w, h))
@@ -5175,12 +5403,6 @@ fn main() {
             KeyBinding::new("ctrl-7", SwitchTab7, None),
             KeyBinding::new("ctrl-f", FocusSearch, None),
         ]);
-        cx.on_action(|_: &QuitStudio, cx: &mut App| {
-            if !config::load().keep_background_on_close {
-                shutdown_all_processes();
-            }
-            cx.quit();
-        });
 
         if is_hud {
             unsafe {
@@ -5338,6 +5560,11 @@ mod tests {
         // Oversized window shrinks into work area while respecting minimums
         let shrunk = clamp_rect_to_displays((-200, -100, 2600, 1600), &displays).unwrap();
         assert_eq!(shrunk, (0, 0, 1920, 1032));
+
+        // High-DPI small screen shorter than 520dp clamps height inside display rather than overflowing
+        let tiny_displays = [(0, 0, 900, 480)];
+        let tiny = clamp_rect_to_displays((40, 40, 1240, 820), &tiny_displays).unwrap();
+        assert_eq!(tiny, (0, 0, 900, 480));
     }
 
     #[test]
@@ -5414,5 +5641,11 @@ mod tests {
         table.set_mode(ActivityTabMode::ByApp);
         assert!(table.columns[5].width.as_f32() >= 188.0);
         assert!(table.columns[7].width.as_f32() >= 112.0);
+        assert_eq!(
+            table.selection_row(None, Some("language_server_windows_x64.exe"), None),
+            Some(0)
+        );
+        table.set_mode(ActivityTabMode::AllProcesses);
+        assert_eq!(table.selection_row(Some(4202), None, None), Some(1));
     }
 }

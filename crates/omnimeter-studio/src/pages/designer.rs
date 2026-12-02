@@ -9,11 +9,12 @@ use crate::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::slider::{Slider, SliderValue};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, ClipboardItem, Context, Div, IntoElement, ParentElement, Styled};
+use gpui_kit::{div, px, ClipboardItem, Context, Div, IntoElement, ParentElement, ScrollEvent, Styled};
 use omnimeter_core::config::{
     self, CustomTheme, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
     PillProfilePreset, PillShadow, PillShape, PillSpacing, Placement, ThemePreset, FONT_CHOICES,
@@ -1116,16 +1117,27 @@ impl OmniStudio {
             );
 
         let body_scroll = div()
-            .id("designer-body-scroll")
+            .relative()
             .flex_1()
             .min_h(px(180.))
             .w_full()
-            .overflow_y_scroll()
             .child(
-                v_flex()
-                    .w_full()
-                    .pb_6()
-                    .gap(gap)
+                div()
+                    .id("designer-body-scroll")
+                    .size_full()
+                    .track_scroll(&self.designer_scroll.handle)
+                    .overflow_y_scroll()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        if this.cfg.animations {
+                            this.designer_scroll.on_wheel(ev, window, cx, |s| &mut s.designer_scroll);
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .pr(px(12.))
+                            .pb_6()
+                            .gap(gap)
                     .when(self.pill_studio_tab == 0, |view| view.child(presets_bar).child(self.pill_appearance_panel(cx)))
                     .when(self.pill_studio_tab == 2, |view| {
                         view.child(
@@ -1173,6 +1185,15 @@ impl OmniStudio {
                             v_flex().gap(gap).child(chips_panel).child(fx_panel).into_any_element()
                         })
                     }),
+                    ),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::new(&self.designer_scroll.handle)
+                        .id("designer-scrollbar")
+                        .axis(ScrollbarAxis::Vertical)
+                        .viewport_from_layout(),
+                ),
             );
 
         v_flex()
@@ -1242,16 +1263,25 @@ impl OmniStudio {
                                                 })),
                                         )
                                     })
-                                    .child(
-                                        Button::new("sim-theme-btn")
-                                            .xsmall()
-                                            .outline()
-                                            .label(if sim_dark { "Pill: Dark" } else { "Pill: Light" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.designer_preview_dark = !this.designer_preview_dark;
-                                                cx.notify();
-                                            })),
-                                    )
+                                    .when(!is_floating || self.cfg.theme == ThemePreset::System, |bar| {
+                                        let sim_label = if !is_floating {
+                                            if sim_dark { "Taskbar: Dark" } else { "Taskbar: Light" }
+                                        } else if sim_dark {
+                                            "System: Dark"
+                                        } else {
+                                            "System: Light"
+                                        };
+                                        bar.child(
+                                            Button::new("sim-theme-btn")
+                                                .xsmall()
+                                                .outline()
+                                                .label(sim_label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.designer_preview_dark = !this.designer_preview_dark;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .when(is_floating, |bar| {
                                         bar.child(
                                             Button::new("pill-preview-backdrop")
@@ -1364,8 +1394,11 @@ impl OmniStudio {
                 div().flex_shrink_0().child(
                     TabBar::new("pill-studio-sections").segmented().selected_index(self.pill_studio_tab)
                         .on_click(cx.listener(|this, tab: &usize, _, cx| {
-                            this.pill_studio_tab = *tab;
-                            cx.notify();
+                            if this.pill_studio_tab != *tab {
+                                this.pill_studio_tab = *tab;
+                                this.designer_scroll.reset();
+                                cx.notify();
+                            }
                         }))
                         .child(Tab::new().label("Appearance"))
                         .child(Tab::new().label("Metrics & layout"))

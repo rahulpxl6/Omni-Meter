@@ -86,6 +86,7 @@ pub const WM_APP_QUIT: u32 = WM_APP + 3;
 pub const WM_APP_WIDGET: u32 = WM_APP + 4;
 pub const WM_APP_TOGGLE_OSD: u32 = WM_APP + 5;
 pub const WM_APP_TEST_ALERT: u32 = WM_APP + 6;
+pub const WM_APP_ALERT_CLICK: u32 = WM_APP + 14;
 const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
 const WM_APP_SAMPLE: u32 = WM_APP + 7;
 const WM_APP_TASKBAR_LAYOUT: u32 = WM_APP + 13;
@@ -448,8 +449,12 @@ impl Agent {
             OsdShortcut::Off => None,
         };
         if let Some(m) = osd_mod {
-            if unsafe { RegisterHotKey(self.hwnd, HOTKEY_OSD_ID, m | MOD_NOREPEAT, b'O' as u32) }.is_ok() {
-                self.osd_shortcut_registered = true;
+            match unsafe { RegisterHotKey(self.hwnd, HOTKEY_OSD_ID, m | MOD_NOREPEAT, b'O' as u32) } {
+                Ok(()) => self.osd_shortcut_registered = true,
+                Err(error) => sys::log(&format!(
+                    "Performance overlay shortcut {} unavailable: {error}",
+                    self.cfg.osd_shortcut.label()
+                )),
             }
         }
     }
@@ -695,22 +700,24 @@ impl Agent {
                 });
             }
             if self.high_cpu_secs >= self.cfg.alerts.sustained_secs && cooldown_ready(&self.alert_cooldowns, "cpu_sustained") {
-                let top = traffic.live.iter().max_by(|a, b| {
-                    (a.disk_bps + a.down_bps + a.up_bps).total_cmp(&(b.disk_bps + b.down_bps + b.up_bps))
-                });
-                let (hog_pid, hog_name) = top
-                    .map(|a| (a.pid, a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key).to_string()))
-                    .unwrap_or((0, String::new()));
-                let detail = if !hog_name.is_empty() {
-                    format!(
-                        "CPU >= {:.0}% for {}s · {hog_name} (PID {hog_pid})",
-                        self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
-                    )
-                } else {
-                    format!(
-                        "CPU >= {:.0}% for {}s",
-                        self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
-                    )
+                let top = pick_top_cpu_app(&traffic.live);
+                let (hog_pid, hog_name, detail) = match top {
+                    Some((pid, name, pct)) => (
+                        pid,
+                        name.clone(),
+                        format!(
+                            "CPU >= {:.0}% for {}s · {name} ({pct:.0}% · PID {pid})",
+                            self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
+                        ),
+                    ),
+                    None => (
+                        0,
+                        String::new(),
+                        format!(
+                            "CPU >= {:.0}% for {}s",
+                            self.cfg.alerts.cpu_sustained_pct, self.high_cpu_secs
+                        ),
+                    ),
                 };
                 candidates.push(AlertCandidate {
                     key: "cpu_sustained",
@@ -1237,6 +1244,11 @@ impl Agent {
         self.open_studio_target(page, hud, None, None);
     }
 
+    fn open_last_alert_target(&self) {
+        let (page, section) = self.last_alert_target.unwrap_or((StudioPage::Overview, None));
+        self.open_studio_target(page, false, None, section);
+    }
+
     fn open_studio_target(
         &self,
         page: StudioPage,
@@ -1244,15 +1256,23 @@ impl Agent {
         filter_pid: Option<u32>,
         section: Option<&str>,
     ) {
-        {
+        if hud {
             unsafe {
                 if let Ok(existing) = FindWindowW(None, w!("OmniMeter Command HUD")) {
                     if !existing.is_invalid() && IsWindowVisible(existing).as_bool() {
                         let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
-                        if hud { return; }
+                        return;
                     }
                 }
             }
+            // Dismiss Studio's in-window palette without stealing focus when the Command HUD opens.
+            std::thread::spawn(|| {
+                let _ = control::request_studio_target(&control::StudioNavRequest {
+                    page: StudioPage::Overview,
+                    filter_pid: None,
+                    section: Some("close_palette".to_string()),
+                });
+            });
         }
         if !hud
             && control::request_studio_target(&control::StudioNavRequest {
@@ -1442,10 +1462,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     with(|a| a.open_studio(StudioPage::Overview, true));
                 }
                 NIN_BALLOONUSERCLICK => {
-                    with(|a| {
-                        let (page, section) = a.last_alert_target.unwrap_or((StudioPage::Overview, None));
-                        a.open_studio_target(page, false, None, section);
-                    });
+                    with(|a| a.open_last_alert_target());
                 }
                 WM_CONTEXTMENU => {
                     let x = wp.0 as u16 as i16 as i32;
@@ -1551,6 +1568,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }),
                 _ => None,
             };
+            LRESULT(0)
+        }
+        WM_APP_ALERT_CLICK => {
+            with(|a| a.open_last_alert_target());
             LRESULT(0)
         }
         WM_APP_RELOAD => {
@@ -1659,7 +1680,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
-    let Some((mut cfg, shortcut_registered)) = with(|a| (a.cfg.clone(), a.palette_shortcut_registered)) else { return };
+    let Some((mut cfg, shortcut_registered, osd_shortcut_registered)) =
+        with(|a| (a.cfg.clone(), a.palette_shortcut_registered, a.osd_shortcut_registered))
+    else { return };
     let original=cfg.clone();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -1680,7 +1703,9 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         };
 
         add_to(menu, 2, "Command Palette", None);
-        if cfg.palette_shortcut != PaletteShortcut::Off && !shortcut_registered {
+        if (cfg.palette_shortcut != PaletteShortcut::Off && !shortcut_registered)
+            || (cfg.osd_shortcut != OsdShortcut::Off && !osd_shortcut_registered)
+        {
             add_to(menu, 17, "Shortcut unavailable", None);
         }
         add_to(menu, 1, "Open Studio", None);
@@ -1978,10 +2003,15 @@ fn main() {
                 let original=config::load();
                 let mut edited=original.clone();
                 edited.show_osd = !edited.show_osd;
+                let msg = if edited.show_osd {
+                    "Performance overlay enabled"
+                } else {
+                    "Performance overlay disabled"
+                };
                 match config::save_changes(&original,&edited) {
                     Ok(_) => {
                         let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
-                        ControlReply::ok("OSD setting saved")
+                        ControlReply::ok(msg)
                     }
                     Err(error) => ControlReply::err(format!("OSD setting was not saved: {error}")),
                 }
@@ -2012,5 +2042,45 @@ fn main() {
             DispatchMessageW(&msg);
         }
         STATE.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+fn pick_top_cpu_app(live: &[omnimeter_ipc::shm::LiveApp]) -> Option<(u32, String, f32)> {
+    live.iter()
+        .filter(|a| a.cpu_pct.is_finite() && a.cpu_pct >= 0.5)
+        .max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct))
+        .map(|a| {
+            let name = a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key).to_string();
+            (a.pid, name, a.cpu_pct)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_top_cpu_app;
+    use omnimeter_ipc::shm::LiveApp;
+
+    #[test]
+    fn cpu_alert_picks_highest_cpu_app_not_highest_bandwidth() {
+        let live = vec![
+            LiveApp {
+                key: r"C:\Apps\downloader.exe".into(),
+                pid: 101,
+                down_bps: 50_000_000.0,
+                disk_bps: 20_000_000.0,
+                cpu_pct: 0.4,
+                ..Default::default()
+            },
+            LiveApp {
+                key: r"C:\Dev\rustc.exe".into(),
+                pid: 202,
+                cpu_pct: 64.5,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            pick_top_cpu_app(&live),
+            Some((202, "rustc.exe".to_string(), 64.5))
+        );
     }
 }

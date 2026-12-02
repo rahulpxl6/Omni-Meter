@@ -251,6 +251,7 @@ impl OmniStudio {
                                 let svcs = this.svc_snapshot.clone();
                                 let today_map = this.today_app_bytes.clone();
                                 this.activity_table.update(cx, |t, cx| {
+                                    t.clear_selection(cx);
                                     t.delegate_mut().set_mode(next);
                                     t.delegate_mut().today_app_bytes = today_map;
                                     t.delegate_mut().set_data(procs, groups, svcs);
