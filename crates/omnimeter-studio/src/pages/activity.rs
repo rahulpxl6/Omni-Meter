@@ -1,4 +1,5 @@
-use crate::brand::studio_app_icon;
+use crate::brand::{studio_app_icon, tabular_nums};
+use crate::charts::smooth_sparkline;
 use crate::hud::{PaletteInspect, PendingKill};
 use crate::pages::studio_switch;
 use crate::{
@@ -353,7 +354,9 @@ impl OmniStudio {
                                                 })
                                                 .when_some(self.proc_sparklines.get(&pid).filter(|(c, _)| c.len() >= 2), |v, (cpu_hist, net_hist)| {
                                                     let max_cpu = cpu_hist.iter().copied().fold(25.0f32, f32::max);
-                                                    let max_net = net_hist.iter().copied().fold(1024.0f64, f64::max);
+                                                    let max_net = net_hist.iter().copied().fold(1024.0f64, f64::max) as f32;
+                                                    let cpu_pts: Vec<f32> = cpu_hist.iter().copied().collect();
+                                                    let net_pts: Vec<f32> = net_hist.iter().map(|&n| n as f32).collect();
                                                     let cpu_col = cx.theme().chart_3;
                                                     let net_col = cx.theme().chart_1;
                                                     let sibs: Vec<(u32, u64)> = self
@@ -363,35 +366,56 @@ impl OmniStudio {
                                                         .map(|x| (x.pid, x.ram_bytes))
                                                         .collect();
                                                     let dec = self.cfg.limits.decimal_gb;
+                                                    let net_now = format::speed_with_base(
+                                                        (p.down_bps + p.up_bps) as f64,
+                                                        self.cfg.unit,
+                                                        self.cfg.decimals,
+                                                        dec,
+                                                    )
+                                                    .to_string();
                                                     v.child(
                                                         h_flex()
                                                             .pt_0p5()
-                                                            .gap_3()
+                                                            .gap_2()
                                                             .items_center()
                                                             .flex_wrap()
                                                             .child(
                                                                 h_flex()
-                                                                    .gap_1p5()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .gap_2()
                                                                     .items_center()
+                                                                    .rounded_md()
+                                                                    .bg(cx.theme().muted)
+                                                                    .border_1()
+                                                                    .border_color(hairline.opacity(0.65))
                                                                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("CPU"))
                                                                     .child(
-                                                                        h_flex().h(px(16.)).items_end().gap(px(1.5)).children(cpu_hist.iter().map(|&c| {
-                                                                            let h = ((c / max_cpu).clamp(0.08, 1.0) * 16.0).round();
-                                                                            div().w(px(2.5)).h(px(h)).rounded_sm().bg(cpu_col.opacity(0.85))
-                                                                        })),
-                                                                    ),
+                                                                        div()
+                                                                            .w(px(62.))
+                                                                            .h(px(14.))
+                                                                            .child(smooth_sparkline(cpu_pts, cpu_col, 1.5, 0.22, Some((0.0, max_cpu)), vec![], false)),
+                                                                    )
+                                                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().foreground).child(format!("{:.1}%", p.cpu_pct))),
                                                             )
                                                             .child(
                                                                 h_flex()
-                                                                    .gap_1p5()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .gap_2()
                                                                     .items_center()
+                                                                    .rounded_md()
+                                                                    .bg(cx.theme().muted)
+                                                                    .border_1()
+                                                                    .border_color(hairline.opacity(0.65))
                                                                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Net"))
                                                                     .child(
-                                                                        h_flex().h(px(16.)).items_end().gap(px(1.5)).children(net_hist.iter().map(|&n| {
-                                                                            let h = ((n / max_net).clamp(0.06, 1.0) as f32 * 16.0).round();
-                                                                            div().w(px(2.5)).h(px(h)).rounded_sm().bg(net_col.opacity(0.85))
-                                                                        })),
-                                                                    ),
+                                                                        div()
+                                                                            .w(px(62.))
+                                                                            .h(px(14.))
+                                                                            .child(smooth_sparkline(net_pts, net_col, 1.5, 0.22, Some((0.0, max_net)), vec![], false)),
+                                                                    )
+                                                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().foreground).child(net_now)),
                                                             )
                                                             .when(sibs.len() > 1, |row| {
                                                                 row.child(
