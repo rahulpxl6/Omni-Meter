@@ -1002,7 +1002,7 @@ impl PillRenderer {
                     } else {
                         format!("{:.0}", s.fps)
                     };
-                    segs.push(("FPS", ft, fps_col));
+                    segs.push(("Present/s", ft, fps_col));
                 }
                 for chip in &s.cfg.osd_chips {
                     match chip {

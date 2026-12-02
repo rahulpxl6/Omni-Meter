@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -20,13 +20,13 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetWindowRect,
-    IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage,
+    IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, TranslateMessage,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, GA_ROOT, MSG, MWMO_ALERTABLE, PM_REMOVE, QS_ALLINPUT,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskbarInfo {
     pub hwnd: HWND,
     pub primary: bool,
@@ -117,7 +117,7 @@ fn monitor_rect_of(hwnd: HWND) -> Option<RECT> {
 }
 
 /// Returns true only when the taskbar sits cleanly inside its monitor (not retracted or mid-slide).
-fn is_taskbar_onscreen(hwnd: HWND, rect: RECT) -> bool {
+fn is_taskbar_onscreen(hwnd: HWND, rect: RECT, auto_hide: bool) -> bool {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return false;
@@ -126,22 +126,21 @@ fn is_taskbar_onscreen(hwnd: HWND, rect: RECT) -> bool {
     let Some(mon) = monitor_rect_of(hwnd) else {
         return true;
     };
+    taskbar_intersection_visible(rect, mon, auto_hide)
+}
+
+fn taskbar_intersection_visible(rect: RECT, mon: RECT, auto_hide: bool) -> bool {
     let inter_w = (rect.right.min(mon.right) - rect.left.max(mon.left)).max(0);
     let inter_h = (rect.bottom.min(mon.bottom) - rect.top.max(mon.top)).max(0);
     let full_w = (rect.right - rect.left).max(1);
     let full_h = (rect.bottom - rect.top).max(1);
     // Horizontal taskbars retract top/bottom; vertical taskbars retract left/right.
-    let horiz_vis = inter_h * 100 >= full_h * 82 && inter_w >= full_w / 2;
-    let vert_vis = inter_w * 100 >= full_w * 82 && inter_h >= full_h / 2;
-    let retracted = !(horiz_vis || vert_vis);
-    if retracted {
-        return false;
-    }
-    if is_auto_hide_enabled() {
-        // Auto-hide at 1-2px peek strip must not render docked capsules.
-        return inter_h >= 24 && inter_w >= 24;
-    }
-    true
+    let visible = if full_w >= full_h {
+        inter_h * 100 >= full_h * 82 && inter_w >= full_w / 2
+    } else {
+        inter_w * 100 >= full_w * 82 && inter_h >= full_h / 2
+    };
+    visible && (!auto_hide || (inter_h >= 24 && inter_w >= 24))
 }
 
 pub fn enumerate_taskbars() -> Vec<HWND> {
@@ -181,9 +180,9 @@ fn query_taskbar(
     primary: bool,
     prev: Option<&TaskbarInfo>,
     run_uia: bool,
-) -> Option<TaskbarInfo> {
-    let rect = rect_of(hwnd)?;
-    let visible = is_taskbar_onscreen(hwnd, rect);
+    sampling: (RECT, bool),
+) -> TaskbarInfo {
+    let (rect, visible) = sampling;
     let tray = unsafe { FindWindowExW(hwnd, None, w!("TrayNotifyWnd"), None).ok().and_then(rect_of) };
     let dpi = match unsafe { GetDpiForWindow(hwnd) } {
         0 => 96,
@@ -204,7 +203,7 @@ fn query_taskbar(
         if let Some(t) = tray {
             info.tray_left = Some(info.tray_left.map_or(t.left, |l| l.min(t.left)));
         }
-        return Some(info);
+        return info;
     }
 
     let tb_w = (rect.right - rect.left).max(1);
@@ -279,7 +278,7 @@ fn query_taskbar(
     if next_tray_left.is_some() {
         info.tray_left = next_tray_left;
     }
-    Some(info)
+    info
 }
 
 static WIN_EVENT_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -379,9 +378,10 @@ pub fn wake_layout_watcher() {
     }
 }
 
-pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
+pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> SharedTaskbars {
     let shared: SharedTaskbars = Arc::new(Mutex::new(Vec::new()));
     let out = shared.clone();
+    let agent = agent.0 as isize;
     let _ = std::thread::Builder::new()
         .name("omnimeter-taskbar-uia".into())
         .spawn(move || unsafe {
@@ -395,6 +395,9 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
             let mut hook: Option<HWINEVENTHOOK> = None;
             let mut last_uia = Instant::now() - Duration::from_secs(10);
             let mut prev_list: Vec<TaskbarInfo> = Vec::new();
+            let mut entries = Vec::new();
+            let mut discover_at = Instant::now();
+            let mut auto_hide = false;
             let mut settle_rescan_at: Option<Instant> = None;
             let mut pending_dirty_at: Option<Instant> = None;
 
@@ -419,6 +422,7 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
                             *woken_g = false;
                         }
                     }
+                    discover_at = Instant::now();
                     continue;
                 }
                 if hook.is_none() {
@@ -444,51 +448,67 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
                 if win_dirty {
                     pending_dirty_at = None;
                 }
-                let entries = enumerate_taskbar_entries();
-                let rect_or_vis_changed = entries.len() != prev_list.len()
-                    || entries.iter().any(|&(h, _)| {
-                        let cur_r = rect_of(h);
-                        let cur_v = cur_r.is_some_and(|r| is_taskbar_onscreen(h, r));
-                        let p = prev_list.iter().find(|p| p.hwnd == h);
-                        p.is_none_or(|p| {
-                            p.visible != cur_v || (cur_v && cur_r != Some(p.rect))
-                        })
-                    });
-
-                let revealed = entries.iter().any(|&(h, _)| {
-                    let cur_v = rect_of(h).is_some_and(|r| is_taskbar_onscreen(h, r));
-                    cur_v && prev_list.iter().find(|p| p.hwnd == h).is_none_or(|p| !p.visible)
-                });
-                if revealed {
-                    // Schedule a follow-up UIA scan after Windows finishes slide-in animation.
-                    settle_rescan_at = Some(now + Duration::from_millis(260));
+                if win_dirty || now >= discover_at {
+                    entries = enumerate_taskbar_entries();
+                    auto_hide = is_auto_hide_enabled();
+                    discover_at = now + Duration::from_millis(1200);
                 }
 
+                let geometry: Vec<_> = entries.iter().filter_map(|&(h, primary)| {
+                    let rect = rect_of(h)?;
+                    Some((h, primary, rect, is_taskbar_onscreen(h, rect, auto_hide)))
+                }).collect();
+                let revealed = geometry.iter().any(|&(h, _, _, visible)| {
+                    visible && prev_list.iter().find(|p| p.hwnd == h).is_none_or(|p| !p.visible)
+                });
+                if revealed {
+                    settle_rescan_at = Some(now + Duration::from_millis(260));
+                }
                 let due_settle = settle_rescan_at.is_some_and(|t| now >= t);
                 if due_settle {
                     settle_rescan_at = None;
                 }
 
-                let run_uia = rect_or_vis_changed
-                    || due_settle
-                    || win_dirty
-                    || now.duration_since(last_uia) >= Duration::from_millis(2400);
+                let needs_geometry = geometry.iter().any(|&(h, primary, _, visible)| {
+                    primary && visible && prev_list.iter().find(|p| p.hwnd == h).is_none_or(|p| p.buttons.is_empty())
+                });
+                let run_uia = due_settle || ((win_dirty || now.duration_since(last_uia) >= Duration::from_millis(2400))
+                    && settle_rescan_at.is_none())
+                    || (needs_geometry && now.duration_since(last_uia) >= Duration::from_millis(260));
+                let collect = |previous: &[TaskbarInfo], run_uia: bool| {
+                    geometry.iter().map(|&(h, primary, rect, visible)| {
+                        let prev = previous.iter().find(|p| p.hwnd == h);
+                        query_taskbar(&uia, true_cond.as_ref(), h, primary, prev, run_uia, (rect, visible))
+                    }).collect::<Vec<_>>()
+                };
+                let publish = |previous: &mut Vec<TaskbarInfo>, list: Vec<TaskbarInfo>| {
+                    let changed = previous.len() != list.len()
+                        || previous.iter().zip(&list).any(|(old, new)| {
+                            old.hwnd != new.hwnd || ((old.visible || new.visible) && old != new)
+                        });
+                    if changed {
+                        if let Ok(mut shared) = out.lock() {
+                            *shared = list.clone();
+                        }
+                        *previous = list;
+                        let _ = PostMessageW(
+                            HWND(agent as *mut _), super::WM_APP_TASKBAR_LAYOUT, WPARAM(0), LPARAM(0),
+                        );
+                    }
+                };
+                // Use cached positions before querying Explorer's accessibility tree.
+                if auto_hide || !run_uia {
+                    let cached = collect(&prev_list, false);
+                    publish(&mut prev_list, cached);
+                }
                 if run_uia {
                     last_uia = now;
+                    let refreshed = collect(&prev_list, true);
+                    publish(&mut prev_list, refreshed);
                 }
-
-                let mut list = Vec::with_capacity(entries.len());
-                for (h, primary) in entries {
-                    let prev = prev_list.iter().find(|p| p.hwnd == h);
-                    if let Some(tb) = query_taskbar(&uia, true_cond.as_ref(), h, primary, prev, run_uia) {
-                        list.push(tb);
-                    }
-                }
-                prev_list = list.clone();
-                if let Ok(mut g) = out.lock() {
-                    *g = list;
-                }
-                let wait_ms = if settle_rescan_at.is_some() || pending_dirty_at.is_some() { 150 } else { 1200 };
+                let wait_ms = if auto_hide { 60 }
+                    else if pending_dirty_at.is_some() || settle_rescan_at.is_some() { 150 }
+                    else { 1200 };
                 wait_for_taskbar_events(wait_ms);
             }
         });
@@ -498,6 +518,18 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>) -> SharedTaskbars {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autohide_waits_until_the_taskbar_is_mostly_visible() {
+        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let horizontal = |top| RECT { left: 0, top, right: 1920, bottom: top + 48 };
+        assert!(!taskbar_intersection_visible(horizontal(1078), monitor, true));
+        assert!(!taskbar_intersection_visible(horizontal(1050), monitor, true));
+        assert!(taskbar_intersection_visible(horizontal(1038), monitor, true));
+
+        let vertical = RECT { left: 1890, top: 0, right: 1938, bottom: 1080 };
+        assert!(!taskbar_intersection_visible(vertical, monitor, true));
+    }
 
     #[test]
     fn dock_uses_free_intervals_for_the_whole_group() {

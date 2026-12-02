@@ -88,6 +88,7 @@ pub const WM_APP_TOGGLE_OSD: u32 = WM_APP + 5;
 pub const WM_APP_TEST_ALERT: u32 = WM_APP + 6;
 const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
 const WM_APP_SAMPLE: u32 = WM_APP + 7;
+const WM_APP_TASKBAR_LAYOUT: u32 = WM_APP + 13;
 const TIMER_TICK: usize = 1;
 const TIMER_ANIM: usize = 2;
 const HOTKEY_HUD_ID: i32 = 1001;
@@ -283,7 +284,7 @@ impl Agent {
             writer,
             bus: BusWriter::create(),
             renderer: PillRenderer::new().ok(),
-            taskbars: taskbar::spawn_layout_watcher(Arc::clone(&docked_active)),
+            taskbars: taskbar::spawn_layout_watcher(Arc::clone(&docked_active), hwnd),
             docked_active,
             oem_charge_limit_pct: 0,
             widgets: Vec::new(),
@@ -1383,6 +1384,7 @@ fn fullscreen_blocked() -> bool {
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_APP_HISTORY_IMPORTED => { with(|a| a.load_totals()); LRESULT(0) }
+        WM_APP_TASKBAR_LAYOUT => { with(|a| a.render_all()); LRESULT(0) }
         WM_APP_SAMPLE => { with(|a| a.receive_sample()); LRESULT(0) }
         WM_TIMER if wp.0 == TIMER_TICK => {
             with(|a| a.tick());
