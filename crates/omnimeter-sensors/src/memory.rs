@@ -1,6 +1,10 @@
 //! Physical RAM, Commit Charge, Standby Cache, SMBIOS Speed, and Working Set Trimmer.
 
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_LARGE,
+};
 use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::RemoteDesktop::{
     WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
@@ -23,6 +27,62 @@ pub struct MemoryReading {
     pub speed_mts: u32,
 }
 
+struct StandbyCounters {
+    query: isize,
+    lists: [isize; 3],
+}
+
+impl StandbyCounters {
+    fn open() -> Option<Self> {
+        let mut counters = Self { query: 0, lists: [0; 3] };
+        let paths = [
+            windows::core::w!(r"\Memory\Standby Cache Core Bytes"),
+            windows::core::w!(r"\Memory\Standby Cache Normal Priority Bytes"),
+            windows::core::w!(r"\Memory\Standby Cache Reserve Bytes"),
+        ];
+        unsafe {
+            if PdhOpenQueryW(None, 0, &mut counters.query) != 0 {
+                return None;
+            }
+            for (counter, path) in counters.lists.iter_mut().zip(paths) {
+                if PdhAddEnglishCounterW(counters.query, path, 0, counter) != 0 {
+                    return None;
+                }
+            }
+        }
+        Some(counters)
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            self.lists.iter().try_fold(0u64, |total, &counter| {
+                let mut value = PDH_FMT_COUNTERVALUE::default();
+                if PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, None, &mut value) != 0
+                    || value.CStatus > 1
+                {
+                    return None;
+                }
+                total.checked_add(u64::try_from(value.Anonymous.largeValue).ok()?)
+            })
+        }
+    }
+}
+
+impl Drop for StandbyCounters {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe { let _ = PdhCloseQuery(self.query); }
+        }
+    }
+}
+
+thread_local! {
+    static STANDBY: Option<StandbyCounters> = StandbyCounters::open();
+}
+
 pub fn sample(cached_speed_mts: Option<u32>) -> MemoryReading {
     let mut ms = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -39,23 +99,22 @@ pub fn sample(cached_speed_mts: Option<u32>) -> MemoryReading {
     let avail_bytes = if ok { ms.ullAvailPhys } else { 0 };
     let used_bytes = total_bytes.saturating_sub(avail_bytes);
     let page = if pi_ok { pi.PageSize as u64 } else { 4096 };
-    let (standby_bytes, commit_bytes, commit_limit_bytes, kernel_paged_bytes, kernel_nonpaged_bytes) = if pi_ok {
+    let (commit_bytes, commit_limit_bytes, kernel_paged_bytes, kernel_nonpaged_bytes) = if pi_ok {
         (
-            (pi.SystemCache as u64 * page).min(avail_bytes),
             pi.CommitTotal as u64 * page,
             pi.CommitLimit as u64 * page,
             pi.KernelPaged as u64 * page,
             pi.KernelNonpaged as u64 * page,
         )
     } else {
-        (0, 0, 0, 0, 0)
+        (0, 0, 0, 0)
     };
 
     MemoryReading {
         total_bytes,
         used_bytes,
         avail_bytes,
-        standby_bytes,
+        standby_bytes: STANDBY.with(|counters| counters.as_ref().and_then(StandbyCounters::bytes)).unwrap_or_default(),
         commit_bytes,
         commit_limit_bytes,
         kernel_paged_bytes,
@@ -112,20 +171,6 @@ fn configured_speed(device: &[u8]) -> u32 {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn configured_speed_respects_downclock_and_extended_field() {
-    let mut module = [0u8; 0x5c];
-    module[0x15..0x17].copy_from_slice(&6400u16.to_le_bytes());
-    assert_eq!(configured_speed(&module), 0);
-    module[0x20..0x22].copy_from_slice(&4800u16.to_le_bytes());
-    assert_eq!(configured_speed(&module), 4800);
-    module[0x20..0x22].copy_from_slice(&u16::MAX.to_le_bytes());
-    module[0x58..0x5c].copy_from_slice(&72000u32.to_le_bytes());
-    assert_eq!(configured_speed(&module), 72000);
-    assert_eq!(configured_speed(&module[..0x22]), 0);
-}
-
 /// Safe user-mode working set trim across accessible processes; returns reclaimed bytes.
 pub fn trim_working_sets() -> u64 {
     let before = sample(Some(0)).avail_bytes;
@@ -146,4 +191,31 @@ pub fn trim_working_sets() -> u64 {
     }
     let after = sample(Some(0)).avail_bytes;
     after.saturating_sub(before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_speed_respects_downclock_and_extended_field() {
+        let mut module = [0u8; 0x5c];
+        module[0x15..0x17].copy_from_slice(&6400u16.to_le_bytes());
+        assert_eq!(configured_speed(&module), 0);
+        module[0x20..0x22].copy_from_slice(&4800u16.to_le_bytes());
+        assert_eq!(configured_speed(&module), 4800);
+        module[0x20..0x22].copy_from_slice(&u16::MAX.to_le_bytes());
+        module[0x58..0x5c].copy_from_slice(&72000u32.to_le_bytes());
+        assert_eq!(configured_speed(&module), 72000);
+        assert_eq!(configured_speed(&module[..0x22]), 0);
+    }
+
+    #[test]
+    fn sample_reports_consistent_physical_and_standby_bounds() {
+        let r = sample(Some(0));
+        assert!(r.total_bytes > 0);
+        assert_eq!(r.used_bytes + r.avail_bytes, r.total_bytes);
+        assert!(r.standby_bytes <= r.total_bytes);
+        assert!(r.commit_limit_bytes >= r.total_bytes || r.commit_limit_bytes > 0);
+    }
 }

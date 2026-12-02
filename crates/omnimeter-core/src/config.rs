@@ -220,7 +220,7 @@ impl PillProfilePreset {
         match self {
             Self::MinimalNet => "Clean throughput + ping inline pill without clutter.",
             Self::DevWorkstation => "Network, CPU, RAM & Disk I/O with balanced Obsidian styling.",
-            Self::GamerHud => "High-contrast CyberHud pill + FPS Gaming OSD enabled.",
+            Self::GamerHud => "High-contrast CyberHud pill + Gaming OSD (Present/s) enabled.",
             Self::BatterySaver => "Network + Battery & CPU essentials with reduced animations.",
         }
     }
@@ -713,12 +713,6 @@ pub fn data_dir() -> PathBuf {
     let dir = base.join("OmniMeter");
     let _ = std::fs::create_dir_all(&dir);
     dir
-}
-
-pub fn legacy_speedmeter_db() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    let p = base.join("SpeedMeter").join("history.db");
-    p.exists().then_some(p)
 }
 
 pub fn config_path() -> PathBuf {

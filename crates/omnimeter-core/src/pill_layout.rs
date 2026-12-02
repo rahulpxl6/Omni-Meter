@@ -368,7 +368,8 @@ impl PillMetrics {
         };
         let pad_h = pad_h + spacing;
         let sep_w = if dense { 10.0 } else { 12.0 } + spacing;
-        let shadow_pad = if floating { f32::from(cfg.pill_appearance.shadow.style().0) } else { 0.0 };
+        // Reserve room for the strongest shadow so a style change only repaints the surface.
+        let shadow_pad = if floating { f32::from(crate::config::PillShadow::Medium.style().0) } else { 0.0 };
         let arrow_w = if cfg.show_arrows { 10.0 } else { 0.0 };
         let spark_w = if inline {
             if dense { 24.0 } else { 28.0 }
@@ -744,7 +745,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appearance_changes_width_and_reserves_shadow_space_only_when_floating() {
+    fn spacing_changes_width_but_shadow_keeps_pill_geometry_fixed() {
         let mut cfg = Config::default();
         let measure = |cfg: &Config, floating| PillMetrics::compute(cfg, &cfg.chips, floating, None);
         let balanced = measure(&cfg, false);
@@ -759,8 +760,11 @@ mod tests {
         let floating = measure(&cfg, true);
         cfg.pill_appearance.shadow = crate::config::PillShadow::Off;
         let unshadowed = measure(&cfg, true);
-        assert!(floating.width > unshadowed.width && floating.height > unshadowed.height);
-        assert_eq!(floating.capsule_h, unshadowed.capsule_h);
+        cfg.pill_appearance.shadow = crate::config::PillShadow::Medium;
+        let medium = measure(&cfg, true);
+        let geometry = |m: &PillMetrics| (m.width, m.height, m.capsule_x, m.capsule_y, m.capsule_w, m.capsule_h);
+        assert_eq!(geometry(&floating), geometry(&unshadowed));
+        assert_eq!(geometry(&floating), geometry(&medium));
         assert_eq!(measure(&cfg, false).width, compact.width);
     }
 

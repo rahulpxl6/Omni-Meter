@@ -6,10 +6,8 @@
 //! * Uses B-tree range predicates (`day >= ?1 AND day <= ?2`) instead of `substr()` full scans.
 //! * Uses prepared statement caching (`prepare_cached`) inside minute batches.
 //! * Separates read-only opens (`open_readonly`) from schema initialization.
-//! * Automatically imports historical data from `%LOCALAPPDATA%\SpeedMeter\history.db` on first run.
 
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
-use omnimeter_core::config::legacy_speedmeter_db;
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -445,28 +443,6 @@ pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// Non-destructive first-run migration from `%LOCALAPPDATA%\SpeedMeter\history.db`.
-pub fn import_legacy_speedmeter_if_needed(dst: &mut Connection) -> rusqlite::Result<bool> {
-    let already: Option<String> = dst
-        .query_row(
-            "SELECT v FROM meta WHERE k='migrated_speedmeter'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if already.is_some() {
-        return Ok(false);
-    }
-    let Some(legacy_path) = legacy_speedmeter_db() else {
-        dst.execute(
-            "INSERT OR REPLACE INTO meta(k,v) VALUES('migrated_speedmeter','none')",
-            [],
-        )?;
-        return Ok(false);
-    };
-    import_legacy_from_path(dst, &legacy_path)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreSource {
     OmniMeterBackup,
@@ -540,6 +516,15 @@ pub fn restore_from_path(
     src_path: &Path,
     replace_existing: bool,
 ) -> rusqlite::Result<RestoreSummary> {
+    restore_archive(dst, src_path, replace_existing, false)
+}
+
+fn restore_archive(
+    dst: &mut Connection,
+    src_path: &Path,
+    replace_existing: bool,
+    allow_legacy: bool,
+) -> rusqlite::Result<RestoreSummary> {
     if let Some(path) = dst.path().filter(|p| !p.is_empty()) {
         if same_file::is_same_file(path, src_path).map_err(io_error)? {
             return Err(io_error("Choose a different database to restore"));
@@ -549,6 +534,9 @@ pub fn restore_from_path(
     let src = source_db.transaction()?;
     verify_integrity(&src)?;
     let v2 = table_has_column(&src, "day", "wan_rx");
+    if !v2 && !allow_legacy {
+        return Err(io_error("Choose a backup created by OmniMeter"));
+    }
     let kind = if v2 {
         RestoreSource::OmniMeterBackup
     } else {
@@ -679,11 +667,12 @@ pub fn restore_from_path(
 
 /// Imports SpeedMeter v0.4 `history.db` tables into OmniMeter TSDB v2 while
 /// cleanly remapping `app.id` foreign keys by unique `app.key`.
-pub fn import_legacy_from_path(dst: &mut Connection, src_path: &Path) -> rusqlite::Result<bool> {
+#[cfg(test)]
+fn import_legacy_from_path(dst: &mut Connection, src_path: &Path) -> rusqlite::Result<bool> {
     if !src_path.exists() {
         return Ok(false);
     }
-    restore_from_path(dst, src_path, false).map(|_| true)
+    restore_archive(dst, src_path, false, true).map(|_| true)
 }
 
 /// The writer retains failed records on disk. The bounded RAM queue is used only
@@ -817,11 +806,7 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                             unsaved.pop_front();
                         }
                         if conn.is_none() {
-                            let mut db = open_writer(&path)?;
-                            if let Err(err) = import_legacy_speedmeter_if_needed(&mut db) {
-                                omnimeter_core::sys::log(&format!("Legacy import failed: {err}"));
-                            }
-                            conn = Some(db);
+                            conn = Some(open_writer(&path)?);
                         }
                         let db = conn.as_mut().expect("connection initialized");
                         let damaged = drain_buckets(db, &directory)?;
@@ -1085,16 +1070,16 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
     out
 }
 
-pub fn apps_for_hour(c: &Connection, hour_ts: i64) -> Vec<AppHistoryRow> {
+pub fn apps_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64) -> Vec<AppHistoryRow> {
     let Ok(mut st) = c.prepare(
-        "SELECT a.name, a.file, a.key, h.rx, h.tx, h.wan_rx, h.wan_tx, h.disk_read, h.disk_write
+        "SELECT a.name, a.file, a.key, SUM(h.rx), SUM(h.tx), SUM(h.wan_rx), SUM(h.wan_tx), SUM(h.disk_read), SUM(h.disk_write)
          FROM app_hour h JOIN app a ON a.id = h.app
-         WHERE h.ts = ?1",
+         WHERE h.ts IN (?1, ?2) GROUP BY a.id",
     ) else {
         return Vec::new();
     };
     let mut rows: Vec<AppHistoryRow> = st
-        .query_map(params![hour_ts], |r| {
+        .query_map(params![first_hour_ts, last_hour_ts], |r| {
             Ok(AppHistoryRow {
                 name: r.get(0)?,
                 file: r.get(1)?,
@@ -1292,18 +1277,33 @@ pub fn export_apps_csv(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("omnimeter-test-{}-{name}", std::process::id()))
+    #[test]
+    fn repeated_hour_groups_both_occurrences_without_double_counting_single_hours() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE app(id INTEGER, name TEXT, file TEXT, key TEXT);
+             CREATE TABLE app_hour(ts INTEGER, app INTEGER, rx INTEGER, tx INTEGER,
+                 wan_rx INTEGER, wan_tx INTEGER, disk_read INTEGER, disk_write INTEGER);
+             INSERT INTO app VALUES (1, 'Test', 'test.exe', 'test');
+             INSERT INTO app_hour VALUES
+                (3600, 1, 10, 20, 8, 16, 0, 0),
+                (7200, 1, 30, 40, 24, 32, 0, 0),
+                (10800, 1, 90, 90, 0, 0, 0, 0);",
+        ).unwrap();
+        let repeated = apps_for_hour(&db, 3600, 7200);
+        assert_eq!(repeated.len(), 1);
+        assert_eq!((repeated[0].rx, repeated[0].tx), (40, 60));
+        assert_eq!((repeated[0].wan_rx, repeated[0].wan_tx), (32, 48));
+        assert_eq!(apps_for_hour(&db, 3600, 3600)[0].total(), 30);
     }
+
+    use super::*;
 
     #[test]
     fn tsdb_v2_round_trip_and_csv() {
-        let db_p = temp_path("tsdb.db");
-        let csv_p = temp_path("tsdb.csv");
-        let _ = std::fs::remove_file(&db_p);
-        let _ = std::fs::remove_file(&csv_p);
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("tsdb.db");
+        let csv_p = dir.path().join("tsdb.csv");
 
         let mut c = open_writer(&db_p).unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
@@ -1363,18 +1363,13 @@ mod tests {
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "Firefox");
         assert_eq!(export_days_csv(&c, &csv_p).unwrap(), 1);
-
-        drop(c);
-        let _ = std::fs::remove_file(&db_p);
-        let _ = std::fs::remove_file(&csv_p);
     }
 
     #[test]
     fn legacy_speedmeter_migration_remaps_app_ids() {
-        let src_p = temp_path("legacy-sm.db");
-        let dst_p = temp_path("dst-om.db");
-        let _ = std::fs::remove_file(&src_p);
-        let _ = std::fs::remove_file(&dst_p);
+        let dir = tempfile::tempdir().unwrap();
+        let src_p = dir.path().join("legacy-sm.db");
+        let dst_p = dir.path().join("dst-om.db");
 
         let src = Connection::open(&src_p).unwrap();
         src.execute_batch(
@@ -1393,21 +1388,18 @@ mod tests {
         let mut dst = open_writer(&dst_p).unwrap();
         dst.execute("INSERT INTO app(id,key,name,file) VALUES(1,'existing.exe','ExistingApp','existing.exe')", [])
             .unwrap();
+        assert!(restore_from_path(&mut dst, &src_p, false).is_err());
         assert!(import_legacy_from_path(&mut dst, &src_p).unwrap());
         assert_eq!(day_totals(&dst, "2026-10-15"), (5000, 1000));
         let apps = apps_between(&dst, "2026-10-01", "2026-10-31");
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "LegacyApp");
-
-        drop(dst);
-        let _ = std::fs::remove_file(&src_p);
-        let _ = std::fs::remove_file(&dst_p);
     }
 
     #[test]
     fn clear_history_wipes_traffic_preserving_meta() {
-        let db_p = temp_path("clear-hist.db");
-        let _ = std::fs::remove_file(&db_p);
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("clear-hist.db");
         let mut c = open_writer(&db_p).unwrap();
         let rec = MinuteRecord {
             ts: 1_700_000_000,
@@ -1420,18 +1412,14 @@ mod tests {
         assert_eq!(day_totals(&c, "2026-11-26"), (4096, 2048));
         clear_history(&c).unwrap();
         assert_eq!(day_totals(&c, "2026-11-26"), (0, 0));
-        drop(c);
-        let _ = std::fs::remove_file(&db_p);
     }
 
     #[test]
     fn backup_and_restore_tsdb_v2_and_legacy_speedmeter() {
-        let live_p = temp_path("live-src.db");
-        let bak_p = temp_path("backup-snap.db");
-        let rest_p = temp_path("restored-dst.db");
-        for p in [&live_p, &bak_p, &rest_p] {
-            let _ = std::fs::remove_file(p);
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let live_p = dir.path().join("live-src.db");
+        let bak_p = dir.path().join("backup-snap.db");
+        let rest_p = dir.path().join("restored-dst.db");
 
         let mut src = open_writer(&live_p).unwrap();
         write_minute(
@@ -1479,11 +1467,6 @@ mod tests {
         let apps = apps_between(&dst, "2026-11-01", "2026-11-30");
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "Chrome");
-
-        drop(dst);
-        for p in [&live_p, &bak_p, &rest_p] {
-            let _ = std::fs::remove_file(p);
-        }
     }
     #[test]
     fn failed_backup_preserves_previous_snapshot_and_rejects_aliases() {
