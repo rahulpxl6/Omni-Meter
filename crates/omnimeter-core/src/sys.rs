@@ -273,3 +273,68 @@ pub fn log(msg: &str) {
         let _ = writeln!(f, "[{}] {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
     }
 }
+
+/// Translates an NT kernel device path (e.g. `\Device\HarddiskVolume3\Windows\...`) to a Win32 drive path (`C:\Windows\...`).
+pub fn dos_device_path(path: &str) -> Option<String> {
+    if !path.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\")) {
+        return None;
+    }
+    static DRIVES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    let drives = DRIVES.get_or_init(|| {
+        use windows::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26)
+            .filter(|index| mask & (1 << index) != 0)
+            .filter_map(|index| {
+                let drive = format!("{}:", char::from(b'A' + index as u8));
+                let mut target = [0u16; 1024];
+                let size = unsafe { QueryDosDeviceW(&HSTRING::from(&drive), Some(&mut target)) };
+                (size > 0).then(|| (from_wide(&target), drive))
+            })
+            .collect()
+    });
+    translate_device_path(path, drives)
+}
+
+/// Pure device-prefix matcher used by `dos_device_path`.
+pub fn translate_device_path(path: &str, drives: &[(String, String)]) -> Option<String> {
+    drives.iter().find_map(|(device, drive)| {
+        let (prefix, suffix) = path.split_at_checked(device.len())?;
+        (prefix.eq_ignore_ascii_case(device) && suffix.starts_with('\\')).then(|| format!("{drive}{suffix}"))
+    })
+}
+
+/// Canonicalizes executable identifiers into lowercase Win32 paths where possible.
+pub fn canonical_app_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(r"\??\").unwrap_or(trimmed);
+    dos_device_path(stripped)
+        .unwrap_or_else(|| stripped.to_string())
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_nt_device_paths_without_prefix_collisions() {
+        let drives = vec![
+            (r"\Device\HarddiskVolume3".to_string(), "C:".to_string()),
+            (r"\Device\HarddiskVolume30".to_string(), "D:".to_string()),
+        ];
+        assert_eq!(
+            translate_device_path(r"\device\harddiskvolume3\Program Files\Brave\brave.exe", &drives).as_deref(),
+            Some(r"C:\Program Files\Brave\brave.exe")
+        );
+        assert_eq!(
+            translate_device_path(r"\Device\HarddiskVolume30\Games\app.exe", &drives).as_deref(),
+            Some(r"D:\Games\app.exe")
+        );
+        assert_eq!(
+            translate_device_path(r"\Device\HarddiskVolume31\foo.exe", &drives),
+            None
+        );
+        assert_eq!(canonical_app_key(r"\??\C:\Tools\App.EXE"), r"c:\tools\app.exe");
+    }
+}

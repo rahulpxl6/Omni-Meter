@@ -618,7 +618,7 @@ impl OmniStudio {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(Icon::new(IconName::Info).small())
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("Share of captured app traffic. Click any hour bar in Day view to filter to that hour, or click Trend to view 30-day app history.").build(window, cx)
+                                        Tooltip::new("Share of captured app traffic. Click an hour bar in Day view to isolate that hour, click a row for its 30-day trend, or click ↗ to inspect live processes.").build(window, cx)
                                     }),
                             ),
                     )
@@ -678,6 +678,11 @@ impl OmniStudio {
             .when(!active_apps.is_empty(), |panel| {
                 let count = active_apps.len();
                 let period_total = apps_period_bytes.max(1) as f32;
+                let mut name_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::with_capacity(count);
+                for app in active_apps {
+                    *name_counts.entry(app.name.to_ascii_lowercase()).or_insert(0) += 1;
+                }
                 panel.child(
                     v_flex().overflow_hidden().children(active_apps.iter().enumerate().map(|(i, a)| {
                         let share_pct = (a.total() as f32 / period_total * 100.0).clamp(0.0, 100.0);
@@ -694,6 +699,15 @@ impl OmniStudio {
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&a.name)
                             .to_string();
+                        let dup_hint = (name_counts.get(&a.name.to_ascii_lowercase()).copied().unwrap_or(0) > 1)
+                            .then(|| {
+                                let p = std::path::Path::new(if a.file.is_empty() { &a.key } else { &a.file });
+                                p.parent()
+                                    .and_then(|par| par.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .map(|folder| format!("· {folder}"))
+                            })
+                            .flatten();
                         let is_selected = self.hist_selected_app.as_ref().is_some_and(|(k, _)| k == &a.key);
                         let hover_bg = cx.theme().secondary_hover;
                         v_flex()
@@ -722,7 +736,10 @@ impl OmniStudio {
                                             .min_w_0()
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).child(format!("#{:02}", i + 1)))
                                             .child(app_icon)
-                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(a.name.clone())),
+                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(a.name.clone()))
+                                            .when_some(dup_hint, |row, hint| {
+                                                row.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
+                                            }),
                                     )
                                     .child(
                                         h_flex()
@@ -736,7 +753,9 @@ impl OmniStudio {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::ArrowUpRight)
+                                                    .tooltip(format!("Inspect {} in Apps & Processes", a.name))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
                                                         this.jump_to_activity_app(&app_filter, window, cx);
                                                     })),
                                             ),

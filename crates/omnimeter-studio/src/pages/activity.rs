@@ -919,7 +919,7 @@ impl OmniStudio {
                                                     .text_xs()
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(if q_len > 0 {
-                                                        "Clear the filter box or search by name, service ID, or PID."
+                                                        "No running process currently matches this filter (apps opened from History only appear while running)."
                                                     } else if self.activity_mode == ActivityTabMode::NetworkActive && !self.svc_installed {
                                                         "Install the Windows Telemetry Service or switch to All Processes."
                                                     } else if self.activity_mode == ActivityTabMode::NetworkActive {
@@ -927,7 +927,23 @@ impl OmniStudio {
                                                     } else {
                                                         "Refresh the list to check for changes."
                                                     }),
-                                            ),
+                                            )
+                                            .when(q_len > 0, |card| {
+                                                card.child(
+                                                    Button::new("act-empty-clear")
+                                                        .small()
+                                                        .outline()
+                                                        .label("Clear Filter")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.activity_search.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                                            this.activity_table.update(cx, |t, cx| {
+                                                                t.delegate_mut().set_filter(String::new());
+                                                                t.refresh(cx);
+                                                            });
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
                                     ),
                             )
                         }),

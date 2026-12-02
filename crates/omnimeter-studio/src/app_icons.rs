@@ -9,7 +9,7 @@ use image::{Frame, ImageBuffer, Rgba};
 use smallvec::smallvec;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
-use windows::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW, FILE_FLAGS_AND_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
@@ -144,33 +144,12 @@ impl AppIconCache {
     }
 }
 
+pub(crate) use omnimeter_core::sys::dos_device_path;
+
 fn executable_path(path: &str) -> Option<String> {
     if existing_executable(Path::new(path)) { return Some(path.to_owned()); }
     let translated = dos_device_path(path)?;
     existing_executable(Path::new(&translated)).then_some(translated)
-}
-
-pub(crate) fn dos_device_path(path: &str) -> Option<String> {
-    if !path.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\")) { return None; }
-
-    static DRIVES: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let drives = DRIVES.get_or_init(|| {
-        let mask = unsafe { GetLogicalDrives() };
-        (0..26).filter(|index| mask & (1 << index) != 0).filter_map(|index| {
-            let drive = format!("{}:", char::from(b'A' + index as u8));
-            let mut target = [0u16; 1024];
-            let size = unsafe { QueryDosDeviceW(&HSTRING::from(&drive), Some(&mut target)) };
-            (size > 0).then(|| (omnimeter_core::sys::from_wide(&target), drive))
-        }).collect()
-    });
-    translate_device_path(path, drives)
-}
-
-fn translate_device_path(path: &str, drives: &[(String, String)]) -> Option<String> {
-    drives.iter().find_map(|(device, drive)| {
-        let (prefix, suffix) = path.split_at_checked(device.len())?;
-        (prefix.eq_ignore_ascii_case(device) && suffix.starts_with('\\')).then(|| format!("{drive}{suffix}"))
-    })
 }
 
 fn existing_executable(path: &Path) -> bool {
@@ -286,13 +265,16 @@ fn extract_exe_icon(path: &str) -> Option<Arc<RenderImage>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn maps_historical_device_paths_without_matching_partial_volume_names() {
         let drives = [(r"\Device\HarddiskVolume3".into(), "C:".into())];
-        assert_eq!(translate_device_path(r"\device\harddiskvolume3\windows\svchost.exe", &drives),
-            Some(r"C:\windows\svchost.exe".into()));
-        assert_eq!(translate_device_path(r"\device\harddiskvolume30\windows\svchost.exe", &drives), None);
+        assert_eq!(
+            omnimeter_core::sys::translate_device_path(r"\device\harddiskvolume3\windows\svchost.exe", &drives),
+            Some(r"C:\windows\svchost.exe".into())
+        );
+        assert_eq!(
+            omnimeter_core::sys::translate_device_path(r"\device\harddiskvolume30\windows\svchost.exe", &drives),
+            None
+        );
     }
 }

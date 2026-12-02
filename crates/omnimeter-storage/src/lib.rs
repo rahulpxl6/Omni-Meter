@@ -9,7 +9,8 @@
 
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::OptionalExtension;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{OpenFlags, params};
+pub use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -118,7 +119,7 @@ pub enum WriteMsg {
 }
 
 pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
-    let c = Connection::open(path)?;
+    let mut c = Connection::open(path)?;
     c.busy_timeout(Duration::from_secs(5))?;
     c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
     c.execute_batch(
@@ -202,7 +203,172 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             UPDATE minute_samples SET cpu_samples=samples;",
         )?;
     }
+    let has_device_rows: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM app WHERE key LIKE '\\device\\%' OR key LIKE '\\??\\%' LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let already_deduped: bool = c
+        .query_row("SELECT v = '1' FROM meta WHERE k = 'app_dedup_v1'", [], |r| r.get(0))
+        .unwrap_or(false);
+    if has_device_rows || !already_deduped {
+        merge_duplicate_apps_with(&mut c, omnimeter_core::sys::canonical_app_key)?;
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES('app_dedup_v1', '1')",
+            [],
+        );
+    }
     Ok(c)
+}
+
+fn is_raw_exe_name(name: &str) -> bool {
+    name.is_empty()
+        || name.starts_with('\\')
+        || name.to_ascii_lowercase().ends_with(".exe")
+}
+
+fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<()> {
+    if src_id == dst_id {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO app_hour(ts,app,rx,tx,wan_rx,wan_tx,disk_read,disk_write)
+         SELECT ts,?1,rx,tx,wan_rx,wan_tx,disk_read,disk_write FROM app_hour WHERE app=?2
+         ON CONFLICT(ts,app) DO UPDATE SET
+           rx=rx+excluded.rx, tx=tx+excluded.tx,
+           wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
+           disk_read=disk_read+excluded.disk_read, disk_write=disk_write+excluded.disk_write",
+        params![dst_id, src_id],
+    )?;
+    tx.execute(
+        "INSERT INTO app_day(day,app,rx,tx,wan_rx,wan_tx,disk_read,disk_write)
+         SELECT day,?1,rx,tx,wan_rx,wan_tx,disk_read,disk_write FROM app_day WHERE app=?2
+         ON CONFLICT(day,app) DO UPDATE SET
+           rx=rx+excluded.rx, tx=tx+excluded.tx,
+           wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
+           disk_read=disk_read+excluded.disk_read, disk_write=disk_write+excluded.disk_write",
+        params![dst_id, src_id],
+    )?;
+    if let Ok(((src_name, src_file), (dst_name, dst_file))) = tx
+        .query_row("SELECT name, file FROM app WHERE id=?1", [src_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .and_then(|s| {
+            tx.query_row("SELECT name, file FROM app WHERE id=?1", [dst_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map(|d| (s, d))
+        })
+    {
+        let better_name = if is_raw_exe_name(&dst_name) && !is_raw_exe_name(&src_name) {
+            &src_name
+        } else {
+            &dst_name
+        };
+        let better_file = if (dst_file.is_empty() || dst_file.starts_with('\\')) && !src_file.starts_with('\\') && !src_file.is_empty() {
+            &src_file
+        } else {
+            &dst_file
+        };
+        if better_name != &dst_name || better_file != &dst_file {
+            let _ = tx.execute(
+                "UPDATE app SET name=?1, file=?2 WHERE id=?3",
+                params![better_name, better_file, dst_id],
+            );
+        }
+    }
+    tx.execute("DELETE FROM app_hour WHERE app=?1", [src_id])?;
+    tx.execute("DELETE FROM app_day WHERE app=?1", [src_id])?;
+    tx.execute("DELETE FROM app WHERE id=?1", [src_id])?;
+    Ok(())
+}
+
+/// Merges NT `\Device\HarddiskVolume...` / `\??\...` duplicate rows and unambiguous
+/// bare `foo.exe` fallback rows into their canonical Win32 path entries.
+pub fn merge_duplicate_apps_with(
+    c: &mut Connection,
+    translate: impl Fn(&str) -> String,
+) -> rusqlite::Result<usize> {
+    let tx = c.transaction()?;
+    let mut merged = 0usize;
+
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut st = tx.prepare("SELECT id, key, name, file FROM app ORDER BY id ASC")?;
+        let out = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        out
+    };
+
+    for (id, key, name, file) in &rows {
+        let low = key.to_ascii_lowercase();
+        if !low.starts_with(r"\device\") && !low.starts_with(r"\??\") {
+            continue;
+        }
+        let canon = translate(&low);
+        if canon.is_empty() || canon == low {
+            continue;
+        }
+        if let Ok(dst_id) = tx.query_row("SELECT id FROM app WHERE key=?1", [&canon], |r| r.get::<_, i64>(0)) {
+            merge_app_ids(&tx, *id, dst_id)?;
+            merged += 1;
+        } else {
+            let new_file = if file.starts_with('\\') || file.is_empty() {
+                canon.clone()
+            } else {
+                file.clone()
+            };
+            let new_name = if name.starts_with('\\') || name.contains('\\') {
+                Path::new(&new_file)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(name)
+                    .to_string()
+            } else {
+                name.clone()
+            };
+            tx.execute(
+                "UPDATE app SET key=?1, name=?2, file=?3 WHERE id=?4",
+                params![canon, new_name, new_file, id],
+            )?;
+            merged += 1;
+        }
+    }
+
+    // Second pass: merge bare `foo.exe` fallback keys when there is a single unambiguous canonical path ending in `\foo.exe`.
+    let current_rows: Vec<(i64, String)> = {
+        let mut st = tx.prepare("SELECT id, key FROM app ORDER BY id ASC")?;
+        let out = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        out
+    };
+    let mut by_exe: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
+    for (id, key) in &current_rows {
+        if key.contains('\\') && key.to_ascii_lowercase().ends_with(".exe") {
+            if let Some(fname) = key.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()) {
+                by_exe.entry(fname.to_ascii_lowercase()).or_default().push(*id);
+            }
+        }
+    }
+    for (id, key) in &current_rows {
+        if !key.contains('\\') && !key.contains('/') && !key.contains(':') && key.to_ascii_lowercase().ends_with(".exe") {
+            if let Some(targets) = by_exe.get(&key.to_ascii_lowercase()) {
+                if targets.len() == 1 {
+                    merge_app_ids(&tx, *id, targets[0])?;
+                    merged += 1;
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(merged)
 }
 
 /// Opens an existing database without executing DDL or switching journal modes.
@@ -358,11 +524,21 @@ fn write_app_rows(tx: &Connection, m: &AppMinute) -> rusqlite::Result<()> {
             .iter()
             .filter(|r| r.rx + r.tx + r.disk_read + r.disk_write > 0)
         {
-            let id: i64 = match st_find.query_row(params![r.key], |row| row.get(0)) {
+            let key = if r.key.starts_with('\\') {
+                omnimeter_core::sys::canonical_app_key(&r.key)
+            } else {
+                r.key.clone()
+            };
+            let file = if r.file.starts_with('\\') {
+                omnimeter_core::sys::dos_device_path(&r.file).unwrap_or_else(|| r.file.clone())
+            } else {
+                r.file.clone()
+            };
+            let id: i64 = match st_find.query_row(params![key], |row| row.get(0)) {
                 Ok(id) => id,
                 Err(_) => {
-                    st_ins.execute(params![r.key, r.name, r.file])?;
-                    st_find.query_row(params![r.key], |row| row.get(0))?
+                    st_ins.execute(params![key, r.name, file])?;
+                    st_find.query_row(params![key], |row| row.get(0))?
                 }
             };
             st_hour.execute(params![
@@ -1676,5 +1852,54 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn merges_device_path_and_unique_bare_app_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("dedup.db");
+        let mut c = open_writer(&db_p).unwrap();
+        c.execute_batch(
+            "INSERT INTO app(id, key, name, file) VALUES
+                (1, 'c:\\program files\\bravesoftware\\brave-browser\\application\\brave.exe', 'Brave Browser', 'brave.exe'),
+                (2, '\\device\\harddiskvolume3\\program files\\bravesoftware\\brave-browser\\application\\brave.exe', 'brave.exe', '\\device\\harddiskvolume3\\program files\\bravesoftware\\brave-browser\\application\\brave.exe'),
+                (3, 'c:\\program files (x86)\\bravesoftware\\update\\braveupdate.exe', 'BraveSoftware Update', 'BraveUpdate.exe'),
+                (4, 'braveupdate.exe', 'braveupdate.exe', 'BraveUpdate.exe'),
+                (5, 'c:\\a\\tool.exe', 'tool.exe', 'C:\\a\\tool.exe'),
+                (6, 'c:\\b\\tool.exe', 'tool.exe', 'C:\\b\\tool.exe'),
+                (7, 'tool.exe', 'tool.exe', 'tool.exe');
+             INSERT INTO app_day(day, app, rx, tx, wan_rx, wan_tx, disk_read, disk_write) VALUES
+                ('2026-12-02', 1, 1000, 100, 900, 90, 0, 0),
+                ('2026-12-02', 2, 500, 50, 400, 40, 0, 0),
+                ('2026-12-02', 3, 200, 20, 200, 20, 0, 0),
+                ('2026-12-02', 4, 80, 10, 80, 10, 0, 0);
+             INSERT INTO app_hour(ts, app, rx, tx, wan_rx, wan_tx, disk_read, disk_write) VALUES
+                (7200, 1, 1000, 100, 900, 90, 0, 0),
+                (7200, 2, 500, 50, 400, 40, 0, 0);",
+        )
+        .unwrap();
+
+        let merged = merge_duplicate_apps_with(&mut c, |raw| {
+            raw.replace(r"\device\harddiskvolume3", "c:")
+        })
+        .unwrap();
+        assert_eq!(merged, 2);
+
+        let apps = apps_between(&c, "2026-12-02", "2026-12-02");
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "Brave Browser");
+        assert_eq!((apps[0].rx, apps[0].tx), (1500, 150));
+        assert_eq!(apps[1].name, "BraveSoftware Update");
+        assert_eq!((apps[1].rx, apps[1].tx), (280, 30));
+
+        let hour_apps = apps_for_hour(&c, 7200, 7200);
+        assert_eq!(hour_apps.len(), 1);
+        assert_eq!((hour_apps[0].rx, hour_apps[0].tx), (1500, 150));
+
+        // Ambiguous bare key `tool.exe` must remain separate rather than picking arbitrarily.
+        let tool_rows: usize = c
+            .query_row("SELECT count(*) FROM app WHERE key IN ('c:\\a\\tool.exe','c:\\b\\tool.exe','tool.exe')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tool_rows, 3);
     }
 }

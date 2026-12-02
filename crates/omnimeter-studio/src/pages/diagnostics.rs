@@ -830,6 +830,8 @@ impl OmniStudio {
                     })
                     .child({
                         let compact_sockets = vw < 680.0;
+                        let no_sockets = filtered_sockets.is_empty();
+                        let has_socket_filter = !sock_q.is_empty() || self.socket_filter != SocketFilter::All;
                         hairline_panel(cx)
                             .overflow_hidden()
                             .when(!compact_sockets, |panel| {
@@ -849,6 +851,48 @@ impl OmniStudio {
                                         .child(div().flex_1().min_w(px(96.)).whitespace_nowrap().truncate().child("LOCAL ENDPOINT"))
                                         .child(div().flex_1().min_w(px(96.)).whitespace_nowrap().truncate().child("REMOTE ENDPOINT"))
                                         .child(div().w(px(108.)).flex_shrink_0().whitespace_nowrap().text_right().child("STATE")),
+                                )
+                            })
+                            .when(no_sockets, |panel| {
+                                panel.child(
+                                    h_flex()
+                                        .w_full()
+                                        .p_4()
+                                        .gap_3()
+                                        .justify_between()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(
+                                                    if has_socket_filter {
+                                                        "No active sockets match the current filter"
+                                                    } else {
+                                                        "No active TCP or UDP sockets reported"
+                                                    },
+                                                ))
+                                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                                                    if has_socket_filter {
+                                                        "Short-lived connections close quickly, or this process has no open sockets right now."
+                                                    } else {
+                                                        "Refresh diagnostics to re-scan system socket tables."
+                                                    },
+                                                )),
+                                        )
+                                        .when(has_socket_filter, |row| {
+                                            row.child(
+                                                Button::new("sock-empty-clear")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Show All Sockets")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.socket_filter = SocketFilter::All;
+                                                        this.socket_search.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
                                 )
                             })
                             .children(filtered_sockets.into_iter().enumerate().map(|(i, s)| {

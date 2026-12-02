@@ -4,7 +4,7 @@ use crate::{
     hairline_panel, meta_chip, page_header, page_spacing, AppSortCol, ChartPoint, HistScale,
     OmniStudio, STUDIO_CONTENT_MAX,
 };
-use chrono::Local;
+use chrono::{Local, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -58,12 +58,13 @@ impl OmniStudio {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.page = StudioPage::History;
                 this.hist_scale = HistScale::Day;
                 this.hist_anchor = Local::now().date_naive();
                 this.hist_pinned_hour = None;
+                this.hist_hour_apps.clear();
+                this.hist_selected_app = None;
                 this.pending_svc_check = true;
-                this.reload_history_async(cx);
+                this.navigate_to_page(StudioPage::History, cx);
                 cx.notify();
             }));
         let up = self
@@ -72,12 +73,13 @@ impl OmniStudio {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.page = StudioPage::History;
                 this.hist_scale = HistScale::Day;
                 this.hist_anchor = Local::now().date_naive();
                 this.hist_pinned_hour = None;
+                this.hist_hour_apps.clear();
+                this.hist_selected_app = None;
                 this.pending_svc_check = true;
-                this.reload_history_async(cx);
+                this.navigate_to_page(StudioPage::History, cx);
                 cx.notify();
             }));
         let (latency, ping_missed) = self.recent_ping_headline();
@@ -386,20 +388,28 @@ impl OmniStudio {
                                         })),
                                 )
                             })
-                            .child(
-                                Button::new("ov-inspect-history")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::CalendarDays)
-                                    .label("Inspect in History")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_pinned_spike_in_history();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .when(self.pinned_spike.is_none(), |bar| {
+                                bar.child(
+                                    Button::new("ov-inspect-history")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::CalendarDays)
+                                        .label("Inspect in History")
+                                        .tooltip("Open today's hourly usage and per-app breakdown (or click any chart point first to pin its exact hour)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_pinned_spike_in_history(cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     ),
             )
             .when_some(self.pinned_spike.clone(), |col, spike| {
+                let pin_hour_lbl = chrono::Local
+                    .timestamp_millis_opt(spike.ts_ms)
+                    .single()
+                    .map(|dt| format!("Open {:02}:00 in History", dt.hour()))
+                    .unwrap_or_else(|| "Open Hour in History".into());
                 col.child(
                     h_flex()
                         .px_3()
@@ -432,9 +442,11 @@ impl OmniStudio {
                                     Button::new("pin-open-hist")
                                         .xsmall()
                                         .primary()
-                                        .label("Open in History")
+                                        .icon(IconName::CalendarDays)
+                                        .label(pin_hour_lbl)
+                                        .tooltip("Jump to this hour in Usage & History to see which apps drove this traffic")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_pinned_spike_in_history();
+                                            this.open_pinned_spike_in_history(cx);
                                             cx.notify();
                                         })),
                                 )

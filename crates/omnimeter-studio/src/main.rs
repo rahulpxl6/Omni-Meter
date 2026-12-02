@@ -2777,35 +2777,22 @@ impl OmniStudio {
     }
 
     pub(crate) fn load_hour_apps_async(&mut self, day: NaiveDate, hour: u32, cx: &mut Context<Self>) {
-        let Some(ndt) = day.and_hms_opt(hour.min(23), 0, 0) else { return };
-        let local_hour = Local.from_local_datetime(&ndt);
-        let Some(first) = local_hour.earliest() else { return };
-        let last = local_hour.latest().unwrap_or(first);
         let exclude_lan = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
-            let apps = cx.background_spawn(async move {
-                let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-                    return Vec::new();
-                };
-                let mut rows = tsdb::apps_for_hour(&db, first.timestamp(), last.timestamp());
-                if exclude_lan {
-                    for app in &mut rows {
-                        app.rx = app.wan_rx;
-                        app.tx = app.wan_tx;
-                    }
-                    rows.retain(|a| a.total() > 0);
-                    rows.sort_by_key(|a| std::cmp::Reverse(a.total()));
-                }
-                rows.truncate(20);
-                rows
-            }).await;
+            let apps = cx
+                .background_spawn(async move { query_hour_apps(day, hour, exclude_lan) })
+                .await;
             let _ = this.update(cx, |this, cx| {
-                if this.hist_scale == HistScale::Day && this.hist_anchor == day && this.hist_pinned_hour == Some(hour) {
+                if this.hist_scale == HistScale::Day
+                    && this.hist_anchor == day
+                    && this.hist_pinned_hour == Some(hour)
+                {
                     this.hist_hour_apps = apps;
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     pub(crate) fn load_app_history_async(&mut self, app_key: String, app_name: String, cx: &mut Context<Self>) {
@@ -3079,7 +3066,8 @@ impl OmniStudio {
         });
     }
 
-    pub(crate) fn open_pinned_spike_in_history(&mut self) {
+    pub(crate) fn open_pinned_spike_in_history(&mut self, cx: &mut Context<Self>) {
+        let pinned_label = self.pinned_spike.as_ref().map(|s| s.label.clone());
         let (date, hour) = self
             .pinned_spike
             .as_ref()
@@ -3090,9 +3078,19 @@ impl OmniStudio {
         self.hist_scale = HistScale::Day;
         self.hist_anchor = date;
         self.hist_pinned_hour = hour;
+        self.hist_selected_app = None;
+        self.hist_app_series.clear();
         self.scroll.reset();
-        self.pending_svc_check = true;
+        self.pending_svc_check = false;
+        self.refresh_service_status_async(cx);
+        self.refresh_quota_usage();
         self.reload_history();
+        if let (Some(hr), Some(lbl)) = (hour, pinned_label) {
+            self.status_is_err = false;
+            self.status_toast = Some(format!(
+                "Inspecting {hr:02}:00–{hr:02}:59 in History from pinned {lbl} spike"
+            ));
+        }
     }
 
     pub(crate) fn is_ui_visible(&self) -> bool {
@@ -3359,6 +3357,7 @@ impl OmniStudio {
         let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
             self.hist_rows.clear();
             self.hist_apps.clear();
+            self.hist_hour_apps.clear();
             return;
         };
         if self.hist_scale == HistScale::Day {
@@ -3390,6 +3389,15 @@ impl OmniStudio {
         }
         self.captured_period_bytes = self.hist_apps.iter().map(|app| app.total()).sum();
         self.hist_apps.truncate(20);
+        if self.hist_scale == HistScale::Day {
+            if let Some(hr) = self.hist_pinned_hour {
+                self.hist_hour_apps = query_hour_apps_from_conn(&db, self.hist_anchor, hr, self.cfg.exclude_lan_from_app_history);
+            } else {
+                self.hist_hour_apps.clear();
+            }
+        } else {
+            self.hist_hour_apps.clear();
+        }
     }
 
     pub(crate) fn step_history(&mut self, delta: i32) {
@@ -4994,6 +5002,40 @@ fn main() {
             });
         }
     });
+}
+
+fn query_hour_apps_from_conn(
+    db: &tsdb::Connection,
+    day: NaiveDate,
+    hour: u32,
+    exclude_lan: bool,
+) -> Vec<AppHistoryRow> {
+    let Some(ndt) = day.and_hms_opt(hour.min(23), 0, 0) else {
+        return Vec::new();
+    };
+    let local_hour = Local.from_local_datetime(&ndt);
+    let Some(first) = local_hour.earliest() else {
+        return Vec::new();
+    };
+    let last = local_hour.latest().unwrap_or(first);
+    let mut rows = tsdb::apps_for_hour(db, first.timestamp(), last.timestamp());
+    if exclude_lan {
+        for app in &mut rows {
+            app.rx = app.wan_rx;
+            app.tx = app.wan_tx;
+        }
+        rows.retain(|a| a.total() > 0);
+        rows.sort_by_key(|a| std::cmp::Reverse(a.total()));
+    }
+    rows.truncate(20);
+    rows
+}
+
+fn query_hour_apps(day: NaiveDate, hour: u32, exclude_lan: bool) -> Vec<AppHistoryRow> {
+    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+        return Vec::new();
+    };
+    query_hour_apps_from_conn(&db, day, hour, exclude_lan)
 }
 
 fn load_today_app_map(exclude_lan: bool) -> HashMap<String, (u64, u64)> {

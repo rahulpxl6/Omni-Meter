@@ -913,20 +913,35 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
 
         let rx_color = cx.theme().primary;
         let tx_color = cx.theme().chart_2;
+        if let Some(pin_ix) = self.pinned_index {
+            if let Some(bx) = band_scale.tick(&pin_ix) {
+                let bar_x = bx + (band_scale.band_width() - bw) * 0.5;
+                let band_bounds = Bounds {
+                    origin: bounds.origin + point(px(bar_x - 3.0), px(top_pad)),
+                    size: Size::new(px(bw + 6.0), px((height - top_pad).max(0.0))),
+                };
+                window.paint_quad(gpui_kit::fill(band_bounds, rx_color.opacity(0.08)));
+                let cap_bounds = Bounds {
+                    origin: bounds.origin + point(px(bar_x - 3.0), px(top_pad)),
+                    size: Size::new(px(bw + 6.0), px(2.5)),
+                };
+                window.paint_quad(gpui_kit::fill(cap_bounds, rx_color));
+            }
+        }
         let rx_fn = &self.rx;
         let tx_fn = &self.tx;
         let hover_ix = self.hover_index.or(self.pinned_index);
         let hover_focus = if self.hover_index.is_some() {
             self.hover_focus
         } else if self.pinned_index.is_some() {
-            0.78
+            1.0
         } else {
             0.0
         };
 
         let alpha_for = move |i: usize| -> f32 {
             match hover_ix {
-                Some(hi_ix) if hi_ix != i => 1.0 - 0.52 * hover_focus,
+                Some(hi_ix) if hi_ix != i => 1.0 - 0.58 * hover_focus,
                 _ => 1.0,
             }
         };

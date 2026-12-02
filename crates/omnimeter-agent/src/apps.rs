@@ -345,7 +345,7 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
             continue;
         }
         let key = if !d.path.is_empty() {
-            d.path.to_lowercase()
+            omnimeter_core::sys::canonical_app_key(&d.path)
         } else if !d.name.is_empty() {
             d.name.to_lowercase()
         } else {
@@ -360,7 +360,11 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let file = if d.path.is_empty() { d.name.clone() } else { d.path.clone() };
+            let file = if d.path.is_empty() {
+                d.name.clone()
+            } else {
+                omnimeter_core::sys::dos_device_path(&d.path).unwrap_or_else(|| d.path.clone())
+            };
             let next_idx = traffic.history.len();
             traffic.history.push(omnimeter_storage::AppDelta {
                 key: key.clone(),
@@ -380,9 +384,9 @@ fn resolve_key(f: &FlowEntry) -> String {
         return "system".into();
     }
     let img = get_wide(&f.image);
-    let low = img.to_lowercase();
-    if !low.is_empty() && !low.starts_with(r"\device\") && !low.starts_with(r"\??\") {
-        return low;
+    let canon = omnimeter_core::sys::canonical_app_key(&img);
+    if !canon.is_empty() && !canon.starts_with(r"\device\") {
+        return canon;
     }
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, f.pid) {
@@ -401,11 +405,8 @@ fn resolve_key(f: &FlowEntry) -> String {
             }
         }
     }
-    if let Some(stripped) = low.strip_prefix(r"\??\") {
-        return stripped.to_string();
-    }
-    if !low.is_empty() {
-        return low;
+    if !canon.is_empty() {
+        return canon;
     }
     format!("pid:{}", f.pid)
 }
