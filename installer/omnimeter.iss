@@ -2,7 +2,7 @@
 ; Keep AppId stable so new packages replace the existing OmniMeter installation.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.0.4"
 #endif
 
 #ifndef BinaryDir

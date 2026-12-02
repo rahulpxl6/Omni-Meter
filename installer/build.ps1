@@ -91,6 +91,8 @@ if ($shouldSign) {
         $exePath = Join-Path $binaryDir $exeName
         Write-Host "Signing $exePath"
         Invoke-OmniSign $exePath
+        & $signTool verify /pa $exePath
+        if ($LASTEXITCODE -ne 0) { throw "Signature verification failed for $exePath" }
     }
 }
 
@@ -125,9 +127,11 @@ if ($iscc) {
     & $iscc @isccArgs
     if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
     $setupOut = Join-Path $root "installer\Output\OmniMeter-Setup-$version.exe"
-    if ($shouldSign -and (Test-Path $setupOut)) {
-        $sig = Get-AuthenticodeSignature -FilePath $setupOut
-        Write-Host "Setup signature status: $($sig.Status)"
+    if ($shouldSign) {
+        & $signTool verify /pa $setupOut
+        if ($LASTEXITCODE -ne 0) { throw "Signature verification failed for $setupOut" }
+    } else {
+        Write-Host "Setup built without Authenticode signing."
     }
     Write-Host "Done: installer\Output\OmniMeter-Setup-$version.exe"
 } else {
