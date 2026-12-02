@@ -973,6 +973,7 @@ pub(crate) struct OmniStudio {
     pub(crate) battery_env: omnimeter_sensors::battery_advisor::BatteryEnvProbe,
     pub(crate) icon_cache: Rc<RefCell<AppIconCache>>,
     pub(crate) scroll: smooth_scroll::SmoothScroll,
+    pub(crate) hist_apps_scroll: smooth_scroll::SmoothScroll,
     dither_tex: Arc<RenderImage>,
     prev_narrow: bool,
     pub(crate) status_toast: Option<String>,
@@ -1476,6 +1477,7 @@ impl OmniStudio {
             battery_env: Default::default(),
             icon_cache,
             scroll: smooth_scroll::SmoothScroll::new(),
+            hist_apps_scroll: smooth_scroll::SmoothScroll::new(),
             dither_tex: shader_fx::build_bayer_dither_texture(5),
             prev_narrow: is_narrow_init,
             status_toast: None,
@@ -2738,6 +2740,7 @@ impl OmniStudio {
                         self.hist_pinned_hour = Some(hr);
                         self.load_hour_apps_async(self.hist_anchor, hr, cx);
                     }
+                    self.hist_apps_scroll.reset();
                     cx.notify();
                 }
             }
@@ -2747,6 +2750,7 @@ impl OmniStudio {
                     self.hist_scale = HistScale::Day;
                     self.hist_pinned_hour = None;
                     self.hist_hour_apps.clear();
+                    self.hist_apps_scroll.reset();
                     self.reload_history_async(cx);
                     cx.notify();
                 }
@@ -2757,6 +2761,7 @@ impl OmniStudio {
                     self.hist_scale = HistScale::Month;
                     self.hist_pinned_hour = None;
                     self.hist_hour_apps.clear();
+                    self.hist_apps_scroll.reset();
                     self.reload_history_async(cx);
                     cx.notify();
                 }
@@ -2768,6 +2773,7 @@ impl OmniStudio {
                         self.hist_scale = HistScale::Year;
                         self.hist_pinned_hour = None;
                         self.hist_hour_apps.clear();
+                        self.hist_apps_scroll.reset();
                         self.reload_history_async(cx);
                         cx.notify();
                     }
@@ -3080,6 +3086,7 @@ impl OmniStudio {
         self.hist_pinned_hour = hour;
         self.hist_selected_app = None;
         self.hist_app_series.clear();
+        self.hist_apps_scroll.reset();
         self.scroll.reset();
         self.pending_svc_check = false;
         self.refresh_service_status_async(cx);
