@@ -336,7 +336,7 @@ impl ActivityTable {
             ("cpu", "CPU", 56.0),
             ("down", "Down/s", 84.0),
             ("up", "Up/s", 84.0),
-            ("disk", "Read/Write I/O", 105.0),
+            ("disk", "Disk I/O", 112.0),
             ("today", "App today ↓ / ↑", 164.0),
             ("ram", "Memory", 82.0),
             ("pid", if grouped { "Instances" } else { "PID" }, 76.0),

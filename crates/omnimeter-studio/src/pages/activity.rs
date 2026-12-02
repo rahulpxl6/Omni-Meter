@@ -56,7 +56,7 @@ impl OmniStudio {
         };
         let has_selection = (matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) && self.selected_pid.is_some())
             || (self.activity_mode == ActivityTabMode::Services && self.selected_service.is_some());
-        let table_h = (vh - if has_selection { 366.0 } else { 286.0 }).max(280.0);
+        let table_h = (vh - if has_selection { 408.0 } else { 286.0 }).max(280.0);
 
         let selected_proc = if matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) {
             self.selected_pid
@@ -320,31 +320,33 @@ impl OmniStudio {
                 col.child(
                     hairline_panel(cx)
                         .px_4()
-                        .py_2p5()
+                        .py_3()
+                        .gap_2p5()
                         .child(
                             h_flex()
+                                .w_full()
                                 .justify_between()
-                                .items_center()
-                                .flex_wrap()
+                                .items_start()
                                 .gap_3()
                                 .child(
                                     h_flex()
                                         .gap_2p5()
-                                        .items_center()
+                                        .items_start()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(icon)
+                                        .child(div().pt_0p5().flex_shrink_0().child(icon))
                                         .child(
                                             v_flex()
                                                 .flex_1()
                                                 .min_w_0()
+                                                .gap_1()
                                                 .child(
                                                     h_flex()
                                                         .gap_2()
                                                         .items_center()
                                                         .flex_wrap()
                                                         .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(p.name.clone()))
-                                                        .child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes_with_unit(p.ram_bytes, self.cfg.limits.decimal_gb)), None, cx)),
+                                                        .child(div().flex_shrink_0().child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes_with_unit(p.ram_bytes, self.cfg.limits.decimal_gb)), None, cx))),
                                                 )
                                                 .when(has_path, |v| {
                                                     v.child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(p.path.clone()))
@@ -363,7 +365,7 @@ impl OmniStudio {
                                                     let dec = self.cfg.limits.decimal_gb;
                                                     v.child(
                                                         h_flex()
-                                                            .pt_1()
+                                                            .pt_0p5()
                                                             .gap_3()
                                                             .items_center()
                                                             .flex_wrap()
@@ -418,175 +420,179 @@ impl OmniStudio {
                                         ),
                                 )
                                 .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .child({
-                                            let active_confirm = self
-                                                .pending_kill
-                                                .as_ref()
-                                                .filter(|k| k.matches_pid(&p.name, pid))
-                                                .cloned();
-                                            let app_count = self
-                                                .app_groups
-                                                .iter()
-                                                .find(|g| g.name.eq_ignore_ascii_case(&p.name))
-                                                .map(|g| g.count);
-                                            if let Some(target_kill) = active_confirm {
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .flex_wrap()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_semibold()
-                                                            .text_color(cx.theme().red)
-                                                            .child(target_kill.prompt(app_count)),
-                                                    )
-                                                    .child(
-                                                        Button::new("sel-kill-confirm")
-                                                            .danger()
-                                                            .small()
-                                                            .icon(IconName::Zap)
-                                                            .label("Confirm End")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.pending_kill = None;
-                                                                let target = target_kill.clone();
-                                                                cx.spawn(async move |view, cx| {
-                                                                    let res = cx.background_spawn(async move {
-                                                                        match &target {
-                                                                            PendingKill::AllByName(name) => processes::terminate_all_by_name(name),
-                                                                            PendingKill::Process { pid, tree } => processes::terminate_process(*pid, *tree),
-                                                                        }
-                                                                    }).await;
-                                                                    let _ = view.update(cx, |this, cx| {
-                                                                        match res {
-                                                                            Ok(msg) => {
-                                                                                this.status_toast = Some(msg);
-                                                                                this.status_is_err = false;
-                                                                                this.selected_pid = None;
-                                                                                this.refresh_activity_snapshot(cx);
-                                                                            }
-                                                                            Err(e) => {
-                                                                                this.status_toast = Some(e);
-                                                                                this.status_is_err = true;
-                                                                            }
-                                                                        }
-                                                                        cx.notify();
-                                                                    });
-                                                                }).detach();
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("sel-kill-cancel")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Cancel")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.pending_kill = None;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .into_any_element()
-                                            } else {
-                                                let name_arm = p.name.clone();
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .flex_wrap()
-                                                    .child(
-                                                        Button::new("sel-kill-all")
-                                                            .danger()
-                                                            .small()
-                                                            .icon(IconName::Zap)
-                                                            .label("End Entire App")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.pending_kill = Some(PendingKill::AllByName(name_arm.clone()));
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("sel-kill")
-                                                            .outline()
-                                                            .small()
-                                                            .icon(IconName::CircleX)
-                                                            .label("End PID")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.pending_kill = Some(PendingKill::Process { pid, tree: false });
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("sel-kill-tree")
-                                                            .outline()
-                                                            .small()
-                                                            .icon(IconName::Trash)
-                                                            .label("Kill Tree")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.pending_kill = Some(PendingKill::Process { pid, tree: true });
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .into_any_element()
-                                            }
-                                        })
-                                        .when(has_path, |row| {
-                                            row.child(
-                                                Button::new("sel-open-loc")
-                                                    .outline()
-                                                    .small()
-                                                    .icon(IconName::FolderOpen)
-                                                    .label("Open Folder")
-                                                    .on_click(move |_, _, _| processes::open_file_location(&path_open)),
+                                    Button::new("sel-deselect-proc")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_pid = None;
+                                            this.pending_kill = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(hairline.opacity(0.6))
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .child({
+                                    let active_confirm = self
+                                        .pending_kill
+                                        .as_ref()
+                                        .filter(|k| k.matches_pid(&p.name, pid))
+                                        .cloned();
+                                    let app_count = self
+                                        .app_groups
+                                        .iter()
+                                        .find(|g| g.name.eq_ignore_ascii_case(&p.name))
+                                        .map(|g| g.count);
+                                    if let Some(target_kill) = active_confirm {
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().red)
+                                                    .child(target_kill.prompt(app_count)),
                                             )
                                             .child(
-                                                Button::new("sel-copy-path")
-                                                    .outline()
+                                                Button::new("sel-kill-confirm")
+                                                    .danger()
                                                     .small()
-                                                    .icon(IconName::Copy)
-                                                    .label("Copy Path")
+                                                    .icon(IconName::Zap)
+                                                    .label("Confirm End")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
-                                                        this.status_is_err = false;
-                                                        this.status_toast = Some(format!("Copied path: {path_copy}"));
+                                                        this.pending_kill = None;
+                                                        let target = target_kill.clone();
+                                                        cx.spawn(async move |view, cx| {
+                                                            let res = cx.background_spawn(async move {
+                                                                match &target {
+                                                                    PendingKill::AllByName(name) => processes::terminate_all_by_name(name),
+                                                                    PendingKill::Process { pid, tree } => processes::terminate_process(*pid, *tree),
+                                                                }
+                                                            }).await;
+                                                            let _ = view.update(cx, |this, cx| {
+                                                                match res {
+                                                                    Ok(msg) => {
+                                                                        this.status_toast = Some(msg);
+                                                                        this.status_is_err = false;
+                                                                        this.selected_pid = None;
+                                                                        this.refresh_activity_snapshot(cx);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.status_toast = Some(e);
+                                                                        this.status_is_err = true;
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        }).detach();
                                                         cx.notify();
                                                     })),
                                             )
-                                        })
-                                        .child(
-                                            Button::new("sel-sockets")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Network)
-                                                .label("Sockets")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.jump_to_diagnostics_pid(pid, window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("sel-inspect-pal")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Command)
-                                                .label("Inspect")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_palette_with(Some(PaletteInspect::Process(p_insp.clone())), cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("sel-deselect-proc")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::X)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.selected_pid = None;
-                                                    this.pending_kill = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                            .child(
+                                                Button::new("sel-kill-cancel")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pending_kill = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        let name_arm = p.name.clone();
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                Button::new("sel-kill-all")
+                                                    .danger()
+                                                    .small()
+                                                    .icon(IconName::Zap)
+                                                    .label("End Entire App")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pending_kill = Some(PendingKill::AllByName(name_arm.clone()));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("sel-kill")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::CircleX)
+                                                    .label("End PID")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pending_kill = Some(PendingKill::Process { pid, tree: false });
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("sel-kill-tree")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::Trash)
+                                                    .label("Kill Tree")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pending_kill = Some(PendingKill::Process { pid, tree: true });
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    }
+                                })
+                                .when(has_path, |row| {
+                                    row.child(
+                                        Button::new("sel-open-loc")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Open Folder")
+                                            .on_click(move |_, _, _| processes::open_file_location(&path_open)),
+                                    )
+                                    .child(
+                                        Button::new("sel-copy-path")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .label("Copy Path")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                                                this.status_is_err = false;
+                                                this.status_toast = Some(format!("Copied path: {path_copy}"));
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("sel-sockets")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Network)
+                                        .label("Sockets")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.jump_to_diagnostics_pid(pid, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("sel-inspect-pal")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Command)
+                                        .label("Inspect")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_palette_with(Some(PaletteInspect::Process(p_insp.clone())), cx);
+                                        })),
                                 ),
                         ),
                 )
@@ -601,173 +607,179 @@ impl OmniStudio {
                 col.child(
                     hairline_panel(cx)
                         .px_4()
-                        .py_2p5()
+                        .py_3()
+                        .gap_2p5()
                         .child(
                             h_flex()
+                                .w_full()
                                 .justify_between()
-                                .items_center()
-                                .flex_wrap()
+                                .items_start()
                                 .gap_3()
                                 .child(
                                     h_flex()
                                         .gap_2p5()
-                                        .items_center()
+                                        .items_start()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(Icon::new(IconName::Server).small().text_color(if running { cx.theme().green } else { cx.theme().muted_foreground }))
+                                        .child(div().pt_0p5().flex_shrink_0().child(Icon::new(IconName::Server).small().text_color(if running { cx.theme().green } else { cx.theme().muted_foreground })))
                                         .child(
                                             v_flex()
                                                 .flex_1()
                                                 .min_w_0()
+                                                .gap_1()
                                                 .child(
                                                     h_flex()
                                                         .gap_2()
                                                         .items_center()
                                                         .flex_wrap()
                                                         .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(s.display_name.clone()))
-                                                        .child(meta_chip(s.state.label(), Some(if running { cx.theme().green } else { cx.theme().muted_foreground }), cx)),
+                                                        .child(div().flex_shrink_0().child(meta_chip(s.state.label(), Some(if running { cx.theme().green } else { cx.theme().muted_foreground }), cx))),
                                                 )
                                                 .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(s.name.clone())),
                                         ),
                                 )
                                 .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .when(!running, |row| {
-                                            row.child(
-                                                Button::new("sel-svc-start")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Play)
-                                                    .label("Start")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        let svc = s_start.clone();
-                                                        cx.spawn(async move |view, cx| {
-                                                            let res = cx.background_spawn(async move {
-                                                                processes::control_service(&svc, ServiceAction::Start)
-                                                            }).await;
-                                                            let _ = view.update(cx, |this, cx| {
-                                                                match res {
-                                                                    Ok(msg) => {
-                                                                        this.status_is_err = false;
-                                                                        this.status_toast = Some(msg);
-                                                                        this.refresh_activity_snapshot(cx);
-                                                                    }
-                                                                    Err(e) => {
-                                                                        this.status_is_err = true;
-                                                                        this.status_toast = Some(e);
-                                                                    }
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        }).detach();
-                                                    })),
-                                            )
-                                        })
-                                        .when(running, |row| {
-                                            row.child(
-                                                Button::new("sel-svc-stop")
-                                                    .danger()
-                                                    .small()
-                                                    .icon(IconName::Square)
-                                                    .label("Stop")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        let svc = s_stop.clone();
-                                                        cx.spawn(async move |view, cx| {
-                                                            let res = cx.background_spawn(async move {
-                                                                processes::control_service(&svc, ServiceAction::Stop)
-                                                            }).await;
-                                                            let _ = view.update(cx, |this, cx| {
-                                                                match res {
-                                                                    Ok(msg) => {
-                                                                        this.status_is_err = false;
-                                                                        this.status_toast = Some(msg);
-                                                                        this.refresh_activity_snapshot(cx);
-                                                                    }
-                                                                    Err(e) => {
-                                                                        this.status_is_err = true;
-                                                                        this.status_toast = Some(e);
-                                                                    }
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        }).detach();
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("sel-svc-restart")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::RefreshCw)
-                                                .label("Restart")
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    let svc = s_restart.clone();
-                                                    cx.spawn(async move |view, cx| {
-                                                        let res = cx.background_spawn(async move {
-                                                            processes::control_service(&svc, ServiceAction::Restart)
-                                                        }).await;
-                                                        let _ = view.update(cx, |this, cx| {
-                                                            match res {
-                                                                Ok(msg) => {
-                                                                    this.status_is_err = false;
-                                                                    this.status_toast = Some(msg);
-                                                                    this.refresh_activity_snapshot(cx);
-                                                                }
-                                                                Err(e) => {
-                                                                    this.status_is_err = true;
-                                                                    this.status_toast = Some(e);
-                                                                }
+                                    Button::new("sel-deselect-svc")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_service = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(hairline.opacity(0.6))
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .when(!running, |row| {
+                                    row.child(
+                                        Button::new("sel-svc-start")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .label("Start")
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                let svc = s_start.clone();
+                                                cx.spawn(async move |view, cx| {
+                                                    let res = cx.background_spawn(async move {
+                                                        processes::control_service(&svc, ServiceAction::Start)
+                                                    }).await;
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        match res {
+                                                            Ok(msg) => {
+                                                                this.status_is_err = false;
+                                                                this.status_toast = Some(msg);
+                                                                this.refresh_activity_snapshot(cx);
                                                             }
-                                                            cx.notify();
-                                                        });
-                                                    }).detach();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("sel-svc-insp")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Command)
-                                                .label("Inspect")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let svc_entry = s_insp.clone();
-                                                    let sname = svc_entry.name.clone();
-                                                    this.open_palette_with(
-                                                        Some(PaletteInspect::Service {
-                                                            entry: svc_entry,
-                                                            binary_path: None,
-                                                        }),
-                                                        cx,
-                                                    );
-                                                    cx.spawn(async move |view, cx| {
-                                                        let expect = sname.clone();
-                                                        let bin = cx.background_spawn(async move {
-                                                            processes::query_service_binary(&sname)
-                                                        }).await;
-                                                        let _ = view.update(cx, |this, cx| {
-                                                            if let Some(PaletteInspect::Service { entry, binary_path }) = &mut this.palette_inspect {
-                                                                if entry.name == expect {
-                                                                    *binary_path = bin;
-                                                                    cx.notify();
-                                                                }
+                                                            Err(e) => {
+                                                                this.status_is_err = true;
+                                                                this.status_toast = Some(e);
                                                             }
-                                                        });
-                                                    }).detach();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("sel-deselect-svc")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::X)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.selected_service = None;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }).detach();
+                                            })),
+                                    )
+                                })
+                                .when(running, |row| {
+                                    row.child(
+                                        Button::new("sel-svc-stop")
+                                            .danger()
+                                            .small()
+                                            .icon(IconName::Square)
+                                            .label("Stop")
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                let svc = s_stop.clone();
+                                                cx.spawn(async move |view, cx| {
+                                                    let res = cx.background_spawn(async move {
+                                                        processes::control_service(&svc, ServiceAction::Stop)
+                                                    }).await;
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        match res {
+                                                            Ok(msg) => {
+                                                                this.status_is_err = false;
+                                                                this.status_toast = Some(msg);
+                                                                this.refresh_activity_snapshot(cx);
+                                                            }
+                                                            Err(e) => {
+                                                                this.status_is_err = true;
+                                                                this.status_toast = Some(e);
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }).detach();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("sel-svc-restart")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Restart")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            let svc = s_restart.clone();
+                                            cx.spawn(async move |view, cx| {
+                                                let res = cx.background_spawn(async move {
+                                                    processes::control_service(&svc, ServiceAction::Restart)
+                                                }).await;
+                                                let _ = view.update(cx, |this, cx| {
+                                                    match res {
+                                                        Ok(msg) => {
+                                                            this.status_is_err = false;
+                                                            this.status_toast = Some(msg);
+                                                            this.refresh_activity_snapshot(cx);
+                                                        }
+                                                        Err(e) => {
+                                                            this.status_is_err = true;
+                                                            this.status_toast = Some(e);
+                                                        }
+                                                    }
                                                     cx.notify();
-                                                })),
-                                        ),
+                                                });
+                                            }).detach();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("sel-svc-insp")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Command)
+                                        .label("Inspect")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let svc_entry = s_insp.clone();
+                                            let sname = svc_entry.name.clone();
+                                            this.open_palette_with(
+                                                Some(PaletteInspect::Service {
+                                                    entry: svc_entry,
+                                                    binary_path: None,
+                                                }),
+                                                cx,
+                                            );
+                                            cx.spawn(async move |view, cx| {
+                                                let expect = sname.clone();
+                                                let bin = cx.background_spawn(async move {
+                                                    processes::query_service_binary(&sname)
+                                                }).await;
+                                                let _ = view.update(cx, |this, cx| {
+                                                    if let Some(PaletteInspect::Service { entry, binary_path }) = &mut this.palette_inspect {
+                                                        if entry.name == expect {
+                                                            *binary_path = bin;
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                });
+                                            }).detach();
+                                        })),
                                 ),
                         ),
                 )
