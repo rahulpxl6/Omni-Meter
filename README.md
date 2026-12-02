@@ -14,13 +14,13 @@ OmniMeter detects hardware when the agent starts on Windows 11 x64-compatible sy
 | Memory and storage | Windows and SMBIOS supply capacities and memory configuration. Drive temperature depends on the drive and controller exposing the reading. |
 
 ## Workspace Crates
-- `omnimeter-ipc`: Pure `#[repr(C)]` POD shared memory (`Local\OmniMeter.Bus.v1`, `Global\OmniMeter.Service.v1`) + Named Pipe control (`\\.\pipe\OmniMeter.Control.v1`).
-- `omnimeter-core`: Configuration (`%LOCALAPPDATA%\OmniMeter\config.json`), formatting, heat ramps, quotas, hot-reloadable i18n, and Windows Registry/AUMID identity.
-- `omnimeter-sensors`: Network (`IF_TYPE_TUNNEL`, dual IPv4/IPv6 routes, ICMP Ping/Jitter, Wi-Fi), CPU (`NtQuerySystemInformation`), Memory (Commit, SMBIOS, Trimmer), GPU (DXGI, WDDM, NVML and ADL), storage, power, battery and optional CPU package monitoring.
-- `omnimeter-storage`: Indexed SQLite TSDB v2 (`telemetry.db`) with automatic non-destructive import from `%LOCALAPPDATA%\SpeedMeter\history.db`.
-- `omnimeter-service`: Least-privilege `LocalService` (`OmniMeterTelemetry`) decoupled lock-free ETW collector (`OmniMeter-KernelTelemetry`).
-- `omnimeter-agent`: Always-running Win32/Direct2D multi-monitor taskbar pill agent + click-through Gaming OSD + WinRT Toast notifier + configurable global palette shortcut (default `Ctrl+Alt+Space`).
-- `omnimeter-studio`: On-demand 120 FPS **GPUI Kit (`gpui-kit v0.11.0`)** Dashboard & **Raycast-style Command HUD** with Ordered Bayer 8×8 Dither textures and reactive spotlight effects.
+- `omnimeter-ipc`: Pure `#[repr(C)]` POD shared memory (`Local\OmniMeter.Bus.v1`, `Global\OmniMeter.Service.v1`) + Named Pipe control (`\\.\pipe\OmniMeter.Control.v1`), including incremental tail reads (`read_tail_if_changed`) and single-instance Studio navigation routing (`StudioNavRequest`).
+- `omnimeter-core`: Configuration (`%LOCALAPPDATA%\OmniMeter\config.json`), formatting (`GB`/`GiB` decimal & binary units), heat ramps, quotas, Pill Profile JSON import/export, hot-reloadable i18n, and Windows Registry/AUMID identity.
+- `omnimeter-sensors`: Network (`IF_TYPE_TUNNEL`, dual IPv4/IPv6 routes, ICMP Ping/Jitter + Traceroute, timed DNS resolution, Wi-Fi PHY/band/channel telemetry), CPU (`NtQuerySystemInformation`), Memory (Commit, Standby, SMBIOS), GPU (DXGI, WDDM, NVML, ADL, 3D/Copy/Encode/Decode engines), storage (temperature, active %, latency, wear %, bus type), power, battery longevity analyzer, and Windows Startup Run-key control.
+- `omnimeter-storage`: Indexed SQLite TSDB v2 (`telemetry.db`) with transactional journaling, alert timeline storage (`alert_events`), per-hour and 30-day per-app analytics, scoped CSV exports, and automatic non-destructive import from `%LOCALAPPDATA%\SpeedMeter\history.db`.
+- `omnimeter-service`: Least-privilege `LocalService` (`OmniMeterTelemetry`) decoupled lock-free ETW collector (`OmniMeter-KernelTelemetry`) tracking per-PID network, disk, and DXGI Present frame timing.
+- `omnimeter-agent`: Always-running Win32/Direct2D multi-monitor taskbar & floating pill agent + click-through Gaming OSD v2 + WinRT Toast notifier + configurable global Command Palette & Gaming OSD shortcuts.
+- `omnimeter-studio`: Modular GPUI Kit (`gpui-kit v0.11.0`) Command Center (`Live Monitor`, `Apps & Processes`, `System & Health`, `Usage History`, `Network & Ping`, `Pill Studio`, `Preferences`) & Raycast-style HUD with async shell icons (`512`-entry LRU).
 
 ## Version 1.1
 
@@ -64,3 +64,26 @@ The integration checks cover units, inline/stacked layout, unified/separate pill
 - **Telemetry accuracy & local history:** Fixed ETW per-app rates to use service capture intervals, aligned hourly app buckets to local midnight, matched Ping graph/loss/jitter to one consistent attempt window, and updated Usage History **Top apps** (up to 20 apps) to measure share against total captured application traffic.
 - **Cross-hardware detection (1.8.0):** Added Windows WDDM (`D3DKMTQueryAdapterInfo`) GPU fallback, per-adapter multi-GPU AMD/NVIDIA/Intel matching, battery replacement/tag invalidation, and optional `LibreHardwareMonitor` WMI CPU package temperature fallback.
 - **Studio UX & reliability:** Smoothly animated collapsible sidebar with locked tab positions and collapsed icon backgrounds, unified `1100px` page max-width, 12-hour X-axis timestamps with 1 Hz timer phase-drift continuity, offline static hardware specs banner, and one-click Install/Start ETW service recovery in **Apps & Processes** and **Usage History**. `installer/build.ps1` runs strict `cargo clippy` (`-D warnings`) and workspace tests before packaging.
+
+## Version 2.0.0
+
+- **Consistent GB / GiB & Speed Units Everywhere:** Switching between decimal `GB` (`1000³` — `KB/s`, `MB/s`, `GB`) and binary `GiB` (`1024³` — `KiB/s`, `MiB/s`, `GiB`) or `Bits (Mbps)` applies uniformly across Studio charts, process tables, sidebar telemetry, floating/docked pills, Gaming OSD, and Command Palette (`Ctrl+K` / `--hud`).
+- **Live Monitor Interactive Scrubbing & Telemetry:** Drag across either the Network or Compute chart to zoom into custom time windows, inspect samples via synchronized dual-chart crosshairs, view Standby RAM alongside Free Memory, and inspect logical core & volume overflow summaries.
+- **Apps, Services & Windows Startup Manager:** Multi-token search (`name path pid`), inline CPU/Net mini sparklines and multi-instance switchers for selected processes, async process termination & Windows service controls, preserved resized column widths across tabs, and a dedicated **Startup** manager (`HKCU` / `HKLM` Run keys).
+- **System & Health Deep Telemetry:** Live GPU Copy/Encode/Decode engines, VRAM/shared memory, core/memory clocks, power, fan RPM & hotspot temperature; storage drive bus type, throughput, active %, latency & SSD wear %; smoothed Battery drain & time-to-80% / time-to-empty estimates; aligned 2×2 device/compute/GPU/storage spec sheets.
+- **Usage History Analytics & Scoped Exports:** Switch chart metrics (`Traffic`, `Compute`, `Temp`, `Peak Speed`), click Day hour bars to filter **Top apps** to that specific hour, drill into 30-day per-app traffic & disk trends, and export period-scoped traffic or app CSV reports via native Windows Save dialogs.
+- **Network & Ping Diagnostics:** Dual Gateway vs WAN RTT comparison (`ping_gateway`), Wi-Fi band/channel/PHY/TX link speed details, interactive **Path Traceroute** and timed **DNS Lookup**, IPv4/IPv6 + `UDPv6` socket filters, and `All Interfaces` adapter aggregation.
+- **Pill Studio, Gaming OSD v2 & Command Palette Sizing:** Curated Pill Profile Presets + JSON import/export, 1:1 pill & Gaming OSD v2 live previews, configurable Command Palette sizes (`Compact`, `Classic`, `Custom`), configurable Gaming OSD hotkey (`Ctrl+Alt+O`, `Ctrl+Shift+O`, `Off`), DXGI Present FPS telemetry, and an auditable Alert Event Timeline in **Preferences → Monitoring**.
+- **Power, Multi-DPI & Installer Polish:** Adaptive background polling on Battery Saver, Condvar-driven taskbar dock updates, `WM_DPICHANGED` scaling, per-monitor fullscreen pill auto-hide, single-elevation Inno Setup service upgrades, and optional Authenticode signing flags in [installer/build.ps1](installer/build.ps1) (`-SignThumbprint`, `-PfxPath`, `-TimestampUrl`).
+
+## Build & Code Signing
+
+```powershell
+# Run strict Clippy (-D warnings), workspace tests, release build, and Inno Setup packaging:
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1
+
+# Package with Authenticode signing (certificate thumbprint or PFX + RFC 3161 timestamp):
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -SignThumbprint "<CERT_SHA1>"
+# Or via PFX:
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -PfxPath "path\to\cert.pfx" -PfxPassword "<PASS>"
+```

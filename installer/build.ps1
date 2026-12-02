@@ -1,5 +1,12 @@
-# Builds OmniMeter release binaries and Inno Setup 6 installer.
-param([string]$TargetDir = "target\release-installer")
+# Builds OmniMeter release binaries, optionally Authenticode-signs them, and packages the Inno Setup 6 installer.
+param(
+    [string]$TargetDir = "target\release-installer",
+    [string]$SignThumbprint = $env:OMNIMETER_SIGN_THUMBPRINT,
+    [string]$PfxPath = $env:OMNIMETER_PFX_PATH,
+    [string]$PfxPassword = $env:OMNIMETER_PFX_PASSWORD,
+    [string]$TimestampUrl = $(if ($env:OMNIMETER_TIMESTAMP_URL) { $env:OMNIMETER_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }),
+    [switch]$SkipChecks
+)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -20,15 +27,72 @@ if ((Test-Path "$sdkBin\fxc.exe") -and ($env:PATH -notlike "*$sdkBin*")) {
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 Write-Host "Building OmniMeter $version"
 
-cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
-if ($LASTEXITCODE -ne 0) { throw "Clippy failed" }
+$shouldSign = (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) -or (-not [string]::IsNullOrWhiteSpace($PfxPath))
+$signTool = $null
+if ($shouldSign) {
+    $cmdSign = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($cmdSign) {
+        $signTool = $cmdSign.Source
+    } else {
+        $signTool = @(
+            Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+            Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x86\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+            Get-ChildItem "$env:LOCALAPPDATA\Programs\Toolchain" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue
+        ) | Select-Object -First 1 -ExpandProperty FullName
+    }
+    if (-not $signTool -or -not (Test-Path $signTool)) {
+        throw "Code signing requested, but signtool.exe was not found on PATH or in Windows Kits 10/11 SDK."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+        $PfxPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PfxPath)
+        if (-not (Test-Path $PfxPath)) {
+            throw "Certificate file not found: $PfxPath"
+        }
+    }
+    Write-Host "Authenticode signing enabled using $signTool"
+}
 
-cargo test --locked --workspace
-if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+function Invoke-OmniSign([string]$FilePath) {
+    $signArgs = @("sign", "/fd", "SHA256")
+    if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+        $signArgs += @("/tr", $TimestampUrl, "/td", "SHA256")
+    }
+    $signArgs += @("/d", "OmniMeter")
+    if (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) {
+        $signArgs += @("/sha1", $SignThumbprint.Trim())
+    } else {
+        $signArgs += @("/f", $PfxPath)
+        if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) {
+            $signArgs += @("/p", $PfxPassword)
+        }
+    }
+    $signArgs += $FilePath
+    & $signTool @signArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Authenticode signing failed for $FilePath"
+    }
+}
+
+if (-not $SkipChecks) {
+    cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw "Clippy failed" }
+
+    cargo test --locked --workspace
+    if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+}
+
 # Keep the working release executables available even while an older copy is running.
 $env:CARGO_BUILD_BUILD_DIR = Join-Path $root "target"
 cargo build --release --locked --workspace --target-dir $targetPath
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+
+if ($shouldSign) {
+    foreach ($exeName in @("omnimeter.exe", "omnimeter-studio.exe", "omnimeter-service.exe")) {
+        $exePath = Join-Path $binaryDir $exeName
+        Write-Host "Signing $exePath"
+        Invoke-OmniSign $exePath
+    }
+}
 
 $iscc = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -37,8 +101,34 @@ $iscc = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
 if ($iscc) {
-    & $iscc "/DAppVersion=$version" "/DBinaryDir=$binaryDir" "installer\omnimeter.iss"
+    $isccArgs = @("/DAppVersion=$version", "/DBinaryDir=$binaryDir")
+    if ($shouldSign) {
+        $innoSignParts = @("`"$signTool`" sign /fd SHA256")
+        if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+            $innoSignParts += "/tr `"$TimestampUrl`" /td SHA256"
+        }
+        $innoSignParts += "/d `"OmniMeter`""
+        if (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) {
+            $innoSignParts += "/sha1 $($SignThumbprint.Trim())"
+        } else {
+            $innoSignParts += "/f `"$PfxPath`""
+            if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) {
+                $innoSignParts += "/p `"$PfxPassword`""
+            }
+        }
+        $innoSignParts += '$f'
+        $isccArgs += "/DSignToolName=omnimeter_sign"
+        $isccArgs += "/Somnimeter_sign=$($innoSignParts -join ' ')"
+    }
+    $isccArgs += "installer\omnimeter.iss"
+
+    & $iscc @isccArgs
     if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+    $setupOut = Join-Path $root "installer\Output\OmniMeter-Setup-$version.exe"
+    if ($shouldSign -and (Test-Path $setupOut)) {
+        $sig = Get-AuthenticodeSignature -FilePath $setupOut
+        Write-Host "Setup signature status: $($sig.Status)"
+    }
     Write-Host "Done: installer\Output\OmniMeter-Setup-$version.exe"
 } else {
     Write-Host "Inno Setup 6 not found; release binaries built in $binaryDir\"

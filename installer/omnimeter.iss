@@ -34,6 +34,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 CloseApplications=yes
 RestartApplications=no
+#ifdef SignToolName
+  SignTool={#SignToolName}
+  SignedUninstaller=yes
+#endif
 
 [Tasks]
 Name: "telemetry"; Description: "Install or update the telemetry service for per-app metrics (asks for admin approval)"
