@@ -443,6 +443,7 @@ impl OmniStudio {
                             .child(
                                 h_flex()
                                     .flex_wrap()
+                                    .min_w_0()
                                     .gap_2()
                                     .items_center()
                                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(match (self.hist_metric, self.hist_scale) {
@@ -455,23 +456,22 @@ impl OmniStudio {
                                         (HistoryMetric::PeakSpeed, _) => "Peak Transfer Speeds",
                                     }))
                                     .child(
-                                        TabBar::new("hist-metric")
-                                            .segmented()
-                                            .xsmall()
-                                            .selected_index(metric_ix)
-                                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                                this.hist_metric = match *ix {
-                                                    1 => HistoryMetric::ComputePeak,
-                                                    2 => HistoryMetric::MaxTemp,
-                                                    3 => HistoryMetric::PeakSpeed,
-                                                    _ => HistoryMetric::Network,
-                                                };
-                                                cx.notify();
-                                            }))
-                                            .child(Tab::new().label("Traffic"))
-                                            .child(Tab::new().label("Compute"))
-                                            .child(Tab::new().label("Temp"))
-                                            .child(Tab::new().label("Peak Speed")),
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .map(|row| match self.hist_metric {
+                                                HistoryMetric::Network => row
+                                                    .child(meta_chip("↓ Download", Some(cx.theme().primary), cx))
+                                                    .child(meta_chip("↑ Upload", Some(cx.theme().chart_2), cx)),
+                                                HistoryMetric::ComputePeak => row
+                                                    .child(meta_chip("CPU Peak", Some(cx.theme().primary), cx))
+                                                    .child(meta_chip("GPU Peak", Some(cx.theme().chart_2), cx)),
+                                                HistoryMetric::MaxTemp => row
+                                                    .child(meta_chip("Peak Sensor °C", Some(cx.theme().primary), cx)),
+                                                HistoryMetric::PeakSpeed => row
+                                                    .child(meta_chip("Peak ↓", Some(cx.theme().primary), cx))
+                                                    .child(meta_chip("Peak ↑", Some(cx.theme().chart_2), cx)),
+                                            }),
                                     )
                                     .when_some(self.hist_pinned_hour.filter(|_| self.hist_scale == HistScale::Day), |row, hr| {
                                         row.child(meta_chip(&format!("Hour {hr:02}:00"), Some(cx.theme().primary), cx))
@@ -483,22 +483,25 @@ impl OmniStudio {
                                     }),
                             )
                             .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .map(|row| match self.hist_metric {
-                                        HistoryMetric::Network => row
-                                            .child(meta_chip("↓ Download", Some(cx.theme().primary), cx))
-                                            .child(meta_chip("↑ Upload", Some(cx.theme().chart_2), cx)),
-                                        HistoryMetric::ComputePeak => row
-                                            .child(meta_chip("CPU Peak", Some(cx.theme().primary), cx))
-                                            .child(meta_chip("GPU Peak", Some(cx.theme().chart_2), cx)),
-                                        HistoryMetric::MaxTemp => row
-                                            .child(meta_chip("Peak Sensor °C", Some(cx.theme().primary), cx)),
-                                        HistoryMetric::PeakSpeed => row
-                                            .child(meta_chip("Peak ↓", Some(cx.theme().primary), cx))
-                                            .child(meta_chip("Peak ↑", Some(cx.theme().chart_2), cx)),
-                                    }),
+                                div().flex_shrink_0().child(
+                                    TabBar::new("hist-metric")
+                                        .segmented()
+                                        .xsmall()
+                                        .selected_index(metric_ix)
+                                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                            this.hist_metric = match *ix {
+                                                1 => HistoryMetric::ComputePeak,
+                                                2 => HistoryMetric::MaxTemp,
+                                                3 => HistoryMetric::PeakSpeed,
+                                                _ => HistoryMetric::Network,
+                                            };
+                                            cx.notify();
+                                        }))
+                                        .child(Tab::new().label("Traffic"))
+                                        .child(Tab::new().label("Compute"))
+                                        .child(Tab::new().label("Temp"))
+                                        .child(Tab::new().label("Peak Speed")),
+                                ),
                             ),
                     )
                     .child(if bars.is_empty() || active_buckets == 0 {
