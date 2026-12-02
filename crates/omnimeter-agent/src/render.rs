@@ -487,12 +487,12 @@ impl PillRenderer {
                 m.corner_radius,
             );
 
-            if !s.floating && s.hover <= 0.01 {
+            if !s.floating && s.hover <= 0.01 && pal.bg_alpha <= 0.01 {
                 brush.SetColor(&rgba(pal.bg, 1.0 / 255.0));
                 rt.FillRoundedRectangle(&capsule, &brush);
             }
 
-            if s.floating || s.hover > 0.01 {
+            if s.floating || s.hover > 0.01 || pal.bg_alpha > 0.01 {
                 let appearance = s.cfg.pill_appearance;
                 if s.floating {
                     let (spread, opacity) = appearance.shadow.style();

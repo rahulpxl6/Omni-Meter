@@ -226,9 +226,11 @@ struct Agent {
     hover: bool,
     hover_t: f32,
     dark: bool,
+    apps_dark: bool,
     motion_ok: bool,
     anim_running: bool,
     last_frame: Instant,
+    last_bucket_flush: Instant,
     down: Track,
     up: Track,
     spark_down: VecDeque<f32>,
@@ -294,9 +296,11 @@ impl Agent {
             hover: false,
             hover_t: 0.0,
             dark: sys::taskbar_is_dark(),
+            apps_dark: sys::apps_are_dark(),
             motion_ok: sys::windows_animations_enabled(),
             anim_running: false,
             last_frame: Instant::now(),
+            last_bucket_flush: Instant::now(),
             down: Track::default(),
             up: Track::default(),
             spark_down: VecDeque::with_capacity(24),
@@ -490,6 +494,7 @@ impl Agent {
         }
         if history_changed || prev_billing_day != self.cfg.limits.month_starts { self.load_totals(); }
         self.dark = sys::taskbar_is_dark();
+        self.apps_dark = sys::apps_are_dark();
         self.sampler.refresh = true;
         let next_docked = self.cfg.placement != Placement::Floating;
         let prev_docked = self.docked_active.swap(next_docked, Ordering::Release);
@@ -592,6 +597,7 @@ impl Agent {
 
         if self.ticks.is_multiple_of(5) {
             self.dark = sys::taskbar_is_dark();
+            self.apps_dark = sys::apps_are_dark();
             self.motion_ok = sys::windows_animations_enabled();
         }
 
@@ -801,7 +807,8 @@ impl Agent {
             }
         }
 
-        let eff_dark = self.cfg.theme.is_dark_with(self.dark, self.cfg.custom_theme.dark);
+        let env_dark = self.pill_env_dark(self.cfg.placement == Placement::Floating);
+        let eff_dark = self.cfg.theme.is_dark_with(env_dark, self.cfg.custom_theme.dark);
         if self.cfg.animations && self.motion_ok {
             self.down.retarget(speeds.map_or(f64::NAN, |r| r[0].into()), &self.cfg.heat, eff_dark, ink(eff_dark));
             self.up.retarget(speeds.map_or(f64::NAN, |r| r[1].into()), &self.cfg.heat, eff_dark, ink(eff_dark));
@@ -812,9 +819,18 @@ impl Agent {
         self.render_all();
     }
 
+    fn pill_env_dark(&self, floating: bool) -> bool {
+        if floating && self.cfg.theme == config::ThemePreset::System {
+            self.apps_dark
+        } else {
+            self.dark
+        }
+    }
+
     fn snap_motion(&mut self) {
         let [down, up] = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
-        let dark = self.cfg.theme.is_dark_with(self.dark, self.cfg.custom_theme.dark);
+        let env_dark = self.pill_env_dark(self.cfg.placement == Placement::Floating);
+        let dark = self.cfg.theme.is_dark_with(env_dark, self.cfg.custom_theme.dark);
         self.down.snap(down.into(), &self.cfg.heat, dark, ink(dark));
         self.up.snap(up.into(), &self.cfg.heat, dark, ink(dark));
         self.hover_t = u8::from(self.hover).into();
@@ -836,7 +852,10 @@ impl Agent {
     }
 
     fn flush_bucket(&mut self) {
-        if self.bucket.sample_count == 0 { return; }
+        if self.bucket.sample_count == 0 {
+            self.last_bucket_flush = Instant::now();
+            return;
+        }
         self.bucket.cpu_avg = if self.cpu_samples > 0 { self.cpu_sum / self.cpu_samples as f32 } else { 0.0 };
         self.bucket.cpu_sample_count = self.cpu_samples;
         self.bucket.ping_samples = std::mem::take(&mut self.ping_samples);
@@ -845,9 +864,16 @@ impl Agent {
             rows: self.minute_apps.drain().map(|(_, row)| row).collect(),
         };
         let _ = self.writer.send(WriteMsg::Bucket(self.bucket.clone(), apps));
+        // Reset incremental accumulators so multiple commits within the same minute add cleanly without double-counting.
+        self.bucket = MinuteRecord {
+            ts: self.bucket.ts,
+            day: self.bucket.day.clone(),
+            ..Default::default()
+        };
         self.cpu_sum = 0.0;
         self.cpu_samples = 0;
         self.ping_samples.clear();
+        self.last_bucket_flush = Instant::now();
     }
 
     fn account_minute(&mut self, r: &NetReading, s: &TelemetrySample, traffic: &apps::AppTraffic, probe_attempt: u64) {
@@ -916,6 +942,13 @@ impl Agent {
         self.totals.today.1 += r.tx;
         self.totals.this_month.0 += r.rx;
         self.totals.this_month.1 += r.tx;
+
+        let active_traffic = self.bucket.rx + self.bucket.tx + self.bucket.wan_rx + self.bucket.wan_tx > 0
+            || !self.minute_apps.is_empty();
+        let elapsed = self.last_bucket_flush.elapsed();
+        if (active_traffic && elapsed >= Duration::from_secs(2)) || elapsed >= Duration::from_secs(5) {
+            self.flush_bucket();
+        }
     }
 
     fn render_all(&mut self) {
@@ -932,6 +965,7 @@ impl Agent {
         let floating = self.cfg.placement == Placement::Floating;
         let floating_topmost = self.cfg.floating_always_on_top;
         let separate = self.cfg.pill_grouping == PillGrouping::Separate;
+        let float_dark = self.pill_env_dark(true);
         let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
         let alert_active = self.alert_active_until.is_some_and(|u| u > Instant::now());
         let fs_mon = active_fullscreen_monitor();
@@ -1001,7 +1035,7 @@ impl Agent {
                             alert_active && chip == MetricChip::Net,
                             if chip == MetricChip::Net { self.limit_bar } else { None },
                             &self.spark_down,
-                            self.dark,
+                            float_dark,
                             w.hover_t,
                             true,
                             scale,
@@ -1052,7 +1086,7 @@ impl Agent {
                             alert_active,
                             self.limit_bar,
                             &self.spark_down,
-                            self.dark,
+                            float_dark,
                             w.hover_t,
                             true,
                             scale,
@@ -1439,7 +1473,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let dt = now.duration_since(a.last_frame).as_secs_f32().clamp(0.0, 0.05);
                 a.last_frame = now;
                 let heat = a.cfg.heat.clone();
-                let eff_dark = a.cfg.theme.is_dark_with(a.dark, a.cfg.custom_theme.dark);
+                let env_dark = a.pill_env_dark(a.cfg.placement == Placement::Floating);
+                let eff_dark = a.cfg.theme.is_dark_with(env_dark, a.cfg.custom_theme.dark);
                 let mut moving = a.down.step(dt, &heat, eff_dark, ink(eff_dark));
                 moving |= a.up.step(dt, &heat, eff_dark, ink(eff_dark));
                 let goal = if a.hover { 1.0 } else { 0.0 };
@@ -1640,9 +1675,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SETTINGCHANGE => {
             with(|a| {
+                let prev = (a.dark, a.apps_dark);
                 a.dark = sys::taskbar_is_dark();
+                a.apps_dark = sys::apps_are_dark();
                 a.motion_ok = sys::windows_animations_enabled();
-                sys::set_menu_theme(sys::apps_are_dark());
+                sys::set_menu_theme(a.apps_dark);
+                if (a.dark, a.apps_dark) != prev || !a.cfg.animations || !a.motion_ok {
+                    a.snap_motion();
+                }
                 a.render_all();
             });
             LRESULT(0)

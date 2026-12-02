@@ -1157,6 +1157,8 @@ pub(crate) struct OmniStudio {
     pub(crate) hist_rows: Vec<PeriodRow>,
     history_icons_checked: Option<Instant>,
     pub(crate) history_day_total: Option<(u64, u64)>,
+    pub(crate) hist_db_today: (String, u64, u64),
+    pub(crate) hist_refreshed_at: Instant,
     pub(crate) hist_apps: Vec<AppHistoryRow>,
     captured_period_bytes: u64,
     pub(crate) adapters: Vec<Adapter>,
@@ -1213,6 +1215,8 @@ pub(crate) struct OmniStudio {
     pub(crate) update_check_status: Option<String>,
     pub(crate) designer_preview_hover: bool,
     pub(crate) designer_preview_dark: bool,
+    last_system_dark: bool,
+    pending_theme_window_sync: bool,
     pub(crate) pill_backdrop_dark: bool,
     pub(crate) pill_preview_zoom: f32,
     pub(crate) pill_studio_tab: usize,
@@ -1475,9 +1479,10 @@ impl OmniStudio {
         });
 
         let (svc_installed, svc_running) = (false, false);
+        let last_system_dark = omnimeter_core::sys::apps_are_dark();
         let designer_preview_dark = cfg
             .theme
-            .is_dark_with(omnimeter_core::sys::apps_are_dark(), cfg.custom_theme.dark);
+            .is_dark_with(last_system_dark, cfg.custom_theme.dark);
         let applied_pill_radius = cfg.pill_appearance.radius;
         let pill_radius_slider = cx.new(|_| SliderState::new().min(0.).max(25.).step(1.)
             .default_value(f32::from(applied_pill_radius)));
@@ -1685,6 +1690,8 @@ impl OmniStudio {
             hist_rows: Vec::new(),
             history_icons_checked: None,
             history_day_total: None,
+            hist_db_today: (String::new(), 0, 0),
+            hist_refreshed_at: Instant::now() - Duration::from_secs(60),
             hist_apps: Vec::new(),
             captured_period_bytes: 0,
             adapters: omnimeter_sensors::network::list_adapters(),
@@ -1741,6 +1748,8 @@ impl OmniStudio {
             update_check_status: None,
             designer_preview_hover: false,
             designer_preview_dark,
+            last_system_dark,
+            pending_theme_window_sync: false,
             pill_backdrop_dark: true,
             pill_preview_zoom: 1.0,
             pill_studio_tab: 0,
@@ -1836,6 +1845,7 @@ impl OmniStudio {
                     }
                     this.tick_toast_auto_dismiss(cx);
                     this.sync_config_from_disk(cx);
+                    this.sync_system_theme(cx);
                     if !this.is_ui_visible() {
                         this.live_points_dirty = true;
                         this.pending_svc_check = true;
@@ -1908,7 +1918,7 @@ impl OmniStudio {
         let measured_pids = apps.iter().map(|a| a.pid).collect();
         let include_services = self.activity_mode == ActivityTabMode::Services || self.palette_open || self.svc_snapshot.is_empty();
         let refresh_today = self.today_app_bytes.is_empty()
-            || self.today_apps_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            || self.today_apps_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         let exclude_lan_hist = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
             let (monitor, procs, services, groups, today_map) = cx.background_spawn(async move {
@@ -2679,6 +2689,20 @@ impl OmniStudio {
         .detach();
     }
 
+    fn sync_system_theme(&mut self, cx: &mut Context<Self>) {
+        let sys_dark = omnimeter_core::sys::apps_are_dark();
+        if sys_dark == self.last_system_dark {
+            return;
+        }
+        self.last_system_dark = sys_dark;
+        if self.cfg.theme == config::ThemePreset::System {
+            self.designer_preview_dark = sys_dark;
+            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, None, cx);
+            self.pending_theme_window_sync = true;
+            cx.notify();
+        }
+    }
+
     fn sync_config_from_disk(&mut self, cx: &mut Context<Self>) {
         let Some(disk_mtime) = config_file_mtime() else { return };
         if self.cfg_mtime == Some(disk_mtime) {
@@ -2694,11 +2718,13 @@ impl OmniStudio {
         self.cfg = next;
         self.refresh_config_dependents(&previous,cx);
         if theme_changed {
+            self.last_system_dark = omnimeter_core::sys::apps_are_dark();
             self.designer_preview_dark = self
                 .cfg
                 .theme
-                .is_dark_with(omnimeter_core::sys::apps_are_dark(), self.cfg.custom_theme.dark);
+                .is_dark_with(self.last_system_dark, self.cfg.custom_theme.dark);
             theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, None, cx);
+            self.pending_theme_window_sync = true;
         }
         if ping_changed {
             self.pending_ping_sync = true;
@@ -3735,15 +3761,26 @@ impl OmniStudio {
         self.history_busy = true;
         let scale = self.hist_scale;
         let anchor = self.hist_anchor;
+        let pinned_hour = (scale == HistScale::Day).then_some(self.hist_pinned_hour).flatten();
+        let selected_app_key = self.hist_selected_app.as_ref().map(|(k, _)| k.clone());
         let exclude_lan = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
+                    let today_key_s = tsdb::day_key(Local::now().date_naive());
                     let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-                        return (None, Vec::new(), Vec::new(), 0);
+                        return (None, Vec::new(), Vec::new(), 0, (today_key_s, 0, 0), None, None);
                     };
-                    let day_total = (scale == HistScale::Day)
-                        .then(|| tsdb::day_totals(&db, &tsdb::day_key(anchor)));
+                    let today_db = tsdb::day_totals(&db, &today_key_s);
+                    let day_total = if scale == HistScale::Day {
+                        if tsdb::day_key(anchor) == today_key_s {
+                            Some(today_db)
+                        } else {
+                            Some(tsdb::day_totals(&db, &tsdb::day_key(anchor)))
+                        }
+                    } else {
+                        None
+                    };
                     let rows = match scale {
                         HistScale::Day => tsdb::hours_of_day(&db, anchor),
                         HistScale::Month => tsdb::days_of_month(&db, anchor.year(), anchor.month()),
@@ -3770,7 +3807,9 @@ impl OmniStudio {
                     }
                     let captured: u64 = apps.iter().map(|app| app.total()).sum();
                     apps.truncate(20);
-                    (day_total, rows, apps, captured)
+                    let hour_apps = pinned_hour.map(|hr| query_hour_apps_from_conn(&db, anchor, hr, exclude_lan));
+                    let app_series = selected_app_key.as_deref().map(|key| tsdb::app_history_series(&db, key, 30));
+                    (day_total, rows, apps, captured, (today_key_s, today_db.0, today_db.1), hour_apps, app_series)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -3779,6 +3818,16 @@ impl OmniStudio {
                 this.hist_rows = res.1;
                 this.hist_apps = res.2;
                 this.captured_period_bytes = res.3;
+                this.hist_db_today = res.4;
+                if let Some(hour_apps) = res.5 {
+                    this.hist_hour_apps = hour_apps;
+                }
+                if let Some(app_series) = res.6 {
+                    if this.hist_selected_app.is_some() {
+                        this.hist_app_series = app_series;
+                    }
+                }
+                this.hist_refreshed_at = Instant::now();
                 cx.notify();
             });
         })
@@ -3803,7 +3852,7 @@ impl OmniStudio {
     }
 
     pub(crate) fn maybe_reload_recent_minutes_async(&mut self, force: bool, cx: &mut Context<Self>) {
-        if self.db_minute_busy || (!force && self.db_minute_last.elapsed() < Duration::from_secs(30)) {
+        if self.db_minute_busy || (!force && self.db_minute_last.elapsed() < Duration::from_secs(5)) {
             return;
         }
         self.db_minute_busy = true;
@@ -3833,12 +3882,18 @@ impl OmniStudio {
     pub(crate) fn reload_history(&mut self) {
         self.history_day_total = None;
         self.captured_period_bytes = 0;
+        let today_key_s = tsdb::day_key(Local::now().date_naive());
         let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
             self.hist_rows.clear();
             self.hist_apps.clear();
             self.hist_hour_apps.clear();
+            self.hist_db_today = (today_key_s, 0, 0);
+            self.hist_refreshed_at = Instant::now();
             return;
         };
+        let today_db = tsdb::day_totals(&db, &today_key_s);
+        self.hist_db_today = (today_key_s, today_db.0, today_db.1);
+        self.hist_refreshed_at = Instant::now();
         if self.hist_scale == HistScale::Day {
             self.history_day_total = Some(tsdb::day_totals(&db, &tsdb::day_key(self.hist_anchor)));
         }
@@ -3914,7 +3969,7 @@ impl OmniStudio {
     }
 
     fn maybe_reload_recent_minutes(&mut self, force: bool) {
-        if !force && self.db_minute_last.elapsed() < Duration::from_secs(30) {
+        if !force && self.db_minute_last.elapsed() < Duration::from_secs(5) {
             return;
         }
         self.db_minute_last = Instant::now();
@@ -3937,7 +3992,7 @@ impl OmniStudio {
             }
             self.hist_last_minute_key = now_min;
             self.hist_last_date = now_day;
-            self.hist_pending_refresh_at = Some(Instant::now() + Duration::from_secs(3));
+            self.hist_pending_refresh_at = Some(Instant::now() + Duration::from_secs(1));
         }
         if self.hist_pending_refresh_at.is_some_and(|at| Instant::now() >= at) {
             self.hist_pending_refresh_at = None;
@@ -3947,13 +4002,22 @@ impl OmniStudio {
                 cx.notify();
             }
         }
+        if self.page == StudioPage::History
+            && !self.history_busy
+            && self.hist_refreshed_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.reload_history_async(cx);
+        }
+        if self.page == StudioPage::Overview && self.live_window_secs > 60 {
+            self.maybe_reload_recent_minutes_async(false, cx);
+        }
         if self.icon_cache.borrow_mut().drain_loaded() {
             cx.notify();
         }
         if ((self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas)
             || (self.cfg.limits.any()
                 && matches!(self.page, StudioPage::Overview | StudioPage::History | StudioPage::Designer)))
-            && self.quota_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+            && self.quota_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
         {
             self.refresh_quota_usage();
             cx.notify();
@@ -4123,6 +4187,10 @@ impl OmniStudio {
 
 impl Render for OmniStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_theme_window_sync {
+            self.pending_theme_window_sync = false;
+            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
+        }
         let radius = self.cfg.pill_appearance.radius;
         if self.applied_pill_radius != radius {
             self.applied_pill_radius = radius;

@@ -867,8 +867,13 @@ mod tests {
         let docked_dark_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, false);
         assert!(docked_dark_on_light.bg_alpha >= 0.85);
         assert!(docked_dark_on_light.effective_dark);
+        let docked_light_on_dark = palette_for_theme(ThemePreset::FluentLight, true, 0.0, false);
+        assert!(docked_light_on_dark.bg_alpha >= 0.85);
+        assert!(!docked_light_on_dark.effective_dark);
         let docked_sys_on_light = palette_for_theme(ThemePreset::System, false, 0.0, false);
         assert_eq!(docked_sys_on_light.bg_alpha, 0.0);
+        let docked_sys_on_dark = palette_for_theme(ThemePreset::System, true, 0.0, false);
+        assert_eq!(docked_sys_on_dark.bg_alpha, 0.0);
 
 
         let idle = build_spark_curve(&[120.0, 240.0, 180.0], 0.0, 0.0, 34.0, 18.0);

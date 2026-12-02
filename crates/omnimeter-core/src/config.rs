@@ -705,7 +705,7 @@ impl Default for Config {
             font: "Inter".into(),
             font_size: 10.5,
             show_arrows: true,
-            animations: true,
+            animations: false,
             dither_fx: true,
             unit: UnitMode::Bytes,
             decimals: Decimals::Auto,
@@ -726,7 +726,7 @@ impl Default for Config {
             ping_target: "1.1.1.1".into(),
             ping_gateway: true,
             preferred_gpu: String::new(),
-            theme: ThemePreset::ObsidianDither,
+            theme: ThemePreset::System,
             custom_theme: CustomTheme::default(),
             language: String::new(),
             keep_minutes_days: 90,
@@ -1100,7 +1100,8 @@ mod tests {
         assert_eq!(s.font_size, 16.0);
         assert_eq!(s.font, "Inter + Mono");
         assert_eq!(s.chips, vec![MetricChip::Net, MetricChip::Cpu]);
-        assert_eq!(s.theme, ThemePreset::ObsidianDither);
+        assert_eq!(s.theme, ThemePreset::System);
+        assert!(!s.animations);
         assert_eq!(s.placement, Placement::Floating);
         assert!(s.show_temps_in_pill);
 

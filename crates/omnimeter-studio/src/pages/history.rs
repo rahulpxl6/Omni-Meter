@@ -5,7 +5,7 @@ use crate::{
     hairline_panel, inset_well, meta_chip, page_header, page_spacing, HistScale, HistoryMetric,
     OmniStudio, STUDIO_CONTENT_MAX,
 };
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
@@ -61,6 +61,66 @@ struct HistBarPoint {
     extra: String,
 }
 
+fn today_live_delta(
+    fresh: bool,
+    snap_today_rx: u64,
+    snap_today_tx: u64,
+    hist_db_today: &(String, u64, u64),
+    today: NaiveDate,
+) -> (u64, u64) {
+    if !fresh {
+        return (0, 0);
+    }
+    let today_key = tsdb::day_key(today);
+    if hist_db_today.0 != today_key {
+        return (0, 0);
+    }
+    (
+        snap_today_rx.saturating_sub(hist_db_today.1),
+        snap_today_tx.saturating_sub(hist_db_today.2),
+    )
+}
+
+fn project_live_rows(
+    rows: &[tsdb::PeriodRow],
+    scale: HistScale,
+    anchor: NaiveDate,
+    today: NaiveDate,
+    now_hour: u32,
+    delta_rx: u64,
+    delta_tx: u64,
+) -> (Vec<tsdb::PeriodRow>, bool) {
+    let includes_today = match scale {
+        HistScale::Day => anchor == today,
+        HistScale::Month => (anchor.year(), anchor.month()) == (today.year(), today.month()),
+        HistScale::Year => anchor.year() == today.year(),
+        HistScale::All => true,
+    };
+    let mut out = rows.to_vec();
+    if !includes_today || (delta_rx == 0 && delta_tx == 0) {
+        return (out, includes_today);
+    }
+    let target_key = match scale {
+        HistScale::Day => format!("{:02}", now_hour.min(23)),
+        HistScale::Month => tsdb::day_key(today),
+        HistScale::Year => today.format("%Y-%m").to_string(),
+        HistScale::All => today.format("%Y").to_string(),
+    };
+    if let Some(row) = out.iter_mut().find(|r| r.key == target_key) {
+        row.rx = row.rx.saturating_add(delta_rx);
+        row.tx = row.tx.saturating_add(delta_tx);
+    } else {
+        out.push(tsdb::PeriodRow {
+            key: target_key,
+            rx: delta_rx,
+            tx: delta_tx,
+            ..Default::default()
+        });
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+    (out, includes_today)
+}
+
 impl OmniStudio {
     pub(super) fn run_backup(&mut self, path: std::path::PathBuf, restoring: bool, cx: &mut Context<Self>) {
         if self.maintenance_busy { return; }
@@ -110,12 +170,33 @@ impl OmniStudio {
             HistoryMetric::MaxTemp => 2,
             HistoryMetric::PeakSpeed => 3,
         };
-        let chart_rx: u64 = self.hist_rows.iter().map(|r| r.rx).sum();
-        let chart_tx: u64 = self.hist_rows.iter().map(|r| r.tx).sum();
-        let (total_rx, total_tx) = self.history_day_total.unwrap_or((chart_rx, chart_tx));
+        let now_local = Local::now();
+        let today = now_local.date_naive();
+        let (live_delta_rx, live_delta_tx) = today_live_delta(
+            self.snap.is_fresh(),
+            self.snap.today_rx,
+            self.snap.today_tx,
+            &self.hist_db_today,
+            today,
+        );
+        let (live_rows, includes_today) = project_live_rows(
+            &self.hist_rows,
+            self.hist_scale,
+            self.hist_anchor,
+            today,
+            now_local.hour(),
+            live_delta_rx,
+            live_delta_tx,
+        );
+        let chart_rx: u64 = live_rows.iter().map(|r| r.rx).sum();
+        let chart_tx: u64 = live_rows.iter().map(|r| r.tx).sum();
+        let (total_rx, total_tx) = match self.history_day_total {
+            Some((rx, tx)) if includes_today => (rx.saturating_add(live_delta_rx), tx.saturating_add(live_delta_tx)),
+            Some((rx, tx)) => (rx, tx),
+            None => (chart_rx, chart_tx),
+        };
         let detailed_history_partial = self.hist_scale == HistScale::Day && (chart_rx < total_rx || chart_tx < total_tx);
-        let bars: Vec<HistBarPoint> = self
-            .hist_rows
+        let bars: Vec<HistBarPoint> = live_rows
             .iter()
             .map(|r| {
                 let (label, full_period) = format_period_bucket(self.hist_scale, self.hist_anchor, &r.key);
@@ -148,7 +229,6 @@ impl OmniStudio {
             .collect();
         let active_buckets = bars.iter().filter(|b| b.v1 + b.v2 > 0).count();
 
-        let today = Local::now().date_naive();
         let y = self.hist_anchor.year();
         let m = self.hist_anchor.month();
         let first = NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(self.hist_anchor);
@@ -160,12 +240,12 @@ impl OmniStudio {
         .unwrap_or(first);
         let days_in_m = (next_m - first).num_days().max(28) as u32;
         let leading_blanks = first.weekday().num_days_from_monday() as usize;
-        let max_day_bytes = self.hist_rows.iter().map(|r| r.total()).max().unwrap_or(1).max(1);
+        let max_day_bytes = live_rows.iter().map(|r| r.total()).max().unwrap_or(1).max(1);
 
         let mut calendar_cells: Vec<Option<(u32, u64)>> = vec![None; leading_blanks];
         for day in 1..=days_in_m {
             let key = format!("{:04}-{:02}-{:02}", y, m, day);
-            let total = self.hist_rows.iter().find(|r| r.key == key).map(|r| r.total()).unwrap_or(0);
+            let total = live_rows.iter().find(|r| r.key == key).map(|r| r.total()).unwrap_or(0);
             calendar_cells.push(Some((day, total)));
         }
         while !calendar_cells.len().is_multiple_of(7) {
@@ -1103,5 +1183,61 @@ impl OmniStudio {
             root = root.child(apps_section.w_full());
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_delta_tracks_unflushed_today_traffic() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let db_today = ("2026-12-02".to_string(), 600_u64, 100_u64);
+        assert_eq!(today_live_delta(true, 750, 140, &db_today, today), (150, 40));
+        assert_eq!(today_live_delta(false, 750, 140, &db_today, today), (0, 0));
+        assert_eq!(
+            today_live_delta(true, 750, 140, &("2026-12-01".to_string(), 600, 100), today),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn project_live_rows_adds_or_updates_current_bucket_only_when_today_in_scope() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let prev_month = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let existing = vec![tsdb::PeriodRow {
+            key: "2026-12-02".into(),
+            rx: 1000,
+            tx: 200,
+            ..Default::default()
+        }];
+
+        let (updated, inc) = project_live_rows(&existing, HistScale::Month, today, today, 14, 250, 50);
+        assert!(inc);
+        assert_eq!(updated[0].rx, 1250);
+        assert_eq!(updated[0].tx, 250);
+
+        let (fresh_month, inc_fresh) = project_live_rows(&[], HistScale::Month, today, today, 14, 300, 40);
+        assert!(inc_fresh);
+        assert_eq!(fresh_month.len(), 1);
+        assert_eq!(fresh_month[0].key, "2026-12-02");
+        assert_eq!(fresh_month[0].rx, 300);
+
+        let (past_month, inc_past) = project_live_rows(&[], HistScale::Month, prev_month, today, 14, 300, 40);
+        assert!(!inc_past);
+        assert!(past_month.is_empty());
+
+        let (hour_rows, inc_day) = project_live_rows(
+            &[tsdb::PeriodRow { key: "14".into(), rx: 10, tx: 5, ..Default::default() }],
+            HistScale::Day,
+            today,
+            today,
+            14,
+            90,
+            15,
+        );
+        assert!(inc_day);
+        assert_eq!((hour_rows[0].rx, hour_rows[0].tx), (100, 20));
     }
 }

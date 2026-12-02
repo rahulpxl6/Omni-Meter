@@ -1511,6 +1511,8 @@ pub struct RaycastHud {
     focus_handle: FocusHandle,
     cfg: config::Config,
     cfg_mtime: Option<std::time::SystemTime>,
+    last_system_dark: bool,
+    pending_theme_window_sync: bool,
     cmd_state: Entity<CommandState>,
     snap: BusSnapshot,
     proc_mon: Option<ProcessMonitor>,
@@ -1551,6 +1553,8 @@ impl RaycastHud {
             snap,
             cfg,
             cfg_mtime: std::fs::metadata(config::config_path()).and_then(|m|m.modified()).ok(),
+            last_system_dark: omnimeter_core::sys::apps_are_dark(),
+            pending_theme_window_sync: false,
             proc_mon: None,
             procs: Vec::new(),
             app_groups: Vec::new(),
@@ -1615,13 +1619,23 @@ impl RaycastHud {
 
     pub fn update_snapshot(&mut self, snap: BusSnapshot, cx: &mut Context<Self>) {
         let modified = std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
+        let sys_dark = omnimeter_core::sys::apps_are_dark();
+        let sys_changed = sys_dark != self.last_system_dark;
+        self.last_system_dark = sys_dark;
         if modified != self.cfg_mtime {
             let next = config::load();
-            if self.cfg.theme != next.theme || self.cfg.custom_theme != next.custom_theme {
+            if self.cfg.theme != next.theme
+                || self.cfg.custom_theme != next.custom_theme
+                || (next.theme == ThemePreset::System && sys_changed)
+            {
                 theme_engine::apply_theme(next.theme, next.custom_theme, None, cx);
+                self.pending_theme_window_sync = true;
             }
             self.cfg = next;
             self.cfg_mtime = modified;
+        } else if self.cfg.theme == ThemePreset::System && sys_changed {
+            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, None, cx);
+            self.pending_theme_window_sync = true;
         }
         self.snap = snap;
         let _ = self.icon_cache.borrow_mut().drain_loaded();
@@ -2216,6 +2230,10 @@ impl RaycastHud {
 
 impl Render for RaycastHud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_theme_window_sync {
+            self.pending_theme_window_sync = false;
+            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
+        }
         if self.status_msg != self.status_seen_msg {
             self.status_seen_msg = self.status_msg.clone();
             self.status_gen = self.status_gen.wrapping_add(1);
