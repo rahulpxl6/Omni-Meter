@@ -229,163 +229,178 @@ impl OmniStudio {
                     HistScale::Year => format!("Year {}", self.hist_anchor.year()),
                     HistScale::All => "All Recorded History".into(),
                 },
+                TabBar::new("hist-scale")
+                    .segmented()
+                    .map(|t| if vw < 430.0 { t.xsmall() } else { t.small() })
+                    .selected_index(scale_ix)
+                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                        if let Some(&(s, _)) = scales.get(*ix) {
+                            this.hist_scale = s;
+                            this.hist_pinned_hour = None;
+                            this.hist_hour_apps.clear();
+                            this.reload_history_async(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(Tab::new().label("Day"))
+                    .child(Tab::new().label("Month"))
+                    .child(Tab::new().label("Year"))
+                    .child(Tab::new().label("All"))
+                    .into_any_element(),
+                cx,
+            ))
+            // Organized toolbar: period navigation (left) + scoped exports (right)
+            .child(
                 h_flex()
-                    .gap_2()
+                    .w_full()
+                    .justify_between()
                     .items_center()
                     .flex_wrap()
+                    .gap_2p5()
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap_2()
                             .items_center()
+                            .flex_wrap()
                             .child(
-                                Button::new("hist-prev")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::ChevronLeft)
-                                    .disabled(!can_step_prev)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.hist_pinned_hour = None;
-                                        this.hist_hour_apps.clear();
-                                        this.step_history(-1);
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("hist-prev")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::ChevronLeft)
+                                            .disabled(!can_step_prev)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.hist_pinned_hour = None;
+                                                this.hist_hour_apps.clear();
+                                                this.step_history(-1);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(meta_chip(&period_pill_label, None, cx))
+                                    .child(
+                                        Button::new("hist-next")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::ChevronRight)
+                                            .disabled(!can_step_next)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.hist_pinned_hour = None;
+                                                this.hist_hour_apps.clear();
+                                                this.step_history(1);
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
-                            .child(meta_chip(&period_pill_label, None, cx))
                             .child(
-                                Button::new("hist-next")
-                                    .outline()
+                                Button::new("hist-today")
                                     .small()
-                                    .icon(IconName::ChevronRight)
-                                    .disabled(!can_step_next)
+                                    .when(is_current_period && self.hist_scale == HistScale::Day, |b| b.primary())
+                                    .when(!(is_current_period && self.hist_scale == HistScale::Day), |b| b.outline())
+                                    .label("Today")
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let now = Local::now().date_naive();
+                                        if matches!(this.hist_scale, HistScale::Year | HistScale::All)
+                                            || (this.hist_scale == HistScale::Month
+                                                && this.hist_anchor.year() == now.year()
+                                                && this.hist_anchor.month() == now.month())
+                                        {
+                                            this.hist_scale = HistScale::Day;
+                                        }
+                                        this.hist_anchor = now;
                                         this.hist_pinned_hour = None;
-                                        this.hist_hour_apps.clear();
-                                        this.step_history(1);
+                                        this.reload_history_async(cx);
                                         cx.notify();
                                     })),
                             ),
                     )
                     .child(
-                        Button::new("hist-today")
-                            .small()
-                            .when(is_current_period && self.hist_scale == HistScale::Day, |b| b.primary())
-                            .when(!(is_current_period && self.hist_scale == HistScale::Day), |b| b.outline())
-                            .label("Today")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let now = Local::now().date_naive();
-                                if matches!(this.hist_scale, HistScale::Year | HistScale::All)
-                                    || (this.hist_scale == HistScale::Month
-                                        && this.hist_anchor.year() == now.year()
-                                        && this.hist_anchor.month() == now.month())
-                                {
-                                    this.hist_scale = HistScale::Day;
-                                }
-                                this.hist_anchor = now;
-                                this.hist_pinned_hour = None;
-                                this.reload_history_async(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("export-csv")
-                            .outline()
-                            .small()
-                            .icon(IconName::Download)
-                            .label("Export CSV")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let def = format!("omnimeter-{}.csv", this.hist_anchor.format("%Y-%m-%d"));
-                                if let Some(out) = pick_save_csv_path(&def) {
-                                    this.export_scoped_csv_async(out, false, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("export-apps-csv")
-                            .outline()
-                            .small()
-                            .icon(IconName::Layers)
-                            .label("Apps CSV")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let def = format!("omnimeter-apps-{}.csv", this.hist_anchor.format("%Y-%m-%d"));
-                                if let Some(out) = pick_save_csv_path(&def) {
-                                    this.export_scoped_csv_async(out, true, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("export-json")
-                            .outline()
-                            .small()
-                            .icon(IconName::FileText)
-                            .label("Export JSON")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let out = config::data_dir().join("omnimeter-history-export.json");
-                                let payload = serde_json::json!({
-                                    "scale": match this.hist_scale {
-                                        HistScale::Day => "day",
-                                        HistScale::Month => "month",
-                                        HistScale::Year => "year",
-                                        HistScale::All => "all",
-                                    },
-                                    "anchor": this.hist_anchor.format("%Y-%m-%d").to_string(),
-                                    "quota_unit": if this.cfg.limits.decimal_gb { "GB" } else { "GiB" },
-                                    "total_rx_bytes": total_rx,
-                                    "total_tx_bytes": total_tx,
-                                    "buckets": this.hist_rows.iter().map(|r| serde_json::json!({
-                                        "key": r.key,
-                                        "rx_bytes": r.rx,
-                                        "tx_bytes": r.tx,
-                                        "wan_rx_bytes": r.wan_rx,
-                                        "wan_tx_bytes": r.wan_tx,
-                                    })).collect::<Vec<_>>(),
-                                    "top_apps": this.hist_apps.iter().map(|a| serde_json::json!({
-                                        "name": a.name,
-                                        "key": a.key,
-                                        "rx_bytes": a.rx,
-                                        "tx_bytes": a.tx,
-                                        "wan_rx_bytes": a.wan_rx,
-                                        "wan_tx_bytes": a.wan_tx,
-                                    })).collect::<Vec<_>>(),
-                                });
-                                match serde_json::to_string_pretty(&payload)
-                                    .map_err(std::io::Error::other)
-                                    .and_then(|s| std::fs::write(&out, s))
-                                {
-                                    Ok(()) => {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(out.to_string_lossy().to_string()));
-                                        this.status_is_err = false;
-                                        this.status_toast = Some(format!("Exported JSON & copied path: {}", out.display()));
-                                    }
-                                    Err(e) => {
-                                        this.status_is_err = true;
-                                        this.status_toast = Some(format!("JSON export failed: {e}"));
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        TabBar::new("hist-scale")
-                            .segmented()
-                            .small()
-                            .selected_index(scale_ix)
-                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                                if let Some(&(s, _)) = scales.get(*ix) {
-                                    this.hist_scale = s;
-                                    this.hist_pinned_hour = None;
-                                    this.hist_hour_apps.clear();
-                                    this.reload_history_async(cx);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(Tab::new().label("Day"))
-                            .child(Tab::new().label("Month"))
-                            .child(Tab::new().label("Year"))
-                            .child(Tab::new().label("All")),
-                    )
-                    .into_any_element(),
-                cx,
-            ))
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                Button::new("export-csv")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Download)
+                                    .label("Export CSV")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let def = format!("omnimeter-{}.csv", this.hist_anchor.format("%Y-%m-%d"));
+                                        if let Some(out) = pick_save_csv_path(&def) {
+                                            this.export_scoped_csv_async(out, false, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("export-apps-csv")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Layers)
+                                    .label("Apps CSV")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let def = format!("omnimeter-apps-{}.csv", this.hist_anchor.format("%Y-%m-%d"));
+                                        if let Some(out) = pick_save_csv_path(&def) {
+                                            this.export_scoped_csv_async(out, true, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("export-json")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::FileText)
+                                    .label("Export JSON")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let out = config::data_dir().join("omnimeter-history-export.json");
+                                        let payload = serde_json::json!({
+                                            "scale": match this.hist_scale {
+                                                HistScale::Day => "day",
+                                                HistScale::Month => "month",
+                                                HistScale::Year => "year",
+                                                HistScale::All => "all",
+                                            },
+                                            "anchor": this.hist_anchor.format("%Y-%m-%d").to_string(),
+                                            "quota_unit": if this.cfg.limits.decimal_gb { "GB" } else { "GiB" },
+                                            "total_rx_bytes": total_rx,
+                                            "total_tx_bytes": total_tx,
+                                            "buckets": this.hist_rows.iter().map(|r| serde_json::json!({
+                                                "key": r.key,
+                                                "rx_bytes": r.rx,
+                                                "tx_bytes": r.tx,
+                                                "wan_rx_bytes": r.wan_rx,
+                                                "wan_tx_bytes": r.wan_tx,
+                                            })).collect::<Vec<_>>(),
+                                            "top_apps": this.hist_apps.iter().map(|a| serde_json::json!({
+                                                "name": a.name,
+                                                "key": a.key,
+                                                "rx_bytes": a.rx,
+                                                "tx_bytes": a.tx,
+                                                "wan_rx_bytes": a.wan_rx,
+                                                "wan_tx_bytes": a.wan_tx,
+                                            })).collect::<Vec<_>>(),
+                                        });
+                                        match serde_json::to_string_pretty(&payload)
+                                            .map_err(std::io::Error::other)
+                                            .and_then(|s| std::fs::write(&out, s))
+                                        {
+                                            Ok(()) => {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(out.to_string_lossy().to_string()));
+                                                this.status_is_err = false;
+                                                this.status_toast = Some(format!("Exported JSON & copied path: {}", out.display()));
+                                            }
+                                            Err(e) => {
+                                                this.status_is_err = true;
+                                                this.status_toast = Some(format!("JSON export failed: {e}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
             // Unified 3-column hairline summary band
             .child(
                 hairline_panel(cx)
