@@ -500,7 +500,6 @@ pub struct Config {
     pub osd_opacity: u8,
     pub osd_show_fps: bool,
     pub osd_shortcut: OsdShortcut,
-    pub show_pill_flyout: bool,
     pub palette_shortcut: PaletteShortcut,
     pub palette_size: PaletteSizeMode,
     pub palette_custom_width: u32,
@@ -556,7 +555,6 @@ impl Default for Config {
             osd_opacity: 88,
             osd_show_fps: true,
             osd_shortcut: OsdShortcut::default(),
-            show_pill_flyout: true,
             palette_shortcut: PaletteShortcut::default(),
             palette_size: PaletteSizeMode::default(),
             palette_custom_width: 620,
@@ -619,7 +617,6 @@ impl Config {
             osd_chips: self.osd_chips.clone(),
             osd_opacity: self.osd_opacity,
             osd_show_fps: self.osd_show_fps,
-            show_pill_flyout: self.show_pill_flyout,
         };
         serde_json::to_string_pretty(&p).map_err(|e| e.to_string())
     }
@@ -644,7 +641,6 @@ impl Config {
         self.osd_chips = p.osd_chips;
         self.osd_opacity = p.osd_opacity;
         self.osd_show_fps = p.osd_show_fps;
-        self.show_pill_flyout = p.show_pill_flyout;
         *self = sanitize(self.clone());
         Ok(())
     }
@@ -670,7 +666,6 @@ pub struct PillProfileExport {
     pub osd_chips: Vec<MetricChip>,
     pub osd_opacity: u8,
     pub osd_show_fps: bool,
-    pub show_pill_flyout: bool,
 }
 
 impl Default for PillProfileExport {
@@ -694,7 +689,6 @@ impl Default for PillProfileExport {
             osd_chips: d.osd_chips,
             osd_opacity: d.osd_opacity,
             osd_show_fps: d.osd_show_fps,
-            show_pill_flyout: d.show_pill_flyout,
         }
     }
 }

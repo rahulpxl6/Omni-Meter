@@ -302,18 +302,6 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
-                                "Show Pill Hover Flyout",
-                                "Display an animated summary card with live CPU, RAM, Ping, and Top Apps when hovering the taskbar pill.",
-                                studio_switch("set-pill-flyout", self.cfg.show_pill_flyout, cx)
-                                    .on_click(cx.listener(|this, &v, window, cx| {
-                                        this.cfg.show_pill_flyout = v;
-                                        this.save_and_apply(window, cx);
-                                    }))
-                                    .into_any_element(),
-                                Some(hairline.opacity(0.6)),
-                                cx,
-                            ))
-                            .child(settings_row(
                                 "Animate changes",
                                 "Ease pill network speeds and hover effects, and animate Studio panels. The pill respects Windows animation settings.",
                                 studio_switch("set-anim", self.cfg.animations, cx)

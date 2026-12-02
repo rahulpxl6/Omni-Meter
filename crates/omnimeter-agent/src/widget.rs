@@ -249,10 +249,6 @@ impl Widget {
         }
     }
 
-    pub fn create_flyout() -> Option<Self> {
-        Self::create(true, true, None, None)
-    }
-
     pub fn is_dragging(&self) -> bool {
         DRAGGING_HWND.get() == self.hwnd.0 as isize
     }

@@ -45,7 +45,7 @@ use omnimeter_sensors::memory;
 use omnimeter_sensors::network::NetReading;
 use omnimeter_sensors::probe;
 use omnimeter_storage::{self as tsdb, AlertEventRow, MinuteRecord, WriteMsg};
-use render::{FlyoutAppRow, FlyoutScene, OsdScene, PillRenderer, PillScene};
+use render::{OsdScene, PillRenderer, PillScene};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -220,9 +220,6 @@ struct Agent {
     oem_charge_limit_pct: u32,
     widgets: Vec<Widget>,
     osd: Option<Widget>,
-    flyout: Option<Widget>,
-    flyout_hover_since: Option<Instant>,
-    flyout_anchor: Option<HWND>,
     tray: Tray,
     hover: bool,
     hover_t: f32,
@@ -291,9 +288,6 @@ impl Agent {
             oem_charge_limit_pct: 0,
             widgets: Vec::new(),
             osd: None,
-            flyout: None,
-            flyout_hover_since: None,
-            flyout_anchor: None,
             tray: Tray::new(hwnd),
             hover: false,
             hover_t: 0.0,
@@ -912,9 +906,6 @@ impl Agent {
             for w in &self.widgets {
                 w.set_visible(false);
             }
-            if let Some(f) = &self.flyout {
-                f.set_visible(false);
-            }
             if let Some(o) = &self.osd {
                 o.set_visible(false);
             }
@@ -943,7 +934,6 @@ impl Agent {
         };
 
         let mut dock_no_space = false;
-        let mut hovered_anchor_rect: Option<(RECT, f32)> = None;
         if floating {
             if separate {
                 let need_rebuild = self.widgets.len() != chips_list.len()
@@ -987,9 +977,6 @@ impl Agent {
                         let r = w.screen_rect();
                         let fs_hidden = fs_mon.is_some_and(|m| rect_on_monitor(r, m));
                         w.set_visible(!fs_hidden);
-                        if !fs_hidden && self.flyout_anchor == Some(w.hwnd) {
-                            hovered_anchor_rect = Some((w.screen_rect(), scale));
-                        }
                         let scene = build_scene(
                             &self.cfg,
                             &slice,
@@ -1034,9 +1021,6 @@ impl Agent {
                         let r = w.screen_rect();
                         let fs_hidden = fs_mon.is_some_and(|m| rect_on_monitor(r, m));
                         w.set_visible(!fs_hidden);
-                        if !fs_hidden && (w.hover || self.flyout_anchor == Some(w.hwnd)) {
-                            hovered_anchor_rect = Some((w.screen_rect(), scale));
-                        }
                         let scene = build_scene(
                             &self.cfg,
                             &chips_list,
@@ -1115,9 +1099,6 @@ impl Agent {
                     x += pw + gap_px;
                     w.place_docked(slot);
                     w.set_visible(true);
-                    if self.flyout_anchor == Some(w.hwnd) {
-                        hovered_anchor_rect = Some((w.screen_rect(), scale));
-                    }
                     let chip_arr = [chip];
                     let scene = build_scene(
                         &self.cfg,
@@ -1169,9 +1150,6 @@ impl Agent {
                     };
                     w.place_docked(slot);
                     w.set_visible(true);
-                    if self.flyout_anchor == Some(w.hwnd) {
-                        hovered_anchor_rect = Some((w.screen_rect(), scale));
-                    }
                     let scene = build_scene(
                         &self.cfg,
                         &chips_list,
@@ -1192,81 +1170,6 @@ impl Agent {
                     }
                 }
             }
-        }
-
-        // Hover Pill Flyout Card (appears cleanly above or below hovered pill after 220ms)
-        let dragging_any = self.widgets.iter().any(|w| w.is_dragging());
-        let show_flyout = self.cfg.show_pill_flyout
-            && !dragging_any
-            && self.hover
-            && self.flyout_hover_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(220))
-            && hovered_anchor_rect.is_some();
-        if show_flyout {
-            if let Some((anchor_r, scale)) = hovered_anchor_rect {
-                if self.flyout.as_ref().is_none_or(|f| !f.alive()) {
-                    self.flyout = Widget::create_flyout();
-                }
-                if let Some(fly) = self.flyout.as_mut() {
-                    let app_rows: Vec<FlyoutAppRow> = self
-                        .last_live_apps
-                        .iter()
-                        .filter(|a| a.down_bps > 0.0 || a.up_bps > 0.0)
-                        .take(3)
-                        .map(|a| FlyoutAppRow {
-                            name: a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key),
-                            down_bps: a.down_bps,
-                            up_bps: a.up_bps,
-                        })
-                        .collect();
-                    let speeds = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
-                    let fscene = FlyoutScene {
-                        cfg: &self.cfg,
-                        adapter_label: if self.label.0.is_empty() { "Network" } else { &self.label.0 },
-                        down_bps: speeds[0] as f64,
-                        up_bps: speeds[1] as f64,
-                        ping_ms: pill_ping,
-                        gateway_ping_ms: self.last_sample.gateway_ping_ms,
-                        wifi_rssi_dbm: self.last_probe.wifi_rssi_dbm,
-                        wifi_band_ghz: self.last_probe.wifi_band_ghz,
-                        cpu_pct: self.last_sample.cpu_pct,
-                        cpu_temp_c: self.last_sample.cpu_temp_c,
-                        gpu_pct: if self.last_sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 {
-                            self.last_sample.gpu_pct
-                        } else {
-                            0.0
-                        },
-                        gpu_temp_c: self.last_sample.gpu_temp_c,
-                        ram_used_bytes: self.last_sample.ram_used_bytes,
-                        ram_total_bytes: self.last_sample.ram_total_bytes,
-                        today_bytes: self.totals.today.0.saturating_add(self.totals.today.1),
-                        month_bytes: self.totals.this_month.0.saturating_add(self.totals.this_month.1),
-                        limit_fraction: self.limit_bar,
-                        apps: &app_rows,
-                        dark: self.dark,
-                    };
-                    if let Ok((dc, fw, fh)) = renderer.draw_flyout(&fscene, scale) {
-                        let work = Widget::work_area_for(
-                            (anchor_r.left + anchor_r.right) / 2,
-                            (anchor_r.top + anchor_r.bottom) / 2,
-                            fw,
-                            fh,
-                        )
-                        .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
-                        let fx = ((anchor_r.left + anchor_r.right - fw) / 2)
-                            .clamp(work.left + 8, (work.right - fw - 8).max(work.left + 8));
-                        let fy = if anchor_r.top - fh - 8 >= work.top {
-                            anchor_r.top - fh - 8
-                        } else {
-                            (anchor_r.bottom + 8).min((work.bottom - fh - 8).max(work.top))
-                        };
-                        fly.place_floating(fx, fy, fw, fh, true);
-                        fly.set_visible(true);
-                        let _ = fly.present(dc, fw, fh);
-                    }
-                }
-            }
-        } else if let Some(fly) = &self.flyout {
-            fly.set_visible(false);
         }
 
         // Gaming HUD / Performance OSD v2 (click-through, foreground-monitor anchored, DPI-scaled, custom opacity + FPS)
@@ -1377,7 +1280,6 @@ impl Agent {
             sys::log("History writer could not confirm the final commit before shutdown");
         }
         self.widgets.clear();
-        self.flyout = None;
         self.osd = None;
         self.tray.set_visible(false);
         if let Some(bus) = self.bus.as_mut() {
@@ -1552,13 +1454,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         w.hover = on;
                     }
                     a.hover = a.widgets.iter().any(|w| w.hover);
-                    if on {
-                        a.flyout_anchor = Some(src_hwnd);
-                        a.flyout_hover_since.get_or_insert_with(Instant::now);
-                    } else if !a.hover {
-                        a.flyout_hover_since = None;
-                        a.flyout_anchor = None;
-                    }
                     if a.cfg.animations && a.motion_ok {
                         a.start_anim();
                     } else {
@@ -1569,10 +1464,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 widget::EV_DESTROYED => with(|a| {
                     a.widgets.retain(|w| w.hwnd != src_hwnd);
                     a.hover = a.widgets.iter().any(|w| w.hover);
-                    if a.flyout_anchor == Some(src_hwnd) {
-                        a.flyout_anchor = None;
-                        a.flyout_hover_since = None;
-                    }
                 }),
                 widget::EV_DPI_CHANGED => with(|a| a.render_all()),
                 widget::EV_DOUBLE_CLICK => with(|a| {
