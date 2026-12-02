@@ -367,6 +367,25 @@ impl Widget {
         ok.then_some(mi.rcWork)
     }
 
+    /// Temporarily drops a topmost floating widget below popup menus while keeping it visible.
+    pub fn suspend_topmost(&mut self) {
+        if !self.floating || !self.topmost {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        self.topmost = false;
+    }
+
     /// Re-asserts topmost Z-order (for example above borderless fullscreen windows).
     pub fn reassert_topmost(&self) {
         if !self.topmost || !self.floating {

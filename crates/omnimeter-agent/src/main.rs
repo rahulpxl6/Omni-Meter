@@ -225,6 +225,7 @@ struct Agent {
     tray: Tray,
     hover: bool,
     hover_t: f32,
+    menu_open: bool,
     dark: bool,
     apps_dark: bool,
     motion_ok: bool,
@@ -295,6 +296,7 @@ impl Agent {
             tray: Tray::new(hwnd),
             hover: false,
             hover_t: 0.0,
+            menu_open: false,
             dark: sys::taskbar_is_dark(),
             apps_dark: sys::apps_are_dark(),
             motion_ok: sys::windows_animations_enabled(),
@@ -807,8 +809,7 @@ impl Agent {
             }
         }
 
-        let env_dark = self.pill_env_dark(self.cfg.placement == Placement::Floating);
-        let eff_dark = self.cfg.theme.is_dark_with(env_dark, self.cfg.custom_theme.dark);
+        let eff_dark = self.pill_surface_dark();
         if self.cfg.animations && self.motion_ok {
             self.down.retarget(speeds.map_or(f64::NAN, |r| r[0].into()), &self.cfg.heat, eff_dark, ink(eff_dark));
             self.up.retarget(speeds.map_or(f64::NAN, |r| r[1].into()), &self.cfg.heat, eff_dark, ink(eff_dark));
@@ -827,10 +828,18 @@ impl Agent {
         }
     }
 
+    fn pill_surface_dark(&self) -> bool {
+        if self.cfg.placement == Placement::Floating {
+            let env_dark = self.pill_env_dark(true);
+            self.cfg.theme.is_dark_with(env_dark, self.cfg.custom_theme.dark)
+        } else {
+            self.dark
+        }
+    }
+
     fn snap_motion(&mut self) {
         let [down, up] = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
-        let env_dark = self.pill_env_dark(self.cfg.placement == Placement::Floating);
-        let dark = self.cfg.theme.is_dark_with(env_dark, self.cfg.custom_theme.dark);
+        let dark = self.pill_surface_dark();
         self.down.snap(down.into(), &self.cfg.heat, dark, ink(dark));
         self.up.snap(up.into(), &self.cfg.heat, dark, ink(dark));
         self.hover_t = u8::from(self.hover).into();
@@ -963,7 +972,7 @@ impl Agent {
         }
         let Some(mut renderer) = self.renderer.take() else { return };
         let floating = self.cfg.placement == Placement::Floating;
-        let floating_topmost = self.cfg.floating_always_on_top;
+        let floating_topmost = self.cfg.floating_always_on_top && !self.menu_open;
         let separate = self.cfg.pill_grouping == PillGrouping::Separate;
         let float_dark = self.pill_env_dark(true);
         let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
@@ -1133,8 +1142,7 @@ impl Agent {
                 let start = tb_idx * per_tb;
                 let end = (start + per_tb).min(self.widgets.len());
                 let Some(slice_w) = self.widgets.get_mut(start..end) else { continue };
-                let blocked = fs_mon.is_some_and(|m| rect_on_monitor(tb.rect, m));
-                if !tb.visible || blocked {
+                if !tb.visible {
                     for w in slice_w {
                         w.set_visible(false);
                     }
@@ -1203,8 +1211,7 @@ impl Agent {
                 }
             }
             for (w, tb) in self.widgets.iter_mut().zip(&target_tbs) {
-                let blocked = fs_mon.is_some_and(|m| rect_on_monitor(tb.rect, m));
-                if !tb.visible || blocked {
+                if !tb.visible {
                     w.set_visible(false);
                     continue;
                 }
@@ -1275,9 +1282,9 @@ impl Agent {
                 if let Ok((dc, ow, oh)) = renderer.draw_osd(&oscene, scale) {
                     let (ox, oy) = osd_corner_coords(target_mon, self.cfg.osd_corner, ow, oh, scale);
                     let _ = osd.present(dc, ow, oh);
-                    osd.place_floating(ox, oy, ow, oh, true, true);
+                    osd.place_floating(ox, oy, ow, oh, !self.menu_open, true);
                     osd.set_visible(true);
-                    if fs_mon.is_some() {
+                    if fs_mon.is_some() && !self.menu_open {
                         osd.reassert_topmost();
                     }
                 }
@@ -1380,20 +1387,56 @@ fn read_battery_saver() -> bool {
 }
 
 fn active_fullscreen_monitor() -> Option<RECT> {
-    if !fullscreen_blocked() {
+    let state = unsafe { SHQueryUserNotificationState() }.ok()?;
+    let d3d_or_pres = state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
+    if !d3d_or_pres && state != QUNS_BUSY {
         return None;
     }
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_invalid() {
+        if fg.is_invalid() || IsIconic(fg).as_bool() {
             return None;
+        }
+        let mut cls = [0u16; 48];
+        let n = GetClassNameW(fg, &mut cls);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if matches!(
+                name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return None;
+            }
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcMonitor)
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        if d3d_or_pres {
+            return Some(mi.rcMonitor);
+        }
+        // Only treat QUNS_BUSY as fullscreen when the foreground window actually covers the
+        // full monitor bounds (ignoring normal/maximized windows or Focus Assist transitions).
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_err() {
+            return None;
+        }
+        let r = mi.rcMonitor;
+        let w = mi.rcWork;
+        let covers_monitor = fg_rect.left <= r.left
+            && fg_rect.top <= r.top
+            && fg_rect.right >= r.right
+            && fg_rect.bottom >= r.bottom;
+        let extends_over_taskbar = w.bottom < r.bottom || w.top > r.top || w.left > r.left || w.right < r.right;
+        if covers_monitor && (extends_over_taskbar || (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) == 0) {
+            Some(r)
+        } else {
+            None
+        }
     }
 }
 
@@ -1446,13 +1489,6 @@ fn osd_corner_coords(area: RECT, corner: OsdCorner, w: i32, h: i32, scale: f32) 
     }
 }
 
-fn fullscreen_blocked() -> bool {
-    match unsafe { SHQueryUserNotificationState() } {
-        Ok(s) => s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE,
-        Err(_) => false,
-    }
-}
-
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_APP_HISTORY_IMPORTED => { with(|a| a.load_totals()); LRESULT(0) }
@@ -1473,8 +1509,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let dt = now.duration_since(a.last_frame).as_secs_f32().clamp(0.0, 0.05);
                 a.last_frame = now;
                 let heat = a.cfg.heat.clone();
-                let env_dark = a.pill_env_dark(a.cfg.placement == Placement::Floating);
-                let eff_dark = a.cfg.theme.is_dark_with(env_dark, a.cfg.custom_theme.dark);
+                let eff_dark = a.pill_surface_dark();
                 let mut moving = a.down.step(dt, &heat, eff_dark, ink(eff_dark));
                 moving |= a.up.step(dt, &heat, eff_dark, ink(eff_dark));
                 let goal = if a.hover { 1.0 } else { 0.0 };
@@ -1738,12 +1773,27 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
-    let Some((mut cfg, shortcut_registered, osd_shortcut_registered)) =
-        with(|a| (a.cfg.clone(), a.palette_shortcut_registered, a.osd_shortcut_registered))
-    else { return };
+    let Some((mut cfg, shortcut_registered, osd_shortcut_registered)) = with(|a| {
+        a.menu_open = true;
+        for w in &mut a.widgets {
+            w.suspend_topmost();
+        }
+        if let Some(o) = a.osd.as_mut() {
+            o.suspend_topmost();
+        }
+        (a.cfg.clone(), a.palette_shortcut_registered, a.osd_shortcut_registered)
+    }) else {
+        return;
+    };
     let original=cfg.clone();
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
+        let Ok(menu) = CreatePopupMenu() else {
+            with(|a| {
+                a.menu_open = false;
+                a.render_all();
+            });
+            return;
+        };
         let add_to = |parent: HMENU, id: u32, label: &str, checked: Option<bool>| {
             let w = sys::wide(&i18n::tr(label));
             let flags = match checked {
@@ -1826,6 +1876,10 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+        with(|a| {
+            a.menu_open = false;
+            a.render_all();
+        });
 
         let mut dirty_cfg = false;
         match cmd.0 as u32 {

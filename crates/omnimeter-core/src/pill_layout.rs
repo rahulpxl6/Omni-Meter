@@ -68,6 +68,21 @@ fn clamp_custom_pill_surface(rgb: u32, dark: bool) -> [u8; 3] {
     [r, g, b]
 }
 
+fn adapt_accent_for_surface(rgb: [u8; 3], dark_surface: bool) -> [u8; 3] {
+    let packed = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
+    let (h, s, l) = CustomTheme::rgb_to_hsl(packed);
+    let target_l = if dark_surface && l < 0.50 {
+        0.60
+    } else if !dark_surface && l > 0.46 {
+        0.38
+    } else {
+        return rgb;
+    };
+    let next_s = if s < 0.08 { s } else { s.clamp(0.45, 0.90) };
+    let (r, g, b) = CustomTheme::rgb_components(CustomTheme::hsl_to_rgb(h, next_s, target_l));
+    [r, g, b]
+}
+
 /// Returns harmonized surface, typography, and semantic accent colors for the Pill,
 /// synced with the selected Studio/HUD `ThemePreset` and `CustomTheme`.
 pub fn palette_for_config(cfg: &Config, dark: bool, hover: f32, floating: bool) -> PillPalette {
@@ -99,7 +114,8 @@ pub fn palette_for_theme_with(
         }
         other => other,
     };
-    let effective_dark = theme.is_dark_with(dark, custom.dark);
+    let native_dark = theme.is_dark_with(dark, custom.dark);
+    let effective_dark = if floating { native_dark } else { dark };
     let t = hover.clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
 
@@ -203,26 +219,25 @@ pub fn palette_for_theme_with(
         ),
     };
 
+    let (down_a, up_a, cpu_a, ram_a, gpu_a) = if native_dark != effective_dark {
+        (
+            adapt_accent_for_surface(down_a, effective_dark),
+            adapt_accent_for_surface(up_a, effective_dark),
+            adapt_accent_for_surface(cpu_a, effective_dark),
+            adapt_accent_for_surface(ram_a, effective_dark),
+            adapt_accent_for_surface(gpu_a, effective_dark),
+        )
+    } else {
+        (down_a, up_a, cpu_a, ram_a, gpu_a)
+    };
+
     if effective_dark {
-        let contrasted_dock = !floating && !dark;
         PillPalette {
             effective_dark: true,
-            bg: if floating || contrasted_dock { float_bg } else { [255, 255, 255] },
-            bg_alpha: if floating {
-                0.95
-            } else if contrasted_dock {
-                0.88 + 0.07 * smooth
-            } else {
-                0.085 * smooth
-            },
+            bg: if floating { float_bg } else { [255, 255, 255] },
+            bg_alpha: if floating { 0.95 } else { 0.085 * smooth },
             border: [255, 255, 255],
-            border_alpha: if floating {
-                0.085 + 0.065 * smooth
-            } else if contrasted_dock {
-                0.14 + 0.08 * smooth
-            } else {
-                0.12 * smooth
-            },
+            border_alpha: if floating { 0.085 + 0.065 * smooth } else { 0.12 * smooth },
             ink: [246, 246, 250],
             muted: [148, 152, 166],
             divider: [255, 255, 255],
@@ -240,25 +255,12 @@ pub fn palette_for_theme_with(
             crit_dot: [255, 99, 99],
         }
     } else {
-        let contrasted_dock = !floating && dark;
         PillPalette {
             effective_dark: false,
-            bg: if floating || contrasted_dock { float_bg } else { [0, 0, 0] },
-            bg_alpha: if floating {
-                0.96
-            } else if contrasted_dock {
-                0.90 + 0.06 * smooth
-            } else {
-                0.06 * smooth
-            },
+            bg: if floating { float_bg } else { [0, 0, 0] },
+            bg_alpha: if floating { 0.96 } else { 0.06 * smooth },
             border: [0, 0, 0],
-            border_alpha: if floating {
-                0.075 + 0.055 * smooth
-            } else if contrasted_dock {
-                0.14 + 0.06 * smooth
-            } else {
-                0.09 * smooth
-            },
+            border_alpha: if floating { 0.075 + 0.055 * smooth } else { 0.09 * smooth },
             ink: [20, 22, 26],
             muted: [92, 96, 110],
             divider: [0, 0, 0],
@@ -864,12 +866,20 @@ mod tests {
         assert!(m.unit_pt >= 8.0 && m.unit_pt < m.val_pt);
         assert_eq!(m.chips.len(), 3);
 
-        let docked_dark_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, false);
-        assert!(docked_dark_on_light.bg_alpha >= 0.85);
-        assert!(docked_dark_on_light.effective_dark);
+        // Docked pills always match the Windows taskbar polarity transparently without an opposing box.
+        let docked_obsidian_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, false);
+        assert_eq!(docked_obsidian_on_light.bg_alpha, 0.0);
+        assert!(!docked_obsidian_on_light.effective_dark);
         let docked_light_on_dark = palette_for_theme(ThemePreset::FluentLight, true, 0.0, false);
-        assert!(docked_light_on_dark.bg_alpha >= 0.85);
-        assert!(!docked_light_on_dark.effective_dark);
+        assert_eq!(docked_light_on_dark.bg_alpha, 0.0);
+        assert!(docked_light_on_dark.effective_dark);
+        // Floating pills always preserve the app theme's own polarity and translucent card surface.
+        let floating_obsidian_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, true);
+        assert!(floating_obsidian_on_light.bg_alpha >= 0.90);
+        assert!(floating_obsidian_on_light.effective_dark);
+        let floating_light_on_dark = palette_for_theme(ThemePreset::FluentLight, true, 0.0, true);
+        assert!(floating_light_on_dark.bg_alpha >= 0.90);
+        assert!(!floating_light_on_dark.effective_dark);
         let docked_sys_on_light = palette_for_theme(ThemePreset::System, false, 0.0, false);
         assert_eq!(docked_sys_on_light.bg_alpha, 0.0);
         let docked_sys_on_dark = palette_for_theme(ThemePreset::System, true, 0.0, false);

@@ -274,7 +274,9 @@ fn query_taskbar(
         }
     }
 
-    info.buttons = next_buttons;
+    if !next_buttons.is_empty() || !primary {
+        info.buttons = next_buttons;
+    }
     if next_tray_left.is_some() {
         info.tray_left = next_tray_left;
     }
