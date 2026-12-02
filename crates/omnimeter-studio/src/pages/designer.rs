@@ -185,10 +185,20 @@ impl OmniStudio {
                                         .h_full()
                                         .px_2()
                                         .items_center()
-                                        .justify_end()
+                                        .justify_between()
                                         .gap_1()
                                         .bg(hex_hsla(swatch.card_rgb))
-                                        .child(div().w(px(12.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb))),
+                                        .child(div().w(px(12.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb)))
+                                        .when(selected, |d| {
+                                            d.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(cx.theme().primary.opacity(0.20))
+                                                    .child(Icon::new(IconName::Check).xsmall().text_color(cx.theme().primary)),
+                                            )
+                                        }),
                                 )
                                 .into_any_element()
                         } else {
@@ -227,8 +237,7 @@ impl OmniStudio {
                         };
                         interactive_card(format!("{section_id}-theme-{r_ix}-{c_ix}"), selected, cx)
                             .flex_1()
-                            .min_w(px(0.))
-                            .h(px(110.))
+                            .min_w_0()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.cfg.theme = preset;
                                 this.designer_preview_dark = preset.is_dark_with(
@@ -239,30 +248,20 @@ impl OmniStudio {
                             }))
                             .child(
                                 v_flex()
-                                    .gap_2()
-                                    .size_full()
-                                    .justify_between()
+                                    .w_full()
+                                    .gap_2p5()
                                     .child(specimen)
                                     .child(
                                         v_flex()
                                             .gap_0p5()
                                             .min_w_0()
                                             .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_semibold()
-                                                            .text_color(cx.theme().foreground)
-                                                            .truncate()
-                                                            .child(swatch.name),
-                                                    )
-                                                    .when(selected && is_system, |d| {
-                                                        d.child(Icon::new(IconName::Check).xsmall().text_color(cx.theme().primary))
-                                                    }),
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(swatch.name),
                                             )
                                             .child(
                                                 div()
@@ -274,7 +273,7 @@ impl OmniStudio {
                                     ),
                             )
                     }))
-                    .children((0..missing).map(|_| div().flex_1().min_w(px(0.))))
+                    .children((0..missing).map(|_| div().flex_1().min_w_0()))
             }))
     }
 
@@ -981,8 +980,8 @@ impl OmniStudio {
         let preset_badge = |p: PillProfilePreset| -> &'static str {
             match p {
                 PillProfilePreset::MinimalNet => "Inline",
-                PillProfilePreset::DevWorkstation => "Workstation",
-                PillProfilePreset::GamerHud => "HUD + OSD",
+                PillProfilePreset::DevWorkstation => "Stacked",
+                PillProfilePreset::GamerHud => "OSD",
                 PillProfilePreset::BatterySaver => "Eco",
             }
         };
@@ -1059,19 +1058,18 @@ impl OmniStudio {
             .child(
                 v_flex()
                     .w_full()
-                    .gap_2p5()
+                    .gap_3()
                     .children(PillProfilePreset::ALL.chunks(grid_cols).enumerate().map(|(r_ix, chunk)| {
                         let missing = grid_cols.saturating_sub(chunk.len());
                         h_flex()
                             .w_full()
                             .items_stretch()
-                            .gap_2p5()
+                            .gap_3()
                             .children(chunk.iter().enumerate().map(|(c_ix, &preset)| {
                                 let pi = r_ix * grid_cols + c_ix;
                                 interactive_card(format!("pill-preset-{pi}"), false, cx)
                                     .flex_1()
-                                    .min_w(px(0.))
-                                    .h(px(102.))
+                                    .min_w_0()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         preset.apply(&mut this.cfg);
                                         this.designer_preview_dark = this.cfg.theme.is_dark_with(
@@ -1084,26 +1082,29 @@ impl OmniStudio {
                                     }))
                                     .child(
                                         v_flex()
-                                            .size_full()
-                                            .justify_between()
-                                            .gap_1()
+                                            .w_full()
+                                            .gap_2()
                                             .child(
                                                 h_flex()
-                                                    .gap_1p5()
+                                                    .w_full()
+                                                    .gap_2()
                                                     .justify_between()
                                                     .items_center()
                                                     .child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
                                                             .text_xs()
                                                             .font_semibold()
                                                             .text_color(cx.theme().foreground)
                                                             .truncate()
                                                             .child(preset.label()),
                                                     )
-                                                    .child(meta_chip(preset_badge(preset), None, cx)),
+                                                    .child(div().flex_shrink_0().child(meta_chip(preset_badge(preset), None, cx))),
                                             )
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .text_xs()
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(preset.description()),

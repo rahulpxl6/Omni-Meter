@@ -218,10 +218,10 @@ impl PillProfilePreset {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::MinimalNet => "Clean throughput + ping inline pill without clutter.",
-            Self::DevWorkstation => "Network, CPU, RAM & Disk I/O with balanced Obsidian styling.",
-            Self::GamerHud => "High-contrast CyberHud pill + Gaming OSD (Present/s) enabled.",
-            Self::BatterySaver => "Network + Battery & CPU essentials with reduced animations.",
+            Self::MinimalNet => "Throughput + ping inline pill with compact chrome.",
+            Self::DevWorkstation => "Network, CPU, RAM & Disk with Obsidian styling.",
+            Self::GamerHud => "High-contrast CyberHud pill with Gaming OSD active.",
+            Self::BatterySaver => "Network, Battery & CPU with reduced animations.",
         }
     }
 
