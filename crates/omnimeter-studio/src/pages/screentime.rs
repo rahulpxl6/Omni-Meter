@@ -1174,9 +1174,33 @@ impl OmniStudio {
         let weeks: Vec<Vec<Option<(u32, u64)>>> = cal_cells.chunks(7).map(|c| c.to_vec()).collect();
 
         // Category Breakdown + Day Rhythm Card
+        let cat_est_h: f32 = 32.0
+            + 29.0
+            + if focus_breakdown.is_some() { 60.0 } else { 0.0 }
+            + if cats.is_empty() {
+                48.0
+            } else {
+                cats.len() as f32 * 35.0 + cats.len().saturating_sub(1) as f32 * 8.0 + 12.0
+            }
+            + if rhythm_total > 0 { 73.0 } else { 0.0 }
+            + 12.0;
+        let st_row_min_h = cat_est_h.max(468.0);
+        let st_apps_chrome = if self.st_apps_tab == 0 {
+            if self.cfg.wellbeing.track_background_states { 113.0 } else { 77.0 }
+        } else if !self.cfg.wellbeing.track_window_context {
+            196.0
+        } else {
+            113.0
+        };
+        let st_scroll_h = if vw >= 940.0 {
+            (st_row_min_h - st_apps_chrome).max(360.0)
+        } else {
+            396.0
+        };
+
         let cat_panel = hairline_panel(cx)
             .min_w_0()
-            .when(vw >= 940.0, |p| p.h_full().min_h(px(450.)))
+            .when(vw >= 940.0, |p| p.h_full().min_h(px(st_row_min_h)))
             .p_4()
             .gap_3()
             .child(
@@ -1463,7 +1487,7 @@ impl OmniStudio {
 
         let apps_panel = hairline_panel(cx)
             .min_w_0()
-            .when(vw >= 940.0, |p| p.h_full().min_h(px(450.)))
+            .when(vw >= 940.0, |p| p.h_full().min_h(px(st_row_min_h)))
             .p_4()
             .gap_3()
             .overflow_hidden()
@@ -1716,7 +1740,8 @@ impl OmniStudio {
                                                     .overflow_hidden()
                                                     .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
                                                     .child(div().flex_shrink_0().child(app_icon))
-                                                    .child(div().flex_1().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
+                                                    .child(div().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
+                                                    .child(div().flex_shrink_0().child(meta_chip(cat.label(), Some(cat_col), cx)))
                                                     .when_some(limit_rule, |row, rule| {
                                                         let cap_secs = u64::from(rule.daily_mins) * 60;
                                                         let over = self.st_scale == HistScale::Day && a.active_secs >= cap_secs;
@@ -1768,26 +1793,18 @@ impl OmniStudio {
                                                     ),
                                             ),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .gap_2()
-                                            .overflow_hidden()
-                                            .child(div().flex_shrink_0().child(meta_chip(cat.label(), Some(cat_col), cx)))
-                                            .when(!sub_str.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(px(10.5))
-                                                        .font_features(tabular_nums())
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .truncate()
-                                                        .child(sub_str),
-                                                )
-                                            }),
-                                    )
+                                    .when(!sub_str.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .w_full()
+                                                .pl(px(52.))
+                                                .text_size(px(10.5))
+                                                .font_features(tabular_nums())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(sub_str),
+                                        )
+                                    })
                                     .child(bar_el)
                             }));
 
@@ -1797,7 +1814,7 @@ impl OmniStudio {
                                 .w_full()
                                 .when(!needs_scroll, |d| d.flex_1())
                                 .when(needs_scroll, |d| {
-                                    d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                                    d.h(px(st_scroll_h)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                         cx.stop_propagation();
                                     }))
                                 })
@@ -2287,7 +2304,7 @@ impl OmniStudio {
                                 .w_full()
                                 .when(!needs_scroll, |d| d.flex_1())
                                 .when(needs_scroll, |d| {
-                                    d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                                    d.h(px(st_scroll_h)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                         cx.stop_propagation();
                                     }))
                                 })

@@ -24,6 +24,36 @@ use omnimeter_core::limits;
 use omnimeter_ipc::control::{self, ControlCommand};
 use omnimeter_storage as tsdb;
 
+fn friendly_alert_kind(kind: &str) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "eye_rest" => "Eye Rest".into(),
+        "focus_done" => "Focus Done".into(),
+        "bedtime" => "Wind-Down".into(),
+        "screen_limit" => "Daily Cap".into(),
+        "app_limit" => "App Limit".into(),
+        "quota" => "Data Quota".into(),
+        "app_hourly" => "App Spike".into(),
+        "battery_high" | "battery_low" => "Battery".into(),
+        "cpu" | "cpu_high" | "cpu_sustained" => "High CPU".into(),
+        "cpu_temp" => "CPU Temp".into(),
+        "gpu" | "gpu_temp" => "GPU Temp".into(),
+        "nvme" | "nvme_temp" => "NVMe Temp".into(),
+        "ping" | "latency" => "Latency".into(),
+        other => other
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .map(|w| {
+                let mut ch = w.chars();
+                match ch.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
 impl OmniStudio {
     pub(crate) fn refresh_quota_usage(&mut self) {
         self.quota_checked = Some(std::time::Instant::now());
@@ -805,10 +835,12 @@ impl OmniStudio {
                             })
                             .children(self.alert_events.iter().enumerate().map(|(i, ev)| {
                                 let sev_col = match ev.severity.as_str() {
-                                    "critical" | "error" => cx.theme().red,
+                                    "critical" | "crit" | "error" => cx.theme().red,
                                     "warn" | "warning" => cx.theme().yellow,
+                                    _ if matches!(ev.kind.as_str(), "eye_rest" | "focus_done" | "bedtime" | "screen_limit" | "app_limit") => cx.theme().green,
                                     _ => cx.theme().primary,
                                 };
+                                let kind_lbl = friendly_alert_kind(&ev.kind);
                                 let use_24h = self.cfg.use_24h_clock();
                                 let when_str = Local
                                     .timestamp_opt(ev.ts, 0)
@@ -840,7 +872,7 @@ impl OmniStudio {
                                                     .gap_1p5()
                                                     .items_center()
                                                     .flex_wrap()
-                                                    .child(meta_chip(&ev.kind, Some(sev_col), cx))
+                                                    .child(meta_chip(&kind_lbl, Some(sev_col), cx))
                                                     .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(ev.title.clone()))
                                                     .when_some(app_badge, |r, ab| r.child(meta_chip(&ab, None, cx))),
                                             )

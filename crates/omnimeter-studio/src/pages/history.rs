@@ -830,11 +830,28 @@ impl OmniStudio {
             filtered_entries.len()
         };
         let needs_scroll = visible_count > 6;
+        let compact_cal = vw < 720.0;
+        let dense_cal = vw < 480.0;
+        let cal_tile_h_val: f32 = if dense_cal { 48.0 } else if compact_cal { 54.0 } else { 60.0 };
+        let cal_gap_val: f32 = if dense_cal { 2.0 } else if compact_cal { 3.0 } else { 5.0 };
+        let cal_pad_val: f32 = if dense_cal { 24.0 } else { 32.0 };
+        let cal_est_h: f32 = cal_pad_val
+            + 29.0
+            + 16.0
+            + weeks.len() as f32 * cal_tile_h_val
+            + weeks.len().saturating_sub(1) as f32 * cal_gap_val
+            + 36.0;
         let equalize_month = self.hist_scale == HistScale::Month && vw >= 910.0;
+        let hist_row_min_h = cal_est_h.max(472.0);
+        let hist_scroll_h = if equalize_month {
+            (hist_row_min_h - 77.0).max(384.0)
+        } else {
+            396.0
+        };
 
         let apps_section = hairline_panel(cx)
             .min_w_0()
-            .when(equalize_month, |p| p.h_full().min_h(px(450.)))
+            .when(equalize_month, |p| p.h_full().min_h(px(hist_row_min_h)))
             .p_4()
             .gap_3()
             .overflow_hidden()
@@ -1094,10 +1111,11 @@ impl OmniStudio {
                                             .overflow_hidden()
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
                                             .child(div().flex_shrink_0().child(app_icon))
-                                            .child(div().flex_1().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
+                                            .child(div().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
                                             .when_some(dup_hint, |row, hint| {
                                                 row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
-                                            }),
+                                            })
+                                            .child(div().flex_shrink_0().child(meta_chip(cat.label(), Some(cat_col), cx))),
                                     )
                                     .child(
                                         h_flex()
@@ -1119,41 +1137,33 @@ impl OmniStudio {
                                             ),
                                     ),
                             )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(div().flex_shrink_0().child(meta_chip(cat.label(), Some(cat_col), cx)))
-                                            .when(!sub_str.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(px(10.5))
-                                                        .font_features(tabular_nums())
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .truncate()
-                                                        .child(sub_str),
-                                                )
-                                            }),
-                                    )
-                                    .when(today_focus > 0, |row| {
-                                        row.child(
+                            .when(!sub_str.is_empty() || today_focus > 0, |row| {
+                                row.child(
+                                    h_flex()
+                                        .w_full()
+                                        .pl(px(52.))
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
                                             div()
-                                                .flex_shrink_0()
-                                                .child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx)),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(10.5))
+                                                .font_features(tabular_nums())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(sub_str),
                                         )
-                                    }),
-                            )
+                                        .when(today_focus > 0, |sub| {
+                                            sub.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx)),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1172,7 +1182,7 @@ impl OmniStudio {
                         .w_full()
                         .when(!list_scrolls, |d| d.flex_1())
                         .when(list_scrolls, |d| {
-                            d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                            d.h(px(hist_scroll_h)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                 cx.stop_propagation();
                             }))
                         })
@@ -1322,7 +1332,7 @@ impl OmniStudio {
                         .w_full()
                         .when(!list_scrolls, |d| d.flex_1())
                         .when(list_scrolls, |d| {
-                            d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                            d.h(px(hist_scroll_h)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                 cx.stop_propagation();
                             }))
                         })
@@ -1537,11 +1547,9 @@ impl OmniStudio {
         }
 
         if self.hist_scale == HistScale::Month {
-            let compact_cal = vw < 720.0;
-            let dense_cal = vw < 480.0;
-            let cal_gap = if dense_cal { px(2.) } else if compact_cal { px(3.) } else { px(5.) };
+            let cal_gap = px(cal_gap_val);
             let cal_card = hairline_panel(cx)
-                .when(equalize_month, |p| p.h_full().min_h(px(450.)))
+                .when(equalize_month, |p| p.h_full().min_h(px(hist_row_min_h)))
                 .p(if dense_cal { px(12.) } else { px(16.) })
                 .gap_3()
                 .child(

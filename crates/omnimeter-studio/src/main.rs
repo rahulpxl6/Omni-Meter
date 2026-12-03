@@ -5785,27 +5785,41 @@ impl Render for OmniStudio {
             ))
             // Clean Status Notification Bar (suppressed while Command Palette modal shows its own inline banner)
             .when_some(self.visible_toast.clone(), |this, (msg, is_error)| {
-                let dot_col = if is_error { cx.theme().red } else { cx.theme().green };
+                let accent_col = if is_error { cx.theme().red } else { cx.theme().green };
+                let badge_icon = if is_error { IconName::TriangleAlert } else { IconName::Check };
                 this.child(
-                    div().h(px(36.0 * self.toast_reveal)).flex_shrink_0().overflow_hidden()
+                    div().h(px(40.0 * self.toast_reveal)).flex_shrink_0().overflow_hidden()
                     .child(h_flex()
-                        .h(px(36.0))
+                        .h(px(40.0))
                         .opacity(self.toast_reveal)
                         .px_4()
+                        .gap_3()
                         .justify_between()
                         .items_center()
                         .border_t_1()
-                        .border_color(cx.theme().border)
+                        .border_color(if is_error { cx.theme().red.opacity(0.35) } else { cx.theme().border })
                         .bg(cx.theme().sidebar)
                         .text_xs()
                         .text_color(cx.theme().foreground)
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .gap_2()
                                 .items_center()
-                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_col))
-                                .min_w_0()
-                                .child(div().truncate().child(msg)),
+                                .child(
+                                    div()
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(accent_col.opacity(0.16))
+                                        .child(Icon::new(badge_icon).size(px(12.)).text_color(accent_col)),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().child(msg)),
                         )
                         .child(
                             h_flex()

@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::SharedTaskbars;
-use tray::Tray;
+use tray::{ToastStyle, Tray};
 use widget::Widget;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
@@ -809,7 +809,14 @@ impl Agent {
                 let (title, msg) = limits::message_with_unit(&u, lvl, self.cfg.limits.decimal_gb);
                 self.last_alert_target = Some((StudioPage::Settings, Some("quotas")));
                 self.record_alert("quota", if lvl >= 100 { "crit" } else { "warn" }, &title, &msg, 0, String::new());
-                self.tray.notify(&title, &msg, lvl >= 100);
+                self.tray.notify_card(
+                    &title,
+                    &msg,
+                    "",
+                    "Data Quota · Usage Limit",
+                    "Open Quotas",
+                    if lvl >= 100 { ToastStyle::Warning } else { ToastStyle::Telemetry },
+                );
             }
         }
 
@@ -923,7 +930,7 @@ impl Agent {
                 self.alert_cooldowns.insert(key, Instant::now());
                 self.last_alert_target = Some(target);
                 self.record_alert(key, sev, &title, &msg, pid, app);
-                self.tray.notify(&title, &msg, true);
+                self.tray.notify_card(&title, &msg, "", "System Alert · Threshold Exceeded", "Open Studio", ToastStyle::Warning);
             }
             if self.cfg.alerts.battery_charge_alerts
                 && (sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0
@@ -939,7 +946,7 @@ impl Agent {
                     let title = i18n::tr("Battery at 80% on AC");
                     let body = i18n::tr("Unplug charger to reduce Li-Ion wear if you don't use an OEM charge limit.");
                     self.record_alert("battery_high", "info", &title, &body, 0, String::new());
-                    self.tray.notify(&title, &body, false);
+                    self.tray.notify_card(&title, &format!("Battery reached {:.0}% while plugged in.", sample.battery_pct), &body, "System Health · Battery Care", "Open System", ToastStyle::Telemetry);
                 } else if sample.battery_pct <= 75.0 || sample.battery_ac_online == 0 {
                     self.battery_high_latched = false;
                 }
@@ -953,7 +960,7 @@ impl Agent {
                     let title = i18n::tr("Low Battery (20%)");
                     let body = i18n::tr("Plug in charger soon to avoid deep discharge cycles.");
                     self.record_alert("battery_low", "warn", &title, &body, 0, String::new());
-                    self.tray.notify(&title, &body, false);
+                    self.tray.notify_card(&title, &format!("Remaining charge {:.0}% on battery.", sample.battery_pct), &body, "System Health · Battery Alert", "Open System", ToastStyle::Warning);
                 } else if sample.battery_pct >= 25.0 || sample.battery_ac_online != 0 {
                     self.battery_low_latched = false;
                 }
@@ -976,16 +983,21 @@ impl Agent {
                     *total = total.saturating_add(bytes);
                     if *total >= limit_bytes && self.app_hour_alerted.insert(app.key.clone()) {
                         let name = app.key.rsplit(['\\', '/']).next().unwrap_or(&app.key);
+                        let friendly = config::friendly_app_name(&app.key, name);
                         self.last_alert_target = Some((StudioPage::Activity, None));
                         let title = i18n::tr("High Per-App Bandwidth");
-                        let msg = format!(
-                            "{name} · {} ({:.1} {} limit)",
+                        let line1 = format!(
+                            "{friendly} used {} this hour",
                             omnimeter_core::format::bytes_with_unit(*total, self.cfg.limits.decimal_gb),
+                        );
+                        let line2 = format!(
+                            "Hourly threshold: {:.1} {}",
                             self.cfg.alerts.app_hourly_gb_limit,
                             omnimeter_core::format::gigabytes_unit(self.cfg.limits.decimal_gb),
                         );
-                        self.record_alert("app_hourly", "warn", &title, &msg, 0, name.to_string());
-                        self.tray.notify(&title, &msg, true);
+                        let msg = format!("{line1} ({line2})");
+                        self.record_alert("app_hourly", "warn", &title, &msg, 0, friendly);
+                        self.tray.notify_card(&title, &line1, &line2, "Data Quota · Hourly Spike", "Open Activity", ToastStyle::Warning);
                     }
                 }
             }
@@ -1319,10 +1331,11 @@ impl Agent {
                 self.wellbeing.focus_total_secs = 0;
                 self.wellbeing.focus_sessions_today = self.wellbeing.focus_sessions_today.saturating_add(1);
                 let title = i18n::tr("Focus Session Complete");
-                let msg = format!("Completed {mins}m deep focus session. Great work!");
+                let line1 = format!("Completed {mins}m deep focus session.");
+                let line2 = "Great work — take a short breather before the next block.";
                 self.last_alert_target = Some((StudioPage::ScreenTime, None));
-                self.record_alert("focus_done", "info", &title, &msg, 0, String::new());
-                self.tray.notify(&title, &msg, false);
+                self.record_alert("focus_done", "info", &title, &line1, 0, String::new());
+                self.tray.notify_card(&title, &line1, line2, "Screen Time · Focus Timer", "Open Screen Time", ToastStyle::Wellbeing);
             }
         }
     }
@@ -1475,14 +1488,14 @@ impl Agent {
             let target_secs = self.cfg.wellbeing.eye_rest_interval_mins * 60;
             if self.wellbeing.eye_active_secs >= target_secs {
                 self.wellbeing.eye_active_secs = 0;
-                let title = i18n::tr("Eye Rest Reminder");
-                let msg = format!(
-                    "Active for {} without a break — look away 20 ft for 20 seconds.",
-                    format::duration_secs(u64::from(target_secs))
-                );
+                let title = i18n::tr("20-20-20 Eye Break");
+                let dur_str = format::duration_secs(u64::from(target_secs));
+                let line1 = format!("Active for {dur_str} without a break");
+                let line2 = "Look 20 ft away for 20 seconds to rest your eyes.";
+                let msg = format!("{line1} — {line2}");
                 self.last_alert_target = Some((StudioPage::ScreenTime, None));
                 self.record_alert("eye_rest", "info", &title, &msg, 0, String::new());
-                self.tray.notify(&title, &msg, false);
+                self.tray.notify_card(&title, &line1, line2, "Screen Time · Wellbeing", "Open Screen Time", ToastStyle::Wellbeing);
             }
         }
 
@@ -1490,17 +1503,16 @@ impl Agent {
         if in_bedtime && !self.wellbeing.bedtime_notified {
             self.wellbeing.bedtime_notified = true;
             let title = i18n::tr("Bedtime Wind-Down");
-            let msg = format!(
-                "Wind-down hours started ({}). Today's screen time: {}.",
-                format::clock_hour_point(
-                    u32::from(self.cfg.wellbeing.bedtime_start_hour),
-                    self.cfg.use_24h_clock(),
-                ),
-                format::duration_secs(self.wellbeing.today_active_secs)
+            let start_pt = format::clock_hour_point(
+                u32::from(self.cfg.wellbeing.bedtime_start_hour),
+                self.cfg.use_24h_clock(),
             );
+            let line1 = format!("Wind-down schedule active ({start_pt})");
+            let line2 = format!("Today's screen time: {}", format::duration_secs(self.wellbeing.today_active_secs));
+            let msg = format!("{line1} · {line2}");
             self.last_alert_target = Some((StudioPage::ScreenTime, None));
             self.record_alert("bedtime", "info", &title, &msg, 0, String::new());
-            self.tray.notify(&title, &msg, false);
+            self.tray.notify_card(&title, &line1, &line2, "Screen Time · Wellbeing", "Open Screen Time", ToastStyle::Wellbeing);
         }
 
         // Daily Overall Screen Time Limit
@@ -1509,14 +1521,12 @@ impl Agent {
             if !self.wellbeing.daily_notified_80 && self.wellbeing.today_active_secs * 5 >= cap_secs * 4 && self.wellbeing.today_active_secs < cap_secs {
                 self.wellbeing.daily_notified_80 = true;
                 let title = i18n::tr("Screen Time Limit (80%)");
-                let msg = format!(
-                    "Used {} of {} daily screen goal.",
-                    format::duration_secs(self.wellbeing.today_active_secs),
-                    format::duration_secs(cap_secs)
-                );
+                let line1 = format!("Used {} of {} daily goal", format::duration_secs(self.wellbeing.today_active_secs), format::duration_secs(cap_secs));
+                let line2 = "20% daily screen budget remaining.";
+                let msg = format!("{line1} · {line2}");
                 self.last_alert_target = Some((StudioPage::ScreenTime, None));
                 self.record_alert("screen_limit", "warn", &title, &msg, 0, String::new());
-                self.tray.notify(&title, &msg, false);
+                self.tray.notify_card(&title, &line1, line2, "Screen Time · Daily Goal", "Open Screen Time", ToastStyle::Wellbeing);
             } else if self.wellbeing.today_active_secs >= cap_secs {
                 let first = !self.wellbeing.daily_notified_100;
                 let due_nudge = self.cfg.wellbeing.daily_limit_action == LimitAction::Nudge
@@ -1525,14 +1535,12 @@ impl Agent {
                     self.wellbeing.daily_notified_100 = true;
                     self.wellbeing.daily_last_nudge = Some(Instant::now());
                     let title = i18n::tr("Daily Screen Limit Reached");
-                    let msg = format!(
-                        "Screen time reached {} (limit {}).",
-                        format::duration_secs(self.wellbeing.today_active_secs),
-                        format::duration_secs(cap_secs)
-                    );
+                    let line1 = format!("Screen time reached {}", format::duration_secs(self.wellbeing.today_active_secs));
+                    let line2 = format!("Configured daily limit: {}", format::duration_secs(cap_secs));
+                    let msg = format!("{line1} ({line2})");
                     self.last_alert_target = Some((StudioPage::ScreenTime, None));
                     self.record_alert("screen_limit", "crit", &title, &msg, 0, String::new());
-                    self.tray.notify(&title, &msg, true);
+                    self.tray.notify_card(&title, &line1, &line2, "Screen Time · Limit Reached", "Open Screen Time", ToastStyle::Warning);
                 }
             }
         }
@@ -1540,20 +1548,19 @@ impl Agent {
         // Per-App Daily Time Limit
         if let Some(rule) = self.cfg.wellbeing.app_limit_for(&fg.app_key).cloned() {
             let cap_secs = u64::from(rule.daily_mins) * 60;
+            let app_friendly = config::friendly_app_name(&fg.app_key, &fg.app_name);
             if !self.wellbeing.app_limit_80.contains(&fg.app_key)
                 && app_total_val * 5 >= cap_secs * 4
                 && app_total_val < cap_secs
             {
                 self.wellbeing.app_limit_80.insert(fg.app_key.clone());
-                let title = format!("{} · 80% Limit", fg.app_name);
-                let msg = format!(
-                    "{} used today (limit {}).",
-                    format::duration_secs(app_total_val),
-                    format::duration_secs(cap_secs)
-                );
+                let title = format!("{app_friendly} · 80% Limit");
+                let line1 = format!("{} active today", format::duration_secs(app_total_val));
+                let line2 = format!("Daily app limit: {}", format::duration_secs(cap_secs));
+                let msg = format!("{line1} ({line2})");
                 self.last_alert_target = Some((StudioPage::ScreenTime, None));
-                self.record_alert("app_limit", "warn", &title, &msg, fg.pid, fg.app_name.clone());
-                self.tray.notify(&title, &msg, false);
+                self.record_alert("app_limit", "warn", &title, &msg, fg.pid, app_friendly);
+                self.tray.notify_card(&title, &line1, &line2, "Screen Time · App Limit", "Open Screen Time", ToastStyle::Wellbeing);
             } else if app_total_val >= cap_secs {
                 let first = self.wellbeing.app_limit_100.insert(fg.app_key.clone());
                 let due_nudge = rule.action == LimitAction::Nudge
@@ -1566,15 +1573,13 @@ impl Agent {
                         omnimeter_sensors::wellbeing::minimize_window(fg.hwnd_raw);
                     }
                     if first || due_nudge {
-                        let title = format!("{} Limit Reached", fg.app_name);
-                        let msg = format!(
-                            "Reached daily limit of {} ({} used today).",
-                            format::duration_secs(cap_secs),
-                            format::duration_secs(app_total_val)
-                        );
+                        let title = format!("{app_friendly} Limit Reached");
+                        let line1 = format!("Reached {} daily limit", format::duration_secs(cap_secs));
+                        let line2 = format!("Total used today: {}", format::duration_secs(app_total_val));
+                        let msg = format!("{line1} ({line2})");
                         self.last_alert_target = Some((StudioPage::ScreenTime, None));
-                        self.record_alert("app_limit", "crit", &title, &msg, fg.pid, fg.app_name.clone());
-                        self.tray.notify(&title, &msg, true);
+                        self.record_alert("app_limit", "crit", &title, &msg, fg.pid, app_friendly);
+                        self.tray.notify_card(&title, &line1, &line2, "Screen Time · Limit Reached", "Open Screen Time", ToastStyle::Warning);
                     }
                 }
             }
@@ -2419,15 +2424,25 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with(|a| {
                 a.last_alert_target = Some((StudioPage::Settings, Some("monitoring")));
                 let sample = a.last_sample;
-                let msg = format!(
-                    "CPU {:.0}% ({:.0}°C) · GPU {:.0}% · Ping {:.0} ms to {}",
+                let line1 = format!(
+                    "CPU {:.0}% ({:.0}°C) · GPU {:.0}%",
                     sample.cpu_pct,
                     sample.cpu_temp_c.max(0.0),
                     sample.gpu_pct,
+                );
+                let line2 = format!(
+                    "Ping {:.0} ms · Target {}",
                     sample.ping_ms,
                     a.cfg.ping_target,
                 );
-                a.tray.notify("OmniMeter Telemetry Check", &msg, true);
+                a.tray.notify_card(
+                    "Telemetry Health Check",
+                    &line1,
+                    &line2,
+                    "Diagnostics · Monitoring Preview",
+                    "Open Monitoring",
+                    ToastStyle::Telemetry,
+                );
             });
             LRESULT(0)
         }

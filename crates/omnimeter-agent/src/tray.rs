@@ -21,6 +21,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PostMessageW, HICON};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastStyle {
+    Telemetry,
+    Warning,
+    Wellbeing,
+}
+
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
@@ -61,10 +68,34 @@ impl Tray {
         }
     }
 
-    pub fn notify(&mut self, title: &str, text: &str, warning: bool) {
-        if send_winrt_toast(self.hwnd.0 as isize, title, text, warning).is_ok() {
+    pub fn notify_card(
+        &mut self,
+        title: &str,
+        line1: &str,
+        line2: &str,
+        attribution: &str,
+        action_label: &str,
+        style: ToastStyle,
+    ) {
+        if send_winrt_toast(
+            self.hwnd.0 as isize,
+            title,
+            line1,
+            line2,
+            attribution,
+            action_label,
+            style,
+        )
+        .is_ok()
+        {
             return;
         }
+        let combined = if line2.is_empty() {
+            line1.to_string()
+        } else {
+            format!("{line1}\n{line2}")
+        };
+        let warning = style == ToastStyle::Warning;
         if !self.added {
             self.set_visible(true);
             self.temporary_until = Some(Instant::now() + Duration::from_secs(30));
@@ -72,7 +103,7 @@ impl Tray {
         let mut nid = self.data();
         nid.uFlags |= NIF_INFO;
         set_wide(&mut nid.szInfoTitle, title);
-        set_wide(&mut nid.szInfo, text);
+        set_wide(&mut nid.szInfo, &combined);
         nid.dwInfoFlags = (if warning { NIIF_WARNING } else { NIIF_INFO }) | NIIF_RESPECT_QUIET_TIME;
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -207,39 +238,124 @@ fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
-fn ensure_toast_logo_uri(warning: bool) -> Option<String> {
-    let file_name = if warning { "toast-alert-v2.png" } else { "toast-badge-v2.png" };
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len2 = abx * abx + aby * aby;
+    if len2 <= 1e-6 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
+    let cx = ax + t * abx;
+    let cy = ay + t * aby;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
+    let (file_name, accent) = match style {
+        ToastStyle::Warning => ("toast-warn-v3.png", [245u8, 168, 54]),
+        ToastStyle::Wellbeing => ("toast-wellbeing-v3.png", [96u8, 196, 168]),
+        ToastStyle::Telemetry => ("toast-badge-v3.png", BRAND_CORAL_RGB),
+    };
     let path: PathBuf = data_dir().join(file_name);
     if !path.exists() {
-        let sz = 64u32;
+        let sz = 128u32;
         let mut buf = vec![0u8; (sz * sz * 4) as usize];
         let c = sz as f32 * 0.5;
-        let outer_r = c - 1.5;
-        let ring_r = 16.5f32;
-        let accent = if warning { [245, 168, 54] } else { BRAND_CORAL_RGB };
+        let outer_r = c - 3.0;
+        let rim_inner = outer_r - 3.5;
+        let ring_r = 34.0f32;
+        let ring_half_w = 5.0f32;
+        // Screen-space (+y down): 270 deg gauge sweep from bottom-left (+135 deg = 3*FRAC_PI_4)
+        // clockwise through top (-90 deg) to bottom-right (+45 deg = FRAC_PI_4).
+        let start_ang = 3.0 * std::f32::consts::FRAC_PI_4;
+        let end_ang = std::f32::consts::FRAC_PI_4;
+        let active_end_ang = -0.35_f32; // ~75% clockwise progress
+        let needle_ang = -0.58_f32;
+        let track_rgb = [54u8, 56, 70];
+        let rim_rgb = [
+            ((u16::from(BRAND_BORDER_RGB[0]) * 3 + u16::from(accent[0])) / 4) as u8,
+            ((u16::from(BRAND_BORDER_RGB[1]) * 3 + u16::from(accent[1])) / 4) as u8,
+            ((u16::from(BRAND_BORDER_RGB[2]) * 3 + u16::from(accent[2])) / 4) as u8,
+        ];
+        let start_cap = (ring_r * start_ang.cos(), ring_r * start_ang.sin());
+        let end_cap = (ring_r * end_ang.cos(), ring_r * end_ang.sin());
+        let active_cap = (ring_r * active_end_ang.cos(), ring_r * active_end_ang.sin());
+        let needle_tip = (24.0 * needle_ang.cos(), 24.0 * needle_ang.sin());
+
         for y in 0..sz {
             for x in 0..sz {
-                let dx = x as f32 + 0.5 - c;
-                let dy = y as f32 + 0.5 - c;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let i = ((y * sz + x) * 4) as usize;
-                if dist <= outer_r {
-                    let edge_a = ((outer_r - dist).clamp(0.0, 1.0) * 255.0) as u8;
-                    let is_border = dist >= outer_r - 2.2;
-                    let ang = dy.atan2(dx);
-                    let in_arc = (dist - ring_r).abs() <= 2.4 && (-2.55..=0.65).contains(&ang);
-                    let in_dot = ((dx - 0.0).powi(2) + (dy - 7.5).powi(2)).sqrt() <= 3.6;
-                    let rgb = if in_arc || in_dot {
-                        accent
-                    } else if is_border {
-                        BRAND_BORDER_RGB
-                    } else {
-                        BRAND_BG_RGB
-                    };
-                    buf[i] = rgb[0];
-                    buf[i + 1] = rgb[1];
-                    buf[i + 2] = rgb[2];
-                    buf[i + 3] = edge_a;
+                let mut r_acc = 0.0f32;
+                let mut g_acc = 0.0f32;
+                let mut b_acc = 0.0f32;
+                let mut a_acc = 0.0f32;
+                // 2x2 subpixel supersampling for crisp anti-aliased curves & needle.
+                for sy in 0..2 {
+                    for sx in 0..2 {
+                        let px = x as f32 + 0.25 + 0.5 * sx as f32;
+                        let py = y as f32 + 0.25 + 0.5 * sy as f32;
+                        let dx = px - c;
+                        let dy = py - c;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist > outer_r + 0.5 {
+                            continue;
+                        }
+                        let alpha = ((outer_r + 0.5 - dist).clamp(0.0, 1.0)) * 255.0;
+                        let radial_t = (1.0 - (dist / outer_r)).clamp(0.0, 1.0);
+                        let mut rgb = [
+                            (BRAND_BG_RGB[0] as f32 + radial_t * 10.0) as u8,
+                            (BRAND_BG_RGB[1] as f32 + radial_t * 10.0) as u8,
+                            (BRAND_BG_RGB[2] as f32 + radial_t * 14.0) as u8,
+                        ];
+                        if dist >= rim_inner {
+                            rgb = rim_rgb;
+                        }
+                        let ang = dy.atan2(dx);
+                        let in_gauge_span = !(ang > end_ang && ang < start_ang);
+                        let cap_start_d = ((dx - start_cap.0).powi(2) + (dy - start_cap.1).powi(2)).sqrt();
+                        let cap_end_d = ((dx - end_cap.0).powi(2) + (dy - end_cap.1).powi(2)).sqrt();
+                        let cap_active_d = ((dx - active_cap.0).powi(2) + (dy - active_cap.1).powi(2)).sqrt();
+                        let in_ring_band = (dist - ring_r).abs() <= ring_half_w;
+                        let in_track = (in_ring_band && in_gauge_span)
+                            || cap_start_d <= ring_half_w
+                            || cap_end_d <= ring_half_w;
+                        let in_active_span = ang >= start_ang || ang <= active_end_ang;
+                        let in_active = (in_ring_band && in_active_span)
+                            || cap_start_d <= ring_half_w
+                            || cap_active_d <= ring_half_w;
+                        let needle_d = dist_to_segment(dx, dy, 0.0, 0.0, needle_tip.0, needle_tip.1);
+                        let hub_d = dist;
+
+                        if in_track {
+                            rgb = track_rgb;
+                        }
+                        if in_active {
+                            rgb = accent;
+                        }
+                        if needle_d <= 3.6 {
+                            rgb = [248, 248, 252];
+                        }
+                        if (5.5..=8.5).contains(&hub_d) {
+                            rgb = BRAND_BG_RGB;
+                        }
+                        if hub_d < 5.5 {
+                            rgb = accent;
+                        }
+
+                        r_acc += rgb[0] as f32 * (alpha / 255.0);
+                        g_acc += rgb[1] as f32 * (alpha / 255.0);
+                        b_acc += rgb[2] as f32 * (alpha / 255.0);
+                        a_acc += alpha;
+                    }
+                }
+                let a = (a_acc * 0.25).round().clamp(0.0, 255.0) as u8;
+                if a > 0 {
+                    let a_norm = (a_acc * 0.25) / 255.0;
+                    let i = ((y * sz + x) * 4) as usize;
+                    buf[i] = (r_acc * 0.25 / a_norm).round().clamp(0.0, 255.0) as u8;
+                    buf[i + 1] = (g_acc * 0.25 / a_norm).round().clamp(0.0, 255.0) as u8;
+                    buf[i + 2] = (b_acc * 0.25 / a_norm).round().clamp(0.0, 255.0) as u8;
+                    buf[i + 3] = a;
                 }
             }
         }
@@ -251,20 +367,36 @@ fn ensure_toast_logo_uri(warning: bool) -> Option<String> {
     Some(format!("file:///{norm}"))
 }
 
-fn send_winrt_toast(hwnd_raw: isize, title: &str, body: &str, warning: bool) -> windows::core::Result<()> {
-    let logo = ensure_toast_logo_uri(warning)
+fn send_winrt_toast(
+    hwnd_raw: isize,
+    title: &str,
+    line1: &str,
+    line2: &str,
+    attribution: &str,
+    action_label: &str,
+    style: ToastStyle,
+) -> windows::core::Result<()> {
+    let logo = ensure_toast_logo_uri(style)
         .map(|u| format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>", xml_escape(&u)))
         .unwrap_or_default();
-    let tag_line = if warning {
-        "OmniMeter Telemetry · Threshold Alert"
+    let line2_xml = if line2.trim().is_empty() {
+        String::new()
     } else {
-        "OmniMeter Telemetry · System Studio"
+        format!("<text>{}</text>", xml_escape(line2))
+    };
+    let actions_xml = if action_label.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<actions><action content=\"{}\" arguments=\"open\"/></actions>",
+            xml_escape(action_label)
+        )
     };
     let xml_str = format!(
-        "<toast duration=\"short\" launch=\"alert\"><visual><binding template=\"ToastGeneric\">{logo}<text placement=\"attribution\">{}</text><text>{}</text><text>{}</text></binding></visual></toast>",
-        xml_escape(tag_line),
+        "<toast duration=\"short\" launch=\"alert\"><visual><binding template=\"ToastGeneric\">{logo}<text hint-maxLines=\"1\">{}</text><text>{}</text>{line2_xml}<text placement=\"attribution\">{}</text></binding></visual>{actions_xml}</toast>",
         xml_escape(title),
-        xml_escape(body)
+        xml_escape(line1),
+        xml_escape(attribution),
     );
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml_str))?;
