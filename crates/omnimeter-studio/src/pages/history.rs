@@ -22,12 +22,12 @@ use omnimeter_core::format;
 use omnimeter_ipc::control::{self, ControlCommand};
 use omnimeter_storage as tsdb;
 
-fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str) -> (String, String) {
+fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str, use_24h: bool) -> (String, String) {
     match scale {
         HistScale::Day => {
             if let Ok(h) = key.parse::<u32>() {
-                let short = format!("{h:02}h");
-                let span = format!("{h:02}:00 – {h:02}:59");
+                let short = format::clock_hour_short(h, use_24h);
+                let span = format::clock_hour_range(h, use_24h);
                 return (short, span);
             }
             (key.to_string(), key.to_string())
@@ -196,10 +196,11 @@ impl OmniStudio {
             None => (chart_rx, chart_tx),
         };
         let detailed_history_partial = self.hist_scale == HistScale::Day && (chart_rx < total_rx || chart_tx < total_tx);
+        let use_24h = self.cfg.use_24h_clock();
         let bars: Vec<HistBarPoint> = live_rows
             .iter()
             .map(|r| {
-                let (label, full_period) = format_period_bucket(self.hist_scale, self.hist_anchor, &r.key);
+                let (label, full_period) = format_period_bucket(self.hist_scale, self.hist_anchor, &r.key, use_24h);
                 let (v1, v2, extra) = match self.hist_metric {
                     HistoryMetric::Network => (r.rx, r.tx, String::new()),
                     HistoryMetric::ComputePeak => (
@@ -560,7 +561,7 @@ impl OmniStudio {
                                             }),
                                     )
                                     .when_some(self.hist_pinned_hour.filter(|_| self.hist_scale == HistScale::Day), |row, hr| {
-                                        row.child(meta_chip(&format!("Hour {hr:02}:00"), Some(cx.theme().primary), cx))
+                                        row.child(meta_chip(&format!("Hour {}", format::clock_hour_point(hr, use_24h)), Some(cx.theme().primary), cx))
                                             .child(Button::new("hist-clear-pin").xsmall().ghost().label("Clear").on_click(cx.listener(|this, _, _, cx| {
                                                 this.hist_pinned_hour = None;
                                                 this.hist_hour_apps.clear();
@@ -700,7 +701,7 @@ impl OmniStudio {
                             .items_center()
                             .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(
                                 if let Some(hr) = self.hist_pinned_hour.filter(|_| showing_hour) {
-                                    format!("Top apps · {hr:02}:00")
+                                    format!("Top apps · {}", format::clock_hour_point(hr, use_24h))
                                 } else {
                                     "Top apps".into()
                                 }

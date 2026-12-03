@@ -405,10 +405,11 @@ impl OmniStudio {
                     ),
             )
             .when_some(self.pinned_spike.clone(), |col, spike| {
+                let use_24h = self.cfg.use_24h_clock();
                 let pin_hour_lbl = chrono::Local
                     .timestamp_millis_opt(spike.ts_ms)
                     .single()
-                    .map(|dt| format!("Open {:02}:00 in History", dt.hour()))
+                    .map(|dt| format!("Open {} in History", format::clock_hour_point(dt.hour(), use_24h)))
                     .unwrap_or_else(|| "Open Hour in History".into());
                 col.child(
                     h_flex()

@@ -80,6 +80,50 @@ pub fn taskbar_is_dark() -> bool {
     !light || accent
 }
 
+/// Reads the Windows user locale preference for 24-hour (`true`) vs 12-hour (`false`) clocks.
+pub fn windows_uses_24h() -> bool {
+    let intl = w!("Control Panel\\International");
+    let mut buf = [0u16; 32];
+    let mut size = (buf.len() * 2) as u32;
+    if unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            intl,
+            w!("iTime"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+    {
+        match from_wide(&buf).trim() {
+            "1" => return true,
+            "0" => return false,
+            _ => {}
+        }
+    }
+    let mut fmt_buf = [0u16; 64];
+    let mut fmt_size = (fmt_buf.len() * 2) as u32;
+    if unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            intl,
+            w!("sTimeFormat"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(fmt_buf.as_mut_ptr().cast()),
+            Some(&mut fmt_size),
+        )
+    }
+    .is_ok()
+    {
+        return from_wide(&fmt_buf).contains('H');
+    }
+    false
+}
+
 pub fn apps_are_dark() -> bool {
     reg_dword(PERSONALIZE, w!("AppsUseLightTheme")).unwrap_or(0) == 0
 }

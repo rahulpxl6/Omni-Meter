@@ -15,8 +15,8 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, Sty
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
-    self, BarShows, Config, LimitAction, MetricChip, OsdCorner, OsdShortcut, PaletteShortcut,
-    PaletteSizeMode, MB,
+    self, BarShows, ClockFormat, Config, LimitAction, MetricChip, OsdCorner, OsdShortcut,
+    PaletteShortcut, PaletteSizeMode, MB,
 };
 use omnimeter_ipc::shm::StudioPage;
 use omnimeter_core::format::{self, UnitMode};
@@ -179,6 +179,24 @@ impl OmniStudio {
                                         .label(label)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.cfg.decimals = precision;
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                })).into_any_element(),
+                                Some(hairline.opacity(0.6)), cx,
+                            ))
+                            .child(settings_row(
+                                "Time format",
+                                &format!(
+                                    "Choose 12-hour (AM/PM) or 24-hour clocks across Live Monitor, History, Screen Time, Alerts, and Preview (System is currently {}).",
+                                    if omnimeter_core::sys::windows_uses_24h() { "24-hour" } else { "12-hour" }
+                                ),
+                                h_flex().gap_1p5().flex_wrap().children(ClockFormat::ALL.into_iter().map(|fmt| {
+                                    Button::new(format!("clock-fmt-{fmt:?}")).small()
+                                        .when(self.cfg.clock_format == fmt, |b| b.primary())
+                                        .when(self.cfg.clock_format != fmt, |b| b.outline())
+                                        .label(fmt.label())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.clock_format = fmt;
                                             this.save_and_apply(window, cx);
                                         }))
                                 })).into_any_element(),
@@ -791,10 +809,11 @@ impl OmniStudio {
                                     "warn" | "warning" => cx.theme().yellow,
                                     _ => cx.theme().primary,
                                 };
+                                let use_24h = self.cfg.use_24h_clock();
                                 let when_str = Local
                                     .timestamp_opt(ev.ts, 0)
                                     .single()
-                                    .map(|dt| dt.format("%b %d %H:%M:%S").to_string())
+                                    .map(|dt| format::clock_md_hms(dt, use_24h))
                                     .unwrap_or_else(|| "—".into());
                                 let app_badge = if !ev.app.is_empty() && ev.pid > 0 {
                                     Some(format!("{} (PID {})", ev.app, ev.pid))
@@ -1598,10 +1617,10 @@ impl OmniStudio {
                                     )
                                     .when(self.cfg.wellbeing.bedtime_enabled, |row| {
                                         row.child(meta_chip(
-                                            &format!(
-                                                "{:02}:00 – {:02}:00",
-                                                self.cfg.wellbeing.bedtime_start_hour,
-                                                self.cfg.wellbeing.bedtime_end_hour
+                                            &format::clock_window(
+                                                u32::from(self.cfg.wellbeing.bedtime_start_hour),
+                                                u32::from(self.cfg.wellbeing.bedtime_end_hour),
+                                                self.cfg.use_24h_clock(),
                                             ),
                                             None,
                                             cx,

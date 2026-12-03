@@ -1401,6 +1401,37 @@ impl WellbeingConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockFormat {
+    #[default]
+    System,
+    #[serde(alias = "12h")]
+    Hour12,
+    #[serde(alias = "24h")]
+    Hour24,
+}
+
+impl ClockFormat {
+    pub const ALL: [Self; 3] = [Self::System, Self::Hour12, Self::Hour24];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Hour12 => "12-hour",
+            Self::Hour24 => "24-hour",
+        }
+    }
+
+    pub fn use_24h(self) -> bool {
+        match self {
+            Self::System => crate::sys::windows_uses_24h(),
+            Self::Hour12 => false,
+            Self::Hour24 => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -1450,6 +1481,7 @@ pub struct Config {
     pub custom_theme: CustomTheme,
     #[serde(default, skip_serializing)]
     pub language: String,
+    pub clock_format: ClockFormat,
     pub keep_minutes_days: u32,
     pub auto_update: bool,
     pub studio_bounds: Option<(i32, i32, i32, i32)>,
@@ -1507,6 +1539,7 @@ impl Default for Config {
             theme: ThemePreset::System,
             custom_theme: CustomTheme::default(),
             language: String::new(),
+            clock_format: ClockFormat::System,
             keep_minutes_days: 90,
             auto_update: true,
             studio_bounds: None,
@@ -1519,6 +1552,10 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn use_24h_clock(&self) -> bool {
+        self.clock_format.use_24h()
+    }
+
     pub fn palette_dimensions(&self, in_studio_modal: bool) -> (f32, f32) {
         match self.palette_size {
             PaletteSizeMode::Compact => {

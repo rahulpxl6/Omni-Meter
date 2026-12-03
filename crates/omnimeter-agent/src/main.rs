@@ -1471,8 +1471,11 @@ impl Agent {
             self.wellbeing.bedtime_notified = true;
             let title = i18n::tr("Bedtime Wind-Down");
             let msg = format!(
-                "Wind-down hours started ({}:00). Today's screen time: {}.",
-                self.cfg.wellbeing.bedtime_start_hour,
+                "Wind-down hours started ({}). Today's screen time: {}.",
+                format::clock_hour_point(
+                    u32::from(self.cfg.wellbeing.bedtime_start_hour),
+                    self.cfg.use_24h_clock(),
+                ),
                 format::duration_secs(self.wellbeing.today_active_secs)
             );
             self.last_alert_target = Some((StudioPage::ScreenTime, None));

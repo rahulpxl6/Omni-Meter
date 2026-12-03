@@ -1,6 +1,7 @@
 //! Human-readable formatting for speeds, byte totals, temperatures, clocks,
 //! latencies, and power draw.
 
+use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +263,76 @@ pub fn countdown_secs(secs: u32) -> String {
     }
 }
 
+fn hour_12_parts(hour: u32) -> (u32, &'static str) {
+    let h = hour % 24;
+    match h {
+        0 => (12, "AM"),
+        1..=11 => (h, "AM"),
+        12 => (12, "PM"),
+        _ => (h - 12, "PM"),
+    }
+}
+
+pub fn clock_hour_short(hour: u32, use_24h: bool) -> String {
+    let h = hour % 24;
+    if use_24h {
+        format!("{h:02}h")
+    } else {
+        let (h12, suf) = hour_12_parts(h);
+        format!("{h12}{}", if suf == "AM" { "a" } else { "p" })
+    }
+}
+
+pub fn clock_hour_point(hour: u32, use_24h: bool) -> String {
+    let h = hour % 24;
+    if use_24h {
+        format!("{h:02}:00")
+    } else {
+        let (h12, suf) = hour_12_parts(h);
+        format!("{h12}:00 {suf}")
+    }
+}
+
+pub fn clock_hour_range(hour: u32, use_24h: bool) -> String {
+    let h = hour % 24;
+    if use_24h {
+        format!("{h:02}:00 – {h:02}:59")
+    } else {
+        let (h12, suf) = hour_12_parts(h);
+        format!("{h12}:00 – {h12}:59 {suf}")
+    }
+}
+
+pub fn clock_window(start_hour: u32, end_hour: u32, use_24h: bool) -> String {
+    format!(
+        "{} – {}",
+        clock_hour_point(start_hour, use_24h),
+        clock_hour_point(end_hour, use_24h)
+    )
+}
+
+pub fn clock_hm(dt: DateTime<Local>, use_24h: bool) -> String {
+    if use_24h {
+        dt.format("%H:%M").to_string()
+    } else {
+        let s = dt.format("%I:%M %p").to_string();
+        s.strip_prefix('0').unwrap_or(&s).to_string()
+    }
+}
+
+pub fn clock_hms(dt: DateTime<Local>, use_24h: bool) -> String {
+    if use_24h {
+        dt.format("%H:%M:%S").to_string()
+    } else {
+        let s = dt.format("%I:%M:%S %p").to_string();
+        s.strip_prefix('0').unwrap_or(&s).to_string()
+    }
+}
+
+pub fn clock_md_hms(dt: DateTime<Local>, use_24h: bool) -> String {
+    format!("{} {}", dt.format("%b %d"), clock_hms(dt, use_24h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +358,15 @@ mod tests {
         assert_eq!(duration_compact(7500), "2h05");
         assert_eq!(countdown_secs(125), "02:05");
         assert_eq!(countdown_secs(3665), "1:01:05");
+        assert_eq!(clock_hour_short(0, false), "12a");
+        assert_eq!(clock_hour_short(14, false), "2p");
+        assert_eq!(clock_hour_short(14, true), "14h");
+        assert_eq!(clock_hour_point(0, false), "12:00 AM");
+        assert_eq!(clock_hour_point(14, false), "2:00 PM");
+        assert_eq!(clock_hour_point(14, true), "14:00");
+        assert_eq!(clock_hour_range(14, false), "2:00 – 2:59 PM");
+        assert_eq!(clock_hour_range(14, true), "14:00 – 14:59");
+        assert_eq!(clock_window(23, 7, false), "11:00 PM – 7:00 AM");
+        assert_eq!(clock_window(23, 7, true), "23:00 – 07:00");
     }
 }

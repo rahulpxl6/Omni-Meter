@@ -34,6 +34,7 @@ pub(super) fn live_series(
     history: &[MinuteRecord],
     seconds: usize,
     wan: bool,
+    use_24h: bool,
 ) -> VecDeque<ChartPoint> {
     let Some(last) = samples.last() else {
         return VecDeque::new();
@@ -112,10 +113,11 @@ pub(super) fn live_series(
         buckets[b1].add(vals);
         prev = Some((b1, sample.timestamp_ms, vals));
     }
-    let fmt = if width < 60000 {
-        "%I:%M:%S %p"
-    } else {
-        "%I:%M %p"
+    let fmt = match (use_24h, width < 60000) {
+        (true, true) => "%H:%M:%S",
+        (true, false) => "%H:%M",
+        (false, true) => "%I:%M:%S %p",
+        (false, false) => "%I:%M %p",
     };
     buckets
         .into_iter()
@@ -127,7 +129,11 @@ pub(super) fn live_series(
                 .single()
                 .map(|d| {
                     let s = d.format(fmt).to_string();
-                    s.strip_prefix('0').unwrap_or(&s).to_string()
+                    if use_24h {
+                        s
+                    } else {
+                        s.strip_prefix('0').unwrap_or(&s).to_string()
+                    }
                 })
                 .unwrap_or_default();
             ChartPoint {
@@ -177,12 +183,12 @@ mod tests {
             timestamp_ms: 3000,
             ..a
         };
-        let points = live_series(&[a, b], &[], 3, false);
+        let points = live_series(&[a, b], &[], 3, false, false);
         assert_eq!(points[0].down_mb, 1.0);
         assert!(points[0].cpu_pct.is_nan());
         assert!(points[1].down_mb.is_nan());
         assert!(points[2].gpu_pct.is_nan());
-        assert!(live_series(&[a, b], &[], 3, true)[2].down_mb.is_nan());
+        assert!(live_series(&[a, b], &[], 3, true, false)[2].down_mb.is_nan());
     }
     #[test]
     fn historical_bandwidth_uses_measured_volume() {
@@ -196,7 +202,7 @@ mod tests {
             peak_rx: 60000000.0,
             ..Default::default()
         };
-        let points = live_series(&[sample], &[rec], 3600, false);
+        let points = live_series(&[sample], &[rec], 3600, false, false);
         assert_eq!(points[58].down_mb, 1.0);
         assert!(points[58].gpu_pct.is_nan());
     }
@@ -216,12 +222,16 @@ mod tests {
             cpu_pct: 30.0,
             ..Default::default()
         };
-        let points = live_series(&[a, b], &[], 3, false);
+        let points = live_series(&[a, b], &[], 3, false, false);
         assert_eq!(points[0].down_mb, 1.0);
         assert_eq!(points[1].down_mb, 2.0);
         assert_eq!(points[1].cpu_pct, 20.0);
         assert_eq!(points[2].down_mb, 3.0);
         assert!(points[0].t.ends_with(" AM") || points[0].t.ends_with(" PM"));
         assert!(!points[0].t.starts_with('0'));
+
+        let points_24 = live_series(&[a, b], &[], 3, false, true);
+        assert!(!points_24[0].t.contains("AM") && !points_24[0].t.contains("PM"));
+        assert_eq!(points_24[0].t.len(), 8); // HH:MM:SS
     }
 }

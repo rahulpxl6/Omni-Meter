@@ -36,12 +36,12 @@ fn state_badge_color(state: AppActivityState, cx: &Context<OmniStudio>) -> Hsla 
     }
 }
 
-fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str) -> (String, String) {
+fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str, use_24h: bool) -> (String, String) {
     let _ = anchor;
     match scale {
         HistScale::Day => {
             if let Ok(h) = key.parse::<u32>() {
-                return (format!("{h:02}h"), format!("{h:02}:00 – {h:02}:59"));
+                return (format::clock_hour_short(h, use_24h), format::clock_hour_range(h, use_24h));
             }
             (key.to_string(), key.to_string())
         }
@@ -433,10 +433,11 @@ impl OmniStudio {
             }
         };
 
+        let use_24h = self.cfg.use_24h_clock();
         let bars: Vec<FocusBarPoint> = live_rows
             .iter()
             .map(|r| {
-                let (label, full_period) = format_period_bucket(self.st_scale, self.st_anchor, &r.key);
+                let (label, full_period) = format_period_bucket(self.st_scale, self.st_anchor, &r.key, use_24h);
                 let bat = r.battery_secs.min(r.active_secs);
                 let ac = r.active_secs.saturating_sub(bat);
                 let bg_split = r.visible_secs.saturating_add(r.bg_work_secs);
@@ -715,9 +716,12 @@ impl OmniStudio {
                             .when(self.cfg.wellbeing.bedtime_enabled, |r| {
                                 r.child(meta_chip(
                                     &format!(
-                                        "Bedtime {:02}:00–{:02}:00",
-                                        self.cfg.wellbeing.bedtime_start_hour,
-                                        self.cfg.wellbeing.bedtime_end_hour
+                                        "Bedtime {}",
+                                        format::clock_window(
+                                            u32::from(self.cfg.wellbeing.bedtime_start_hour),
+                                            u32::from(self.cfg.wellbeing.bedtime_end_hour),
+                                            use_24h,
+                                        )
                                     ),
                                     Some(cx.theme().yellow),
                                     cx,
@@ -1180,7 +1184,7 @@ impl OmniStudio {
                                         cx.notify();
                                     }))
                                     .child(Tab::new().label(if let Some(hr) = self.st_pinned_hour.filter(|_| showing_hour) {
-                                        format!("Top Apps · {hr:02}:00")
+                                        format!("Top Apps · {}", format::clock_hour_point(hr, use_24h))
                                     } else {
                                         "Top Apps".into()
                                     }))
@@ -2349,7 +2353,7 @@ impl OmniStudio {
                                             .child(meta_chip("On Battery", Some(cx.theme().chart_2), cx))
                                     })
                                     .when_some(self.st_pinned_hour.filter(|_| showing_hour), |row, hr| {
-                                        row.child(meta_chip(&format!("Hour {hr:02}:00"), Some(cx.theme().primary), cx))
+                                        row.child(meta_chip(&format!("Hour {}", format::clock_hour_point(hr, use_24h)), Some(cx.theme().primary), cx))
                                             .child(Button::new("st-clear-pin").xsmall().ghost().label("Clear").on_click(cx.listener(|this, _, _, cx| {
                                                 this.st_pinned_hour = None;
                                                 this.st_hour_apps.clear();

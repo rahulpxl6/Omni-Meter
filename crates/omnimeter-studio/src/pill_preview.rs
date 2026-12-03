@@ -698,7 +698,7 @@ pub(crate) fn render_pill_simulation(
                 .line_height(px(12.5))
                 .font_features(tabular_nums())
                 .text_color(sim_muted)
-                .child(Local::now().format("%H:%M").to_string())
+                .child(omnimeter_core::format::clock_hm(Local::now(), cfg.use_24h_clock()))
                 .child(Local::now().format("%Y-%m-%d").to_string()),
         );
 

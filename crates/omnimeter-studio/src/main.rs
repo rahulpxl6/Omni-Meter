@@ -2848,8 +2848,10 @@ impl OmniStudio {
             self.quota_checked = None;
             if self.settings_section == pages::SettingsSection::Quotas { self.refresh_quota_usage(); }
         }
-        let scope_changed=previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
-        if scope_changed { self.rebuild_live_points(); }
+        let scope_changed = previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
+        if scope_changed || previous.clock_format != self.cfg.clock_format {
+            self.rebuild_live_points();
+        }
         if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history { self.reload_history(); }
         if previous.theme != self.cfg.theme || previous.custom_theme != self.cfg.custom_theme {
             self.designer_preview_dark = self
@@ -3655,9 +3657,10 @@ impl OmniStudio {
         self.hist_apps_scroll.reset();
         self.navigate_to_page(StudioPage::History, cx);
         if let (Some(hr), Some(lbl)) = (hour, pinned_label) {
+            let span = format::clock_hour_range(hr, self.cfg.use_24h_clock());
             self.status_is_err = false;
             self.status_toast = Some(format!(
-                "Inspecting {hr:02}:00–{hr:02}:59 in History from pinned {lbl} spike"
+                "Inspecting {span} in History from pinned {lbl} spike"
             ));
         }
         cx.notify();
@@ -4350,7 +4353,13 @@ impl OmniStudio {
     }
 
     fn rebuild_live_points(&mut self) {
-        self.points = series::live_series(&self.snap.samples, &self.db_minute_cache, self.live_window_secs, self.cfg.exclude_lan_from_live_speeds);
+        self.points = series::live_series(
+            &self.snap.samples,
+            &self.db_minute_cache,
+            self.live_window_secs,
+            self.cfg.exclude_lan_from_live_speeds,
+            self.cfg.use_24h_clock(),
+        );
     }
 
     fn poll_bus(&mut self, cx: &mut Context<Self>) {
