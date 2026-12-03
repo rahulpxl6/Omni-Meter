@@ -680,6 +680,11 @@ impl OmniStudio {
             .p_4()
             .gap_3()
             .overflow_hidden()
+            .when(active_apps.len() > 7, |p| {
+                p.on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                    cx.stop_propagation();
+                }))
+            })
             .child(
                 h_flex()
                     .flex_wrap()

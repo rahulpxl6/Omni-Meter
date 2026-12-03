@@ -1457,8 +1457,20 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
+                                "Exclude OmniMeter from Screen Time",
+                                "Prevent time spent viewing OmniMeter Studio itself from skewing your Top Apps and Categories",
+                                studio_switch("set-wb-exclude-self", self.cfg.wellbeing.exclude_self_app, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.exclude_self_app = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
                                 "Smart site-aware category attribution",
-                                "Attribute browser time by website category (e.g. YouTube to Media, GitHub/Gemini to Work & Dev, X to Communication)",
+                                "Attribute browser time by website category (e.g. YouTube to Video & Streaming, GitHub to Code & Dev, Gemini to AI & Research, X to Social Media)",
                                 studio_switch("set-wb-smart-cat", self.cfg.wellbeing.smart_context_categories, cx)
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.smart_context_categories = v;

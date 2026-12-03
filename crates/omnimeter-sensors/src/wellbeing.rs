@@ -257,7 +257,7 @@ fn truncate_clean(s: &str, max_chars: usize) -> String {
 
 fn match_known_site(title: &str) -> Option<&'static str> {
     let low = title.to_ascii_lowercase();
-    const SITES: [(&[&str], &str); 54] = [
+    const SITES: &[(&[&str], &str)] = &[
         // Audio before YouTube so "YouTube Music" isn't collapsed into "YouTube".
         (&["youtube music", "music.youtube.com"], "YouTube Music"),
         (&["youtube"], "YouTube"),
@@ -275,6 +275,10 @@ fn match_known_site(title: &str) -> Option<&'static str> {
         (&["aniwave"], "AniWave"),
         (&["aniwatch"], "AniWatch"),
         (&["animepahe"], "AnimePahe"),
+        (&["miruro"], "Miruro"),
+        (&["kotoplay", "stream sub & dub"], "KotoPlay"),
+        (&["re:anime"], "Re:ANIME"),
+        (&["anikai"], "AniKai"),
         (&["hotstar"], "JioHotstar"),
         (&["jiocinema"], "JioCinema"),
         (&["bilibili"], "Bilibili"),
@@ -319,7 +323,7 @@ fn match_known_site(title: &str) -> Option<&'static str> {
             return Some(canonical);
         }
     }
-    const SUITE_SITES: [(&[&str], &str); 9] = [
+    const SUITE_SITES: &[(&[&str], &str)] = &[
         (&["google docs", "docs.google.com"], "Google Docs"),
         (&["google sheets", "sheets.google.com"], "Google Sheets"),
         (&["google slides", "slides.google.com"], "Google Slides"),
@@ -346,6 +350,15 @@ fn match_known_site(title: &str) -> Option<&'static str> {
 }
 
 fn extract_domain_token(s: &str) -> Option<String> {
+    const VALID_TLDS: &[&str] = &[
+        "com", "org", "net", "io", "dev", "app", "ai", "co", "tv", "pm", "me", "gg", "rs",
+        "to", "cc", "sh", "so", "ly", "ch", "fm", "uk", "in", "de", "jp", "fr", "ca", "au",
+        "us", "edu", "gov", "xyz", "site", "online", "live", "pro", "tech", "wiki", "club",
+        "zone", "lol", "fun", "moe", "sx", "vc", "watch", "stream", "anime", "video", "music",
+        "cloud", "space", "store", "shop", "news", "blog", "page", "work", "systems", "studio",
+        "design", "bz", "gs", "ms", "la", "ws", "ag", "ac", "nu", "is", "it", "es", "nl", "pl",
+        "br", "kr", "cn", "tw", "hk", "sg", "id", "my", "ph", "th", "vn", "eu", "info",
+    ];
     for tok in s.split(|c: char| c.is_whitespace() || matches!(c, '/' | '|' | '(' | ')' | '[' | ']' | ':' | ',')) {
         let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
         if clean.len() >= 4
@@ -356,15 +369,8 @@ fn extract_domain_token(s: &str) -> Option<String> {
             && clean.chars().any(|c| c.is_ascii_alphabetic())
         {
             if let Some((_, tld)) = clean.rsplit_once('.') {
-                if (2..=6).contains(&tld.len())
-                    && tld.chars().all(|c| c.is_ascii_alphabetic())
-                    && !matches!(
-                        tld.to_ascii_lowercase().as_str(),
-                        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "md" | "txt"
-                            | "png" | "jpg" | "exe" | "json" | "toml" | "pdf" | "docx"
-                            | "xlsx" | "pptx" | "zip" | "csv" | "html" | "css"
-                    )
-                {
+                let tld_low = tld.to_ascii_lowercase();
+                if VALID_TLDS.contains(&tld_low.as_str()) {
                     return Some(clean.strip_prefix("www.").unwrap_or(clean).to_ascii_lowercase());
                 }
             }
@@ -418,20 +424,20 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
             return "Browser Settings".into();
         }
         if let Some(site) = match_known_site(core) {
-            return site.into();
+            return config::canonical_context_name(site);
         }
         if let Some(dom) = extract_domain_token(core) {
-            return dom;
+            return config::canonical_context_name(&dom);
         }
         for sep in [" | ", " · ", " — ", " - "] {
             if let Some((_, right)) = core.rsplit_once(sep) {
                 let candidate = right.trim();
                 if (2..=30).contains(&candidate.len()) && candidate.split_whitespace().count() <= 4 {
-                    return truncate_clean(candidate, 30);
+                    return config::canonical_context_name(&truncate_clean(candidate, 30));
                 }
             }
         }
-        return truncate_clean(core, 32);
+        return config::canonical_context_name(&truncate_clean(core, 32));
     }
 
     if is_editor_exe(&exe) {
@@ -441,12 +447,21 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
                 return truncate_clean(trimmed, 32);
             }
         }
-        let parts: Vec<&str> = title.split(" - ").map(str::trim).filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 3 {
-            return truncate_clean(parts[parts.len() - 2], 32);
+        let parts: Vec<&str> = title
+            .split(['-', '—'])
+            .filter(|_| false)
+            .collect();
+        let _ = parts;
+        let segs: Vec<&str> = if title.contains(" - ") {
+            title.split(" - ").map(str::trim).filter(|p| !p.is_empty()).collect()
+        } else {
+            title.split(" — ").map(str::trim).filter(|p| !p.is_empty()).collect()
+        };
+        if segs.len() >= 3 {
+            return truncate_clean(segs[segs.len() - 2], 32);
         }
-        if parts.len() == 2 {
-            return truncate_clean(parts[0], 32);
+        if segs.len() == 2 {
+            return truncate_clean(segs[0], 32);
         }
         return truncate_clean(title, 32);
     }
@@ -971,6 +986,30 @@ mod tests {
                 "Speedmeter App Comprehensive Redesign and Polish - Antigravity"
             ),
             "Speedmeter App Comprehensive…"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\bravesoftware\brave-browser\application\brave.exe",
+                "Brave",
+                "Episode 9 | Re:ANIME - Brave"
+            ),
+            "Re:ANIME"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\bravesoftware\brave-browser\application\brave.exe",
+                "Brave",
+                "KotoPlay - Stream Sub & Dub in HD - Brave"
+            ),
+            "KotoPlay"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\bravesoftware\brave-browser\application\brave.exe",
+                "Brave",
+                "Reading about everything.more in docs - Brave"
+            ),
+            "Reading about everything.more…"
         );
     }
 

@@ -932,8 +932,13 @@ impl AppCategory {
             || low.contains("aniwave")
             || low.contains("aniwatch")
             || low.contains("animepahe")
+            || low.contains("miruro")
+            || low.contains("kotoplay")
+            || low.contains("re:anime")
+            || low.contains("anikai")
             || low.contains("9anime")
             || low.contains("gogoanime")
+            || low.contains("sub & dub")
             || low.contains("hotstar")
             || low.contains("jiocinema")
             || low.contains("sonyliv")
@@ -1104,6 +1109,54 @@ impl AppCategory {
 
         if host == Self::Other { Self::Browsers } else { host }
     }
+}
+
+/// Returns true for OmniMeter's own executables so Screen Time reports can exclude self-observation.
+pub fn is_self_app_exe(app_key: &str) -> bool {
+    let base = app_key
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_key)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "omnimeter-studio.exe" | "omnimeter.exe" | "omnimeter-service.exe"
+    )
+}
+
+/// Normalizes legacy and noisy browser context labels into canonical site/app names.
+pub fn canonical_context_name(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let low = t.to_ascii_lowercase();
+    if low == "x" || low == "home / x" || low == "explore / x" || low == "notifications / x" {
+        return "X / Twitter".into();
+    }
+    if low == "stream sub & dub in hd" || low.contains("kotoplay") {
+        return "KotoPlay".into();
+    }
+    if low.contains("re:anime") {
+        return "Re:ANIME".into();
+    }
+    if low.contains("miruro") {
+        return "Miruro".into();
+    }
+    if low.contains("v0.app") || low.contains("build full-stack web apps") || low.contains("v0 by vercel") {
+        return "v0.app".into();
+    }
+    if matches!(
+        low.as_str(),
+        "new tab" | "new incognito tab" | "new inprivate tab" | "new private tab" | "start page"
+    ) {
+        return "New Tab".into();
+    }
+    if matches!(low.as_str(), "untitled" | "about:blank" | "everything.more") {
+        return "Web Page".into();
+    }
+    t.to_string()
 }
 
 /// Returns true for transient Windows shell flyouts / overlays that clutter Screen Time metrics.
@@ -1281,6 +1334,7 @@ pub struct WellbeingConfig {
     pub track_window_context: bool,
     pub track_background_states: bool,
     pub ignore_os_shell_overlays: bool,
+    pub exclude_self_app: bool,
     pub smart_context_categories: bool,
     pub idle_threshold_secs: u32,
     pub count_media_while_idle: bool,
@@ -1304,6 +1358,7 @@ impl Default for WellbeingConfig {
             track_window_context: true,
             track_background_states: true,
             ignore_os_shell_overlays: true,
+            exclude_self_app: true,
             smart_context_categories: true,
             idle_threshold_secs: 120,
             count_media_while_idle: true,

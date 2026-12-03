@@ -1219,7 +1219,10 @@ impl Agent {
                 session_secs,
             });
 
-            if state != AppActivityState::Foreground && dt > 0 {
+            if state != AppActivityState::Foreground
+                && dt > 0
+                && !(self.cfg.wellbeing.exclude_self_app && config::is_self_app_exe(&w.app_key))
+            {
                 let credit = matches!(
                     state,
                     AppActivityState::BgAudio | AppActivityState::BgWorking
@@ -1352,17 +1355,22 @@ impl Agent {
             return;
         }
 
-        let is_active = !fg.is_shell_idle
+        let user_present = !fg.is_shell_idle
             && !fg.app_key.is_empty()
             && (fg.idle_secs < self.cfg.wellbeing.idle_threshold_secs
                 || (self.cfg.wellbeing.count_media_while_idle && (fg.media_playing || fg.is_fullscreen)));
+        let is_self_excluded =
+            self.cfg.wellbeing.exclude_self_app && config::is_self_app_exe(&fg.app_key);
+        let is_active = user_present && !is_self_excluded;
 
         if !is_active {
-            self.update_desktop_states(desktop, live_apps, false, dt);
-            self.wellbeing.pending_focus.idle_secs = self.wellbeing.pending_focus.idle_secs.saturating_add(dt);
-            self.wellbeing.eye_idle_reset_secs = self.wellbeing.eye_idle_reset_secs.saturating_add(dt as u32);
-            if self.wellbeing.eye_idle_reset_secs >= 90 {
-                self.wellbeing.eye_active_secs = 0;
+            self.update_desktop_states(desktop, live_apps, user_present, dt);
+            if !is_self_excluded {
+                self.wellbeing.pending_focus.idle_secs = self.wellbeing.pending_focus.idle_secs.saturating_add(dt);
+                self.wellbeing.eye_idle_reset_secs = self.wellbeing.eye_idle_reset_secs.saturating_add(dt as u32);
+                if self.wellbeing.eye_idle_reset_secs >= 90 {
+                    self.wellbeing.eye_active_secs = 0;
+                }
             }
             if fg.idle_secs >= self.cfg.wellbeing.idle_threshold_secs {
                 self.wellbeing.current_session_secs = 0;

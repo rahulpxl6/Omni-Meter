@@ -268,11 +268,12 @@ fn filter_apps_by_state<'a>(
                 2 => a.bg_work_secs.saturating_add(a.visible_secs),
                 3 => a.minimized_secs,
                 _ => {
-                    let engaged = a
-                        .active_secs
-                        .saturating_add(a.visible_secs)
-                        .saturating_add(a.bg_work_secs);
-                    if engaged > 0 { engaged } else { a.minimized_secs }
+                    if a.active_secs > 0 {
+                        a.active_secs
+                    } else {
+                        let bg = a.visible_secs.saturating_add(a.bg_work_secs);
+                        if bg > 0 { bg } else { a.minimized_secs }
+                    }
                 }
             };
             (metric > 0).then_some((a, metric))
@@ -280,10 +281,57 @@ fn filter_apps_by_state<'a>(
         .collect();
     rows.sort_by(|(a, ma), (b, mb)| {
         mb.cmp(ma)
-            .then_with(|| b.active_secs.cmp(&a.active_secs))
+            .then_with(|| {
+                let ea = a.active_secs.saturating_add(a.visible_secs).saturating_add(a.bg_work_secs);
+                let eb = b.active_secs.saturating_add(b.visible_secs).saturating_add(b.bg_work_secs);
+                eb.cmp(&ea)
+            })
             .then_with(|| a.name.cmp(&b.name))
     });
     rows
+}
+
+fn normalize_and_merge_contexts(
+    raw: &[tsdb::ContextFocusRow],
+    wb: &config::WellbeingConfig,
+) -> Vec<tsdb::ContextFocusRow> {
+    let mut merged: HashMap<(String, String), tsdb::ContextFocusRow> = HashMap::with_capacity(raw.len());
+    for c in raw {
+        if (wb.ignore_os_shell_overlays && config::is_system_overlay_exe(&c.app_key))
+            || (wb.exclude_self_app && config::is_self_app_exe(&c.app_key))
+        {
+            continue;
+        }
+        let canon = config::canonical_context_name(&c.context);
+        if canon.is_empty() {
+            continue;
+        }
+        let key = (c.app_key.to_ascii_lowercase(), canon.to_ascii_lowercase());
+        merged
+            .entry(key)
+            .and_modify(|existing| {
+                existing.active_secs = existing.active_secs.saturating_add(c.active_secs);
+                existing.switches = existing.switches.saturating_add(c.switches);
+                if existing.app_file.is_empty() && !c.app_file.is_empty() {
+                    existing.app_file = c.app_file.clone();
+                }
+            })
+            .or_insert_with(|| tsdb::ContextFocusRow {
+                app_key: c.app_key.clone(),
+                app_name: c.app_name.clone(),
+                app_file: c.app_file.clone(),
+                context: canon,
+                active_secs: c.active_secs,
+                switches: c.switches,
+            });
+    }
+    let mut out: Vec<tsdb::ContextFocusRow> = merged.into_values().collect();
+    out.sort_by(|a, b| {
+        b.active_secs
+            .cmp(&a.active_secs)
+            .then_with(|| a.context.cmp(&b.context))
+    });
+    out
 }
 
 impl OmniStudio {
@@ -512,18 +560,17 @@ impl OmniStudio {
         };
         let clean_apps: Vec<tsdb::AppFocusRow> = raw_apps
             .iter()
-            .filter(|a| !self.cfg.wellbeing.ignore_os_shell_overlays || !config::is_system_overlay_exe(&a.key))
+            .filter(|a| {
+                (!self.cfg.wellbeing.ignore_os_shell_overlays || !config::is_system_overlay_exe(&a.key))
+                    && (!self.cfg.wellbeing.exclude_self_app || !config::is_self_app_exe(&a.key))
+            })
             .cloned()
             .collect();
         let active_apps: &[tsdb::AppFocusRow] = &clean_apps;
         let active_contexts: Vec<tsdb::ContextFocusRow> = if showing_hour {
             Vec::new()
         } else {
-            self.st_contexts
-                .iter()
-                .filter(|c| !self.cfg.wellbeing.ignore_os_shell_overlays || !config::is_system_overlay_exe(&c.app_key))
-                .cloned()
-                .collect()
+            normalize_and_merge_contexts(&self.st_contexts, &self.cfg.wellbeing)
         };
         let cats = aggregate_smart_categories(active_apps, &active_contexts, &self.cfg.wellbeing);
         let cats_total: u64 = cats.iter().map(|(_, s, _)| *s).sum::<u64>().max(1);
@@ -1072,7 +1119,22 @@ impl OmniStudio {
             });
 
         // Apps & Websites Tabbed Card
-        let max_state_metric: u64 = state_apps.iter().map(|(_, m)| *m).max().unwrap_or(1).max(1);
+        let max_state_metric: u64 = if self.st_state_filter == 0 {
+            state_apps
+                .iter()
+                .map(|(a, _)| {
+                    let engaged = a
+                        .active_secs
+                        .saturating_add(a.visible_secs)
+                        .saturating_add(a.bg_work_secs);
+                    if engaged > 0 { engaged } else { a.minimized_secs }
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        } else {
+            state_apps.iter().map(|(_, m)| *m).max().unwrap_or(1).max(1)
+        };
         let period_state_secs: u64 = state_apps.iter().map(|(_, m)| *m).sum::<u64>().max(1);
         let contexts_total: u64 = active_contexts.iter().map(|c| c.active_secs).sum::<u64>().max(1);
         let selected_app_row = self
@@ -1080,12 +1142,19 @@ impl OmniStudio {
             .as_ref()
             .and_then(|(k, _)| active_apps.iter().find(|a| &a.key == k))
             .cloned();
+        let panel_scrolls = (self.st_apps_tab == 0 && state_apps.len() > 7)
+            || (self.st_apps_tab == 1 && filtered_contexts.len() > 7);
 
         let apps_panel = hairline_panel(cx)
             .min_w_0()
             .p_4()
             .gap_3()
             .overflow_hidden()
+            .when(panel_scrolls, |p| {
+                p.on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                    cx.stop_propagation();
+                }))
+            })
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1202,12 +1271,17 @@ impl OmniStudio {
                             })
                             .children(state_apps.iter().enumerate().map(|(i, &(a, metric_secs))| {
                                 let share_pct = (metric_secs as f32 / period_state_secs as f32 * 100.0).clamp(0.0, 100.0);
-                                let bar_scale = (metric_secs as f32 / max_state_metric as f32).clamp(0.0, 1.0);
-                                let row_total = a
+                                let row_engaged = a
                                     .active_secs
                                     .saturating_add(a.visible_secs)
-                                    .saturating_add(a.bg_work_secs)
-                                    .max(1);
+                                    .saturating_add(a.bg_work_secs);
+                                let bar_num = if self.st_state_filter == 0 {
+                                    if row_engaged > 0 { row_engaged } else { a.minimized_secs }
+                                } else {
+                                    metric_secs
+                                };
+                                let bar_scale = (bar_num as f32 / max_state_metric as f32).clamp(0.0, 1.0);
+                                let row_total = row_engaged.max(1);
                                 let cat = self.cfg.wellbeing.category_for(&a.key, &a.name);
                                 let cat_col = category_color(cat, is_dark);
                                 let limit_rule = self.cfg.wellbeing.app_limit_for(&a.key).cloned();
@@ -1508,7 +1582,7 @@ impl OmniStudio {
                                                     }))
                                                 })
                                                 .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, choice)| {
-                                                    let active = cat == choice;
+                                                    let active = is_overridden && cat == choice;
                                                     let k = ctx_key.clone();
                                                     let b = Button::new(("st-ctx-cat", i * 32 + ci)).xsmall();
                                                     let b = if active { b.primary() } else { b.outline() };
@@ -1552,8 +1626,10 @@ impl OmniStudio {
                                 }),
                         )
                     })
-            })
-            .when_some(self.st_selected_app.clone(), |panel, (sel_key, sel_name)| {
+            });
+
+        let app_inspector_panel: Option<AnyElement> =
+            self.st_selected_app.clone().map(|(sel_key, sel_name)| {
                 let series = self.st_app_series.clone();
                 let end_day = Local::now().date_naive();
                 let start_day = end_day - chrono::Duration::days(29);
@@ -1574,6 +1650,7 @@ impl OmniStudio {
                 let active_days = days_30.iter().filter(|(_, s, _, _)| *s > 0).count();
                 let peak_day = days_30.iter().filter(|(_, s, _, _)| *s > 0).max_by_key(|(_, s, _, _)| *s).map(|(d, s, _, _)| (*d, *s));
                 let sel_display = config::friendly_app_name(&sel_key, &sel_name);
+                let auto_cat = AppCategory::classify(&sel_key, &sel_display);
                 let current_cat = self.cfg.wellbeing.category_for(&sel_key, &sel_display);
                 let override_key = sel_key.to_ascii_lowercase();
                 let is_overridden = self.cfg.wellbeing.category_overrides.contains_key(&override_key);
@@ -1591,222 +1668,229 @@ impl OmniStudio {
                 let primary_col = cx.theme().primary;
                 let bar_hover = cx.theme().secondary_hover;
                 let muted_col = cx.theme().muted;
+                let sel_icon = {
+                    let mut cache = self.icon_cache.borrow_mut();
+                    studio_app_icon(&mut cache, &sel_key, &sel_key, 20.0, cx)
+                };
 
-                panel.child(
-                    inset_well(cx)
-                        .mt_2()
-                        .p_3()
-                        .gap_2p5()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(format!("30-Day Trend · {sel_display}")))
-                                        .child(meta_chip(&format!("Screen {}", format::duration_secs(total_30d_secs)), Some(cx.theme().primary), cx))
-                                        .when_some(selected_app_row.clone(), |r, app_row| {
-                                            r.when(app_row.visible_secs > 0, |row| {
-                                                row.child(meta_chip(&format!("Split {}", format::duration_compact(app_row.visible_secs)), Some(cx.theme().chart_2), cx))
-                                            })
-                                            .when(app_row.bg_work_secs > 0, |row| {
-                                                row.child(meta_chip(&format!("BG Work {}", format::duration_compact(app_row.bg_work_secs)), Some(cx.theme().yellow), cx))
-                                            })
-                                            .when(app_row.minimized_secs > 0, |row| {
-                                                row.child(meta_chip(&format!("Minimized {}", format::duration_compact(app_row.minimized_secs)), None, cx))
-                                            })
+                hairline_panel(cx)
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(hairline)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(sel_icon)
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(format!("30-Day Trend · {sel_display}")))
+                                    .child(meta_chip(&format!("Screen {}", format::duration_secs(total_30d_secs)), Some(cx.theme().primary), cx))
+                                    .when_some(selected_app_row.clone(), |r, app_row| {
+                                        r.when(app_row.visible_secs > 0, |row| {
+                                            row.child(meta_chip(&format!("Split {}", format::duration_compact(app_row.visible_secs)), Some(cx.theme().chart_2), cx))
                                         })
-                                        .when(total_30d_net > 0, |r| {
-                                            r.child(meta_chip(&format!("Net {}", format::bytes_with_unit(total_30d_net, dec)), Some(cx.theme().chart_2), cx))
+                                        .when(app_row.bg_work_secs > 0, |row| {
+                                            row.child(meta_chip(&format!("BG Work {}", format::duration_compact(app_row.bg_work_secs)), Some(cx.theme().yellow), cx))
                                         })
-                                        .child(meta_chip(&format!("{active_days}/30d active"), None, cx)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(
-                                            Button::new("st-drill-history")
-                                                .xsmall()
-                                                .outline()
-                                                .icon(IconName::CalendarDays)
-                                                .label("Open in Usage History")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.navigate_to_page(StudioPage::History, cx);
-                                                    this.load_app_history_async(key_hist.clone(), name_hist.clone(), cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("st-drill-activity")
-                                                .xsmall()
-                                                .outline()
-                                                .icon(IconName::Layers)
-                                                .label("Activity")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.jump_to_activity_app(&app_filter, window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("st-drill-close")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::X)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.st_selected_app = None;
-                                                    this.st_app_series.clear();
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                        // Category Override Pills
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).mr_1().child("Category:"))
-                                .child({
-                                    let k = override_key.clone();
-                                    let b = Button::new("st-cat-auto").xsmall();
-                                    let b = if !is_overridden { b.primary() } else { b.outline() };
-                                    b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cfg.wellbeing.category_overrides.remove(&k);
-                                        this.save_and_apply(window, cx);
-                                    }))
-                                })
-                                .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, cat)| {
-                                    let active = current_cat == cat;
-                                    let k = override_key.clone();
-                                    let b = Button::new(("st-cat-set", ci)).xsmall();
-                                    let b = if active { b.primary() } else { b.outline() };
-                                    b.label(cat.label()).on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cfg.wellbeing.category_overrides.insert(k.clone(), cat);
-                                        this.save_and_apply(window, cx);
-                                    }))
-                                })),
-                        )
-                        // Per-App Daily Limit & Enforcement Mode
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).mr_1().child("Daily limit:"))
-                                .children([(0u32, "Off"), (30, "30m"), (60, "1h"), (120, "2h"), (180, "3h"), (240, "4h")].into_iter().map(|(mins, lbl)| {
-                                    let k = override_key.clone();
-                                    let active = cur_limit_mins == mins;
-                                    let b = Button::new(("st-lim-set", mins as usize)).xsmall();
-                                    let b = if active { b.primary() } else { b.outline() };
-                                    b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
-                                        if mins == 0 {
-                                            this.cfg.wellbeing.app_limits.remove(&k);
+                                        .when(app_row.minimized_secs > 0, |row| {
+                                            row.child(meta_chip(&format!("Minimized {}", format::duration_compact(app_row.minimized_secs)), None, cx))
+                                        })
+                                    })
+                                    .when(total_30d_net > 0, |r| {
+                                        r.child(meta_chip(&format!("Net {}", format::bytes_with_unit(total_30d_net, dec)), Some(cx.theme().chart_2), cx))
+                                    })
+                                    .child(meta_chip(&format!("{active_days}/30d active"), None, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("st-drill-history")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::CalendarDays)
+                                            .label("Open in Usage History")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.navigate_to_page(StudioPage::History, cx);
+                                                this.load_app_history_async(key_hist.clone(), name_hist.clone(), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("st-drill-activity")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Layers)
+                                            .label("Activity")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.jump_to_activity_app(&app_filter, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("st-drill-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::X)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.st_selected_app = None;
+                                                this.st_app_series.clear();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // 30-day spark bars (full-width)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .h(px(64.))
+                                    .w_full()
+                                    .items_end()
+                                    .gap(px(4.))
+                                    .children(days_30.into_iter().enumerate().map(|(di, (d, secs, rx, tx))| {
+                                        let bar_h = if secs > 0 {
+                                            ((secs as f32 / max_day as f32) * 58.0).clamp(4.0, 58.0).round()
                                         } else {
-                                            let action = this
-                                                .cfg
-                                                .wellbeing
-                                                .app_limits
-                                                .get(&k)
-                                                .map(|r| r.action)
-                                                .unwrap_or(LimitAction::Notify);
-                                            this.cfg
-                                                .wellbeing
-                                                .app_limits
-                                                .insert(k.clone(), AppLimitRule { daily_mins: mins, action });
-                                        }
-                                        this.save_and_apply(window, cx);
-                                    }))
-                                }))
-                                .when(cur_limit_mins > 0, |row| {
-                                    row.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).ml_2().child("Action:"))
-                                        .children([LimitAction::Notify, LimitAction::Nudge, LimitAction::Minimize].into_iter().enumerate().map(|(ai, act)| {
-                                            let k = override_key.clone();
-                                            let active = cur_action == act;
-                                            let b = Button::new(("st-act-set", ai)).xsmall();
-                                            let b = if active { b.primary() } else { b.outline() };
-                                            b.label(act.label()).on_click(cx.listener(move |this, _, window, cx| {
-                                                if let Some(rule) = this.cfg.wellbeing.app_limits.get_mut(&k) {
-                                                    rule.action = act;
-                                                    this.save_and_apply(window, cx);
-                                                }
-                                            }))
-                                        }))
-                                }),
-                        )
-                        // 30-day spark bars
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .h(px(46.))
-                                        .w_full()
-                                        .items_end()
-                                        .gap(px(3.))
-                                        .children(days_30.into_iter().enumerate().map(|(di, (d, secs, rx, tx))| {
-                                            let bar_h = if secs > 0 {
-                                                ((secs as f32 / max_day as f32) * 42.0).clamp(4.0, 42.0).round()
-                                            } else {
-                                                2.0
-                                            };
-                                            let day_lbl = d.format("%b %d").to_string();
-                                            let net = rx + tx;
-                                            let tip = if secs > 0 {
-                                                if net > 0 {
-                                                    format!(
-                                                        "{day_lbl} · {} · Net {}",
-                                                        format::duration_secs(secs),
-                                                        format::bytes_with_unit(net, dec)
-                                                    )
-                                                } else {
-                                                    format!("{day_lbl} · {}", format::duration_secs(secs))
-                                                }
-                                            } else {
-                                                format!("{day_lbl} · No screen time")
-                                            };
-                                            div()
-                                                .id(("st-app-day", di))
-                                                .flex_1()
-                                                .h_full()
-                                                .flex()
-                                                .items_end()
-                                                .rounded_sm()
-                                                .hover(move |s| s.bg(bar_hover.opacity(0.65)))
-                                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(px(bar_h))
-                                                        .when(secs > 0, |b| b.rounded_t_sm().bg(primary_col.opacity(0.86)))
-                                                        .when(secs == 0, |b| b.rounded_full().bg(muted_col.opacity(0.65))),
+                                            2.0
+                                        };
+                                        let day_lbl = d.format("%b %d").to_string();
+                                        let net = rx + tx;
+                                        let tip = if secs > 0 {
+                                            if net > 0 {
+                                                format!(
+                                                    "{day_lbl} · {} · Net {}",
+                                                    format::duration_secs(secs),
+                                                    format::bytes_with_unit(net, dec)
                                                 )
-                                        })),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .justify_between()
-                                        .items_center()
-                                        .text_size(px(10.5))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(start_day.format("%b %d").to_string())
-                                        .when_some(peak_day, |row, (pd, pv)| {
-                                            row.child(format!(
-                                                "Peak {} ({}) · {active_days}/30d active",
-                                                pd.format("%b %d"),
-                                                format::duration_compact(pv),
-                                            ))
-                                        })
-                                        .child("Today"),
-                                ),
-                        ),
-                )
+                                            } else {
+                                                format!("{day_lbl} · {}", format::duration_secs(secs))
+                                            }
+                                        } else {
+                                            format!("{day_lbl} · No screen time")
+                                        };
+                                        div()
+                                            .id(("st-app-day", di))
+                                            .flex_1()
+                                            .h_full()
+                                            .flex()
+                                            .items_end()
+                                            .rounded_sm()
+                                            .hover(move |s| s.bg(bar_hover.opacity(0.65)))
+                                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(bar_h))
+                                                    .when(secs > 0, |b| b.rounded_t_sm().bg(primary_col.opacity(0.86)))
+                                                    .when(secs == 0, |b| b.rounded_full().bg(muted_col.opacity(0.65))),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(start_day.format("%b %d").to_string())
+                                    .when_some(peak_day, |row, (pd, pv)| {
+                                        row.child(format!(
+                                            "Peak {} ({}) · {active_days}/30d active",
+                                            pd.format("%b %d"),
+                                            format::duration_compact(pv),
+                                        ))
+                                    })
+                                    .child("Today"),
+                            ),
+                    )
+                    // Category Override Pills (no double highlight!)
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).mr_1().child("Category:"))
+                            .child({
+                                let k = override_key.clone();
+                                let b = Button::new("st-cat-auto").xsmall();
+                                let b = if !is_overridden { b.primary() } else { b.outline() };
+                                b.label(format!("Auto ({})", auto_cat.label())).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cfg.wellbeing.category_overrides.remove(&k);
+                                    this.save_and_apply(window, cx);
+                                }))
+                            })
+                            .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, cat)| {
+                                let active = is_overridden && current_cat == cat;
+                                let k = override_key.clone();
+                                let b = Button::new(("st-cat-set", ci)).xsmall();
+                                let b = if active { b.primary() } else { b.outline() };
+                                b.label(cat.label()).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cfg.wellbeing.category_overrides.insert(k.clone(), cat);
+                                    this.save_and_apply(window, cx);
+                                }))
+                            })),
+                    )
+                    // Per-App Daily Limit & Enforcement Mode
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).mr_1().child("Daily limit:"))
+                            .children([(0u32, "Off"), (30, "30m"), (60, "1h"), (120, "2h"), (180, "3h"), (240, "4h")].into_iter().map(|(mins, lbl)| {
+                                let k = override_key.clone();
+                                let active = cur_limit_mins == mins;
+                                let b = Button::new(("st-lim-set", mins as usize)).xsmall();
+                                let b = if active { b.primary() } else { b.outline() };
+                                b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
+                                    if mins == 0 {
+                                        this.cfg.wellbeing.app_limits.remove(&k);
+                                    } else {
+                                        let action = this
+                                            .cfg
+                                            .wellbeing
+                                            .app_limits
+                                            .get(&k)
+                                            .map(|r| r.action)
+                                            .unwrap_or(LimitAction::Notify);
+                                        this.cfg
+                                            .wellbeing
+                                            .app_limits
+                                            .insert(k.clone(), AppLimitRule { daily_mins: mins, action });
+                                    }
+                                    this.save_and_apply(window, cx);
+                                }))
+                            }))
+                            .when(cur_limit_mins > 0, |row| {
+                                row.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).ml_2().child("Action:"))
+                                    .children([LimitAction::Notify, LimitAction::Nudge, LimitAction::Minimize].into_iter().enumerate().map(|(ai, act)| {
+                                        let k = override_key.clone();
+                                        let active = cur_action == act;
+                                        let b = Button::new(("st-act-set", ai)).xsmall();
+                                        let b = if active { b.primary() } else { b.outline() };
+                                        b.label(act.label()).on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(rule) = this.cfg.wellbeing.app_limits.get_mut(&k) {
+                                                rule.action = act;
+                                                this.save_and_apply(window, cx);
+                                            }
+                                        }))
+                                    }))
+                            }),
+                    )
+                    .into_any_element()
             });
 
         let mut root = v_flex()
@@ -2479,6 +2563,10 @@ impl OmniStudio {
             .child(cat_panel)
             .when_some(cal_card, |col, cal| col.child(cal));
 
+        if let Some(inspector) = app_inspector_panel {
+            root = root.child(inspector);
+        }
+
         if vw >= 940.0 {
             root = root.child(
                 h_flex()
@@ -2500,7 +2588,7 @@ impl OmniStudio {
 mod tests {
     use super::{
         aggregate_smart_categories, compute_day_rhythm, compute_focus_score, filter_apps_by_state,
-        project_live_focus_rows, today_live_focus_delta,
+        normalize_and_merge_contexts, project_live_focus_rows, today_live_focus_delta,
     };
     use crate::HistScale;
     use chrono::NaiveDate;
@@ -2581,9 +2669,40 @@ mod tests {
 
         let (score, deep, collab, leisure) = compute_focus_score(&smart_cats).unwrap();
         assert_eq!((deep, collab, leisure), (390, 60, 200));
-        assert_eq!(score, 65); // (390 + 30) / 650 = 64.6% -> 65%
+        assert_eq!(score, 65);
+
+        let noisy_ctxs = vec![
+            tsdb::ContextFocusRow {
+                app_key: r"C:\Apps\brave.exe".into(),
+                app_name: "Brave".into(),
+                context: "Episode 9 | Re:ANIME".into(),
+                active_secs: 60,
+                ..Default::default()
+            },
+            tsdb::ContextFocusRow {
+                app_key: r"C:\Apps\brave.exe".into(),
+                app_name: "Brave".into(),
+                context: "Episode 1 | Re:ANIME".into(),
+                active_secs: 15,
+                ..Default::default()
+            },
+            tsdb::ContextFocusRow {
+                app_key: r"C:\Apps\omnimeter-studio.exe".into(),
+                app_name: "OmniMeter Studio".into(),
+                context: "Screen Time".into(),
+                active_secs: 300,
+                ..Default::default()
+            },
+        ];
+        let merged = normalize_and_merge_contexts(&noisy_ctxs, &wb);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].context, "Re:ANIME");
+        assert_eq!(merged[0].active_secs, 75);
 
         let app_refs: Vec<&tsdb::AppFocusRow> = apps.iter().collect();
+        let all_states = filter_apps_by_state(&app_refs, 0);
+        assert_eq!(all_states[0].1, 400);
+        assert_eq!(all_states[1].1, 250);
         let bg_only = filter_apps_by_state(&app_refs, 2);
         assert_eq!(bg_only.len(), 2);
         assert_eq!(bg_only[0].1, 300);

@@ -43,11 +43,11 @@ impl SmoothScroll {
         if max_down <= 0.5 {
             return;
         }
+        cx.stop_propagation();
         let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
         if delta_y.abs() < 0.01 {
             return;
         }
-        cx.stop_propagation();
 
         // Re-sync target from actual offset if user previously dragged the scrollbar thumb.
         let cur_y = f32::from(self.handle.offset().y);
