@@ -20,9 +20,11 @@ pub const MAX_GPUS: usize = 4;
 pub const MAX_DISKS: usize = 8;
 /// Maximum per-core CPU percentages stored inline.
 pub const MAX_CORES: usize = 128;
+/// Maximum simultaneous desktop app windows streamed for live PC multitasking awareness.
+pub const LIVE_WINDOWS_CAP: usize = 12;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 6;
+const BUS_VERSION: u32 = 7;
 
 pub const VALID_BATTERY_REMAINING: u32 = 1 << 13;
 pub const VALID_BATTERY_POWER: u32 = 1 << 12;
@@ -471,12 +473,88 @@ impl Default for PodSystemSpecs {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AppActivityState {
+    #[default]
+    Foreground = 0,
+    VisibleSplit = 1,
+    BgAudio = 2,
+    BgWorking = 3,
+    Minimized = 4,
+    BgOpen = 5,
+}
+
+impl AppActivityState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Foreground,
+            1 => Self::VisibleSplit,
+            2 => Self::BgAudio,
+            3 => Self::BgWorking,
+            4 => Self::Minimized,
+            _ => Self::BgOpen,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Foreground => "Focused",
+            Self::VisibleSplit => "Visible Split",
+            Self::BgAudio => "Playing Audio",
+            Self::BgWorking => "Working in BG",
+            Self::Minimized => "Minimized",
+            Self::BgOpen => "Behind Window",
+        }
+    }
+
+    pub fn is_bg_work(self) -> bool {
+        matches!(self, Self::BgAudio | Self::BgWorking)
+    }
+
+    pub fn is_visible_on_screen(self) -> bool {
+        matches!(self, Self::Foreground | Self::VisibleSplit)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PodLiveWindowApp {
+    app_key: [u16; 260],
+    app_name: [u16; 48],
+    context: [u16; 64],
+    state: u8,
+    audio_active: u8,
+    _pad: u16,
+    cpu_pct: f32,
+    net_bps: f32,
+    session_secs: u32,
+}
+
+impl Default for PodLiveWindowApp {
+    fn default() -> Self {
+        Self {
+            app_key: [0; 260],
+            app_name: [0; 48],
+            context: [0; 64],
+            state: 0,
+            audio_active: 0,
+            _pad: 0,
+            cpu_pct: 0.0,
+            net_bps: 0.0,
+            session_secs: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PodScreenTime {
     today_secs: u64,
     battery_secs: u64,
     longest_streak_secs: u64,
+    visible_secs: u64,
+    bg_work_secs: u64,
     switches: u32,
     current_session_secs: u32,
     focus_active: u32,
@@ -485,9 +563,14 @@ struct PodScreenTime {
     focus_sessions_today: u32,
     tracking_paused: u32,
     eye_break_in_secs: u32,
+    minimized_active_count: u32,
+    bg_working_count: u32,
+    live_windows_count: u32,
+    _pad_tail: u32,
     fg_app_key: [u16; 260],
     fg_app_name: [u16; 64],
     fg_context: [u16; 96],
+    live_windows: [PodLiveWindowApp; LIVE_WINDOWS_CAP],
 }
 
 impl Default for PodScreenTime {
@@ -496,6 +579,8 @@ impl Default for PodScreenTime {
             today_secs: 0,
             battery_secs: 0,
             longest_streak_secs: 0,
+            visible_secs: 0,
+            bg_work_secs: 0,
             switches: 0,
             current_session_secs: 0,
             focus_active: 0,
@@ -504,9 +589,14 @@ impl Default for PodScreenTime {
             focus_sessions_today: 0,
             tracking_paused: 0,
             eye_break_in_secs: 0,
+            minimized_active_count: 0,
+            bg_working_count: 0,
+            live_windows_count: 0,
+            _pad_tail: 0,
             fg_app_key: [0; 260],
             fg_app_name: [0; 64],
             fg_context: [0; 96],
+            live_windows: [PodLiveWindowApp::default(); LIVE_WINDOWS_CAP],
         }
     }
 }
@@ -647,10 +737,24 @@ impl Default for LiveDisk {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct LiveWindowApp {
+    pub app_key: String,
+    pub app_name: String,
+    pub context: String,
+    pub state: AppActivityState,
+    pub audio_active: bool,
+    pub cpu_pct: f32,
+    pub net_bps: f32,
+    pub session_secs: u32,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ScreenTimeSnapshot {
     pub today_secs: u64,
     pub battery_secs: u64,
     pub longest_streak_secs: u64,
+    pub visible_secs: u64,
+    pub bg_work_secs: u64,
     pub switches: u32,
     pub current_session_secs: u32,
     pub focus_active: bool,
@@ -659,9 +763,12 @@ pub struct ScreenTimeSnapshot {
     pub focus_sessions_today: u32,
     pub tracking_paused: bool,
     pub eye_break_in_secs: u32,
+    pub minimized_active_count: u32,
+    pub bg_working_count: u32,
     pub fg_app_key: String,
     pub fg_app_name: String,
     pub fg_context: String,
+    pub live_windows: Vec<LiveWindowApp>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -751,7 +858,7 @@ pub struct PublishPayload<'a> {
 }
 
 fn mapping_name() -> HSTRING {
-    HSTRING::from(format!("Local\\OmniMeter.Bus.v6{}", instance_suffix()))
+    HSTRING::from(format!("Local\\OmniMeter.Bus.v7{}", instance_suffix()))
 }
 
 struct Mapping {
@@ -931,6 +1038,8 @@ impl BusWriter {
         bus.screen.today_secs = p.screen.today_secs;
         bus.screen.battery_secs = p.screen.battery_secs;
         bus.screen.longest_streak_secs = p.screen.longest_streak_secs;
+        bus.screen.visible_secs = p.screen.visible_secs;
+        bus.screen.bg_work_secs = p.screen.bg_work_secs;
         bus.screen.switches = p.screen.switches;
         bus.screen.current_session_secs = p.screen.current_session_secs;
         bus.screen.focus_active = u32::from(p.screen.focus_active);
@@ -939,9 +1048,26 @@ impl BusWriter {
         bus.screen.focus_sessions_today = p.screen.focus_sessions_today;
         bus.screen.tracking_paused = u32::from(p.screen.tracking_paused);
         bus.screen.eye_break_in_secs = p.screen.eye_break_in_secs;
+        bus.screen.minimized_active_count = p.screen.minimized_active_count;
+        bus.screen.bg_working_count = p.screen.bg_working_count;
         set_wide(&mut bus.screen.fg_app_key, &p.screen.fg_app_key);
         set_wide(&mut bus.screen.fg_app_name, &p.screen.fg_app_name);
         set_wide(&mut bus.screen.fg_context, &p.screen.fg_context);
+        let nwin = p.screen.live_windows.len().min(LIVE_WINDOWS_CAP);
+        for (dst, src) in bus.screen.live_windows[..nwin]
+            .iter_mut()
+            .zip(&p.screen.live_windows[..nwin])
+        {
+            set_wide(&mut dst.app_key, &src.app_key);
+            set_wide(&mut dst.app_name, &src.app_name);
+            set_wide(&mut dst.context, &src.context);
+            dst.state = src.state as u8;
+            dst.audio_active = u8::from(src.audio_active);
+            dst.cpu_pct = src.cpu_pct;
+            dst.net_bps = src.net_bps;
+            dst.session_secs = src.session_secs;
+        }
+        bus.screen.live_windows_count = nwin as u32;
 
         let nc = p.core_pcts.len().min(MAX_CORES);
         bus.core_pcts[..nc].copy_from_slice(&p.core_pcts[..nc]);
@@ -1149,10 +1275,26 @@ impl BusReader {
                     uptime_secs: sp.uptime_secs,
                 };
                 let sc = std::ptr::read_volatile(&bus.screen);
+                let nwin = (sc.live_windows_count as usize).min(LIVE_WINDOWS_CAP);
+                let mut live_windows = Vec::with_capacity(nwin);
+                for win in &sc.live_windows[..nwin] {
+                    live_windows.push(LiveWindowApp {
+                        app_key: get_wide(&win.app_key),
+                        app_name: get_wide(&win.app_name),
+                        context: get_wide(&win.context),
+                        state: AppActivityState::from_u8(win.state),
+                        audio_active: win.audio_active != 0,
+                        cpu_pct: win.cpu_pct,
+                        net_bps: win.net_bps,
+                        session_secs: win.session_secs,
+                    });
+                }
                 candidate.screen = ScreenTimeSnapshot {
                     today_secs: sc.today_secs,
                     battery_secs: sc.battery_secs,
                     longest_streak_secs: sc.longest_streak_secs,
+                    visible_secs: sc.visible_secs,
+                    bg_work_secs: sc.bg_work_secs,
                     switches: sc.switches,
                     current_session_secs: sc.current_session_secs,
                     focus_active: sc.focus_active != 0,
@@ -1161,9 +1303,12 @@ impl BusReader {
                     focus_sessions_today: sc.focus_sessions_today,
                     tracking_paused: sc.tracking_paused != 0,
                     eye_break_in_secs: sc.eye_break_in_secs,
+                    minimized_active_count: sc.minimized_active_count,
+                    bg_working_count: sc.bg_working_count,
                     fg_app_key: get_wide(&sc.fg_app_key),
                     fg_app_name: get_wide(&sc.fg_app_name),
                     fg_context: get_wide(&sc.fg_context),
+                    live_windows,
                 };
 
                 let nc = (std::ptr::read_volatile(&bus.core_count) as usize).min(MAX_CORES);

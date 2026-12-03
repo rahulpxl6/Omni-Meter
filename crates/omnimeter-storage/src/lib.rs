@@ -117,6 +117,9 @@ pub struct FocusAppDelta {
     pub name: String,
     pub file: String,
     pub active_secs: u64,
+    pub visible_secs: u64,
+    pub bg_work_secs: u64,
+    pub minimized_secs: u64,
     pub battery_secs: u64,
     pub late_secs: u64,
     pub switches: u32,
@@ -138,6 +141,8 @@ pub struct FocusMinute {
     pub hour: i64,
     pub day: String,
     pub active_secs: u64,
+    pub visible_secs: u64,
+    pub bg_work_secs: u64,
     pub idle_secs: u64,
     pub battery_secs: u64,
     pub late_secs: u64,
@@ -150,6 +155,8 @@ pub struct FocusMinute {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct FocusDayTotals {
     pub active_secs: u64,
+    pub visible_secs: u64,
+    pub bg_work_secs: u64,
     pub idle_secs: u64,
     pub battery_secs: u64,
     pub late_secs: u64,
@@ -161,6 +168,8 @@ pub struct FocusDayTotals {
 pub struct FocusPeriodRow {
     pub key: String,
     pub active_secs: u64,
+    pub visible_secs: u64,
+    pub bg_work_secs: u64,
     pub idle_secs: u64,
     pub battery_secs: u64,
     pub late_secs: u64,
@@ -174,6 +183,9 @@ pub struct AppFocusRow {
     pub name: String,
     pub file: String,
     pub active_secs: u64,
+    pub visible_secs: u64,
+    pub bg_work_secs: u64,
+    pub minimized_secs: u64,
     pub battery_secs: u64,
     pub late_secs: u64,
     pub switches: u32,
@@ -321,6 +333,21 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             UPDATE minute_samples SET cpu_samples=samples;",
         )?;
     }
+    for (tbl, col) in [
+        ("focus_day", "visible_secs"),
+        ("focus_day", "bg_work_secs"),
+        ("focus_hour", "visible_secs"),
+        ("focus_hour", "bg_work_secs"),
+        ("app_focus_day", "visible_secs"),
+        ("app_focus_day", "bg_work_secs"),
+        ("app_focus_day", "minimized_secs"),
+        ("app_focus_hour", "visible_secs"),
+        ("app_focus_hour", "bg_work_secs"),
+    ] {
+        if !table_has_column(&c, tbl, col) {
+            c.execute(&format!("ALTER TABLE {tbl} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"), [])?;
+        }
+    }
     let has_device_rows: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM app WHERE key LIKE '\\device\\%' OR key LIKE '\\??\\%' LIMIT 1)",
@@ -400,16 +427,22 @@ fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<
     tx.execute("DELETE FROM app_hour WHERE app=?1", [src_id])?;
     tx.execute("DELETE FROM app_day WHERE app=?1", [src_id])?;
     tx.execute(
-        "INSERT INTO app_focus_hour(ts,app,active_secs)
-         SELECT ts,?1,active_secs FROM app_focus_hour WHERE app=?2
-         ON CONFLICT(ts,app) DO UPDATE SET active_secs=active_secs+excluded.active_secs",
+        "INSERT INTO app_focus_hour(ts,app,active_secs,visible_secs,bg_work_secs)
+         SELECT ts,?1,active_secs,visible_secs,bg_work_secs FROM app_focus_hour WHERE app=?2
+         ON CONFLICT(ts,app) DO UPDATE SET
+           active_secs=active_secs+excluded.active_secs,
+           visible_secs=visible_secs+excluded.visible_secs,
+           bg_work_secs=bg_work_secs+excluded.bg_work_secs",
         params![dst_id, src_id],
     )?;
     tx.execute(
-        "INSERT INTO app_focus_day(day,app,active_secs,battery_secs,late_secs,switches,longest_streak_secs)
-         SELECT day,?1,active_secs,battery_secs,late_secs,switches,longest_streak_secs FROM app_focus_day WHERE app=?2
+        "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,switches,longest_streak_secs)
+         SELECT day,?1,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,switches,longest_streak_secs FROM app_focus_day WHERE app=?2
          ON CONFLICT(day,app) DO UPDATE SET
            active_secs=active_secs+excluded.active_secs,
+           visible_secs=visible_secs+excluded.visible_secs,
+           bg_work_secs=bg_work_secs+excluded.bg_work_secs,
+           minimized_secs=minimized_secs+excluded.minimized_secs,
            battery_secs=battery_secs+excluded.battery_secs,
            late_secs=late_secs+excluded.late_secs,
            switches=switches+excluded.switches,
@@ -733,10 +766,12 @@ fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO focus_day(day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)
+        "INSERT INTO focus_day(day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(day) DO UPDATE SET
            active_secs=active_secs+excluded.active_secs,
+           visible_secs=visible_secs+excluded.visible_secs,
+           bg_work_secs=bg_work_secs+excluded.bg_work_secs,
            idle_secs=idle_secs+excluded.idle_secs,
            battery_secs=battery_secs+excluded.battery_secs,
            late_secs=late_secs+excluded.late_secs,
@@ -745,6 +780,8 @@ fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
         params![
             f.day,
             f.active_secs as i64,
+            f.visible_secs as i64,
+            f.bg_work_secs as i64,
             f.idle_secs as i64,
             f.battery_secs as i64,
             f.late_secs as i64,
@@ -752,18 +789,22 @@ fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
             f.longest_streak_secs as i64,
         ],
     )?;
-    if f.active_secs > 0 || f.switches > 0 {
+    if f.active_secs > 0 || f.visible_secs > 0 || f.bg_work_secs > 0 || f.switches > 0 {
         tx.execute(
-            "INSERT INTO focus_hour(ts,day,active_secs,battery_secs,switches)
-             VALUES(?1,?2,?3,?4,?5)
+            "INSERT INTO focus_hour(ts,day,active_secs,visible_secs,bg_work_secs,battery_secs,switches)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(ts) DO UPDATE SET
                active_secs=active_secs+excluded.active_secs,
+               visible_secs=visible_secs+excluded.visible_secs,
+               bg_work_secs=bg_work_secs+excluded.bg_work_secs,
                battery_secs=battery_secs+excluded.battery_secs,
                switches=switches+excluded.switches",
             params![
                 f.hour,
                 f.day,
                 f.active_secs as i64,
+                f.visible_secs as i64,
+                f.bg_work_secs as i64,
                 f.battery_secs as i64,
                 f.switches as i64,
             ],
@@ -774,14 +815,20 @@ fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
         let mut st_ins =
             tx.prepare_cached("INSERT OR IGNORE INTO app(key,name,file) VALUES(?1,?2,?3)")?;
         let mut st_afh = tx.prepare_cached(
-            "INSERT INTO app_focus_hour(ts,app,active_secs) VALUES(?1,?2,?3)
-             ON CONFLICT(ts,app) DO UPDATE SET active_secs=active_secs+excluded.active_secs",
+            "INSERT INTO app_focus_hour(ts,app,active_secs,visible_secs,bg_work_secs) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(ts,app) DO UPDATE SET
+               active_secs=active_secs+excluded.active_secs,
+               visible_secs=visible_secs+excluded.visible_secs,
+               bg_work_secs=bg_work_secs+excluded.bg_work_secs",
         )?;
         let mut st_afd = tx.prepare_cached(
-            "INSERT INTO app_focus_day(day,app,active_secs,battery_secs,late_secs,switches,longest_streak_secs)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
+            "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,switches,longest_streak_secs)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(day,app) DO UPDATE SET
                active_secs=active_secs+excluded.active_secs,
+               visible_secs=visible_secs+excluded.visible_secs,
+               bg_work_secs=bg_work_secs+excluded.bg_work_secs,
+               minimized_secs=minimized_secs+excluded.minimized_secs,
                battery_secs=battery_secs+excluded.battery_secs,
                late_secs=late_secs+excluded.late_secs,
                switches=switches+excluded.switches,
@@ -794,15 +841,30 @@ fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
                active_secs=active_secs+excluded.active_secs,
                switches=switches+excluded.switches",
         )?;
-        for a in f.apps.iter().filter(|a| a.active_secs > 0 || a.switches > 0) {
+        for a in f.apps.iter().filter(|a| {
+            a.active_secs > 0
+                || a.visible_secs > 0
+                || a.bg_work_secs > 0
+                || a.minimized_secs > 0
+                || a.switches > 0
+        }) {
             let id = resolve_app_id(&mut st_find, &mut st_ins, &a.key, &a.name, &a.file)?;
-            if a.active_secs > 0 {
-                st_afh.execute(params![f.hour, id, a.active_secs as i64])?;
+            if a.active_secs > 0 || a.visible_secs > 0 || a.bg_work_secs > 0 {
+                st_afh.execute(params![
+                    f.hour,
+                    id,
+                    a.active_secs as i64,
+                    a.visible_secs as i64,
+                    a.bg_work_secs as i64,
+                ])?;
             }
             st_afd.execute(params![
                 f.day,
                 id,
                 a.active_secs as i64,
+                a.visible_secs as i64,
+                a.bg_work_secs as i64,
+                a.minimized_secs as i64,
                 a.battery_secs as i64,
                 a.late_secs as i64,
                 a.switches as i64,
@@ -1776,17 +1838,19 @@ pub fn export_apps_csv(
 
 pub fn focus_day_totals(c: &Connection, day: &str) -> FocusDayTotals {
     c.query_row(
-        "SELECT active_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
+        "SELECT active_secs, visible_secs, bg_work_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
          FROM focus_day WHERE day=?1",
         [day],
         |r| {
             Ok(FocusDayTotals {
                 active_secs: r.get::<_, i64>(0)?.max(0) as u64,
-                idle_secs: r.get::<_, i64>(1)?.max(0) as u64,
-                battery_secs: r.get::<_, i64>(2)?.max(0) as u64,
-                late_secs: r.get::<_, i64>(3)?.max(0) as u64,
-                switches: r.get::<_, i64>(4)?.max(0) as u32,
-                longest_streak_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                visible_secs: r.get::<_, i64>(1)?.max(0) as u64,
+                bg_work_secs: r.get::<_, i64>(2)?.max(0) as u64,
+                idle_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                battery_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                late_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                switches: r.get::<_, i64>(6)?.max(0) as u32,
+                longest_streak_secs: r.get::<_, i64>(7)?.max(0) as u64,
             })
         },
     )
@@ -1811,7 +1875,7 @@ pub fn focus_hours_of_day(c: &Connection, date: NaiveDate) -> Vec<FocusPeriodRow
         })
         .collect();
     let Ok(mut st) = c.prepare(
-        "SELECT ts, active_secs, battery_secs, switches FROM focus_hour WHERE ts >= ?1 AND ts < ?2 ORDER BY ts",
+        "SELECT ts, active_secs, visible_secs, bg_work_secs, battery_secs, switches FROM focus_hour WHERE ts >= ?1 AND ts < ?2 ORDER BY ts",
     ) else {
         return out;
     };
@@ -1820,13 +1884,17 @@ pub fn focus_hours_of_day(c: &Connection, date: NaiveDate) -> Vec<FocusPeriodRow
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?.max(0) as u64,
             r.get::<_, i64>(2)?.max(0) as u64,
-            r.get::<_, i64>(3)?.max(0) as u32,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, i64>(4)?.max(0) as u64,
+            r.get::<_, i64>(5)?.max(0) as u32,
         ))
     }) {
-        for (ts, active, bat, sw) in rows.flatten() {
+        for (ts, active, vis, bg_w, bat, sw) in rows.flatten() {
             if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
                 let hr = &mut out[dt.with_timezone(&Local).hour() as usize];
                 hr.active_secs = hr.active_secs.saturating_add(active);
+                hr.visible_secs = hr.visible_secs.saturating_add(vis);
+                hr.bg_work_secs = hr.bg_work_secs.saturating_add(bg_w);
                 hr.battery_secs = hr.battery_secs.saturating_add(bat);
                 hr.switches = hr.switches.saturating_add(sw);
             }
@@ -1838,7 +1906,7 @@ pub fn focus_hours_of_day(c: &Connection, date: NaiveDate) -> Vec<FocusPeriodRow
 pub fn focus_days_of_month(c: &Connection, year: i32, month: u32) -> Vec<FocusPeriodRow> {
     let (a, b) = month_bounds(year, month);
     let Ok(mut st) = c.prepare(
-        "SELECT day, active_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
+        "SELECT day, active_secs, visible_secs, bg_work_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
          FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
     ) else {
         return Vec::new();
@@ -1847,11 +1915,13 @@ pub fn focus_days_of_month(c: &Connection, year: i32, month: u32) -> Vec<FocusPe
         Ok(FocusPeriodRow {
             key: r.get(0)?,
             active_secs: r.get::<_, i64>(1)?.max(0) as u64,
-            idle_secs: r.get::<_, i64>(2)?.max(0) as u64,
-            battery_secs: r.get::<_, i64>(3)?.max(0) as u64,
-            late_secs: r.get::<_, i64>(4)?.max(0) as u64,
-            switches: r.get::<_, i64>(5)?.max(0) as u32,
-            longest_streak_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            visible_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            bg_work_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(5)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            switches: r.get::<_, i64>(7)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(8)?.max(0) as u64,
         })
     })
     .map(|it| it.filter_map(Result::ok).collect())
@@ -1862,7 +1932,7 @@ pub fn focus_months_of_year(c: &Connection, year: i32) -> Vec<FocusPeriodRow> {
     let a = format!("{year:04}-01-01");
     let b = format!("{year:04}-12-31");
     let Ok(mut st) = c.prepare(
-        "SELECT substr(day,1,7) m, SUM(active_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
+        "SELECT substr(day,1,7) m, SUM(active_secs), SUM(visible_secs), SUM(bg_work_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
          FROM focus_day WHERE day >= ?1 AND day <= ?2 GROUP BY m ORDER BY m",
     ) else {
         return Vec::new();
@@ -1871,11 +1941,13 @@ pub fn focus_months_of_year(c: &Connection, year: i32) -> Vec<FocusPeriodRow> {
         Ok(FocusPeriodRow {
             key: r.get(0)?,
             active_secs: r.get::<_, i64>(1)?.max(0) as u64,
-            idle_secs: r.get::<_, i64>(2)?.max(0) as u64,
-            battery_secs: r.get::<_, i64>(3)?.max(0) as u64,
-            late_secs: r.get::<_, i64>(4)?.max(0) as u64,
-            switches: r.get::<_, i64>(5)?.max(0) as u32,
-            longest_streak_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            visible_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            bg_work_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(5)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            switches: r.get::<_, i64>(7)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(8)?.max(0) as u64,
         })
     })
     .map(|it| it.filter_map(Result::ok).collect())
@@ -1884,7 +1956,7 @@ pub fn focus_months_of_year(c: &Connection, year: i32) -> Vec<FocusPeriodRow> {
 
 pub fn focus_years_summary(c: &Connection) -> Vec<FocusPeriodRow> {
     let Ok(mut st) = c.prepare(
-        "SELECT substr(day,1,4) y, SUM(active_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
+        "SELECT substr(day,1,4) y, SUM(active_secs), SUM(visible_secs), SUM(bg_work_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
          FROM focus_day GROUP BY y ORDER BY y",
     ) else {
         return Vec::new();
@@ -1893,11 +1965,13 @@ pub fn focus_years_summary(c: &Connection) -> Vec<FocusPeriodRow> {
         Ok(FocusPeriodRow {
             key: r.get(0)?,
             active_secs: r.get::<_, i64>(1)?.max(0) as u64,
-            idle_secs: r.get::<_, i64>(2)?.max(0) as u64,
-            battery_secs: r.get::<_, i64>(3)?.max(0) as u64,
-            late_secs: r.get::<_, i64>(4)?.max(0) as u64,
-            switches: r.get::<_, i64>(5)?.max(0) as u32,
-            longest_streak_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            visible_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            bg_work_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(5)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            switches: r.get::<_, i64>(7)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(8)?.max(0) as u64,
         })
     })
     .map(|it| it.filter_map(Result::ok).collect())
@@ -1907,7 +1981,8 @@ pub fn focus_years_summary(c: &Connection) -> Vec<FocusPeriodRow> {
 pub fn focus_apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppFocusRow> {
     let Ok(mut st) = c.prepare(
         "SELECT a.key, a.name, a.file,
-                SUM(f.active_secs), SUM(f.battery_secs), SUM(f.late_secs),
+                SUM(f.active_secs), SUM(f.visible_secs), SUM(f.bg_work_secs), SUM(f.minimized_secs),
+                SUM(f.battery_secs), SUM(f.late_secs),
                 SUM(f.switches), MAX(f.longest_streak_secs),
                 COALESCE(n.rx, 0), COALESCE(n.tx, 0)
          FROM app_focus_day f
@@ -1928,29 +2003,38 @@ pub fn focus_apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<A
                 name: r.get(1)?,
                 file: r.get(2)?,
                 active_secs: r.get::<_, i64>(3)?.max(0) as u64,
-                battery_secs: r.get::<_, i64>(4)?.max(0) as u64,
-                late_secs: r.get::<_, i64>(5)?.max(0) as u64,
-                switches: r.get::<_, i64>(6)?.max(0) as u32,
-                longest_streak_secs: r.get::<_, i64>(7)?.max(0) as u64,
-                net_rx: r.get::<_, i64>(8)?.max(0) as u64,
-                net_tx: r.get::<_, i64>(9)?.max(0) as u64,
+                visible_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                bg_work_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                minimized_secs: r.get::<_, i64>(6)?.max(0) as u64,
+                battery_secs: r.get::<_, i64>(7)?.max(0) as u64,
+                late_secs: r.get::<_, i64>(8)?.max(0) as u64,
+                switches: r.get::<_, i64>(9)?.max(0) as u32,
+                longest_streak_secs: r.get::<_, i64>(10)?.max(0) as u64,
+                net_rx: r.get::<_, i64>(11)?.max(0) as u64,
+                net_tx: r.get::<_, i64>(12)?.max(0) as u64,
             })
         })
         .map(|it| {
             it.filter_map(Result::ok)
-                .filter(|r| r.active_secs > 0)
+                .filter(|r| r.active_secs + r.visible_secs + r.bg_work_secs + r.minimized_secs > 0)
                 .collect()
         })
         .unwrap_or_default();
-    rows.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| a.name.cmp(&b.name)));
+    rows.sort_by(|a, b| {
+        b.active_secs
+            .cmp(&a.active_secs)
+            .then_with(|| (b.bg_work_secs + b.visible_secs).cmp(&(a.bg_work_secs + a.visible_secs)))
+            .then_with(|| b.minimized_secs.cmp(&a.minimized_secs))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     rows
 }
 
 pub fn focus_apps_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64) -> Vec<AppFocusRow> {
     let Ok(mut st) = c.prepare(
-        "SELECT a.key, a.name, a.file, SUM(h.active_secs)
+        "SELECT a.key, a.name, a.file, SUM(h.active_secs), SUM(h.visible_secs), SUM(h.bg_work_secs)
          FROM app_focus_hour h JOIN app a ON a.id = h.app
-         WHERE h.ts IN (?1, ?2) GROUP BY a.id",
+         WHERE h.ts >= ?1 AND h.ts <= ?2 GROUP BY a.id",
     ) else {
         return Vec::new();
     };
@@ -1961,12 +2045,23 @@ pub fn focus_apps_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64
                 name: r.get(1)?,
                 file: r.get(2)?,
                 active_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                visible_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                bg_work_secs: r.get::<_, i64>(5)?.max(0) as u64,
                 ..Default::default()
             })
         })
-        .map(|it| it.filter_map(Result::ok).filter(|r| r.active_secs > 0).collect())
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|r| r.active_secs + r.visible_secs + r.bg_work_secs > 0)
+                .collect()
+        })
         .unwrap_or_default();
-    rows.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| a.name.cmp(&b.name)));
+    rows.sort_by(|a, b| {
+        b.active_secs
+            .cmp(&a.active_secs)
+            .then_with(|| (b.bg_work_secs + b.visible_secs).cmp(&(a.bg_work_secs + a.visible_secs)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     rows
 }
 
@@ -2062,16 +2157,16 @@ pub fn export_focus_range_csv(
     to_day: &str,
 ) -> std::io::Result<usize> {
     let mut st = c
-        .prepare("SELECT day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day")
+        .prepare("SELECT day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day")
         .map_err(std::io::Error::other)?;
     let mut csv = String::from(
-        "day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs\n",
+        "day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs\n",
     );
     let mut count = 0usize;
     let rows = st
         .query_map(params![from_day, to_day], |r| {
             Ok(format!(
-                "{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{}\n",
                 csv_escape(&r.get::<_, String>(0)?),
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
@@ -2079,6 +2174,8 @@ pub fn export_focus_range_csv(
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })
         .map_err(std::io::Error::other)?;
@@ -2098,14 +2195,17 @@ pub fn export_focus_apps_csv(
 ) -> std::io::Result<usize> {
     let apps = focus_apps_between(c, from_day, to_day);
     let mut csv = String::from(
-        "app_name,exe_path,active_secs,battery_secs,late_secs,switches,longest_streak_secs,net_rx_bytes,net_tx_bytes\n",
+        "app_name,exe_path,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,switches,longest_streak_secs,net_rx_bytes,net_tx_bytes\n",
     );
     for a in &apps {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape(&a.name),
             csv_escape(&a.file),
             a.active_secs,
+            a.visible_secs,
+            a.bg_work_secs,
+            a.minimized_secs,
             a.battery_secs,
             a.late_secs,
             a.switches,
@@ -2627,6 +2727,8 @@ mod tests {
                 hour,
                 day: "2026-12-03".into(),
                 active_secs: 900,
+                visible_secs: 240,
+                bg_work_secs: 180,
                 idle_secs: 30,
                 battery_secs: 300,
                 late_secs: 0,
@@ -2637,6 +2739,9 @@ mod tests {
                     name: "Brave".into(),
                     file: r"C:\Program Files\Brave\brave.exe".into(),
                     active_secs: 900,
+                    visible_secs: 240,
+                    bg_work_secs: 180,
+                    minimized_secs: 60,
                     battery_secs: 300,
                     late_secs: 0,
                     switches: 4,
@@ -2665,11 +2770,17 @@ mod tests {
         .unwrap();
 
         let dt = focus_day_totals(&c, "2026-12-03");
-        assert_eq!((dt.active_secs, dt.battery_secs, dt.switches, dt.longest_streak_secs), (900, 300, 4, 420));
+        assert_eq!(
+            (dt.active_secs, dt.visible_secs, dt.bg_work_secs, dt.battery_secs, dt.switches, dt.longest_streak_secs),
+            (900, 240, 180, 300, 4, 420)
+        );
 
         let apps = focus_apps_between(&c, "2026-12-03", "2026-12-03");
         assert_eq!(apps.len(), 1);
-        assert_eq!((apps[0].active_secs, apps[0].net_rx, apps[0].net_tx), (900, 50_000, 10_000));
+        assert_eq!(
+            (apps[0].active_secs, apps[0].visible_secs, apps[0].bg_work_secs, apps[0].minimized_secs, apps[0].net_rx, apps[0].net_tx),
+            (900, 240, 180, 60, 50_000, 10_000)
+        );
 
         let ctxs = focus_contexts_between(&c, "2026-12-03", "2026-12-03");
         assert_eq!(ctxs.len(), 2);

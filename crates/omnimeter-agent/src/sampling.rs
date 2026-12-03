@@ -18,7 +18,7 @@ use omnimeter_sensors::{
     specs,
     storage::DiskSampler,
     thermal::ThermalSampler,
-    wellbeing::{self, ForegroundSample},
+    wellbeing::{self, DesktopActivitySnapshot, DesktopWindowSample, ForegroundSample},
 };
 use std::sync::{
     Arc, Mutex, mpsc,
@@ -44,7 +44,7 @@ pub(super) struct Frame {
     pub lost: u64,
     pub label: (String, String),
     pub oem_charge_limit_pct: u32,
-    pub foreground: ForegroundSample,
+    pub desktop: DesktopActivitySnapshot,
 }
 
 #[derive(Clone, Default)]
@@ -412,21 +412,43 @@ impl Sampler {
                         _pad_tail: 0,
                     };
                     let label = network::selection_label(&cfg.connection, &net.active());
-                    let foreground = if demo {
-                        ForegroundSample {
+                    let desktop = if demo {
+                        let fg = ForegroundSample {
                             app_key: r"c:\program files\brave\brave.exe".into(),
                             app_name: "Brave".into(),
                             app_file: r"C:\Program Files\Brave\brave.exe".into(),
                             context: "GitHub".into(),
                             ..Default::default()
+                        };
+                        DesktopActivitySnapshot {
+                            windows: vec![
+                                DesktopWindowSample {
+                                    app_key: fg.app_key.clone(),
+                                    app_name: fg.app_name.clone(),
+                                    app_file: fg.app_file.clone(),
+                                    context: fg.context.clone(),
+                                    is_foreground: true,
+                                    ..Default::default()
+                                },
+                                DesktopWindowSample {
+                                    app_key: r"c:\users\dev\appdata\local\programs\microsoft vs code\code.exe".into(),
+                                    app_name: "VS Code".into(),
+                                    app_file: r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe".into(),
+                                    context: "omnimeter".into(),
+                                    is_visible_split: true,
+                                    ..Default::default()
+                                },
+                            ],
+                            foreground: fg,
                         }
                     } else if cfg.wellbeing.enabled && !cfg.wellbeing.paused && !throttled.load(Ordering::Acquire) {
-                        wellbeing::sample_foreground(
+                        wellbeing::sample_desktop_snapshot(
                             cfg.wellbeing.track_window_context,
                             cfg.wellbeing.count_media_while_idle,
+                            cfg.wellbeing.ignore_os_shell_overlays,
                         )
                     } else {
-                        ForegroundSample::default()
+                        DesktopActivitySnapshot::default()
                     };
                     let frame = Frame {
                         sample,
@@ -442,7 +464,7 @@ impl Sampler {
                         lost: apps.events_lost,
                         label,
                         oem_charge_limit_pct: hw.oem_charge_limit_pct,
-                        foreground,
+                        desktop,
                     };
                     if output.send(frame).is_err() {
                         break;

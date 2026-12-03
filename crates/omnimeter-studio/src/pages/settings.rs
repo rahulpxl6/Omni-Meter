@@ -1433,6 +1433,42 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row(
+                                "Track background, split-screen & minimized states",
+                                "Detect side-by-side visible windows, active background audio/downloads/builds, and minimized taskbar apps",
+                                studio_switch("set-wb-bg-states", self.cfg.wellbeing.track_background_states, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.track_background_states = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Hide transient Windows shell overlays",
+                                "Filter SearchHost, ShellHost, LockApp, StartMenu and installer .tmp windows from Screen Time",
+                                studio_switch("set-wb-filter-os", self.cfg.wellbeing.ignore_os_shell_overlays, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.ignore_os_shell_overlays = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
+                                "Smart site-aware category attribution",
+                                "Attribute browser time by website category (e.g. YouTube to Media, GitHub/Gemini to Work & Dev, X to Communication)",
+                                studio_switch("set-wb-smart-cat", self.cfg.wellbeing.smart_context_categories, cx)
+                                    .on_click(cx.listener(|this, &v, window, cx| {
+                                        this.cfg.wellbeing.smart_context_categories = v;
+                                        this.save_and_apply(window, cx);
+                                    }))
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row(
                                 "Idle inactivity threshold",
                                 "Stop counting time when keyboard/mouse stays idle beyond this duration",
                                 h_flex()

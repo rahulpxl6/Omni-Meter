@@ -709,6 +709,9 @@ impl AppCategory {
                 | "wezterm-gui.exe" | "alacritty.exe" | "wt.exe" | "dbeaver.exe"
                 | "postman.exe" | "docker desktop.exe" | "figma.exe" | "obsidian.exe"
                 | "notion.exe" | "winword.exe" | "excel.exe" | "powerpnt.exe" | "onenote.exe"
+                | "cargo.exe" | "rustc.exe" | "node.exe" | "python.exe" | "python3.exe"
+                | "git.exe" | "gh.exe" | "wsl.exe" | "ubuntu.exe" | "blender.exe"
+                | "unity.exe" | "godot.exe"
         ) || path_low.contains("jetbrains")
             || path_low.contains("microsoft vs code")
         {
@@ -753,7 +756,8 @@ impl AppCategory {
                 | "regedit.exe" | "omnimeter-studio.exe" | "omnimeter.exe" | "notepad.exe"
                 | "calc.exe" | "calculatorapp.exe" | "snippingtool.exe" | "powertoys.exe"
                 | "everything.exe" | "7zfm.exe" | "searchhost.exe" | "shellexperiencehost.exe"
-                | "mmc.exe" | "fxsound.exe" | "textinputhost.exe"
+                | "mmc.exe" | "fxsound.exe" | "textinputhost.exe" | "sechealthui.exe"
+                | "shellhost.exe" | "startmenuexperiencehost.exe"
         ) {
             return Self::Utilities;
         }
@@ -773,6 +777,11 @@ impl AppCategory {
             || low.contains("prime video")
             || low.contains("disney+")
             || low.contains("soundcloud")
+            || low.contains("ani.pm")
+            || low.contains("crunchyroll")
+            || low.contains("hotstar")
+            || low.contains("hulu")
+            || low.contains("bilibili")
         {
             Self::Media
         } else if low.contains("github")
@@ -789,6 +798,15 @@ impl AppCategory {
             || low.contains("gemini")
             || low.contains("vercel")
             || low.contains("v0.app")
+            || low.contains("build full-stack web apps")
+            || low.contains("perplexity")
+            || low.contains("huggingface")
+            || low.contains("crates.io")
+            || low.contains("mdn")
+            || low.contains("arxiv")
+            || low.contains("replit")
+            || low.contains("codesandbox")
+            || low.contains("notebooklm")
         {
             Self::WorkDev
         } else if low.contains("whatsapp")
@@ -800,7 +818,9 @@ impl AppCategory {
             || low.contains("teams")
             || low.contains("reddit")
             || low.contains("x / twitter")
+            || low == "x"
             || low.contains("linkedin")
+            || low.contains("telegram")
         {
             Self::Communication
         } else if !app_key.is_empty() || !app_name.is_empty() {
@@ -810,6 +830,33 @@ impl AppCategory {
             Self::Browsers
         }
     }
+}
+
+/// Returns true for transient Windows shell flyouts / overlays that clutter Screen Time metrics.
+pub fn is_system_overlay_exe(app_key: &str) -> bool {
+    let base = app_key
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_key)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "searchhost.exe"
+            | "searchui.exe"
+            | "shellhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "applicationframehost.exe"
+            | "sihost.exe"
+            | "dwm.exe"
+            | "ctfmon.exe"
+            | "taskhostw.exe"
+            | "dllhost.exe"
+            | "conhost.exe"
+    ) || base.ends_with(".tmp")
 }
 
 /// Maps raw executable paths and legacy database names to clean human-readable app labels.
@@ -835,11 +882,17 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         "windsurf.exe" => Some("Windsurf"),
         "devenv.exe" => Some("Visual Studio"),
         "windowsterminal.exe" | "wt.exe" => Some("Windows Terminal"),
+        "cargo.exe" => Some("Cargo"),
+        "rustc.exe" => Some("Rust Compiler"),
+        "python.exe" | "python3.exe" => Some("Python"),
+        "node.exe" => Some("Node.js"),
         "explorer.exe" => Some("File Explorer"),
         "taskmgr.exe" => Some("Task Manager"),
         "systemsettings.exe" => Some("Windows Settings"),
         "searchhost.exe" => Some("Windows Search"),
-        "shellexperiencehost.exe" => Some("Windows Shell"),
+        "shellhost.exe" | "shellexperiencehost.exe" => Some("Windows Shell"),
+        "startmenuexperiencehost.exe" => Some("Start Menu"),
+        "sechealthui.exe" => Some("Windows Security"),
         "snippingtool.exe" => Some("Snipping Tool"),
         "notepad.exe" => Some("Notepad"),
         "notepad++.exe" => Some("Notepad++"),
@@ -915,6 +968,9 @@ pub struct WellbeingConfig {
     pub enabled: bool,
     pub paused: bool,
     pub track_window_context: bool,
+    pub track_background_states: bool,
+    pub ignore_os_shell_overlays: bool,
+    pub smart_context_categories: bool,
     pub idle_threshold_secs: u32,
     pub count_media_while_idle: bool,
     pub focus_minutes: u32,
@@ -934,6 +990,9 @@ impl Default for WellbeingConfig {
             enabled: true,
             paused: false,
             track_window_context: true,
+            track_background_states: true,
+            ignore_os_shell_overlays: true,
+            smart_context_categories: true,
             idle_threshold_secs: 120,
             count_media_while_idle: true,
             focus_minutes: 25,

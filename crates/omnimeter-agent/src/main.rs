@@ -39,8 +39,8 @@ use omnimeter_core::{format, i18n};
 use omnimeter_ipc::control::{self, ControlCommand, ControlReply};
 use omnimeter_ipc::instance_suffix;
 use omnimeter_ipc::shm::{
-    BusWriter, LiveApp, PublishPayload, ScreenTimeSnapshot, StudioPage, TelemetrySample,
-    VALID_BATTERY, VALID_PING,
+    AppActivityState, BusWriter, LIVE_WINDOWS_CAP, LiveApp, LiveWindowApp, PublishPayload,
+    ScreenTimeSnapshot, StudioPage, TelemetrySample, VALID_BATTERY, VALID_PING,
 };
 use omnimeter_sensors::memory;
 use omnimeter_sensors::network::NetReading;
@@ -221,6 +221,8 @@ struct Totals {
 struct WellbeingRuntime {
     day: String,
     today_active_secs: u64,
+    today_visible_secs: u64,
+    today_bg_work_secs: u64,
     today_battery_secs: u64,
     today_switches: u32,
     longest_streak_secs: u64,
@@ -229,6 +231,8 @@ struct WellbeingRuntime {
     current_app_name: String,
     current_context: String,
     current_session_secs: u32,
+    live_windows: Vec<LiveWindowApp>,
+    window_state_since: HashMap<String, (AppActivityState, Instant)>,
     eye_active_secs: u32,
     eye_idle_reset_secs: u32,
     focus_until: Option<Instant>,
@@ -254,6 +258,8 @@ impl WellbeingRuntime {
         Self {
             day: day.clone(),
             today_active_secs: 0,
+            today_visible_secs: 0,
+            today_bg_work_secs: 0,
             today_battery_secs: 0,
             today_switches: 0,
             longest_streak_secs: 0,
@@ -262,6 +268,8 @@ impl WellbeingRuntime {
             current_app_name: String::new(),
             current_context: String::new(),
             current_session_secs: 0,
+            live_windows: Vec::new(),
+            window_state_since: HashMap::new(),
             eye_active_secs: 0,
             eye_idle_reset_secs: 0,
             focus_until: None,
@@ -296,10 +304,27 @@ impl WellbeingRuntime {
         } else {
             0
         };
+        let minimized_active_count = self
+            .live_windows
+            .iter()
+            .filter(|w| w.state == AppActivityState::Minimized)
+            .count() as u32;
+        let bg_working_count = self
+            .live_windows
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w.state,
+                    AppActivityState::BgAudio | AppActivityState::BgWorking | AppActivityState::VisibleSplit
+                )
+            })
+            .count() as u32;
         ScreenTimeSnapshot {
             today_secs: self.today_active_secs,
             battery_secs: self.today_battery_secs,
             longest_streak_secs: self.longest_streak_secs,
+            visible_secs: self.today_visible_secs,
+            bg_work_secs: self.today_bg_work_secs,
             switches: self.today_switches,
             current_session_secs: self.current_session_secs,
             focus_active,
@@ -308,14 +333,19 @@ impl WellbeingRuntime {
             focus_sessions_today: self.focus_sessions_today,
             tracking_paused: !cfg.wellbeing.enabled || cfg.wellbeing.paused,
             eye_break_in_secs,
+            minimized_active_count,
+            bg_working_count,
             fg_app_key: self.current_app_key.clone(),
             fg_app_name: self.current_app_name.clone(),
             fg_context: self.current_context.clone(),
+            live_windows: self.live_windows.clone(),
         }
     }
 
     fn has_pending(&self) -> bool {
         self.pending_focus.active_secs > 0
+            || self.pending_focus.visible_secs > 0
+            || self.pending_focus.bg_work_secs > 0
             || self.pending_focus.idle_secs > 0
             || self.pending_focus.switches > 0
             || !self.pending_apps.is_empty()
@@ -496,6 +526,8 @@ impl Agent {
             let focus_apps = tsdb::today_app_focus_map(&c, &day);
             self.wellbeing.day = day.clone();
             self.wellbeing.today_active_secs = focus_today.active_secs.saturating_add(self.wellbeing.pending_focus.active_secs);
+            self.wellbeing.today_visible_secs = focus_today.visible_secs.saturating_add(self.wellbeing.pending_focus.visible_secs);
+            self.wellbeing.today_bg_work_secs = focus_today.bg_work_secs.saturating_add(self.wellbeing.pending_focus.bg_work_secs);
             self.wellbeing.today_battery_secs = focus_today.battery_secs.saturating_add(self.wellbeing.pending_focus.battery_secs);
             self.wellbeing.today_switches = focus_today.switches.saturating_add(self.wellbeing.pending_focus.switches);
             self.wellbeing.longest_streak_secs = focus_today.longest_streak_secs.max(self.wellbeing.longest_streak_secs);
@@ -682,10 +714,10 @@ impl Agent {
         self.last_probe = probe.clone();
         self.last_live_apps.clone_from(&traffic.live);
         if !self.demo && self.writer.status() != 2 {
-            self.account_wellbeing(&frame.foreground, &sample);
+            self.account_wellbeing(&frame.desktop, &traffic.live, &sample);
             self.account_minute(&net_r, &sample, &traffic, probe.attempt);
         } else {
-            self.account_wellbeing_demo(&frame.foreground);
+            self.account_wellbeing_demo(&frame.desktop);
         }
 
         let speeds = sample.net_speeds(self.cfg.exclude_lan_from_live_speeds);
@@ -1055,19 +1087,205 @@ impl Agent {
         self.last_bucket_flush = Instant::now();
     }
 
-    fn account_wellbeing_demo(&mut self, fg: &omnimeter_sensors::wellbeing::ForegroundSample) {
+    fn account_wellbeing_demo(&mut self, desktop: &omnimeter_sensors::wellbeing::DesktopActivitySnapshot) {
+        let fg = &desktop.foreground;
         let now_inst = Instant::now();
         let dt = now_inst.saturating_duration_since(self.wellbeing.last_tick_at).as_secs().clamp(1, 5);
         self.wellbeing.last_tick_at = now_inst;
         if self.cfg.wellbeing.enabled && !self.cfg.wellbeing.paused && !fg.app_key.is_empty() {
             self.wellbeing.today_active_secs = self.wellbeing.today_active_secs.saturating_add(dt);
+            self.wellbeing.today_visible_secs = self.wellbeing.today_visible_secs.saturating_add(dt);
             self.wellbeing.current_app_key = fg.app_key.clone();
             self.wellbeing.current_app_name = fg.app_name.clone();
             self.wellbeing.current_context = fg.context.clone();
             self.wellbeing.current_session_secs = self.wellbeing.current_session_secs.saturating_add(dt as u32);
             self.wellbeing.longest_streak_secs = self.wellbeing.longest_streak_secs.max(u64::from(self.wellbeing.current_session_secs));
+            self.wellbeing.live_windows = desktop
+                .windows
+                .iter()
+                .take(LIVE_WINDOWS_CAP)
+                .map(|w| LiveWindowApp {
+                    app_key: w.app_key.clone(),
+                    app_name: w.app_name.clone(),
+                    context: w.context.clone(),
+                    state: if w.is_foreground {
+                        AppActivityState::Foreground
+                    } else if w.is_visible_split {
+                        AppActivityState::VisibleSplit
+                    } else if w.is_minimized {
+                        AppActivityState::Minimized
+                    } else {
+                        AppActivityState::BgOpen
+                    },
+                    audio_active: w.has_active_audio,
+                    cpu_pct: if w.is_foreground { 4.2 } else { 1.4 },
+                    net_bps: if w.is_foreground { 24_576.0 } else { 0.0 },
+                    session_secs: self.wellbeing.current_session_secs,
+                })
+                .collect();
+        } else {
+            self.wellbeing.live_windows.clear();
         }
         self.tick_focus_timer();
+    }
+
+    fn update_desktop_states(
+        &mut self,
+        desktop: &omnimeter_sensors::wellbeing::DesktopActivitySnapshot,
+        live_apps: &[LiveApp],
+        is_human_active: bool,
+        dt: u64,
+    ) {
+        if !self.cfg.wellbeing.track_background_states {
+            self.wellbeing.live_windows.clear();
+            if is_human_active && !desktop.foreground.app_key.is_empty() {
+                let fg = &desktop.foreground;
+                self.wellbeing.live_windows.push(LiveWindowApp {
+                    app_key: fg.app_key.clone(),
+                    app_name: fg.app_name.clone(),
+                    context: fg.context.clone(),
+                    state: AppActivityState::Foreground,
+                    audio_active: fg.media_playing,
+                    cpu_pct: 0.0,
+                    net_bps: 0.0,
+                    session_secs: self.wellbeing.current_session_secs,
+                });
+            }
+            return;
+        }
+
+        let mut app_metrics: HashMap<String, (f32, f32, f32)> = HashMap::with_capacity(live_apps.len());
+        for a in live_apps {
+            let key = sys::canonical_app_key(&a.key);
+            let entry = app_metrics.entry(key).or_insert((0.0, 0.0, 0.0));
+            entry.0 += a.cpu_pct;
+            entry.1 += a.down_bps + a.up_bps;
+            entry.2 += a.disk_bps;
+        }
+
+        let now_inst = Instant::now();
+        let mut seen_keys: HashSet<String> = HashSet::with_capacity(desktop.windows.len());
+        let mut live = Vec::with_capacity(desktop.windows.len());
+        let mut any_visible = false;
+        let mut any_bg_work = false;
+
+        for w in &desktop.windows {
+            let (cpu_pct, net_bps, disk_bps) = app_metrics.get(&w.app_key).copied().unwrap_or((0.0, 0.0, 0.0));
+            let state = if w.is_foreground && is_human_active {
+                AppActivityState::Foreground
+            } else if w.has_active_audio {
+                AppActivityState::BgAudio
+            } else if cpu_pct >= 8.0 || net_bps >= 65_536.0 || disk_bps >= 4_194_304.0 {
+                AppActivityState::BgWorking
+            } else if w.is_visible_split && is_human_active {
+                AppActivityState::VisibleSplit
+            } else if w.is_minimized {
+                AppActivityState::Minimized
+            } else {
+                AppActivityState::BgOpen
+            };
+
+            seen_keys.insert(w.app_key.clone());
+            let since = match self.wellbeing.window_state_since.entry(w.app_key.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut occ) => {
+                    if occ.get().0 == state {
+                        occ.get().1
+                    } else {
+                        *occ.get_mut() = (state, now_inst);
+                        now_inst
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    vac.insert((state, now_inst));
+                    now_inst
+                }
+            };
+            let session_secs = if state == AppActivityState::Foreground
+                && w.app_key == self.wellbeing.current_app_key
+            {
+                self.wellbeing.current_session_secs
+            } else {
+                now_inst.saturating_duration_since(since).as_secs() as u32
+            };
+
+            live.push(LiveWindowApp {
+                app_key: w.app_key.clone(),
+                app_name: w.app_name.clone(),
+                context: w.context.clone(),
+                state,
+                audio_active: w.has_active_audio,
+                cpu_pct,
+                net_bps,
+                session_secs,
+            });
+
+            if state != AppActivityState::Foreground && dt > 0 {
+                let credit = matches!(
+                    state,
+                    AppActivityState::BgAudio | AppActivityState::BgWorking
+                ) || (is_human_active
+                    && matches!(
+                        state,
+                        AppActivityState::VisibleSplit | AppActivityState::Minimized
+                    ));
+                if credit {
+                    let entry = self
+                        .wellbeing
+                        .pending_apps
+                        .entry(w.app_key.clone())
+                        .or_insert_with(|| tsdb::FocusAppDelta {
+                            key: w.app_key.clone(),
+                            name: w.app_name.clone(),
+                            file: w.app_file.clone(),
+                            ..Default::default()
+                        });
+                    match state {
+                        AppActivityState::VisibleSplit => {
+                            any_visible = true;
+                            entry.visible_secs = entry.visible_secs.saturating_add(dt);
+                        }
+                        AppActivityState::BgAudio | AppActivityState::BgWorking => {
+                            any_bg_work = true;
+                            entry.bg_work_secs = entry.bg_work_secs.saturating_add(dt);
+                        }
+                        AppActivityState::Minimized => {
+                            entry.minimized_secs = entry.minimized_secs.saturating_add(dt);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        self.wellbeing.window_state_since.retain(|k, _| seen_keys.contains(k));
+        if any_visible {
+            self.wellbeing.today_visible_secs = self.wellbeing.today_visible_secs.saturating_add(dt);
+            self.wellbeing.pending_focus.visible_secs = self.wellbeing.pending_focus.visible_secs.saturating_add(dt);
+        }
+        if any_bg_work {
+            self.wellbeing.today_bg_work_secs = self.wellbeing.today_bg_work_secs.saturating_add(dt);
+            self.wellbeing.pending_focus.bg_work_secs = self.wellbeing.pending_focus.bg_work_secs.saturating_add(dt);
+        }
+
+        live.sort_by(|a, b| {
+            let ord = |s: AppActivityState| match s {
+                AppActivityState::Foreground => 0u8,
+                AppActivityState::BgAudio => 1,
+                AppActivityState::BgWorking => 2,
+                AppActivityState::VisibleSplit => 3,
+                AppActivityState::BgOpen => 4,
+                AppActivityState::Minimized => 5,
+            };
+            ord(a.state)
+                .cmp(&ord(b.state))
+                .then_with(|| {
+                    (b.net_bps + b.cpu_pct * 1024.0)
+                        .total_cmp(&(a.net_bps + a.cpu_pct * 1024.0))
+                })
+                .then_with(|| a.app_name.cmp(&b.app_name))
+        });
+        live.truncate(LIVE_WINDOWS_CAP);
+        self.wellbeing.live_windows = live;
     }
 
     fn tick_focus_timer(&mut self) {
@@ -1086,7 +1304,13 @@ impl Agent {
         }
     }
 
-    fn account_wellbeing(&mut self, fg: &omnimeter_sensors::wellbeing::ForegroundSample, s: &TelemetrySample) {
+    fn account_wellbeing(
+        &mut self,
+        desktop: &omnimeter_sensors::wellbeing::DesktopActivitySnapshot,
+        live_apps: &[LiveApp],
+        s: &TelemetrySample,
+    ) {
+        let fg = &desktop.foreground;
         let now_dt = Local::now();
         let hour = local_hour_start(now_dt);
         let day = now_dt.format("%Y-%m-%d").to_string();
@@ -1102,11 +1326,15 @@ impl Agent {
         if self.wellbeing.day != day {
             self.wellbeing.day = day.clone();
             self.wellbeing.today_active_secs = 0;
+            self.wellbeing.today_visible_secs = 0;
+            self.wellbeing.today_bg_work_secs = 0;
             self.wellbeing.today_battery_secs = 0;
             self.wellbeing.today_switches = 0;
             self.wellbeing.longest_streak_secs = 0;
             self.wellbeing.app_today_secs.clear();
             self.wellbeing.current_session_secs = 0;
+            self.wellbeing.live_windows.clear();
+            self.wellbeing.window_state_since.clear();
             self.wellbeing.daily_notified_80 = false;
             self.wellbeing.daily_notified_100 = false;
             self.wellbeing.bedtime_notified = false;
@@ -1120,6 +1348,7 @@ impl Agent {
         self.tick_focus_timer();
 
         if !self.cfg.wellbeing.enabled || self.cfg.wellbeing.paused || self.session_locked {
+            self.wellbeing.live_windows.clear();
             return;
         }
 
@@ -1129,6 +1358,7 @@ impl Agent {
                 || (self.cfg.wellbeing.count_media_while_idle && (fg.media_playing || fg.is_fullscreen)));
 
         if !is_active {
+            self.update_desktop_states(desktop, live_apps, false, dt);
             self.wellbeing.pending_focus.idle_secs = self.wellbeing.pending_focus.idle_secs.saturating_add(dt);
             self.wellbeing.eye_idle_reset_secs = self.wellbeing.eye_idle_reset_secs.saturating_add(dt as u32);
             if self.wellbeing.eye_idle_reset_secs >= 90 {
@@ -1208,6 +1438,8 @@ impl Agent {
         let app_total = self.wellbeing.app_today_secs.entry(fg.app_key.clone()).or_insert(0);
         *app_total = app_total.saturating_add(dt);
         let app_total_val = *app_total;
+
+        self.update_desktop_states(desktop, live_apps, true, dt);
 
         // Eye-Rest / Break Reminder
         if self.cfg.wellbeing.eye_rest_interval_mins > 0 {

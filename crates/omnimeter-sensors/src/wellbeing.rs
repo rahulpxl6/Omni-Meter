@@ -1,15 +1,19 @@
-//! Foreground window, idle/media awareness, UWP unwrapping, and browser/app context extractor
-//! for OmniMeter Screen Time & Digital Wellbeing tracking.
+//! Desktop window visibility, Z-order occlusion, per-PID WASAPI audio session detection,
+//! UWP unwrapping, and browser/app context extractor for OmniMeter Screen Time & Digital Wellbeing.
 
-use omnimeter_core::sys;
+use omnimeter_core::{config, sys};
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionEnumerator,
+    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -20,10 +24,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, ShowWindow, SW_MINIMIZE,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    ShowWindow, GWL_EXSTYLE, SW_MINIMIZE, WS_EX_TOOLWINDOW,
 };
-use windows::core::PWSTR;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForegroundSample {
@@ -37,6 +41,26 @@ pub struct ForegroundSample {
     pub is_fullscreen: bool,
     pub media_playing: bool,
     pub is_shell_idle: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopWindowSample {
+    pub app_key: String,
+    pub app_name: String,
+    pub app_file: String,
+    pub context: String,
+    pub pid: u32,
+    pub hwnd_raw: isize,
+    pub is_foreground: bool,
+    pub is_minimized: bool,
+    pub is_visible_split: bool,
+    pub has_active_audio: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopActivitySnapshot {
+    pub foreground: ForegroundSample,
+    pub windows: Vec<DesktopWindowSample>,
 }
 
 fn process_image_path(pid: u32) -> Option<String> {
@@ -60,7 +84,7 @@ fn process_image_path(pid: u32) -> Option<String> {
 }
 
 fn friendly_app_name(path: &str) -> String {
-    omnimeter_core::config::friendly_app_name(path, "")
+    config::friendly_app_name(path, "")
 }
 
 fn unwrap_uwp_child_pid(frame_hwnd: HWND, host_pid: u32) -> Option<u32> {
@@ -86,6 +110,27 @@ fn unwrap_uwp_child_pid(frame_hwnd: HWND, host_pid: u32) -> Option<u32> {
         let _ = EnumChildWindows(frame_hwnd, Some(cb), LPARAM(&mut state as *mut Search as isize));
     }
     state.found_pid
+}
+
+fn resolve_window_process(hwnd: HWND) -> (u32, String) {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let mut raw_path = process_image_path(pid).unwrap_or_default();
+    let host_is_uwp_frame = raw_path
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|n| n.eq_ignore_ascii_case("applicationframehost.exe"));
+    if host_is_uwp_frame {
+        if let Some(child_pid) = unwrap_uwp_child_pid(hwnd, pid) {
+            if let Some(real_path) = process_image_path(child_pid) {
+                pid = child_pid;
+                raw_path = real_path;
+            }
+        }
+    }
+    (pid, raw_path)
 }
 
 fn is_browser_exe(exe_low: &str) -> bool {
@@ -141,13 +186,14 @@ fn truncate_clean(s: &str, max_chars: usize) -> String {
 
 fn match_known_site(title: &str) -> Option<&'static str> {
     let low = title.to_ascii_lowercase();
-    const SITES: [(&[&str], &str); 26] = [
+    const SITES: [(&[&str], &str); 27] = [
         (&["youtube"], "YouTube"),
         (&["github"], "GitHub"),
         (&["gitlab"], "GitLab"),
         (&["chatgpt", "chatgpt.com", "openai"], "ChatGPT"),
         (&["claude.ai", " - claude", "claude"], "Claude"),
         (&["gemini", "gemini.google.com"], "Gemini"),
+        (&["v0.app", "build full-stack web apps"], "v0.app"),
         (&["stack overflow", "stackoverflow.com"], "Stack Overflow"),
         (&["reddit", "reddit.com"], "Reddit"),
         (&[" / x", "twitter.com", "x.com"], "X / Twitter"),
@@ -174,7 +220,8 @@ fn match_known_site(title: &str) -> Option<&'static str> {
             return Some(canonical);
         }
     }
-    if low.trim() == "x" || low.trim() == "home / x" {
+    let t = low.trim();
+    if t == "x" || t == "home / x" {
         return Some("X / Twitter");
     }
     if low.contains("localhost") || low.contains("127.0.0.1") {
@@ -224,34 +271,32 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
         let mut core = title;
         for suffix in [
             " - Google Chrome",
-            " - Brave",
             " - Microsoft Edge",
-            " — Mozilla Firefox",
+            " - Brave",
             " - Mozilla Firefox",
+            " — Mozilla Firefox",
             " - Opera",
             " - Opera GX",
             " - Vivaldi",
             " - Arc",
-            " — Zen Browser",
             " - Zen Browser",
+            " - Chromium",
         ] {
             if let Some(stripped) = core.strip_suffix(suffix) {
                 core = stripped.trim();
+                for prof in [" - Work", " - Personal", " - InPrivate", " - Guest"] {
+                    if let Some(p_stripped) = core.strip_suffix(prof) {
+                        core = p_stripped.trim();
+                        break;
+                    }
+                }
                 break;
             }
         }
-        // Strip Edge/Chrome profile tags such as " - Personal" or " - Work" after stripping browser suffix.
-        for prof in [" - Personal", " - Work", " - Guest", " - InPrivate", " - Incognito"] {
-            if let Some(stripped) = core.strip_suffix(prof) {
-                core = stripped.trim();
-                break;
-            }
-        }
-        if core.is_empty()
-            || matches!(
-                core.to_ascii_lowercase().as_str(),
-                "new tab" | "start page" | "untitled" | "brave" | "google chrome" | "microsoft edge"
-            )
+        if core.eq_ignore_ascii_case("New Tab")
+            || core.eq_ignore_ascii_case("New Incognito Tab")
+            || core.eq_ignore_ascii_case("New InPrivate Tab")
+            || core.eq_ignore_ascii_case("New Private Tab")
         {
             return "New Tab".into();
         }
@@ -275,7 +320,6 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
     if is_editor_exe(&exe) {
         let parts: Vec<&str> = title.split(" - ").map(str::trim).filter(|p| !p.is_empty()).collect();
         if parts.len() >= 3 {
-            // Pattern: "<file> - <workspace> - Visual Studio Code / Antigravity / Cursor"
             return truncate_clean(parts[parts.len() - 2], 36);
         }
         if parts.len() == 2 {
@@ -303,17 +347,75 @@ pub fn user_idle_secs() -> u32 {
     }
 }
 
-pub fn is_audio_output_active() -> bool {
+fn ensure_com_init() {
     thread_local! {
         static COM_INIT: Cell<bool> = const { Cell::new(false) };
     }
-    unsafe {
-        COM_INIT.with(|init| {
-            if !init.get() {
+    COM_INIT.with(|init| {
+        if !init.get() {
+            unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                init.set(true);
             }
-        });
+            init.set(true);
+        }
+    });
+}
+
+/// Returns PIDs currently producing audible sound via WASAPI per-session enumeration.
+pub fn active_audio_pids() -> HashSet<u32> {
+    let mut out = HashSet::new();
+    ensure_com_init();
+    unsafe {
+        let Ok(enum_dev): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+        let Ok(dev) = enum_dev.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return out;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = dev.Activate(CLSCTX_ALL, None) else {
+            return out;
+        };
+        let Ok(sessions): Result<IAudioSessionEnumerator, _> = mgr.GetSessionEnumerator() else {
+            return out;
+        };
+        let Ok(count) = sessions.GetCount() else {
+            return out;
+        };
+        for i in 0..count {
+            let Ok(ctrl) = sessions.GetSession(i) else {
+                continue;
+            };
+            let Ok(state) = ctrl.GetState() else {
+                continue;
+            };
+            if state != AudioSessionStateActive {
+                continue;
+            }
+            let audible = ctrl
+                .cast::<IAudioMeterInformation>()
+                .ok()
+                .and_then(|m| m.GetPeakValue().ok())
+                .is_none_or(|peak| peak > 0.001);
+            if !audible {
+                continue;
+            }
+            if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                if let Ok(pid) = ctrl2.GetProcessId() {
+                    if pid > 4 {
+                        out.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn is_audio_output_active() -> bool {
+    ensure_com_init();
+    unsafe {
         let Ok(enum_dev): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -351,93 +453,275 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
     }
 }
 
+fn is_shell_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    )
+}
+
+fn is_cloaked_window(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        hr.is_ok() && cloaked != 0
+    }
+}
+
+fn rect_area(r: RECT) -> i64 {
+    let w = i64::from((r.right - r.left).max(0));
+    let h = i64::from((r.bottom - r.top).max(0));
+    w.saturating_mul(h)
+}
+
+fn intersect_area(a: RECT, b: RECT) -> i64 {
+    let w = i64::from((a.right.min(b.right) - a.left.max(b.left)).max(0));
+    let h = i64::from((a.bottom.min(b.bottom) - a.top.max(b.top)).max(0));
+    w.saturating_mul(h)
+}
+
+fn mostly_occluded(target: RECT, above: &[RECT]) -> bool {
+    let total = rect_area(target);
+    if total <= 0 {
+        return true;
+    }
+    for &front in above {
+        if intersect_area(target, front) * 100 >= total * 85 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn sample_foreground(track_window_context: bool, check_media: bool) -> ForegroundSample {
+    sample_desktop_snapshot(track_window_context, check_media, true).foreground
+}
+
+pub fn sample_desktop_snapshot(
+    track_window_context: bool,
+    check_media: bool,
+    filter_os_overlays: bool,
+) -> DesktopActivitySnapshot {
     let idle_secs = user_idle_secs();
+    let audio_pids = active_audio_pids();
     let media_playing = if check_media && idle_secs >= 10 {
-        is_audio_output_active()
+        !audio_pids.is_empty() || is_audio_output_active()
     } else {
-        false
+        !audio_pids.is_empty()
     };
+
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_invalid() {
-            return ForegroundSample {
+        let foreground = if fg.is_invalid() {
+            ForegroundSample {
                 idle_secs,
                 media_playing,
                 is_shell_idle: true,
                 ..Default::default()
+            }
+        } else {
+            let mut cls = [0u16; 64];
+            let cls_len = GetClassNameW(fg, &mut cls);
+            let cls_name = if cls_len > 0 {
+                String::from_utf16_lossy(&cls[..cls_len as usize])
+            } else {
+                String::new()
             };
-        }
-        let mut cls = [0u16; 64];
-        let cls_len = GetClassNameW(fg, &mut cls);
-        if cls_len > 0 {
-            let class_name = String::from_utf16_lossy(&cls[..cls_len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
-                return ForegroundSample {
+            if is_shell_class(&cls_name) {
+                ForegroundSample {
                     hwnd_raw: fg.0 as isize,
                     idle_secs,
                     media_playing,
                     is_shell_idle: true,
                     ..Default::default()
-                };
-            }
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, Some(&mut pid));
-        let mut raw_path = process_image_path(pid).unwrap_or_default();
-        let host_is_uwp_frame = raw_path
-            .rsplit(['\\', '/'])
-            .next()
-            .is_some_and(|n| n.eq_ignore_ascii_case("applicationframehost.exe"));
-        if host_is_uwp_frame {
-            if let Some(child_pid) = unwrap_uwp_child_pid(fg, pid) {
-                if let Some(real_path) = process_image_path(child_pid) {
-                    pid = child_pid;
-                    raw_path = real_path;
+                }
+            } else {
+                let (pid, raw_path) = resolve_window_process(fg);
+                if raw_path.is_empty() || (filter_os_overlays && config::is_system_overlay_exe(&raw_path)) {
+                    ForegroundSample {
+                        hwnd_raw: fg.0 as isize,
+                        pid,
+                        idle_secs,
+                        media_playing,
+                        is_shell_idle: true,
+                        ..Default::default()
+                    }
+                } else {
+                    let app_key = sys::canonical_app_key(&raw_path);
+                    let app_file = sys::dos_device_path(&raw_path).unwrap_or(raw_path);
+                    let app_name = friendly_app_name(&app_file);
+                    let context = if track_window_context {
+                        let mut title_buf = [0u16; 512];
+                        let tlen = GetWindowTextW(fg, &mut title_buf);
+                        if tlen > 0 {
+                            let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+                            extract_window_context(&app_key, &app_name, &title)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let is_fullscreen = is_window_fullscreen(fg);
+                    ForegroundSample {
+                        app_key,
+                        app_name,
+                        app_file,
+                        context,
+                        hwnd_raw: fg.0 as isize,
+                        pid,
+                        idle_secs,
+                        is_fullscreen,
+                        media_playing,
+                        is_shell_idle: false,
+                    }
                 }
             }
+        };
+
+        struct EnumCtx {
+            fg_hwnd: isize,
+            track_ctx: bool,
+            filter_os: bool,
+            audio_pids: HashSet<u32>,
+            above_rects: Vec<RECT>,
+            by_app: HashMap<String, DesktopWindowSample>,
         }
-        if raw_path.is_empty() {
-            return ForegroundSample {
-                hwnd_raw: fg.0 as isize,
-                pid,
-                idle_secs,
-                media_playing,
-                is_shell_idle: true,
-                ..Default::default()
-            };
-        }
-        let app_key = sys::canonical_app_key(&raw_path);
-        let app_file = sys::dos_device_path(&raw_path).unwrap_or(raw_path);
-        let app_name = friendly_app_name(&app_file);
-        let context = if track_window_context {
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
+            let ctx = &mut *(lp.0 as *mut EnumCtx);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return true.into();
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return true.into();
+            }
+            if is_cloaked_window(hwnd) {
+                return true.into();
+            }
+            let mut cls = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls);
+            if cls_len > 0 {
+                let class_name = String::from_utf16_lossy(&cls[..cls_len as usize]);
+                if is_shell_class(&class_name) {
+                    return true.into();
+                }
+            }
             let mut title_buf = [0u16; 512];
-            let tlen = GetWindowTextW(fg, &mut title_buf);
-            if tlen > 0 {
-                let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+            let tlen = GetWindowTextW(hwnd, &mut title_buf);
+            if tlen <= 0 {
+                return true.into();
+            }
+            let is_minimized = IsIconic(hwnd).as_bool();
+            let mut rect = RECT::default();
+            if !is_minimized && GetWindowRect(hwnd, &mut rect).is_err() {
+                return true.into();
+            }
+            if !is_minimized && ((rect.right - rect.left) < 140 || (rect.bottom - rect.top) < 90) {
+                return true.into();
+            }
+            let (pid, raw_path) = resolve_window_process(hwnd);
+            if raw_path.is_empty() || (ctx.filter_os && config::is_system_overlay_exe(&raw_path)) {
+                return true.into();
+            }
+            let app_key = sys::canonical_app_key(&raw_path);
+            let app_file = sys::dos_device_path(&raw_path).unwrap_or(raw_path);
+            let app_name = friendly_app_name(&app_file);
+            let is_foreground = hwnd.0 as isize == ctx.fg_hwnd;
+            let is_visible_split = if is_minimized {
+                false
+            } else {
+                let vis = is_foreground || !mostly_occluded(rect, &ctx.above_rects);
+                ctx.above_rects.push(rect);
+                vis && !is_foreground
+            };
+            let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+            let context = if ctx.track_ctx {
                 extract_window_context(&app_key, &app_name, &title)
             } else {
                 String::new()
+            };
+            let has_active_audio = ctx.audio_pids.contains(&pid);
+
+            let rank = |s: &DesktopWindowSample| -> u8 {
+                if s.is_foreground {
+                    4
+                } else if s.has_active_audio {
+                    3
+                } else if s.is_visible_split {
+                    2
+                } else if !s.is_minimized {
+                    1
+                } else {
+                    0
+                }
+            };
+            let cand = DesktopWindowSample {
+                app_key: app_key.clone(),
+                app_name,
+                app_file,
+                context,
+                pid,
+                hwnd_raw: hwnd.0 as isize,
+                is_foreground,
+                is_minimized,
+                is_visible_split,
+                has_active_audio,
+            };
+            match ctx.by_app.get_mut(&app_key) {
+                Some(existing) => {
+                    let cand_rank = rank(&cand);
+                    let ex_rank = rank(existing);
+                    let audio = existing.has_active_audio || cand.has_active_audio;
+                    if cand_rank > ex_rank || (cand_rank == ex_rank && existing.context.is_empty() && !cand.context.is_empty()) {
+                        *existing = cand;
+                    }
+                    existing.has_active_audio = audio;
+                }
+                None => {
+                    ctx.by_app.insert(app_key, cand);
+                }
             }
-        } else {
-            String::new()
-        };
-        let is_fullscreen = is_window_fullscreen(fg);
-        ForegroundSample {
-            app_key,
-            app_name,
-            app_file,
-            context,
-            hwnd_raw: fg.0 as isize,
-            pid,
-            idle_secs,
-            is_fullscreen,
-            media_playing,
-            is_shell_idle: false,
+            true.into()
         }
+
+        let mut enum_ctx = EnumCtx {
+            fg_hwnd: foreground.hwnd_raw,
+            track_ctx: track_window_context,
+            filter_os: filter_os_overlays,
+            audio_pids,
+            above_rects: Vec::with_capacity(16),
+            by_app: HashMap::with_capacity(16),
+        };
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut enum_ctx as *mut EnumCtx as isize));
+
+        // Merge child/audio-session-owned audio PIDs with matching app if a browser audio helper PID differs from window PID.
+        let mut audio_app_keys: HashSet<String> = HashSet::new();
+        for &apid in &enum_ctx.audio_pids {
+            if let Some(raw_path) = process_image_path(apid) {
+                if !raw_path.is_empty() {
+                    audio_app_keys.insert(sys::canonical_app_key(&raw_path));
+                }
+            }
+        }
+        let mut windows: Vec<DesktopWindowSample> = enum_ctx.by_app.into_values().collect();
+        for w in &mut windows {
+            if !w.has_active_audio && audio_app_keys.contains(&w.app_key) {
+                w.has_active_audio = true;
+            }
+        }
+        DesktopActivitySnapshot { foreground, windows }
     }
 }
 
@@ -498,9 +782,26 @@ mod tests {
             extract_window_context(
                 r"c:\program files\google\chrome\application\chrome.exe",
                 "Google Chrome",
+                "Home / X - Google Chrome"
+            ),
+            "X / Twitter"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Google Chrome",
                 "New Tab - Google Chrome"
             ),
             "New Tab"
         );
+    }
+
+    #[test]
+    fn occlusion_detects_covered_vs_split_windows() {
+        let left_half = RECT { left: 0, top: 0, right: 960, bottom: 1040 };
+        let right_half = RECT { left: 960, top: 0, right: 1920, bottom: 1040 };
+        let maximized = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert!(!mostly_occluded(right_half, &[left_half]));
+        assert!(mostly_occluded(left_half, &[maximized]));
     }
 }
