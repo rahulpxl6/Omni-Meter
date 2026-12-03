@@ -323,6 +323,13 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             active_secs INTEGER NOT NULL DEFAULT 0,
             switches INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(day, app, context)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS context_focus_hour(
+            ts INTEGER NOT NULL,
+            app INTEGER NOT NULL,
+            context TEXT NOT NULL,
+            active_secs INTEGER NOT NULL DEFAULT 0,
+            switches INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(ts, app, context)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS meta(
             k TEXT PRIMARY KEY,
             v TEXT NOT NULL);",
@@ -457,9 +464,18 @@ fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<
            switches=switches+excluded.switches",
         params![dst_id, src_id],
     )?;
+    tx.execute(
+        "INSERT INTO context_focus_hour(ts,app,context,active_secs,switches)
+         SELECT ts,?1,context,active_secs,switches FROM context_focus_hour WHERE app=?2
+         ON CONFLICT(ts,app,context) DO UPDATE SET
+           active_secs=active_secs+excluded.active_secs,
+           switches=switches+excluded.switches",
+        params![dst_id, src_id],
+    )?;
     tx.execute("DELETE FROM app_focus_hour WHERE app=?1", [src_id])?;
     tx.execute("DELETE FROM app_focus_day WHERE app=?1", [src_id])?;
     tx.execute("DELETE FROM context_focus_day WHERE app=?1", [src_id])?;
+    tx.execute("DELETE FROM context_focus_hour WHERE app=?1", [src_id])?;
     tx.execute("DELETE FROM app WHERE id=?1", [src_id])?;
     Ok(())
 }
@@ -841,6 +857,13 @@ fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
                active_secs=active_secs+excluded.active_secs,
                switches=switches+excluded.switches",
         )?;
+        let mut st_cfh = tx.prepare_cached(
+            "INSERT INTO context_focus_hour(ts,app,context,active_secs,switches)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(ts,app,context) DO UPDATE SET
+               active_secs=active_secs+excluded.active_secs,
+               switches=switches+excluded.switches",
+        )?;
         for a in f.apps.iter().filter(|a| {
             a.active_secs > 0
                 || a.visible_secs > 0
@@ -875,6 +898,13 @@ fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
             let id = resolve_app_id(&mut st_find, &mut st_ins, &c.app_key, &c.app_name, &c.app_file)?;
             st_cfd.execute(params![
                 f.day,
+                id,
+                &c.context,
+                c.active_secs as i64,
+                c.switches as i64,
+            ])?;
+            st_cfh.execute(params![
+                f.hour,
                 id,
                 &c.context,
                 c.active_secs as i64,
@@ -917,6 +947,7 @@ pub fn prune(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
     removed += c.execute("DELETE FROM focus_day WHERE day < ?1", params![cutoff_day])?;
     removed += c.execute("DELETE FROM app_focus_day WHERE day < ?1", params![cutoff_day])?;
     removed += c.execute("DELETE FROM context_focus_day WHERE day < ?1", params![cutoff_day])?;
+    removed += c.execute("DELETE FROM context_focus_hour WHERE ts < ?1", params![cutoff])?;
     let _ = c.execute(
         "DELETE FROM app WHERE id NOT IN (
             SELECT DISTINCT app FROM app_day
@@ -928,6 +959,8 @@ pub fn prune(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
             SELECT DISTINCT app FROM app_focus_hour
             UNION
             SELECT DISTINCT app FROM context_focus_day
+            UNION
+            SELECT DISTINCT app FROM context_focus_hour
         )",
         [],
     );
@@ -947,6 +980,7 @@ pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
          DELETE FROM app_focus_hour;
          DELETE FROM app_focus_day;
          DELETE FROM context_focus_day;
+         DELETE FROM context_focus_hour;
          DELETE FROM app;
          DELETE FROM committed_bucket;
          DELETE FROM alert_events;
@@ -1058,7 +1092,7 @@ fn restore_archive(
         tx.execute_batch(
             "DELETE FROM minute; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day;
              DELETE FROM focus_hour; DELETE FROM focus_day; DELETE FROM app_focus_hour;
-             DELETE FROM app_focus_day; DELETE FROM context_focus_day; DELETE FROM app;",
+             DELETE FROM app_focus_day; DELETE FROM context_focus_day; DELETE FROM context_focus_hour; DELETE FROM app;",
         )?;
     }
     let occupied: std::collections::HashSet<String> = tx.prepare(
@@ -1138,6 +1172,11 @@ fn restore_archive(
             "day,app,context,active_secs,switches",
             "",
         ),
+        (
+            "context_focus_hour",
+            "ts,app,context,active_secs,switches",
+            "",
+        ),
     ] {
         if table == "minute_samples" && !extended {
             continue;
@@ -1152,7 +1191,7 @@ fn restore_archive(
         if !table_exists {
             continue;
         }
-        let app_table = table.starts_with("app_") || table == "context_focus_day";
+        let app_table = table.starts_with("app_") || table.starts_with("context_focus_");
         if app_table && !has_apps && !v2 {
             continue;
         }
@@ -2065,17 +2104,16 @@ pub fn focus_apps_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64
     rows
 }
 
-pub fn focus_contexts_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<ContextFocusRow> {
-    let Ok(mut st) = c.prepare(
-        "SELECT a.key, a.name, a.file, c.context, SUM(c.active_secs), SUM(c.switches)
-         FROM context_focus_day c JOIN app a ON a.id = c.app
-         WHERE c.day >= ?1 AND c.day <= ?2
-         GROUP BY c.app, c.context",
-    ) else {
+fn collect_context_focus_rows(
+    c: &Connection,
+    sql: &str,
+    bind: impl rusqlite::Params,
+) -> Vec<ContextFocusRow> {
+    let Ok(mut st) = c.prepare(sql) else {
         return Vec::new();
     };
     let mut rows: Vec<ContextFocusRow> = st
-        .query_map(params![from_day, to_day], |r| {
+        .query_map(bind, |r| {
             Ok(ContextFocusRow {
                 app_key: r.get(0)?,
                 app_name: r.get(1)?,
@@ -2089,6 +2127,28 @@ pub fn focus_contexts_between(c: &Connection, from_day: &str, to_day: &str) -> V
         .unwrap_or_default();
     rows.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| a.context.cmp(&b.context)));
     rows
+}
+
+pub fn focus_contexts_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<ContextFocusRow> {
+    collect_context_focus_rows(
+        c,
+        "SELECT a.key, a.name, a.file, c.context, SUM(c.active_secs), SUM(c.switches)
+         FROM context_focus_day c JOIN app a ON a.id = c.app
+         WHERE c.day >= ?1 AND c.day <= ?2
+         GROUP BY c.app, c.context",
+        params![from_day, to_day],
+    )
+}
+
+pub fn focus_contexts_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64) -> Vec<ContextFocusRow> {
+    collect_context_focus_rows(
+        c,
+        "SELECT a.key, a.name, a.file, c.context, SUM(c.active_secs), SUM(c.switches)
+         FROM context_focus_hour c JOIN app a ON a.id = c.app
+         WHERE c.ts >= ?1 AND c.ts <= ?2
+         GROUP BY c.app, c.context",
+        params![first_hour_ts, last_hour_ts],
+    )
 }
 
 /// Returns daily `(day, active_secs, battery_secs, net_rx, net_tx)` for one app over recent days.
@@ -2789,6 +2849,11 @@ mod tests {
         let hr_apps = focus_apps_for_hour(&c, hour, hour);
         assert_eq!(hr_apps.len(), 1);
         assert_eq!(hr_apps[0].active_secs, 900);
+
+        let hr_ctxs = focus_contexts_for_hour(&c, hour, hour);
+        assert_eq!(hr_ctxs.len(), 2);
+        assert_eq!((hr_ctxs[0].context.as_str(), hr_ctxs[0].active_secs), ("GitHub", 600));
+        assert!(focus_contexts_for_hour(&c, hour + 3600, hour + 3600).is_empty());
 
         let today_map = today_app_focus_map(&c, "2026-12-03");
         assert_eq!(today_map.get(r"c:\program files\brave\brave.exe"), Some(&900));

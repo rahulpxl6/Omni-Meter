@@ -1,6 +1,6 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
-use crate::pages::pick_save_csv_path;
+use crate::pages::{category_color, pick_save_csv_path};
 use crate::{hairline_panel, inset_well, meta_chip, page_header, page_spacing, HistScale, OmniStudio, STUDIO_CONTENT_MAX};
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
@@ -12,7 +12,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, hsla, px, AnyElement, ClipboardItem, Context, Hsla, IntoElement, MouseButton,
+    div, px, AnyElement, ClipboardItem, Context, Hsla, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, ScrollEvent, Styled,
 };
 use omnimeter_core::config::{self, AppCategory, AppLimitRule, LimitAction, ProductivityTier};
@@ -21,10 +21,6 @@ use omnimeter_ipc::control::ControlCommand;
 use omnimeter_ipc::shm::{AppActivityState, StudioPage};
 use omnimeter_storage as tsdb;
 use std::collections::{BTreeMap, HashMap};
-
-fn category_color(cat: AppCategory, is_dark: bool) -> Hsla {
-    hsla(cat.hue(), 0.72, if is_dark { 0.64 } else { 0.44 }, 1.0)
-}
 
 fn state_badge_color(state: AppActivityState, cx: &Context<OmniStudio>) -> Hsla {
     match state {
@@ -838,7 +834,7 @@ impl OmniStudio {
             .collect();
         let active_apps: &[tsdb::AppFocusRow] = &clean_apps;
         let active_contexts: Vec<tsdb::ContextFocusRow> = if showing_hour {
-            Vec::new()
+            normalize_and_merge_contexts(&self.st_hour_contexts, &self.cfg.wellbeing)
         } else {
             normalize_and_merge_contexts(&self.st_contexts, &self.cfg.wellbeing)
         };
@@ -1180,6 +1176,7 @@ impl OmniStudio {
         // Category Breakdown + Day Rhythm Card
         let cat_panel = hairline_panel(cx)
             .min_w_0()
+            .when(vw >= 940.0, |p| p.h_full().min_h(px(450.)))
             .p_4()
             .gap_3()
             .child(
@@ -1297,6 +1294,7 @@ impl OmniStudio {
             .when(cats.is_empty(), |p| {
                 p.child(
                     div()
+                        .flex_1()
                         .py_3()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
@@ -1307,6 +1305,7 @@ impl OmniStudio {
                 p.child(
                     v_flex()
                         .w_full()
+                        .flex_1()
                         .gap_2()
                         .children(cats.iter().enumerate().map(|(ci, &(cat, secs, cnt))| {
                             let pct = (secs as f32 / cats_total as f32 * 100.0).clamp(0.0, 100.0);
@@ -1377,7 +1376,7 @@ impl OmniStudio {
                 p.child(
                     v_flex()
                         .pt_2()
-                        .mt_1()
+                        .mt_auto()
                         .border_t_1()
                         .border_color(hairline)
                         .gap_2()
@@ -1464,6 +1463,7 @@ impl OmniStudio {
 
         let apps_panel = hairline_panel(cx)
             .min_w_0()
+            .when(vw >= 940.0, |p| p.h_full().min_h(px(450.)))
             .p_4()
             .gap_3()
             .overflow_hidden()
@@ -1572,7 +1572,9 @@ impl OmniStudio {
                     })
                     .when(state_apps.is_empty(), |p| {
                         p.child(
-                            div()
+                            v_flex()
+                                .flex_1()
+                                .justify_center()
                                 .py_4()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
@@ -1777,8 +1779,9 @@ impl OmniStudio {
                             div()
                                 .relative()
                                 .w_full()
+                                .when(!needs_scroll, |d| d.flex_1())
                                 .when(needs_scroll, |d| {
-                                    d.h(px(352.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                                    d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                         cx.stop_propagation();
                                     }))
                                 })
@@ -1937,12 +1940,35 @@ impl OmniStudio {
                     })
                     .child(ctx_toolbar)
                     .when(filtered_contexts.is_empty(), |p| {
+                        let hourly_unrecorded = showing_hour
+                            && self.cfg.wellbeing.track_window_context
+                            && self.st_category_filter.is_none()
+                            && self.st_ctx_app_filter.is_none();
                         p.child(
-                            div()
-                                .py_4()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("No matching websites or editor workspaces for this filter."),
+                            v_flex()
+                                .flex_1()
+                                .justify_center()
+                                .py_6()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if hourly_unrecorded {
+                                            "No website or workspace rows saved for this hour."
+                                        } else {
+                                            "No matching websites or editor workspaces for this filter."
+                                        }),
+                                )
+                                .when(hourly_unrecorded, |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground.opacity(0.82))
+                                            .child("Per-hour site & workspace activity is recorded for new and ongoing hours; earlier hours keep daily context totals."),
+                                    )
+                                }),
                         )
                     })
                     .when(!filtered_contexts.is_empty(), |p| {
@@ -2226,8 +2252,9 @@ impl OmniStudio {
                             div()
                                 .relative()
                                 .w_full()
+                                .when(!needs_scroll, |d| d.flex_1())
                                 .when(needs_scroll, |d| {
-                                    d.h(px(352.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                                    d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                         cx.stop_propagation();
                                     }))
                                 })
@@ -2548,6 +2575,7 @@ impl OmniStudio {
                             this.st_scale = s;
                             this.st_pinned_hour = None;
                             this.st_hour_apps.clear();
+                            this.st_hour_contexts.clear();
                             this.st_apps_scroll.reset();
                             this.reload_screentime_async(cx);
                             cx.notify();
@@ -2602,6 +2630,7 @@ impl OmniStudio {
                                                 };
                                                 this.st_pinned_hour = None;
                                                 this.st_hour_apps.clear();
+                                                this.st_hour_contexts.clear();
                                                 this.st_apps_scroll.reset();
                                                 this.reload_screentime_async(cx);
                                                 cx.notify();
@@ -2640,6 +2669,7 @@ impl OmniStudio {
                                                 this.st_anchor = cand.min(now);
                                                 this.st_pinned_hour = None;
                                                 this.st_hour_apps.clear();
+                                                this.st_hour_contexts.clear();
                                                 this.st_apps_scroll.reset();
                                                 this.reload_screentime_async(cx);
                                                 cx.notify();
@@ -2656,6 +2686,8 @@ impl OmniStudio {
                                         this.st_scale = HistScale::Day;
                                         this.st_anchor = Local::now().date_naive();
                                         this.st_pinned_hour = None;
+                                        this.st_hour_apps.clear();
+                                        this.st_hour_contexts.clear();
                                         this.st_apps_scroll.reset();
                                         this.reload_screentime_async(cx);
                                         cx.notify();
@@ -2979,6 +3011,7 @@ impl OmniStudio {
                                             .child(Button::new("st-clear-pin").xsmall().ghost().label("Clear").on_click(cx.listener(|this, _, _, cx| {
                                                 this.st_pinned_hour = None;
                                                 this.st_hour_apps.clear();
+                                                this.st_hour_contexts.clear();
                                                 cx.notify();
                                             })))
                                     }),
@@ -3080,12 +3113,13 @@ impl OmniStudio {
                     })
             });
 
-        // Lower Stage: Categories + Calendar (left) & Top Apps / Sites (right)
+        // Lower Stage: Categories (left) & Top Apps / Sites (right), plus full-width Calendar below in Month view
         let cal_card = if self.st_scale == HistScale::Month {
             let compact_cal = vw < 720.0;
             let dense_cal = vw < 480.0;
             Some(
                 hairline_panel(cx)
+                    .w_full()
                     .p(if dense_cal { px(12.) } else { px(16.) })
                     .gap_3()
                     .child(
@@ -3157,6 +3191,7 @@ impl OmniStudio {
                                             this.st_scale = HistScale::Day;
                                             this.st_pinned_hour = None;
                                             this.st_hour_apps.clear();
+                                            this.st_hour_contexts.clear();
                                             this.st_apps_scroll.reset();
                                             this.reload_screentime_async(cx);
                                             cx.notify();
@@ -3182,13 +3217,6 @@ impl OmniStudio {
             None
         };
 
-        let left_col = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(gap)
-            .child(cat_panel)
-            .when_some(cal_card, |col, cal| col.child(cal));
-
         if let Some(inspector) = app_inspector_panel {
             root = root.child(inspector);
         }
@@ -3197,13 +3225,17 @@ impl OmniStudio {
             root = root.child(
                 h_flex()
                     .w_full()
-                    .items_start()
+                    .items_stretch()
                     .gap(gap)
-                    .child(div().w(px((vw * 0.34).clamp(270., 380.))).flex_shrink_0().child(left_col))
-                    .child(div().flex_1().min_w_0().child(apps_panel)),
+                    .child(cat_panel.w(px((vw * 0.34).clamp(270., 380.))).flex_shrink_0())
+                    .child(apps_panel.flex_1().min_w_0()),
             );
         } else {
-            root = root.child(left_col).child(apps_panel);
+            root = root.child(cat_panel).child(apps_panel);
+        }
+
+        if let Some(cal) = cal_card {
+            root = root.child(cal);
         }
 
         root.into_any_element()

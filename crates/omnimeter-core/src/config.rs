@@ -770,7 +770,8 @@ impl AppCategory {
                 | "docker desktop.exe" | "githubdesktop.exe" | "fork.exe" | "sourcetree.exe"
                 | "pgadmin4.exe" | "cargo.exe" | "rustc.exe" | "node.exe" | "python.exe"
                 | "python3.exe" | "go.exe" | "git.exe" | "gh.exe" | "wsl.exe" | "ubuntu.exe"
-        ) || path_low.contains("jetbrains")
+        ) || exe.starts_with("language_server")
+            || path_low.contains("jetbrains")
             || path_low.contains("microsoft vs code")
             || low_name.contains("visual studio")
             || low_name.contains("android studio")
@@ -879,6 +880,8 @@ impl AppCategory {
                 | "startmenuexperiencehost.exe" | "lockapp.exe" | "hwinfo64.exe"
                 | "msi afterburner.exe" | "nvidia app.exe" | "lenovovantage.exe"
                 | "armourycrate.exe" | "logioptionsplus.exe" | "lghub.exe"
+                | "svchost.exe" | "msedgewebview2.exe" | "speedtest.exe"
+                | "omnimeter-service.exe" | "system"
         ) || low_name.contains("windows security")
             || low_name.contains("task manager")
             || low_name.contains("powertoys")
@@ -1264,6 +1267,12 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         "mpc-hc64.exe" => Some("MPC-HC"),
         "omnimeter-studio.exe" => Some("OmniMeter Studio"),
         "omnimeter.exe" => Some("OmniMeter Agent"),
+        "omnimeter-service.exe" => Some("OmniMeter Telemetry Service"),
+        "svchost.exe" => Some("Windows Service Host"),
+        "system" => Some("Windows Kernel & System"),
+        "msedgewebview2.exe" => Some("Edge WebView2"),
+        "speedtest.exe" => Some("Speedtest CLI"),
+        "language_server.exe" | "language_server_windows_x64.exe" => Some("Language Server"),
         "winword.exe" => Some("Microsoft Word"),
         "excel.exe" => Some("Microsoft Excel"),
         "powerpnt.exe" => Some("PowerPoint"),

@@ -17,7 +17,8 @@ use chrono::Local;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, hsla, px, App, Div, ElementId, ParentElement, Styled};
+use gpui_kit::{div, hsla, px, App, Div, ElementId, Hsla, ParentElement, Styled};
+use omnimeter_core::config::AppCategory;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
@@ -35,6 +36,10 @@ pub(crate) enum SettingsSection {
     Wellbeing,
     Quotas,
     Maintenance,
+}
+
+pub(super) fn category_color(cat: AppCategory, is_dark: bool) -> Hsla {
+    hsla(cat.hue(), 0.72, if is_dark { 0.64 } else { 0.44 }, 1.0)
 }
 
 pub(super) fn studio_switch(id: impl Into<ElementId>, checked: bool, cx: &App) -> Switch {

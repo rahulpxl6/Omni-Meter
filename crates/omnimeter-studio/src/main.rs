@@ -1187,11 +1187,14 @@ pub(crate) struct OmniStudio {
     pub(crate) hist_db_today: (String, u64, u64),
     pub(crate) hist_refreshed_at: Instant,
     pub(crate) hist_apps: Vec<AppHistoryRow>,
+    pub(crate) hist_apps_tab: usize,
+    pub(crate) hist_category_filter: Option<config::AppCategory>,
     captured_period_bytes: u64,
     pub(crate) st_scale: HistScale,
     pub(crate) st_anchor: NaiveDate,
     pub(crate) st_pinned_hour: Option<u32>,
     pub(crate) st_hour_apps: Vec<tsdb::AppFocusRow>,
+    pub(crate) st_hour_contexts: Vec<tsdb::ContextFocusRow>,
     pub(crate) st_selected_app: Option<(String, String)>,
     pub(crate) st_selected_context: Option<String>,
     pub(crate) st_app_series: Vec<(String, u64, u64, u64, u64)>,
@@ -1744,11 +1747,14 @@ impl OmniStudio {
             hist_db_today: (String::new(), 0, 0),
             hist_refreshed_at: Instant::now() - Duration::from_secs(60),
             hist_apps: Vec::new(),
+            hist_apps_tab: 0,
+            hist_category_filter: None,
             captured_period_bytes: 0,
             st_scale: HistScale::Day,
             st_anchor: Local::now().date_naive(),
             st_pinned_hour: None,
             st_hour_apps: Vec::new(),
+            st_hour_contexts: Vec::new(),
             st_selected_app: None,
             st_selected_context: None,
             st_app_series: Vec::new(),
@@ -3892,7 +3898,7 @@ impl OmniStudio {
                         apps.sort_by_key(|app| std::cmp::Reverse(app.total()));
                     }
                     let captured: u64 = apps.iter().map(|app| app.total()).sum();
-                    apps.truncate(20);
+                    apps.truncate(40);
                     let hour_apps = pinned_hour.map(|hr| query_hour_apps_from_conn(&db, anchor, hr, exclude_lan));
                     let app_series = selected_app_key.as_deref().map(|key| tsdb::app_history_series(&db, key, 30));
                     let focus_map = load_today_app_focus_map();
@@ -3933,6 +3939,7 @@ impl OmniStudio {
                     if self.st_pinned_hour == Some(hr) {
                         self.st_pinned_hour = None;
                         self.st_hour_apps.clear();
+                        self.st_hour_contexts.clear();
                     } else {
                         self.st_pinned_hour = Some(hr);
                         self.load_st_hour_apps_async(self.st_anchor, hr, cx);
@@ -3947,6 +3954,7 @@ impl OmniStudio {
                     self.st_scale = HistScale::Day;
                     self.st_pinned_hour = None;
                     self.st_hour_apps.clear();
+                    self.st_hour_contexts.clear();
                     self.st_apps_scroll.reset();
                     self.reload_screentime_async(cx);
                     cx.notify();
@@ -3958,6 +3966,7 @@ impl OmniStudio {
                     self.st_scale = HistScale::Month;
                     self.st_pinned_hour = None;
                     self.st_hour_apps.clear();
+                    self.st_hour_contexts.clear();
                     self.st_apps_scroll.reset();
                     self.reload_screentime_async(cx);
                     cx.notify();
@@ -3970,6 +3979,7 @@ impl OmniStudio {
                         self.st_scale = HistScale::Year;
                         self.st_pinned_hour = None;
                         self.st_hour_apps.clear();
+                        self.st_hour_contexts.clear();
                         self.st_apps_scroll.reset();
                         self.reload_screentime_async(cx);
                         cx.notify();
@@ -3985,10 +3995,15 @@ impl OmniStudio {
         };
         let last_ts = first_ts + 3599;
         cx.spawn(async move |this, cx| {
-            let apps = cx
+            let (apps, ctxs) = cx
                 .background_spawn(async move {
                     tsdb::open_readonly(&config::db_path())
-                        .map(|db| tsdb::focus_apps_for_hour(&db, first_ts, last_ts))
+                        .map(|db| {
+                            (
+                                tsdb::focus_apps_for_hour(&db, first_ts, last_ts),
+                                tsdb::focus_contexts_for_hour(&db, first_ts, last_ts),
+                            )
+                        })
                         .unwrap_or_default()
                 })
                 .await;
@@ -3998,6 +4013,7 @@ impl OmniStudio {
                     && this.st_pinned_hour == Some(hour)
                 {
                     this.st_hour_apps = apps;
+                    this.st_hour_contexts = ctxs;
                     cx.notify();
                 }
             });
@@ -4029,6 +4045,8 @@ impl OmniStudio {
         self.st_scale = HistScale::Day;
         self.st_anchor = Local::now().date_naive();
         self.st_pinned_hour = None;
+        self.st_hour_apps.clear();
+        self.st_hour_contexts.clear();
         self.st_apps_tab = 0;
         self.navigate_to_page(StudioPage::ScreenTime, cx);
         self.load_st_app_series_async(app_key, app_name, cx);
@@ -4168,9 +4186,12 @@ impl OmniStudio {
                     apps.truncate(40);
                     let mut contexts = tsdb::focus_contexts_between(&db, &from, &to);
                     contexts.truncate(40);
-                    let hour_apps = pinned_hour.and_then(|hr| {
+                    let hour_pair = pinned_hour.and_then(|hr| {
                         let first_ts = anchor.and_hms_opt(hr.min(23), 0, 0)?.and_local_timezone(Local).earliest()?.timestamp();
-                        Some(tsdb::focus_apps_for_hour(&db, first_ts, first_ts + 3599))
+                        Some((
+                            tsdb::focus_apps_for_hour(&db, first_ts, first_ts + 3599),
+                            tsdb::focus_contexts_for_hour(&db, first_ts, first_ts + 3599),
+                        ))
                     });
                     let app_series = selected_app_key
                         .as_deref()
@@ -4187,7 +4208,7 @@ impl OmniStudio {
                             today_db.visible_secs,
                             today_db.bg_work_secs,
                         ),
-                        hour_apps,
+                        hour_pair,
                         app_series,
                     )
                 })
@@ -4199,8 +4220,9 @@ impl OmniStudio {
                 this.st_apps = res.2;
                 this.st_contexts = res.3;
                 this.st_db_today = res.4;
-                if let Some(hour_apps) = res.5 {
+                if let Some((hour_apps, hour_ctxs)) = res.5 {
                     this.st_hour_apps = hour_apps;
+                    this.st_hour_contexts = hour_ctxs;
                 }
                 if let Some(series) = res.6 {
                     if this.st_selected_app.is_some() {
@@ -4302,7 +4324,7 @@ impl OmniStudio {
             self.hist_apps.sort_by_key(|app| std::cmp::Reverse(app.total()));
         }
         self.captured_period_bytes = self.hist_apps.iter().map(|app| app.total()).sum();
-        self.hist_apps.truncate(20);
+        self.hist_apps.truncate(40);
         if self.hist_scale == HistScale::Day {
             if let Some(hr) = self.hist_pinned_hour {
                 self.hist_hour_apps = query_hour_apps_from_conn(&db, self.hist_anchor, hr, self.cfg.exclude_lan_from_app_history);

@@ -1,6 +1,6 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
-use crate::pages::pick_save_csv_path;
+use crate::pages::{category_color, pick_save_csv_path};
 use crate::{
     hairline_panel, inset_well, meta_chip, page_header, page_spacing, HistScale, HistoryMetric,
     OmniStudio, STUDIO_CONTENT_MAX,
@@ -14,13 +14,14 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, ClipboardItem, Context, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    ScrollEvent, Styled,
+    div, px, AnyElement, ClipboardItem, Context, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, ScrollEvent, Styled,
 };
-use omnimeter_core::config;
+use omnimeter_core::config::{self, AppCategory};
 use omnimeter_core::format;
 use omnimeter_ipc::control::{self, ControlCommand};
 use omnimeter_storage as tsdb;
+use std::collections::{HashMap, HashSet};
 
 fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str, use_24h: bool) -> (String, String) {
     match scale {
@@ -59,6 +60,144 @@ struct HistBarPoint {
     v1: u64,
     v2: u64,
     extra: String,
+}
+
+#[derive(Clone, Debug)]
+struct HistoryAppEntry {
+    row: tsdb::AppHistoryRow,
+    display_name: String,
+    category: AppCategory,
+    today_focus_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryCategoryRow {
+    category: AppCategory,
+    rx: u64,
+    tx: u64,
+    disk_read: u64,
+    disk_write: u64,
+    app_count: usize,
+}
+
+impl HistoryCategoryRow {
+    fn total(&self) -> u64 {
+        self.rx.saturating_add(self.tx)
+    }
+
+    fn disk_total(&self) -> u64 {
+        self.disk_read.saturating_add(self.disk_write)
+    }
+}
+
+fn exe_basename_lower(key: &str, file: &str, name: &str) -> String {
+    let source = if !key.is_empty() {
+        key
+    } else if !file.is_empty() {
+        file
+    } else {
+        name
+    };
+    source
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(source)
+        .to_ascii_lowercase()
+}
+
+fn lookup_app_focus_secs(today_focus: &HashMap<String, u64>, key: &str) -> u64 {
+    let norm = crate::app_icons::dos_device_path(key)
+        .unwrap_or_else(|| key.to_string())
+        .to_ascii_lowercase();
+    today_focus.get(&norm).copied().unwrap_or(0)
+}
+
+fn merge_history_apps(
+    rows: &[tsdb::AppHistoryRow],
+    wellbeing: &config::WellbeingConfig,
+    today_focus: &HashMap<String, u64>,
+) -> Vec<HistoryAppEntry> {
+    let mut merged: Vec<HistoryAppEntry> = Vec::with_capacity(rows.len());
+    let mut by_identity: HashMap<(String, String), usize> = HashMap::with_capacity(rows.len());
+    let mut seen_focus_keys: HashSet<String> = HashSet::with_capacity(rows.len());
+
+    for a in rows {
+        let display_name = config::friendly_app_name(&a.key, &a.name);
+        let exe = exe_basename_lower(&a.key, &a.file, &a.name);
+        let identity = (display_name.to_ascii_lowercase(), exe);
+        let focus_norm = crate::app_icons::dos_device_path(&a.key)
+            .unwrap_or_else(|| a.key.clone())
+            .to_ascii_lowercase();
+        let focus_secs = if seen_focus_keys.insert(focus_norm) {
+            lookup_app_focus_secs(today_focus, &a.key)
+        } else {
+            0
+        };
+
+        if let Some(&idx) = by_identity.get(&identity) {
+            let entry = &mut merged[idx];
+            if a.total() > entry.row.total() {
+                entry.row.key = a.key.clone();
+                if !a.file.is_empty() {
+                    entry.row.file = a.file.clone();
+                }
+            } else if entry.row.file.is_empty() && !a.file.is_empty() {
+                entry.row.file = a.file.clone();
+            }
+            entry.row.rx = entry.row.rx.saturating_add(a.rx);
+            entry.row.tx = entry.row.tx.saturating_add(a.tx);
+            entry.row.wan_rx = entry.row.wan_rx.saturating_add(a.wan_rx);
+            entry.row.wan_tx = entry.row.wan_tx.saturating_add(a.wan_tx);
+            entry.row.disk_read = entry.row.disk_read.saturating_add(a.disk_read);
+            entry.row.disk_write = entry.row.disk_write.saturating_add(a.disk_write);
+            entry.today_focus_secs = entry.today_focus_secs.saturating_add(focus_secs);
+        } else {
+            let idx = merged.len();
+            let category = wellbeing.category_for(&a.key, &display_name);
+            by_identity.insert(identity, idx);
+            merged.push(HistoryAppEntry {
+                row: a.clone(),
+                display_name,
+                category,
+                today_focus_secs: focus_secs,
+            });
+        }
+    }
+
+    merged.sort_by(|a, b| {
+        b.row
+            .total()
+            .cmp(&a.row.total())
+            .then_with(|| b.today_focus_secs.cmp(&a.today_focus_secs))
+            .then_with(|| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()))
+    });
+    merged
+}
+
+fn aggregate_history_categories(entries: &[HistoryAppEntry]) -> Vec<HistoryCategoryRow> {
+    let mut buckets: HashMap<AppCategory, HistoryCategoryRow> = HashMap::new();
+    for e in entries {
+        let b = buckets.entry(e.category).or_insert_with(|| HistoryCategoryRow {
+            category: e.category,
+            rx: 0,
+            tx: 0,
+            disk_read: 0,
+            disk_write: 0,
+            app_count: 0,
+        });
+        b.rx = b.rx.saturating_add(e.row.rx);
+        b.tx = b.tx.saturating_add(e.row.tx);
+        b.disk_read = b.disk_read.saturating_add(e.row.disk_read);
+        b.disk_write = b.disk_write.saturating_add(e.row.disk_write);
+        b.app_count += 1;
+    }
+    let mut out: Vec<HistoryCategoryRow> = buckets.into_values().collect();
+    out.sort_by(|a, b| {
+        b.total()
+            .cmp(&a.total())
+            .then_with(|| a.category.label().cmp(b.category.label()))
+    });
+    out
 }
 
 fn today_live_delta(
@@ -665,23 +804,41 @@ impl OmniStudio {
                     }),
             );
 
+        let is_dark = cx.theme().background.l < 0.5;
         let showing_hour = self.hist_scale == HistScale::Day && self.hist_pinned_hour.is_some();
-        let active_apps: &[tsdb::AppHistoryRow] = if showing_hour {
+        let raw_apps: &[tsdb::AppHistoryRow] = if showing_hour {
             &self.hist_hour_apps
         } else {
             &self.hist_apps
         };
-        let apps_period_bytes: u64 = if showing_hour {
-            active_apps.iter().map(|a| a.total()).sum()
+        let merged_entries = merge_history_apps(raw_apps, &self.cfg.wellbeing, &self.today_app_focus);
+        let cat_rows = aggregate_history_categories(&merged_entries);
+        let filtered_entries: Vec<&HistoryAppEntry> = merged_entries
+            .iter()
+            .filter(|e| self.hist_category_filter.is_none_or(|c| e.category == c))
+            .collect();
+        let apps_period_bytes: u64 = if showing_hour || self.hist_category_filter.is_some() {
+            filtered_entries.iter().map(|e| e.row.total()).sum()
         } else {
             self.captured_period_bytes
+                .max(merged_entries.iter().map(|e| e.row.total()).sum())
         };
+        let tab_ix = self.hist_apps_tab.min(1);
+        let visible_count = if tab_ix == 1 {
+            cat_rows.len()
+        } else {
+            filtered_entries.len()
+        };
+        let needs_scroll = visible_count > 7;
+        let equalize_month = self.hist_scale == HistScale::Month && vw >= 910.0;
+
         let apps_section = hairline_panel(cx)
             .min_w_0()
+            .when(equalize_month, |p| p.h_full().min_h(px(450.)))
             .p_4()
             .gap_3()
             .overflow_hidden()
-            .when(active_apps.len() > 7, |p| {
+            .when(needs_scroll, |p| {
                 p.on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                     cx.stop_propagation();
                 }))
@@ -697,15 +854,26 @@ impl OmniStudio {
                     .border_color(hairline)
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(
-                                if let Some(hr) = self.hist_pinned_hour.filter(|_| showing_hour) {
-                                    format!("Top apps · {}", format::clock_hour_point(hr, use_24h))
-                                } else {
-                                    "Top apps".into()
-                                }
-                            ))
+                            .flex_wrap()
+                            .child(
+                                TabBar::new("hist-apps-mode")
+                                    .segmented()
+                                    .xsmall()
+                                    .selected_index(tab_ix)
+                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                        this.hist_apps_tab = (*ix).min(1);
+                                        this.hist_apps_scroll.reset();
+                                        cx.notify();
+                                    }))
+                                    .child(Tab::new().label(if let Some(hr) = self.hist_pinned_hour.filter(|_| showing_hour) {
+                                        format!("Top Apps · {}", format::clock_hour_point(hr, use_24h))
+                                    } else {
+                                        "Top Apps".into()
+                                    }))
+                                    .child(Tab::new().label(format!("Categories ({})", cat_rows.len()))),
+                            )
                             .child(
                                 div()
                                     .id("hist-top-apps-info")
@@ -713,7 +881,7 @@ impl OmniStudio {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(Icon::new(IconName::Info).small())
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("Share of captured app traffic. Click an hour bar in Day view to isolate that hour, click a row for its 30-day trend, or click ↗ to inspect live processes.").build(window, cx)
+                                        Tooltip::new("Share of captured app traffic. Click an hour bar in Day view to isolate that hour, click a row for its 30-day trend, click Categories to filter by type, or click ↗ to inspect live processes.").build(window, cx)
                                     }),
                             ),
                     )
@@ -721,18 +889,41 @@ impl OmniStudio {
                         h_flex()
                             .gap_1p5()
                             .items_center()
+                            .flex_wrap()
+                            .when_some(self.hist_category_filter, |row, filter_cat| {
+                                row.child(
+                                    Button::new("hist-cat-clear")
+                                        .xsmall()
+                                        .outline()
+                                        .label(format!("{} ×", filter_cat.label()))
+                                        .tooltip("Clear category filter")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.hist_category_filter = None;
+                                            this.hist_apps_scroll.reset();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(meta_chip(
                                 if self.cfg.exclude_lan_from_app_history { "Internet" } else { "All captured" },
                                 None,
                                 cx,
                             ))
-                            .when(!active_apps.is_empty(), |row| {
-                                row.child(meta_chip(&format!("{} shown", active_apps.len()), None, cx))
+                            .when(visible_count > 0, |row| {
+                                let lbl = if tab_ix == 1 {
+                                    format!("{} cats", cat_rows.len())
+                                } else {
+                                    format!("{} apps", filtered_entries.len())
+                                };
+                                row.child(meta_chip(&lbl, None, cx))
                             }),
                     ),
             )
-            .when(active_apps.is_empty(), |t| {
-                let msg = if showing_hour {
+            .when(tab_ix == 0 && filtered_entries.is_empty(), |t| {
+                let is_filtered_empty = self.hist_category_filter.is_some() && !merged_entries.is_empty();
+                let msg = if is_filtered_empty {
+                    "No applications recorded in this category for this period."
+                } else if showing_hour {
                     "No application traffic was recorded during this specific hour."
                 } else if self.svc_running {
                     "No application traffic was recorded for this period and filter."
@@ -743,11 +934,26 @@ impl OmniStudio {
                 };
                 t.child(
                     v_flex()
+                        .flex_1()
+                        .justify_center()
                         .py_4()
                         .gap_2p5()
                         .items_start()
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(msg))
-                        .when(!showing_hour && (!self.svc_installed || !self.svc_running), |box_col| {
+                        .when(is_filtered_empty, |col| {
+                            col.child(
+                                Button::new("hist-empty-cat-clear")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Clear category filter")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.hist_category_filter = None;
+                                        this.hist_apps_scroll.reset();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(!is_filtered_empty && !showing_hour && (!self.svc_installed || !self.svc_running), |box_col| {
                             let action = if !self.svc_installed { "install" } else { "start" };
                             let label = if self.service_busy {
                                 "Working..."
@@ -770,32 +976,45 @@ impl OmniStudio {
                         }),
                 )
             })
-            .when(!active_apps.is_empty(), |panel| {
-                let count = active_apps.len();
-                let needs_scroll = count > 7;
+            .when(tab_ix == 0 && !filtered_entries.is_empty(), |panel| {
+                let count = filtered_entries.len();
+                let list_scrolls = count > 7;
                 let period_total = apps_period_bytes.max(1) as f32;
-                let mut name_counts: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::with_capacity(count);
-                for app in active_apps {
-                    *name_counts.entry(app.name.to_ascii_lowercase()).or_insert(0) += 1;
+                let max_entry_total = filtered_entries
+                    .iter()
+                    .map(|e| e.row.total())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(count);
+                for entry in &filtered_entries {
+                    *name_counts.entry(entry.display_name.to_ascii_lowercase()).or_insert(0) += 1;
                 }
                 let list_col = v_flex()
                     .w_full()
-                    .when(needs_scroll, |col| {
+                    .when(list_scrolls, |col| {
                         col.pr(px(12.)).on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                             if this.cfg.animations {
                                 this.hist_apps_scroll.on_wheel(ev, window, cx, |s| &mut s.hist_apps_scroll);
                             }
                         }))
                     })
-                    .children(active_apps.iter().enumerate().map(|(i, a)| {
-                        let share_pct = (a.total() as f32 / period_total * 100.0).clamp(0.0, 100.0);
+                    .children(filtered_entries.iter().enumerate().map(|(i, entry)| {
+                        let a = &entry.row;
+                        let tot = a.total();
+                        let disk_tot = a.disk_read.saturating_add(a.disk_write);
+                        let share_pct = (tot as f32 / period_total * 100.0).clamp(0.0, 100.0);
+                        let bar_scale = (tot as f32 / max_entry_total as f32).clamp(0.0, 1.0);
+                        let dl_w = bar_scale * (a.rx as f32 / tot.max(1) as f32);
+                        let ul_w = bar_scale * (a.tx as f32 / tot.max(1) as f32);
+                        let cat = entry.category;
+                        let cat_col = category_color(cat, is_dark);
                         let app_icon = {
                             let mut cache = self.icon_cache.borrow_mut();
                             studio_app_icon(&mut cache, &a.key, &a.file, 20.0, cx)
                         };
                         let app_key_drill = a.key.clone();
-                        let app_name_drill = a.name.clone();
+                        let app_name_drill = entry.display_name.clone();
                         let app_filter = a
                             .key
                             .rsplit(['\\', '/'])
@@ -803,7 +1022,7 @@ impl OmniStudio {
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&a.name)
                             .to_string();
-                        let dup_hint = (name_counts.get(&a.name.to_ascii_lowercase()).copied().unwrap_or(0) > 1)
+                        let dup_hint = (name_counts.get(&entry.display_name.to_ascii_lowercase()).copied().unwrap_or(0) > 1)
                             .then(|| {
                                 let p = std::path::Path::new(if a.file.is_empty() { &a.key } else { &a.file });
                                 p.parent()
@@ -812,15 +1031,36 @@ impl OmniStudio {
                                     .map(|folder| format!("· {folder}"))
                             })
                             .flatten();
-                        let today_focus = self
-                            .today_app_focus
-                            .get(&crate::app_icons::dos_device_path(&a.key).unwrap_or_else(|| a.key.clone()).to_lowercase())
-                            .copied()
-                            .unwrap_or(0);
+                        let today_focus = entry.today_focus_secs;
                         let is_selected = self.hist_selected_app.as_ref().is_some_and(|(k, _)| k == &a.key);
                         let hover_bg = cx.theme().secondary_hover;
+                        let row_tip = format!(
+                            "{} · {} (↓ {} · ↑ {}){} · Click for 30-day trend",
+                            entry.display_name,
+                            format::bytes_with_unit(tot, dec),
+                            format::bytes_with_unit(a.rx, dec),
+                            format::bytes_with_unit(a.tx, dec),
+                            if disk_tot > 0 {
+                                format!(" · Disk {}", format::bytes_with_unit(disk_tot, dec))
+                            } else {
+                                String::new()
+                            },
+                        );
+                        let mut sub_bits = Vec::new();
+                        if vw >= 700.0 && tot > 0 {
+                            sub_bits.push(format!(
+                                "↓ {} · ↑ {}",
+                                format::bytes_with_unit(a.rx, dec),
+                                format::bytes_with_unit(a.tx, dec),
+                            ));
+                        }
+                        if vw >= 880.0 && disk_tot > 0 {
+                            sub_bits.push(format!("Disk {}", format::bytes_with_unit(disk_tot, dec)));
+                        }
+                        let sub_str = sub_bits.join(" · ");
+
                         v_flex()
-                            .id(format!("hist-app-{i}"))
+                            .id(("hist-app", i))
                             .cursor_pointer()
                             .px_2()
                             .py_2()
@@ -829,6 +1069,7 @@ impl OmniStudio {
                             .when(is_selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
                             .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
                             .hover(move |s| s.bg(hover_bg))
+                            .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.hist_selected_app.as_ref().is_some_and(|(k, _)| k == &app_key_drill) {
                                     this.hist_selected_app = None;
@@ -851,27 +1092,37 @@ impl OmniStudio {
                                             .min_w_0()
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).child(format!("#{:02}", i + 1)))
                                             .child(app_icon)
-                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(a.name.clone()))
+                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
                                             .when_some(dup_hint, |row, hint| {
                                                 row.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
-                                            }),
+                                            })
+                                            .child(meta_chip(cat.label(), Some(cat_col), cx)),
                                     )
                                     .child(
                                         h_flex()
                                             .gap_1p5()
                                             .items_center()
                                             .flex_shrink_0()
+                                            .when(!sub_str.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(sub_str),
+                                                )
+                                            })
                                             .when(today_focus > 0, |row| {
                                                 row.child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx))
                                             })
-                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::bytes_with_unit(a.total(), dec)))
+                                            .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::bytes_with_unit(tot, dec)))
                                             .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
                                             .child(
-                                                Button::new(format!("hist-app-act-{i}"))
+                                                Button::new(("hist-app-act", i))
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::ArrowUpRight)
-                                                    .tooltip(format!("Inspect {} in Apps & Processes", a.name))
+                                                    .tooltip(format!("Inspect {} in Apps & Processes", entry.display_name))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         cx.stop_propagation();
                                                         this.jump_to_activity_app(&app_filter, window, cx);
@@ -880,12 +1131,14 @@ impl OmniStudio {
                                     ),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .w_full()
-                                    .h(px(3.0))
+                                    .h(px(3.5))
                                     .rounded_full()
+                                    .overflow_hidden()
                                     .bg(cx.theme().muted)
-                                    .child(div().w(gpui_kit::relative(share_pct / 100.0)).h_full().rounded_full().bg(cx.theme().primary.opacity(0.84))),
+                                    .when(dl_w > 0.0, |b| b.child(div().w(gpui_kit::relative(dl_w)).h_full().bg(cx.theme().chart_1.opacity(0.9))))
+                                    .when(ul_w > 0.0, |b| b.child(div().w(gpui_kit::relative(ul_w)).h_full().bg(cx.theme().chart_2.opacity(0.9)))),
                             )
                     }));
 
@@ -893,8 +1146,9 @@ impl OmniStudio {
                     div()
                         .relative()
                         .w_full()
-                        .when(needs_scroll, |d| {
-                            d.h(px(344.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                        .when(!list_scrolls, |d| d.flex_1())
+                        .when(list_scrolls, |d| {
+                            d.h(px(364.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                 cx.stop_propagation();
                             }))
                         })
@@ -902,12 +1156,12 @@ impl OmniStudio {
                             div()
                                 .id("hist-apps-scroll")
                                 .w_full()
-                                .when(needs_scroll, |d| {
+                                .when(list_scrolls, |d| {
                                     d.h_full().track_scroll(&self.hist_apps_scroll.handle).overflow_y_scroll()
                                 })
                                 .child(list_col),
                         )
-                        .when(needs_scroll, |wrap| {
+                        .when(list_scrolls, |wrap| {
                             wrap.child(
                                 div().absolute().inset_0().child(
                                     Scrollbar::new(&self.hist_apps_scroll.handle)
@@ -919,11 +1173,158 @@ impl OmniStudio {
                         }),
                 )
             })
-            .when_some(self.hist_selected_app.clone(), |panel, (sel_key, sel_name)| {
+            .when(tab_ix == 1 && cat_rows.is_empty(), |panel| {
+                panel.child(
+                    v_flex()
+                        .flex_1()
+                        .justify_center()
+                        .py_4()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Category breakdown appears once application traffic is recorded."),
+                )
+            })
+            .when(tab_ix == 1 && !cat_rows.is_empty(), |panel| {
+                let count = cat_rows.len();
+                let list_scrolls = count > 7;
+                let cat_total_bytes: u64 = cat_rows.iter().map(|c| c.total()).sum::<u64>().max(1);
+                let max_cat_bytes: u64 = cat_rows.iter().map(|c| c.total()).max().unwrap_or(1).max(1);
+                let list_col = v_flex()
+                    .w_full()
+                    .when(list_scrolls, |col| {
+                        col.pr(px(12.)).on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                            if this.cfg.animations {
+                                this.hist_apps_scroll.on_wheel(ev, window, cx, |s| &mut s.hist_apps_scroll);
+                            }
+                        }))
+                    })
+                    .children(cat_rows.iter().enumerate().map(|(ci, cr)| {
+                        let tot = cr.total();
+                        let disk_tot = cr.disk_total();
+                        let share_pct = (tot as f32 / cat_total_bytes as f32 * 100.0).clamp(0.0, 100.0);
+                        let bar_scale = (tot as f32 / max_cat_bytes as f32).clamp(0.0, 1.0);
+                        let col = category_color(cr.category, is_dark);
+                        let selected = self.hist_category_filter == Some(cr.category);
+                        let hover_bg = cx.theme().secondary_hover;
+                        let cat = cr.category;
+                        let noun = if cr.app_count == 1 { "app" } else { "apps" };
+                        let mut sub_bits = Vec::new();
+                        if vw >= 660.0 && tot > 0 {
+                            sub_bits.push(format!(
+                                "↓ {} · ↑ {}",
+                                format::bytes_with_unit(cr.rx, dec),
+                                format::bytes_with_unit(cr.tx, dec),
+                            ));
+                        }
+                        if vw >= 860.0 && disk_tot > 0 {
+                            sub_bits.push(format!("Disk {}", format::bytes_with_unit(disk_tot, dec)));
+                        }
+                        let sub_str = sub_bits.join(" · ");
+                        let tip = format!("Click to filter Top Apps to {}", cat.label());
+                        v_flex()
+                            .id(("hist-cat-row", ci))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_2()
+                            .gap_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if selected { col } else { cx.theme().border.opacity(0.0) })
+                            .when(selected, |r| r.bg(col.opacity(0.10)))
+                            .when(ci + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
+                            .hover(move |s| s.bg(hover_bg))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.hist_category_filter = if this.hist_category_filter == Some(cat) {
+                                    None
+                                } else {
+                                    Some(cat)
+                                };
+                                this.hist_apps_tab = 0;
+                                this.hist_apps_scroll.reset();
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(col))
+                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(cat.label()))
+                                            .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("({} {noun})", cr.app_count))),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .when(!sub_str.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(sub_str),
+                                                )
+                                            })
+                                            .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::bytes_with_unit(tot, dec)))
+                                            .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, Some(col), cx)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.5))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
+                                    .child(div().w(gpui_kit::relative(bar_scale)).h_full().rounded_full().bg(col.opacity(0.88))),
+                            )
+                    }));
+
+                panel.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .when(!list_scrolls, |d| d.flex_1())
+                        .when(list_scrolls, |d| {
+                            d.h(px(364.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                                cx.stop_propagation();
+                            }))
+                        })
+                        .child(
+                            div()
+                                .id("hist-cat-scroll")
+                                .w_full()
+                                .when(list_scrolls, |d| {
+                                    d.h_full().track_scroll(&self.hist_apps_scroll.handle).overflow_y_scroll()
+                                })
+                                .child(list_col),
+                        )
+                        .when(list_scrolls, |wrap| {
+                            wrap.child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::new(&self.hist_apps_scroll.handle)
+                                        .id("hist-cat-scrollbar")
+                                        .axis(ScrollbarAxis::Vertical)
+                                        .viewport_from_layout(),
+                                ),
+                            )
+                        }),
+                )
+            });
+
+        let app_inspector_panel: Option<AnyElement> =
+            self.hist_selected_app.clone().map(|(sel_key, sel_name)| {
                 let series = self.hist_app_series.clone();
                 let end_day = Local::now().date_naive();
                 let start_day = end_day - chrono::Duration::days(29);
-                let by_day: std::collections::HashMap<&str, (u64, u64)> = series
+                let by_day: HashMap<&str, (u64, u64)> = series
                     .iter()
                     .map(|(day, rx, tx, _, _)| (day.as_str(), (*rx, *tx)))
                     .collect();
@@ -936,6 +1337,8 @@ impl OmniStudio {
                 }
                 let max_day: u64 = days_30.iter().map(|(_, rx, tx)| rx + tx).max().unwrap_or(1).max(1);
                 let total_30d: u64 = days_30.iter().map(|(_, rx, tx)| rx + tx).sum();
+                let rx_30d: u64 = days_30.iter().map(|(_, rx, _)| *rx).sum();
+                let tx_30d: u64 = days_30.iter().map(|(_, _, tx)| *tx).sum();
                 let disk_30d: u64 = series.iter().map(|(_, _, _, dr, dw)| dr + dw).sum();
                 let active_days = days_30.iter().filter(|(_, rx, tx)| rx + tx > 0).count();
                 let peak_day = days_30
@@ -943,149 +1346,173 @@ impl OmniStudio {
                     .filter(|(_, rx, tx)| rx + tx > 0)
                     .max_by_key(|(_, rx, tx)| rx + tx)
                     .map(|(d, rx, tx)| (*d, rx + tx));
+                let sel_display = config::friendly_app_name(&sel_key, &sel_name);
+                let sel_cat = self.cfg.wellbeing.category_for(&sel_key, &sel_display);
+                let sel_cat_col = category_color(sel_cat, is_dark);
+                let sel_icon = {
+                    let mut cache = self.icon_cache.borrow_mut();
+                    studio_app_icon(&mut cache, &sel_key, &sel_key, 20.0, cx)
+                };
                 let app_filter = sel_key
                     .rsplit(['\\', '/'])
                     .next()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&sel_name)
                     .to_string();
-                panel.child(
-                    inset_well(cx)
-                        .mt_1()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(format!("30-Day Trend · {sel_name}")))
-                                        .child(meta_chip(&format!("Net {}", format::bytes_with_unit(total_30d, dec)), Some(cx.theme().primary), cx))
-                                        .when(disk_30d > 0, |r| r.child(meta_chip(&format!("Disk {}", format::bytes_with_unit(disk_30d, dec)), None, cx))),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(
-                                            Button::new("hist-drill-st")
-                                                .xsmall()
-                                                .outline()
-                                                .icon(IconName::Monitor)
-                                                .label("Open in Screen Time")
-                                                .on_click({
-                                                    let st_key = sel_key.clone();
-                                                    let st_name = sel_name.clone();
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.jump_to_screentime_app(st_key.clone(), st_name.clone(), cx);
-                                                    })
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("hist-drill-activity")
-                                                .xsmall()
-                                                .outline()
-                                                .icon(IconName::Layers)
-                                                .label("Open in Activity")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.jump_to_activity_app(&app_filter, window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("hist-drill-close")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::X)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.hist_selected_app = None;
-                                                    this.hist_app_series.clear();
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .child(if total_30d == 0 {
-                            div().text_xs().text_color(cx.theme().muted_foreground).child("No multi-day network traffic recorded in the last 30 days.").into_any_element()
-                        } else {
-                            let primary_col = cx.theme().primary;
-                            let bar_hover = cx.theme().secondary_hover;
-                            let muted_col = cx.theme().muted;
-                            v_flex()
-                                .w_full()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .h(px(48.))
-                                        .w_full()
-                                        .items_end()
-                                        .gap(px(3.))
-                                        .children(days_30.into_iter().enumerate().map(|(di, (d, rx, tx))| {
-                                            let tot = rx + tx;
-                                            let bar_h = if tot > 0 {
-                                                ((tot as f32 / max_day as f32) * 44.0).clamp(4.0, 44.0).round()
-                                            } else {
-                                                2.0
-                                            };
-                                            let day_lbl = d.format("%b %d").to_string();
-                                            let tip = if tot > 0 {
-                                                format!(
-                                                    "{day_lbl} · {} (↓ {} · ↑ {})",
-                                                    format::bytes_with_unit(tot, dec),
-                                                    format::bytes_with_unit(rx, dec),
-                                                    format::bytes_with_unit(tx, dec),
-                                                )
-                                            } else {
-                                                format!("{day_lbl} · No recorded traffic")
-                                            };
-                                            div()
-                                                .id(format!("hist-app-day-{di}"))
-                                                .flex_1()
-                                                .h_full()
-                                                .flex()
-                                                .items_end()
-                                                .rounded_sm()
-                                                .hover(move |s| s.bg(bar_hover.opacity(0.65)))
-                                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(px(bar_h))
-                                                        .when(tot > 0, |b| b.rounded_t_sm().bg(primary_col.opacity(0.86)))
-                                                        .when(tot == 0, |b| b.rounded_full().bg(muted_col.opacity(0.65))),
-                                                )
-                                        })),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .justify_between()
-                                        .items_center()
-                                        .text_size(px(10.5))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(start_day.format("%b %d").to_string())
-                                        .when_some(peak_day, |row, (pd, pv)| {
-                                            row.child(format!(
-                                                "Peak {} ({}) · {active_days}/30d active",
-                                                pd.format("%b %d"),
-                                                format::bytes_with_unit(pv, dec),
-                                            ))
-                                        })
-                                        .child("Today"),
-                                )
-                                .into_any_element()
-                        }),
-                )
+
+                hairline_panel(cx)
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(hairline)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(sel_icon)
+                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(format!("30-Day Trend · {sel_display}")))
+                                    .child(meta_chip(sel_cat.label(), Some(sel_cat_col), cx))
+                                    .child(meta_chip(&format!("Net {}", format::bytes_with_unit(total_30d, dec)), Some(cx.theme().primary), cx))
+                                    .when(total_30d > 0, |r| {
+                                        r.child(meta_chip(&format!("↓ {}", format::bytes_with_unit(rx_30d, dec)), Some(cx.theme().chart_1), cx))
+                                            .child(meta_chip(&format!("↑ {}", format::bytes_with_unit(tx_30d, dec)), Some(cx.theme().chart_2), cx))
+                                    })
+                                    .when(disk_30d > 0, |r| r.child(meta_chip(&format!("Disk {}", format::bytes_with_unit(disk_30d, dec)), None, cx)))
+                                    .child(meta_chip(&format!("{active_days}/30d active"), None, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new("hist-drill-st")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Monitor)
+                                            .label("Open in Screen Time")
+                                            .on_click({
+                                                let st_key = sel_key.clone();
+                                                let st_name = sel_display.clone();
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.jump_to_screentime_app(st_key.clone(), st_name.clone(), cx);
+                                                })
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("hist-drill-activity")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Layers)
+                                            .label("Open in Activity")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.jump_to_activity_app(&app_filter, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("hist-drill-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::X)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.hist_selected_app = None;
+                                                this.hist_app_series.clear();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(if total_30d == 0 {
+                        div().text_xs().text_color(cx.theme().muted_foreground).child("No multi-day network traffic recorded in the last 30 days.").into_any_element()
+                    } else {
+                        let primary_col = cx.theme().primary;
+                        let bar_hover = cx.theme().secondary_hover;
+                        let muted_col = cx.theme().muted;
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .h(px(52.))
+                                    .w_full()
+                                    .items_end()
+                                    .gap(px(3.))
+                                    .children(days_30.into_iter().enumerate().map(|(di, (d, rx, tx))| {
+                                        let tot = rx + tx;
+                                        let bar_h = if tot > 0 {
+                                            ((tot as f32 / max_day as f32) * 48.0).clamp(4.0, 48.0).round()
+                                        } else {
+                                            2.0
+                                        };
+                                        let day_lbl = d.format("%b %d").to_string();
+                                        let tip = if tot > 0 {
+                                            format!(
+                                                "{day_lbl} · {} (↓ {} · ↑ {})",
+                                                format::bytes_with_unit(tot, dec),
+                                                format::bytes_with_unit(rx, dec),
+                                                format::bytes_with_unit(tx, dec),
+                                            )
+                                        } else {
+                                            format!("{day_lbl} · No recorded traffic")
+                                        };
+                                        div()
+                                            .id(("hist-app-day", di))
+                                            .flex_1()
+                                            .h_full()
+                                            .flex()
+                                            .items_end()
+                                            .rounded_sm()
+                                            .hover(move |s| s.bg(bar_hover.opacity(0.65)))
+                                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(bar_h))
+                                                    .when(tot > 0, |b| b.rounded_t_sm().bg(primary_col.opacity(0.86)))
+                                                    .when(tot == 0, |b| b.rounded_full().bg(muted_col.opacity(0.65))),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(start_day.format("%b %d").to_string())
+                                    .when_some(peak_day, |row, (pd, pv)| {
+                                        row.child(format!(
+                                            "Peak {} ({}) · {active_days}/30d active",
+                                            pd.format("%b %d"),
+                                            format::bytes_with_unit(pv, dec),
+                                        ))
+                                    })
+                                    .child("Today"),
+                            )
+                            .into_any_element()
+                    })
+                    .into_any_element()
             });
+
+        if let Some(inspector) = app_inspector_panel {
+            root = root.child(inspector);
+        }
 
         if self.hist_scale == HistScale::Month {
             let compact_cal = vw < 720.0;
             let dense_cal = vw < 480.0;
+            let cal_gap = if dense_cal { px(2.) } else if compact_cal { px(3.) } else { px(5.) };
             let cal_card = hairline_panel(cx)
+                .when(equalize_month, |p| p.h_full().min_h(px(450.)))
                 .p(if dense_cal { px(12.) } else { px(16.) })
                 .gap_3()
                 .child(
@@ -1113,94 +1540,111 @@ impl OmniStudio {
                 )
                 .child(
                     h_flex()
-                        .gap(if dense_cal { px(2.) } else if compact_cal { px(3.) } else { px(5.) })
+                        .gap(cal_gap)
                         .children(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].into_iter().map(|d| {
                             div().flex_1().min_w_0().text_center().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(if compact_cal { &d[..1] } else { d })
                         })),
                 )
-                .children(weeks.into_iter().map(|wk| {
-                    let tile_h = if dense_cal { px(48.) } else if compact_cal { px(54.) } else { px(60.) };
-                    h_flex().gap(if dense_cal { px(2.) } else if compact_cal { px(3.) } else { px(5.) }).children(wk.into_iter().map(|cell| {
-                        if let Some((day, total)) = cell {
-                            let is_today = y == today.year() && m == today.month() && day == today.day();
-                            let intensity = (total as f32 / max_day_bytes as f32).clamp(0.0, 1.0);
-                            let tile_bg = if total == 0 {
-                                cx.theme().secondary
-                            } else {
-                                cx.theme().primary.opacity(0.14 + intensity * 0.44)
-                            };
-                            let tip_lbl = if let Some(dt) = NaiveDate::from_ymd_opt(y, m, day) {
-                                format!("{} · {}", dt.format("%b %d, %Y"), if total > 0 { format::bytes_with_unit(total, dec) } else { "No recorded traffic".into() })
-                            } else {
-                                String::new()
-                            };
-                            div()
-                                .id(format!("cal-day-{day}"))
-                                .cursor_pointer()
-                                .flex_1()
-                                .min_w_0()
-                                .h(tile_h)
-                                .p(if dense_cal { px(3.) } else if compact_cal { px(4.) } else { px(6.) })
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if is_today { cx.theme().primary } else { cx.theme().border.opacity(0.65) })
-                                .bg(tile_bg)
-                                .hover(|s| s.border_color(cx.theme().foreground.opacity(0.35)))
-                                .when(!tip_lbl.is_empty(), |d| d.tooltip(move |window, cx| Tooltip::new(tip_lbl.clone()).build(window, cx)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
-                                        this.hist_anchor = target;
-                                        this.hist_scale = HistScale::Day;
-                                        this.hist_pinned_hour = None;
-                                        this.hist_hour_apps.clear();
-                                        this.hist_selected_app = None;
-                                        this.hist_app_series.clear();
-                                        this.hist_apps_scroll.reset();
-                                        this.reload_history_async(cx);
-                                        cx.notify();
+                .child(
+                    v_flex()
+                        .w_full()
+                        .when(equalize_month, |g| g.flex_1())
+                        .gap(cal_gap)
+                        .children(weeks.into_iter().map(|wk| {
+                            let tile_h = if dense_cal { px(48.) } else if compact_cal { px(54.) } else { px(60.) };
+                            h_flex()
+                                .when(equalize_month, |r| r.flex_1())
+                                .gap(cal_gap)
+                                .children(wk.into_iter().map(|cell| {
+                                    if let Some((day, total)) = cell {
+                                        let is_today = y == today.year() && m == today.month() && day == today.day();
+                                        let intensity = (total as f32 / max_day_bytes as f32).clamp(0.0, 1.0);
+                                        let tile_bg = if total == 0 {
+                                            cx.theme().secondary
+                                        } else {
+                                            cx.theme().primary.opacity(0.14 + intensity * 0.44)
+                                        };
+                                        let tip_lbl = if let Some(dt) = NaiveDate::from_ymd_opt(y, m, day) {
+                                            format!("{} · {}", dt.format("%b %d, %Y"), if total > 0 { format::bytes_with_unit(total, dec) } else { "No recorded traffic".into() })
+                                        } else {
+                                            String::new()
+                                        };
+                                        div()
+                                            .id(("cal-day", day as usize))
+                                            .cursor_pointer()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .when(equalize_month, |d| d.min_h(tile_h).h_full())
+                                            .when(!equalize_month, |d| d.h(tile_h))
+                                            .p(if dense_cal { px(3.) } else if compact_cal { px(4.) } else { px(6.) })
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if is_today { cx.theme().primary } else { cx.theme().border.opacity(0.65) })
+                                            .bg(tile_bg)
+                                            .hover(|s| s.border_color(cx.theme().foreground.opacity(0.35)))
+                                            .when(!tip_lbl.is_empty(), |d| d.tooltip(move |window, cx| Tooltip::new(tip_lbl.clone()).build(window, cx)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
+                                                    this.hist_anchor = target;
+                                                    this.hist_scale = HistScale::Day;
+                                                    this.hist_pinned_hour = None;
+                                                    this.hist_hour_apps.clear();
+                                                    this.hist_selected_app = None;
+                                                    this.hist_app_series.clear();
+                                                    this.hist_apps_scroll.reset();
+                                                    this.reload_history_async(cx);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                v_flex()
+                                                    .justify_between()
+                                                    .size_full()
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_features(tabular_nums())
+                                                                    .font_medium()
+                                                                    .text_color(cx.theme().foreground)
+                                                                    .child(format!("{day:02}")),
+                                                            )
+                                                            .when(is_today, |d| d.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(cx.theme().primary))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(if dense_cal { px(9.0) } else { px(10.5) })
+                                                            .font_features(tabular_nums())
+                                                            .truncate()
+                                                            .text_color(if total > 0 { cx.theme().foreground } else { cx.theme().muted_foreground })
+                                                            .child(if total > 0 { format::bytes_with_unit(total, dec) } else { "—".into() }),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .when(equalize_month, |d| d.min_h(tile_h).h_full())
+                                            .when(!equalize_month, |d| d.h(tile_h))
+                                            .into_any_element()
                                     }
                                 }))
-                                .child(
-                                    v_flex()
-                                        .justify_between()
-                                        .size_full()
-                                        .child(
-                                            h_flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_features(tabular_nums())
-                                                        .font_medium()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(format!("{day:02}")),
-                                                )
-                                                .when(is_today, |d| d.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(cx.theme().primary))),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(if dense_cal { px(9.0) } else { px(10.5) })
-                                                .font_features(tabular_nums())
-                                                .truncate()
-                                                .text_color(if total > 0 { cx.theme().foreground } else { cx.theme().muted_foreground })
-                                                .child(if total > 0 { format::bytes_with_unit(total, dec) } else { "—".into() }),
-                                        ),
-                                )
-                                .into_any_element()
-                        } else {
-                            div().flex_1().min_w_0().h(tile_h).into_any_element()
-                        }
-                    }))
-                }));
+                        })),
+                );
 
             if vw >= 910.0 {
+                let cal_w = px((vw * 0.46).clamp(390., 540.));
                 root = root.child(
                     h_flex()
+                        .w_full()
                         .gap(gap)
-                        .items_start()
-                        .child(cal_card.w(px(560.)).flex_shrink_0())
-                        .child(apps_section.flex_1()),
+                        .items_stretch()
+                        .child(cal_card.w(cal_w).flex_shrink_0())
+                        .child(apps_section.flex_1().min_w_0()),
                 );
             } else {
                 root = root
@@ -1267,5 +1711,75 @@ mod tests {
         );
         assert!(inc_day);
         assert_eq!((hour_rows[0].rx, hour_rows[0].tx), (100, 20));
+    }
+
+    #[test]
+    fn merge_history_apps_combines_store_versions_and_cleans_names() {
+        let rows = vec![
+            tsdb::AppHistoryRow {
+                key: r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.0\app\chatgpt.exe".into(),
+                name: "chatgpt.exe".into(),
+                file: r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.0\app\chatgpt.exe".into(),
+                rx: 700,
+                tx: 62,
+                wan_rx: 700,
+                wan_tx: 62,
+                disk_read: 100,
+                disk_write: 50,
+            },
+            tsdb::AppHistoryRow {
+                key: r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.1\app\chatgpt.exe".into(),
+                name: "chatgpt.exe".into(),
+                file: r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.1\app\chatgpt.exe".into(),
+                rx: 250,
+                tx: 51,
+                wan_rx: 250,
+                wan_tx: 51,
+                disk_read: 40,
+                disk_write: 10,
+            },
+            tsdb::AppHistoryRow {
+                key: r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".into(),
+                name: "brave.exe".into(),
+                file: r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".into(),
+                rx: 2_000,
+                tx: 400,
+                wan_rx: 2_000,
+                wan_tx: 400,
+                disk_read: 0,
+                disk_write: 0,
+            },
+        ];
+        let mut focus = HashMap::new();
+        focus.insert(
+            r"c:\program files\windowsapps\openai.chatgpt_1.0\app\chatgpt.exe".to_string(),
+            120,
+        );
+        focus.insert(
+            r"c:\program files\bravesoftware\brave-browser\application\brave.exe".to_string(),
+            900,
+        );
+        let wellbeing = config::WellbeingConfig::default();
+
+        let merged = merge_history_apps(&rows, &wellbeing, &focus);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].display_name, "Brave Browser");
+        assert_eq!(merged[0].category, AppCategory::Browsers);
+        assert_eq!(merged[0].today_focus_secs, 900);
+
+        assert_eq!(merged[1].display_name, "ChatGPT");
+        assert_eq!(merged[1].category, AppCategory::AiResearch);
+        assert_eq!(merged[1].row.rx, 950);
+        assert_eq!(merged[1].row.tx, 113);
+        assert_eq!(merged[1].row.disk_read, 140);
+        assert_eq!(merged[1].row.disk_write, 60);
+        assert_eq!(merged[1].today_focus_secs, 120);
+
+        let cats = aggregate_history_categories(&merged);
+        assert_eq!(cats.len(), 2);
+        assert_eq!(cats[0].category, AppCategory::Browsers);
+        assert_eq!(cats[0].total(), 2_400);
+        assert_eq!(cats[1].category, AppCategory::AiResearch);
+        assert_eq!(cats[1].total(), 1_063);
     }
 }
