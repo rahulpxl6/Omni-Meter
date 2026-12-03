@@ -752,7 +752,8 @@ impl AppCategory {
             "explorer.exe" | "taskmgr.exe" | "systemsettings.exe" | "control.exe"
                 | "regedit.exe" | "omnimeter-studio.exe" | "omnimeter.exe" | "notepad.exe"
                 | "calc.exe" | "calculatorapp.exe" | "snippingtool.exe" | "powertoys.exe"
-                | "everything.exe" | "7zfm.exe"
+                | "everything.exe" | "7zfm.exe" | "searchhost.exe" | "shellexperiencehost.exe"
+                | "mmc.exe" | "fxsound.exe" | "textinputhost.exe"
         ) {
             return Self::Utilities;
         }
@@ -760,6 +761,10 @@ impl AppCategory {
     }
 
     pub fn classify_context(context: &str) -> Self {
+        Self::classify_context_for_app(context, "browser.exe", "Browser")
+    }
+
+    pub fn classify_context_for_app(context: &str, app_key: &str, app_name: &str) -> Self {
         let low = context.to_ascii_lowercase();
         if low.contains("youtube")
             || low.contains("netflix")
@@ -783,6 +788,7 @@ impl AppCategory {
             || low.contains("claude")
             || low.contains("gemini")
             || low.contains("vercel")
+            || low.contains("v0.app")
         {
             Self::WorkDev
         } else if low.contains("whatsapp")
@@ -797,10 +803,75 @@ impl AppCategory {
             || low.contains("linkedin")
         {
             Self::Communication
+        } else if !app_key.is_empty() || !app_name.is_empty() {
+            let host = Self::classify(app_key, app_name);
+            if host == Self::Other { Self::Browsers } else { host }
         } else {
             Self::Browsers
         }
     }
+}
+
+/// Maps raw executable paths and legacy database names to clean human-readable app labels.
+pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
+    let base = app_key
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_key)
+        .trim();
+    let mapped = match base.to_ascii_lowercase().as_str() {
+        "brave.exe" => Some("Brave"),
+        "chrome.exe" => Some("Google Chrome"),
+        "msedge.exe" => Some("Microsoft Edge"),
+        "firefox.exe" => Some("Firefox"),
+        "opera.exe" => Some("Opera"),
+        "opera_gx.exe" => Some("Opera GX"),
+        "vivaldi.exe" => Some("Vivaldi"),
+        "arc.exe" => Some("Arc"),
+        "zen.exe" => Some("Zen Browser"),
+        "code.exe" => Some("VS Code"),
+        "cursor.exe" => Some("Cursor"),
+        "antigravity.exe" => Some("Antigravity"),
+        "windsurf.exe" => Some("Windsurf"),
+        "devenv.exe" => Some("Visual Studio"),
+        "windowsterminal.exe" | "wt.exe" => Some("Windows Terminal"),
+        "explorer.exe" => Some("File Explorer"),
+        "taskmgr.exe" => Some("Task Manager"),
+        "systemsettings.exe" => Some("Windows Settings"),
+        "searchhost.exe" => Some("Windows Search"),
+        "shellexperiencehost.exe" => Some("Windows Shell"),
+        "snippingtool.exe" => Some("Snipping Tool"),
+        "notepad.exe" => Some("Notepad"),
+        "notepad++.exe" => Some("Notepad++"),
+        "calc.exe" | "calculatorapp.exe" => Some("Calculator"),
+        "fxsound.exe" => Some("FxSound"),
+        "mmc.exe" => Some("Management Console"),
+        "whatsapp.root.exe" | "whatsapp.exe" => Some("WhatsApp"),
+        "discord.exe" => Some("Discord"),
+        "telegram.exe" => Some("Telegram"),
+        "slack.exe" => Some("Slack"),
+        "spotify.exe" => Some("Spotify"),
+        "vlc.exe" => Some("VLC Media Player"),
+        "omnimeter-studio.exe" => Some("OmniMeter Studio"),
+        "omnimeter.exe" => Some("OmniMeter Agent"),
+        "winword.exe" => Some("Word"),
+        "excel.exe" => Some("Excel"),
+        "powerpnt.exe" => Some("PowerPoint"),
+        "steam.exe" => Some("Steam"),
+        _ => None,
+    };
+    if let Some(name) = mapped {
+        return name.to_string();
+    }
+    let fb = fallback_name.trim();
+    if !fb.is_empty() && !fb.to_ascii_lowercase().ends_with(".exe") {
+        return fb.to_string();
+    }
+    let raw = if !base.is_empty() { base } else { fb };
+    raw.strip_suffix(".exe")
+        .or_else(|| raw.strip_suffix(".EXE"))
+        .unwrap_or(raw)
+        .to_string()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

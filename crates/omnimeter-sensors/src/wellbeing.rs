@@ -60,46 +60,7 @@ fn process_image_path(pid: u32) -> Option<String> {
 }
 
 fn friendly_app_name(path: &str) -> String {
-    let base = path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(path)
-        .trim();
-    match base.to_ascii_lowercase().as_str() {
-        "brave.exe" => "Brave".into(),
-        "chrome.exe" => "Google Chrome".into(),
-        "msedge.exe" => "Microsoft Edge".into(),
-        "firefox.exe" => "Firefox".into(),
-        "opera.exe" => "Opera".into(),
-        "opera_gx.exe" => "Opera GX".into(),
-        "vivaldi.exe" => "Vivaldi".into(),
-        "arc.exe" => "Arc".into(),
-        "code.exe" => "VS Code".into(),
-        "cursor.exe" => "Cursor".into(),
-        "antigravity.exe" => "Antigravity".into(),
-        "windsurf.exe" => "Windsurf".into(),
-        "devenv.exe" => "Visual Studio".into(),
-        "windowsterminal.exe" | "wt.exe" => "Windows Terminal".into(),
-        "explorer.exe" => "File Explorer".into(),
-        "taskmgr.exe" => "Task Manager".into(),
-        "systemsettings.exe" => "Windows Settings".into(),
-        "whatsapp.root.exe" | "whatsapp.exe" => "WhatsApp".into(),
-        "discord.exe" => "Discord".into(),
-        "telegram.exe" => "Telegram".into(),
-        "slack.exe" => "Slack".into(),
-        "spotify.exe" => "Spotify".into(),
-        "vlc.exe" => "VLC Media Player".into(),
-        "omnimeter-studio.exe" => "OmniMeter Studio".into(),
-        "winword.exe" => "Word".into(),
-        "excel.exe" => "Excel".into(),
-        "powerpnt.exe" => "PowerPoint".into(),
-        "steam.exe" => "Steam".into(),
-        _ => base
-            .strip_suffix(".exe")
-            .or_else(|| base.strip_suffix(".EXE"))
-            .unwrap_or(base)
-            .to_string(),
-    }
+    omnimeter_core::config::friendly_app_name(path, "")
 }
 
 fn unwrap_uwp_child_pid(frame_hwnd: HWND, host_pid: u32) -> Option<u32> {
@@ -212,6 +173,9 @@ fn match_known_site(title: &str) -> Option<&'static str> {
         if needles.iter().any(|n| low.contains(n)) {
             return Some(canonical);
         }
+    }
+    if low.trim() == "x" || low.trim() == "home / x" {
+        return Some("X / Twitter");
     }
     if low.contains("localhost") || low.contains("127.0.0.1") {
         return Some("Localhost Dev");
