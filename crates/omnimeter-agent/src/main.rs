@@ -1256,6 +1256,26 @@ impl Agent {
                         }
                         _ => {}
                     }
+                    if self.cfg.wellbeing.track_window_context
+                        && !w.context.is_empty()
+                        && (state == AppActivityState::VisibleSplit || state == AppActivityState::BgAudio)
+                        && (w.app_key != desktop.foreground.app_key
+                            || w.context != desktop.foreground.context
+                            || !is_human_active)
+                    {
+                        let ctx_entry = self
+                            .wellbeing
+                            .pending_contexts
+                            .entry((w.app_key.clone(), w.context.clone()))
+                            .or_insert_with(|| tsdb::FocusContextDelta {
+                                app_key: w.app_key.clone(),
+                                app_name: w.app_name.clone(),
+                                app_file: w.app_file.clone(),
+                                context: w.context.clone(),
+                                ..Default::default()
+                            });
+                        ctx_entry.active_secs = ctx_entry.active_secs.saturating_add(dt);
+                    }
                 }
             }
         }

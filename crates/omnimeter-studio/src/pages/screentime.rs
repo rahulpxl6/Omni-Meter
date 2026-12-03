@@ -1458,7 +1458,7 @@ impl OmniStudio {
             .as_ref()
             .and_then(|(k, _)| active_apps.iter().find(|a| &a.key == k))
             .cloned();
-        let panel_scrolls = (self.st_apps_tab == 0 && state_apps.len() > 7)
+        let panel_scrolls = (self.st_apps_tab == 0 && state_apps.len() > 6)
             || (self.st_apps_tab == 1 && ctx_visible_units > 7);
 
         let apps_panel = hairline_panel(cx)
@@ -1501,7 +1501,11 @@ impl OmniStudio {
                                     } else {
                                         "Top Apps".into()
                                     }))
-                                    .child(Tab::new().label(format!("Sites & Workspaces ({})", filtered_contexts.len()))),
+                                    .child(Tab::new().label(if let Some(hr) = self.st_pinned_hour.filter(|_| showing_hour) {
+                                        format!("Sites & Workspaces · {} ({})", format::clock_hour_point(hr, use_24h), filtered_contexts.len())
+                                    } else {
+                                        format!("Sites & Workspaces ({})", filtered_contexts.len())
+                                    })),
                             )
                             .when_some(self.st_category_filter, |row, cat| {
                                 row.child(meta_chip(cat.label(), Some(category_color(cat, is_dark)), cx))
@@ -1587,7 +1591,7 @@ impl OmniStudio {
                     })
                     .when(!state_apps.is_empty(), |p| {
                         let count = state_apps.len();
-                        let needs_scroll = count > 7;
+                        let needs_scroll = count > 6;
                         let list_col = v_flex()
                             .w_full()
                             .when(needs_scroll, |col| {
@@ -1683,7 +1687,7 @@ impl OmniStudio {
                                     .cursor_pointer()
                                     .px_2()
                                     .py_2()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .rounded_md()
                                     .when(is_selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
                                     .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
@@ -1699,6 +1703,7 @@ impl OmniStudio {
                                     }))
                                     .child(
                                         h_flex()
+                                            .w_full()
                                             .justify_between()
                                             .items_center()
                                             .gap_2()
@@ -1708,15 +1713,15 @@ impl OmniStudio {
                                                     .items_center()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).child(format!("#{:02}", i + 1)))
-                                                    .child(app_icon)
-                                                    .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
-                                                    .child(meta_chip(cat.label(), Some(cat_col), cx))
+                                                    .overflow_hidden()
+                                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
+                                                    .child(div().flex_shrink_0().child(app_icon))
+                                                    .child(div().flex_1().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
                                                     .when_some(limit_rule, |row, rule| {
                                                         let cap_secs = u64::from(rule.daily_mins) * 60;
                                                         let over = self.st_scale == HistScale::Day && a.active_secs >= cap_secs;
                                                         let col = if over { Some(cx.theme().red) } else { Some(cx.theme().yellow) };
-                                                        row.child(meta_chip(&format!("Cap {}", format::duration_compact(cap_secs)), col, cx))
+                                                        row.child(div().flex_shrink_0().child(meta_chip(&format!("Cap {}", format::duration_compact(cap_secs)), col, cx)))
                                                     }),
                                             )
                                             .child(
@@ -1724,15 +1729,6 @@ impl OmniStudio {
                                                     .gap_1p5()
                                                     .items_center()
                                                     .flex_shrink_0()
-                                                    .when(!sub_str.is_empty(), |row| {
-                                                        row.child(
-                                                            div()
-                                                                .text_size(px(10.5))
-                                                                .font_features(tabular_nums())
-                                                                .text_color(cx.theme().muted_foreground)
-                                                                .child(sub_str),
-                                                        )
-                                                    })
                                                     .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(metric_secs)))
                                                     .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
                                                     .when(host_ctx_count > 0, |row| {
@@ -1764,13 +1760,33 @@ impl OmniStudio {
                                                             .xsmall()
                                                             .ghost()
                                                             .icon(IconName::ArrowUpRight)
-                                                            .tooltip(format!("Inspect {} in Apps & Processes", a.name))
+                                                            .tooltip(format!("Inspect {} in Apps & Processes", display_name))
                                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                                 cx.stop_propagation();
                                                                 this.jump_to_activity_app(&app_filter, window, cx);
                                                             })),
                                                     ),
                                             ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2()
+                                            .overflow_hidden()
+                                            .child(div().flex_shrink_0().child(meta_chip(cat.label(), Some(cat_col), cx)))
+                                            .when(!sub_str.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(10.5))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(sub_str),
+                                                )
+                                            }),
                                     )
                                     .child(bar_el)
                             }));
@@ -1967,6 +1983,23 @@ impl OmniStudio {
                                             .text_size(px(11.))
                                             .text_color(cx.theme().muted_foreground.opacity(0.82))
                                             .child("Per-hour site & workspace activity is recorded for new and ongoing hours; earlier hours keep daily context totals."),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt_1()
+                                            .child(
+                                                Button::new("st-empty-clear-hour")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Show full day sites & workspaces")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.st_pinned_hour = None;
+                                                        this.st_hour_apps.clear();
+                                                        this.st_hour_contexts.clear();
+                                                        this.st_apps_scroll.reset();
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     )
                                 }),
                         )

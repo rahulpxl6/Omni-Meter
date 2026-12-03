@@ -829,7 +829,7 @@ impl OmniStudio {
         } else {
             filtered_entries.len()
         };
-        let needs_scroll = visible_count > 7;
+        let needs_scroll = visible_count > 6;
         let equalize_month = self.hist_scale == HistScale::Month && vw >= 910.0;
 
         let apps_section = hairline_panel(cx)
@@ -978,7 +978,7 @@ impl OmniStudio {
             })
             .when(tab_ix == 0 && !filtered_entries.is_empty(), |panel| {
                 let count = filtered_entries.len();
-                let list_scrolls = count > 7;
+                let list_scrolls = count > 6;
                 let period_total = apps_period_bytes.max(1) as f32;
                 let max_entry_total = filtered_entries
                     .iter()
@@ -1047,14 +1047,14 @@ impl OmniStudio {
                             },
                         );
                         let mut sub_bits = Vec::new();
-                        if vw >= 700.0 && tot > 0 {
+                        if tot > 0 {
                             sub_bits.push(format!(
                                 "↓ {} · ↑ {}",
                                 format::bytes_with_unit(a.rx, dec),
                                 format::bytes_with_unit(a.tx, dec),
                             ));
                         }
-                        if vw >= 880.0 && disk_tot > 0 {
+                        if disk_tot > 0 {
                             sub_bits.push(format!("Disk {}", format::bytes_with_unit(disk_tot, dec)));
                         }
                         let sub_str = sub_bits.join(" · ");
@@ -1064,7 +1064,7 @@ impl OmniStudio {
                             .cursor_pointer()
                             .px_2()
                             .py_2()
-                            .gap_1p5()
+                            .gap_1()
                             .rounded_md()
                             .when(is_selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
                             .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
@@ -1081,6 +1081,7 @@ impl OmniStudio {
                             }))
                             .child(
                                 h_flex()
+                                    .w_full()
                                     .justify_between()
                                     .items_center()
                                     .gap_2()
@@ -1090,31 +1091,19 @@ impl OmniStudio {
                                             .items_center()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).child(format!("#{:02}", i + 1)))
-                                            .child(app_icon)
-                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
+                                            .overflow_hidden()
+                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
+                                            .child(div().flex_shrink_0().child(app_icon))
+                                            .child(div().flex_1().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
                                             .when_some(dup_hint, |row, hint| {
-                                                row.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
-                                            })
-                                            .child(meta_chip(cat.label(), Some(cat_col), cx)),
+                                                row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
+                                            }),
                                     )
                                     .child(
                                         h_flex()
                                             .gap_1p5()
                                             .items_center()
                                             .flex_shrink_0()
-                                            .when(!sub_str.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .font_features(tabular_nums())
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(sub_str),
-                                                )
-                                            })
-                                            .when(today_focus > 0, |row| {
-                                                row.child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx))
-                                            })
                                             .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::bytes_with_unit(tot, dec)))
                                             .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
                                             .child(
@@ -1129,6 +1118,41 @@ impl OmniStudio {
                                                     })),
                                             ),
                                     ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(div().flex_shrink_0().child(meta_chip(cat.label(), Some(cat_col), cx)))
+                                            .when(!sub_str.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(10.5))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(sub_str),
+                                                )
+                                            }),
+                                    )
+                                    .when(today_focus > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx)),
+                                        )
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -1148,7 +1172,7 @@ impl OmniStudio {
                         .w_full()
                         .when(!list_scrolls, |d| d.flex_1())
                         .when(list_scrolls, |d| {
-                            d.h(px(364.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                            d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                 cx.stop_propagation();
                             }))
                         })
@@ -1186,7 +1210,7 @@ impl OmniStudio {
             })
             .when(tab_ix == 1 && !cat_rows.is_empty(), |panel| {
                 let count = cat_rows.len();
-                let list_scrolls = count > 7;
+                let list_scrolls = count > 6;
                 let cat_total_bytes: u64 = cat_rows.iter().map(|c| c.total()).sum::<u64>().max(1);
                 let max_cat_bytes: u64 = cat_rows.iter().map(|c| c.total()).max().unwrap_or(1).max(1);
                 let list_col = v_flex()
@@ -1209,14 +1233,14 @@ impl OmniStudio {
                         let cat = cr.category;
                         let noun = if cr.app_count == 1 { "app" } else { "apps" };
                         let mut sub_bits = Vec::new();
-                        if vw >= 660.0 && tot > 0 {
+                        if tot > 0 {
                             sub_bits.push(format!(
                                 "↓ {} · ↑ {}",
                                 format::bytes_with_unit(cr.rx, dec),
                                 format::bytes_with_unit(cr.tx, dec),
                             ));
                         }
-                        if vw >= 860.0 && disk_tot > 0 {
+                        if disk_tot > 0 {
                             sub_bits.push(format!("Disk {}", format::bytes_with_unit(disk_tot, dec)));
                         }
                         let sub_str = sub_bits.join(" · ");
@@ -1226,7 +1250,7 @@ impl OmniStudio {
                             .cursor_pointer()
                             .px_2()
                             .py_2()
-                            .gap_1p5()
+                            .gap_1()
                             .rounded_md()
                             .border_1()
                             .border_color(if selected { col } else { cx.theme().border.opacity(0.0) })
@@ -1246,6 +1270,7 @@ impl OmniStudio {
                             }))
                             .child(
                                 h_flex()
+                                    .w_full()
                                     .justify_between()
                                     .items_center()
                                     .gap_2()
@@ -1255,28 +1280,32 @@ impl OmniStudio {
                                             .items_center()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(col))
+                                            .overflow_hidden()
+                                            .child(div().w(px(8.)).h(px(8.)).flex_shrink_0().rounded_full().bg(col))
                                             .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(cat.label()))
-                                            .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("({} {noun})", cr.app_count))),
+                                            .child(div().flex_shrink_0().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("({} {noun})", cr.app_count))),
                                     )
                                     .child(
                                         h_flex()
                                             .gap_1p5()
                                             .items_center()
                                             .flex_shrink_0()
-                                            .when(!sub_str.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .font_features(tabular_nums())
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(sub_str),
-                                                )
-                                            })
                                             .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::bytes_with_unit(tot, dec)))
                                             .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, Some(col), cx)),
                                     ),
                             )
+                            .when(!sub_str.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .w_full()
+                                        .pl(px(16.))
+                                        .text_size(px(10.5))
+                                        .font_features(tabular_nums())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(sub_str),
+                                )
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -1293,7 +1322,7 @@ impl OmniStudio {
                         .w_full()
                         .when(!list_scrolls, |d| d.flex_1())
                         .when(list_scrolls, |d| {
-                            d.h(px(364.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
+                            d.h(px(384.)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
                                 cx.stop_propagation();
                             }))
                         })

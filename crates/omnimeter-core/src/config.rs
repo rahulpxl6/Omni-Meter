@@ -783,11 +783,12 @@ impl AppCategory {
             exe.as_str(),
             "obsidian.exe" | "notion.exe" | "anki.exe" | "zotero.exe" | "logseq.exe"
                 | "ollama.exe" | "ollama app.exe" | "lmstudio.exe" | "lm studio.exe"
-                | "claude.exe" | "chatgpt.exe" | "perplexity.exe"
+                | "claude.exe" | "chatgpt.exe" | "codex.exe" | "perplexity.exe"
         ) || low_name.contains("obsidian")
             || low_name.contains("notion")
             || low_name.contains("ollama")
             || low_name.contains("lm studio")
+            || path_low.contains("openai.codex")
         {
             return Self::AiResearch;
         }
@@ -813,8 +814,10 @@ impl AppCategory {
                 | "mspub.exe" | "visio.exe" | "soffice.exe" | "swriter.exe" | "scalc.exe"
                 | "acrobat.exe" | "acrord32.exe" | "sumatrapdf.exe" | "foxitpdfreader.exe"
                 | "todoist.exe" | "linear.exe"
+                | "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe"
         ) || low_name.contains("libreoffice")
             || low_name.contains("acrobat")
+            || path_low.contains(r"\microsoft office\")
         {
             return Self::Office;
         }
@@ -859,7 +862,8 @@ impl AppCategory {
                 | "valorant.exe" | "valorant-win64-shipping.exe" | "leagueclient.exe"
                 | "minecraft.exe" | "xboxpcapp.exe" | "battle.net.exe" | "eaapp.exe"
                 | "eadesktop.exe" | "upc.exe" | "galaxyclient.exe" | "robloxplayerbeta.exe"
-                | "genshinimpact.exe" | "cs2.exe"
+                | "genshinimpact.exe" | "cs2.exe" | "gamingservices.exe" | "gamebar.exe"
+                | "gameinputrawinputproxy.exe"
         ) || path_low.contains(r"\steamapps\")
             || path_low.contains(r"\epic games\")
             || path_low.contains(r"\riot games\")
@@ -881,12 +885,21 @@ impl AppCategory {
                 | "msi afterburner.exe" | "nvidia app.exe" | "lenovovantage.exe"
                 | "armourycrate.exe" | "logioptionsplus.exe" | "lghub.exe"
                 | "svchost.exe" | "msedgewebview2.exe" | "speedtest.exe"
-                | "omnimeter-service.exe" | "system"
+                | "omnimeter-service.exe" | "system" | "speedmeter.exe"
+                | "braveupdate.exe" | "updater.exe" | "googleupdate.exe"
+                | "taskhostw.exe" | "backgroundtaskhost.exe" | "wermgr.exe" | "rundll32.exe"
+                | "sihclient.exe" | "mousocoreworker.exe" | "usoclient.exe" | "wuauclt.exe"
+                | "tiworker.exe" | "apphostregistrationverifier.exe"
+                | "windowspackagemanagerserver.exe" | "softlandingtask.exe"
+                | "microsoftstartfeedprovider.exe" | "mpdefendercoreservice.exe"
+                | "msmpeng.exe" | "mpcmdrun.exe" | "mspcmanagerservice.exe"
+                | "mspcmanagercore.exe" | "asusverifyjwt.exe" | "asussoftwaremanager.exe"
         ) || low_name.contains("windows security")
             || low_name.contains("task manager")
             || low_name.contains("powertoys")
             || low_name.contains("nvidia")
-            || path_low.starts_with(r"c:\windows\system32\")
+            || path_low.starts_with(r"c:\windows\")
+            || path_low.starts_with("pid:")
         {
             return Self::Utilities;
         }
@@ -1234,6 +1247,7 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         "lmstudio.exe" | "lm studio.exe" => Some("LM Studio"),
         "claude.exe" => Some("Claude"),
         "chatgpt.exe" => Some("ChatGPT"),
+        "codex.exe" => Some("OpenAI Codex"),
         "explorer.exe" => Some("File Explorer"),
         "taskmgr.exe" => Some("Task Manager"),
         "systemsettings.exe" => Some("Windows Settings"),
@@ -1281,6 +1295,26 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         "steam.exe" | "steamwebhelper.exe" => Some("Steam"),
         "epicgameslauncher.exe" => Some("Epic Games"),
         "riotclientservices.exe" => Some("Riot Client"),
+        "gamingservices.exe" => Some("Microsoft Gaming Services"),
+        "gamebar.exe" => Some("Xbox Game Bar"),
+        "gameinputrawinputproxy.exe" => Some("GameInput Service"),
+        "braveupdate.exe" => Some("Brave Updater"),
+        "updater.exe" | "googleupdate.exe" => Some("Google Updater"),
+        "taskhostw.exe" => Some("Windows Task Host"),
+        "backgroundtaskhost.exe" => Some("Windows Background Task"),
+        "wermgr.exe" => Some("Windows Error Reporting"),
+        "rundll32.exe" => Some("Windows Host Process"),
+        "sihclient.exe" | "mousocoreworker.exe" | "usoclient.exe" | "wuauclt.exe" | "tiworker.exe" => Some("Windows Update"),
+        "microsoftstartfeedprovider.exe" => Some("Windows News & Feeds"),
+        "windowspackagemanagerserver.exe" => Some("Windows Package Manager"),
+        "apphostregistrationverifier.exe" => Some("App Registration Verifier"),
+        "softlandingtask.exe" => Some("Windows Experience Helper"),
+        "mpdefendercoreservice.exe" | "msmpeng.exe" | "mpcmdrun.exe" => Some("Microsoft Defender"),
+        "mspcmanagerservice.exe" | "mspcmanagercore.exe" => Some("Microsoft PC Manager"),
+        "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe" => Some("Microsoft Office"),
+        "asusverifyjwt.exe" | "asussoftwaremanager.exe" => Some("ASUS System Service"),
+        "speedmeter.exe" => Some("SpeedMeter"),
+        _ if base_low.starts_with("pid:") => Some("Transient System Process"),
         _ => None,
     };
     if let Some(name) = mapped {

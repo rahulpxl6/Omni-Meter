@@ -3942,6 +3942,8 @@ impl OmniStudio {
                         self.st_hour_contexts.clear();
                     } else {
                         self.st_pinned_hour = Some(hr);
+                        self.st_hour_apps.clear();
+                        self.st_hour_contexts.clear();
                         self.load_st_hour_apps_async(self.st_anchor, hr, cx);
                     }
                     self.st_apps_scroll.reset();
