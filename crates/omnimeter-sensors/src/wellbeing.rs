@@ -153,75 +153,190 @@ fn is_browser_exe(exe_low: &str) -> bool {
 fn is_editor_exe(exe_low: &str) -> bool {
     matches!(
         exe_low,
-        "code.exe" | "cursor.exe" | "antigravity.exe" | "windsurf.exe" | "devenv.exe"
+        "code.exe"
+            | "cursor.exe"
+            | "antigravity.exe"
+            | "windsurf.exe"
+            | "zed.exe"
+            | "devenv.exe"
+            | "idea64.exe"
+            | "rider64.exe"
+            | "clion64.exe"
+            | "pycharm64.exe"
+            | "rustrover64.exe"
+            | "webstorm64.exe"
+            | "goland64.exe"
+            | "studio64.exe"
+    )
+}
+
+fn is_doc_exe(exe_low: &str) -> bool {
+    matches!(
+        exe_low,
+        "winword.exe"
+            | "excel.exe"
+            | "powerpnt.exe"
+            | "onenote.exe"
+            | "soffice.exe"
+            | "acrobat.exe"
+            | "acrord32.exe"
+            | "sumatrapdf.exe"
+            | "obsidian.exe"
+            | "notion.exe"
     )
 }
 
 fn strip_leading_badge(mut s: &str) -> &str {
-    s = s.trim();
-    if let Some(rest) = s.strip_prefix('(') {
-        if let Some(idx) = rest.find(')') {
-            let inside = rest[..idx].trim();
-            if !inside.is_empty()
-                && inside.len() <= 5
-                && inside.chars().all(|c| c.is_ascii_digit() || c == '+' || c == '*')
-            {
-                return rest[idx + 1..].trim_start();
+    loop {
+        s = s.trim();
+        let prev_len = s.len();
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            if let Some(rest) = s.strip_prefix(open) {
+                if let Some(idx) = rest.find(close) {
+                    let inside = rest[..idx].trim();
+                    if !inside.is_empty()
+                        && inside.len() <= 6
+                        && inside.chars().all(|c| c.is_ascii_digit() || c == '+' || c == '*')
+                    {
+                        s = rest[idx + 1..].trim_start();
+                    }
+                }
             }
+        }
+        for prefix in ['•', '●', '·', '*', '▶'] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+            }
+        }
+        if s.len() == prev_len {
+            break;
         }
     }
     s
 }
 
+fn strip_browser_profile_suffix(mut core: &str) -> &str {
+    for prof in [
+        " - Work",
+        " - Personal",
+        " - InPrivate",
+        " - Guest",
+        " - Incognito",
+    ] {
+        if let Some(stripped) = core.strip_suffix(prof) {
+            return stripped.trim();
+        }
+    }
+    for prefix in [" - Profile ", " - Person "] {
+        if let Some((head, tail)) = core.rsplit_once(prefix) {
+            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                core = head.trim();
+                break;
+            }
+        }
+    }
+    core
+}
+
 fn truncate_clean(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
-    let count = trimmed.chars().count();
-    if count <= max_chars {
+    if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
-    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    let budget = max_chars.saturating_sub(1);
+    let mut chars: String = trimmed.chars().take(budget).collect();
+    if let Some(space_ix) = chars.rfind(|c: char| c.is_whitespace() || c == '/' || c == ':') {
+        if space_ix * 5 >= chars.len() * 3 {
+            chars.truncate(space_ix);
+            chars = chars.trim_end().to_string();
+        }
+    }
+    chars.push('…');
+    chars
 }
 
 fn match_known_site(title: &str) -> Option<&'static str> {
     let low = title.to_ascii_lowercase();
-    const SITES: [(&[&str], &str); 27] = [
+    const SITES: [(&[&str], &str); 54] = [
+        // Audio before YouTube so "YouTube Music" isn't collapsed into "YouTube".
+        (&["youtube music", "music.youtube.com"], "YouTube Music"),
         (&["youtube"], "YouTube"),
+        (&["spotify"], "Spotify"),
+        (&["apple music", "music.apple.com"], "Apple Music"),
+        (&["soundcloud"], "SoundCloud"),
+        (&["tidal"], "Tidal"),
+        (&["netflix"], "Netflix"),
+        (&["prime video", "primevideo"], "Prime Video"),
+        (&["disney+"], "Disney+"),
+        (&["twitch"], "Twitch"),
+        (&["crunchyroll"], "Crunchyroll"),
+        (&["hianime", "hianime."], "HiAnime"),
+        (&["ani.pm"], "ani.pm"),
+        (&["aniwave"], "AniWave"),
+        (&["aniwatch"], "AniWatch"),
+        (&["animepahe"], "AnimePahe"),
+        (&["hotstar"], "JioHotstar"),
+        (&["jiocinema"], "JioCinema"),
+        (&["bilibili"], "Bilibili"),
+        (&["hulu"], "Hulu"),
         (&["github"], "GitHub"),
         (&["gitlab"], "GitLab"),
+        (&["bitbucket"], "Bitbucket"),
         (&["chatgpt", "chatgpt.com", "openai"], "ChatGPT"),
         (&["claude.ai", " - claude", "claude"], "Claude"),
         (&["gemini", "gemini.google.com"], "Gemini"),
-        (&["v0.app", "build full-stack web apps"], "v0.app"),
+        (&["perplexity"], "Perplexity"),
+        (&["deepseek"], "DeepSeek"),
+        (&["grok"], "Grok"),
+        (&["notebooklm"], "NotebookLM"),
+        (&["hugging face", "huggingface"], "Hugging Face"),
+        (&["v0.app", "v0 by vercel", "build full-stack web apps"], "v0.app"),
+        (&["bolt.new"], "Bolt.new"),
+        (&["lovable"], "Lovable"),
+        (&["vercel"], "Vercel"),
+        (&["supabase"], "Supabase"),
+        (&["cloudflare"], "Cloudflare"),
         (&["stack overflow", "stackoverflow.com"], "Stack Overflow"),
+        (&["crates.io"], "crates.io"),
+        (&["docs.rs"], "docs.rs"),
+        (&["mdn web docs", "developer.mozilla.org"], "MDN Web Docs"),
+        (&["leetcode"], "LeetCode"),
+        (&["hacker news", "news.ycombinator.com"], "Hacker News"),
+        (&["wikipedia"], "Wikipedia"),
         (&["reddit", "reddit.com"], "Reddit"),
         (&[" / x", "twitter.com", "x.com"], "X / Twitter"),
+        (&["instagram"], "Instagram"),
         (&["linkedin"], "LinkedIn"),
         (&["discord"], "Discord"),
         (&["whatsapp"], "WhatsApp Web"),
         (&["slack"], "Slack"),
+        (&["telegram"], "Telegram"),
         (&["gmail", "mail.google.com"], "Gmail"),
-        (&["google docs", "docs.google.com"], "Google Docs"),
-        (&["google sheets", "sheets.google.com"], "Google Sheets"),
-        (&["google drive", "drive.google.com"], "Google Drive"),
-        (&["outlook"], "Outlook"),
-        (&["notion"], "Notion"),
-        (&["figma"], "Figma"),
-        (&["linear"], "Linear"),
-        (&["jira", "atlassian"], "Jira"),
-        (&["twitch"], "Twitch"),
-        (&["netflix"], "Netflix"),
-        (&["prime video", "primevideo"], "Prime Video"),
-        (&["spotify"], "Spotify"),
+        (&["outlook", "outlook.live.com", "outlook.office"], "Outlook"),
     ];
     for (needles, canonical) in SITES {
         if needles.iter().any(|n| low.contains(n)) {
             return Some(canonical);
         }
     }
+    const SUITE_SITES: [(&[&str], &str); 9] = [
+        (&["google docs", "docs.google.com"], "Google Docs"),
+        (&["google sheets", "sheets.google.com"], "Google Sheets"),
+        (&["google slides", "slides.google.com"], "Google Slides"),
+        (&["google drive", "drive.google.com"], "Google Drive"),
+        (&["google meet", "meet.google.com"], "Google Meet"),
+        (&["notion"], "Notion"),
+        (&["figma"], "Figma"),
+        (&["canva"], "Canva"),
+        (&["linear", "jira", "atlassian"], "Linear / Jira"),
+    ];
+    for (needles, canonical) in SUITE_SITES {
+        if needles.iter().any(|n| low.contains(n)) {
+            return Some(canonical);
+        }
+    }
     let t = low.trim();
-    if t == "x" || t == "home / x" {
+    if t == "x" || t == "home / x" || t == "explore / x" {
         return Some("X / Twitter");
     }
     if low.contains("localhost") || low.contains("127.0.0.1") {
@@ -238,13 +353,16 @@ fn extract_domain_token(s: &str) -> Option<String> {
             && clean.contains('.')
             && !clean.starts_with('.')
             && !clean.ends_with('.')
+            && clean.chars().any(|c| c.is_ascii_alphabetic())
         {
             if let Some((_, tld)) = clean.rsplit_once('.') {
                 if (2..=6).contains(&tld.len())
                     && tld.chars().all(|c| c.is_ascii_alphabetic())
                     && !matches!(
                         tld.to_ascii_lowercase().as_str(),
-                        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "md" | "txt" | "png" | "jpg" | "exe" | "json" | "toml"
+                        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "md" | "txt"
+                            | "png" | "jpg" | "exe" | "json" | "toml" | "pdf" | "docx"
+                            | "xlsx" | "pptx" | "zip" | "csv" | "html" | "css"
                     )
                 {
                     return Some(clean.strip_prefix("www.").unwrap_or(clean).to_ascii_lowercase());
@@ -283,22 +401,21 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
             " - Chromium",
         ] {
             if let Some(stripped) = core.strip_suffix(suffix) {
-                core = stripped.trim();
-                for prof in [" - Work", " - Personal", " - InPrivate", " - Guest"] {
-                    if let Some(p_stripped) = core.strip_suffix(prof) {
-                        core = p_stripped.trim();
-                        break;
-                    }
-                }
+                core = strip_browser_profile_suffix(stripped);
                 break;
             }
         }
-        if core.eq_ignore_ascii_case("New Tab")
-            || core.eq_ignore_ascii_case("New Incognito Tab")
-            || core.eq_ignore_ascii_case("New InPrivate Tab")
-            || core.eq_ignore_ascii_case("New Private Tab")
-        {
+        if matches!(
+            core.to_ascii_lowercase().as_str(),
+            "new tab" | "new incognito tab" | "new inprivate tab" | "new private tab" | "start page"
+        ) {
             return "New Tab".into();
+        }
+        if matches!(
+            core.to_ascii_lowercase().as_str(),
+            "settings" | "extensions" | "downloads" | "history" | "bookmarks" | "flags"
+        ) {
+            return "Browser Settings".into();
         }
         if let Some(site) = match_known_site(core) {
             return site.into();
@@ -306,26 +423,55 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
         if let Some(dom) = extract_domain_token(core) {
             return dom;
         }
-        for sep in [" - ", " — ", " | ", " · "] {
+        for sep in [" | ", " · ", " — ", " - "] {
             if let Some((_, right)) = core.rsplit_once(sep) {
                 let candidate = right.trim();
-                if candidate.len() >= 2 && candidate.len() <= 36 {
-                    return truncate_clean(candidate, 36);
+                if (2..=30).contains(&candidate.len()) && candidate.split_whitespace().count() <= 4 {
+                    return truncate_clean(candidate, 30);
                 }
             }
         }
-        return truncate_clean(core, 36);
+        return truncate_clean(core, 32);
     }
 
     if is_editor_exe(&exe) {
+        if let Some((left, _)) = title.split_once(" – ") {
+            let trimmed = left.trim();
+            if !trimmed.is_empty() {
+                return truncate_clean(trimmed, 32);
+            }
+        }
         let parts: Vec<&str> = title.split(" - ").map(str::trim).filter(|p| !p.is_empty()).collect();
         if parts.len() >= 3 {
-            return truncate_clean(parts[parts.len() - 2], 36);
+            return truncate_clean(parts[parts.len() - 2], 32);
         }
         if parts.len() == 2 {
-            return truncate_clean(parts[0], 36);
+            return truncate_clean(parts[0], 32);
         }
-        return truncate_clean(title, 36);
+        return truncate_clean(title, 32);
+    }
+
+    if is_doc_exe(&exe) {
+        let mut core = title;
+        for suffix in [
+            " - Word",
+            " - Excel",
+            " - PowerPoint",
+            " - OneNote",
+            " - Adobe Acrobat",
+            " - Adobe Acrobat Reader",
+            " - SumatraPDF",
+            " - Obsidian",
+            " - Notion",
+        ] {
+            if let Some(stripped) = core.strip_suffix(suffix) {
+                core = stripped.trim();
+                break;
+            }
+        }
+        if !core.is_empty() && !core.eq_ignore_ascii_case(app_name) {
+            return truncate_clean(core, 32);
+        }
     }
 
     String::new()
@@ -793,6 +939,38 @@ mod tests {
                 "New Tab - Google Chrome"
             ),
             "New Tab"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Google Chrome",
+                "• (4) [2] Synthwave Radio - YouTube Music - Google Chrome"
+            ),
+            "YouTube Music"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\bravesoftware\brave-browser\application\brave.exe",
+                "Brave",
+                "Build Full-Stack Web Apps with AI - Profile 2 - Brave"
+            ),
+            "v0.app"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\microsoft\office\root\office16\excel.exe",
+                "Microsoft Excel",
+                "Q4 Budget 2026.xlsx - Excel"
+            ),
+            "Q4 Budget 2026.xlsx"
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\antigravity\antigravity.exe",
+                "Antigravity",
+                "Speedmeter App Comprehensive Redesign and Polish - Antigravity"
+            ),
+            "Speedmeter App Comprehensive…"
         );
     }
 

@@ -1622,9 +1622,10 @@ impl OmniStudio {
                             .child(settings_row(
                                 "Per-app daily limits & category overrides",
                                 &format!(
-                                    "{} app limits · {} custom category mappings configured",
+                                    "{} app limits · {} custom app/site category rules configured",
                                     self.cfg.wellbeing.app_limits.len(),
                                     self.cfg.wellbeing.category_overrides.len()
+                                        + self.cfg.wellbeing.context_overrides.len()
                                 ),
                                 Button::new("set-wb-open-st")
                                     .small()

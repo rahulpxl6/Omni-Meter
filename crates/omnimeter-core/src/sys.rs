@@ -321,6 +321,239 @@ pub fn canonical_app_key(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn split_camel_words(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 6);
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' || c == '-' || c == '.' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if i > 0 && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_lower))
+                && !out.ends_with(' ')
+            {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+    }
+    let joined = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (bad, good) in [
+        ("Whats App", "WhatsApp"),
+        ("You Tube", "YouTube"),
+        ("One Note", "OneNote"),
+        ("Power Point", "PowerPoint"),
+        ("Git Hub", "GitHub"),
+        ("Git Lab", "GitLab"),
+        ("Linked In", "LinkedIn"),
+        ("Libre Office", "LibreOffice"),
+        ("Power Toys", "PowerToys"),
+        ("Note Pad", "Notepad"),
+    ] {
+        if joined.eq_ignore_ascii_case(bad) || joined.contains(bad) {
+            return joined.replace(bad, good);
+        }
+    }
+    joined
+}
+
+fn clean_pe_display_string(raw: &str) -> Option<String> {
+    let mut s = raw.replace(['®', '™'], "").trim().to_string();
+    for suffix in [" Application", " (64-bit)", " (32-bit)", " 64-bit", " 32-bit", ".exe", ".EXE"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.len() < 2 || normalized.len() > 44 {
+        return None;
+    }
+    let low = normalized.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "microsoft windows operating system"
+            | "microsoft windows"
+            | "windows operating system"
+            | "electron"
+            | "chromium"
+            | "nwjs"
+            | ".net host"
+            | "host process for windows services"
+            | "windows host process (rundll32)"
+            | "com surrogate"
+            | "console window host"
+            | "runtime broker"
+            | "application"
+            | "launcher"
+            | "updater"
+            | "helper"
+    ) || low.contains("operating system")
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Extracts a human-readable Store app name from a `...\WindowsApps\<Pkg>\...` path.
+pub fn uwp_package_display_name(path: &str) -> Option<String> {
+    let norm = path.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    let idx = lower.find("\\windowsapps\\")?;
+    let after = &norm[idx + "\\windowsapps\\".len()..];
+    let pkg = after.split('\\').next()?.trim();
+    // Package family folder format: `<Publisher>.<AppName>_<version>_<arch>__<hash>`
+    let before_ver = pkg.split('_').next()?;
+    let raw_name = if let Some((_, rhs)) = before_ver.split_once('.') {
+        rhs
+    } else {
+        before_ver
+    };
+    let mut cleaned = raw_name.trim();
+    for suffix in ["Desktop", "Win", "UWP", "Store"] {
+        if cleaned.len() > suffix.len() + 3 && cleaned.ends_with(suffix) {
+            cleaned = &cleaned[..cleaned.len() - suffix.len()];
+            break;
+        }
+    }
+    let spaced = split_camel_words(cleaned);
+    (!spaced.is_empty()).then_some(spaced)
+}
+
+fn read_pe_version_string(path: &std::path::Path) -> Option<String> {
+    use std::ptr;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+
+    let wide_path = wide(&path.to_string_lossy());
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide_path.as_ptr()), Some(&mut handle)) };
+    if size == 0 || size > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    unsafe {
+        if GetFileVersionInfoW(PCWSTR(wide_path.as_ptr()), handle, size, buf.as_mut_ptr().cast()).is_err() {
+            return None;
+        }
+    }
+
+    let query_str = |block: &str| -> Option<String> {
+        let q = wide(block);
+        let mut ptr_out: *mut std::ffi::c_void = ptr::null_mut();
+        let mut len = 0u32;
+        let ok = unsafe {
+            VerQueryValueW(
+                buf.as_ptr().cast(),
+                PCWSTR(q.as_ptr()),
+                &mut ptr_out,
+                &mut len,
+            )
+            .as_bool()
+        };
+        if !ok || ptr_out.is_null() || len == 0 {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr_out as *const u16, len as usize) };
+        let val = from_wide(slice);
+        clean_pe_display_string(&val)
+    };
+
+    let mut codepages: Vec<(u16, u16)> = Vec::with_capacity(4);
+    let tq = wide(r"\VarFileInfo\Translation");
+    let mut tptr: *mut std::ffi::c_void = ptr::null_mut();
+    let mut tlen = 0u32;
+    let tok = unsafe {
+        VerQueryValueW(buf.as_ptr().cast(), PCWSTR(tq.as_ptr()), &mut tptr, &mut tlen).as_bool()
+    };
+    if tok && !tptr.is_null() && tlen >= 4 {
+        let pairs = tlen as usize / 4;
+        let slice = unsafe { std::slice::from_raw_parts(tptr as *const [u16; 2], pairs) };
+        for &[lang, cp] in slice.iter().take(4) {
+            codepages.push((lang, cp));
+        }
+    }
+    codepages.push((0x0409, 0x04B0));
+    codepages.push((0x0409, 0x04E4));
+
+    for (lang, cp) in &codepages {
+        if let Some(prod) = query_str(&format!(r"\StringFileInfo\{lang:04x}{cp:04x}\ProductName")) {
+            return Some(prod);
+        }
+    }
+    for (lang, cp) in &codepages {
+        if let Some(desc) = query_str(&format!(r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription")) {
+            return Some(desc);
+        }
+    }
+    None
+}
+
+/// Resolves and caches an executable's friendly display name using UWP package metadata and PE version resources.
+pub fn pe_friendly_app_name(raw_path: &str) -> Option<String> {
+    if raw_path.trim().is_empty() {
+        return None;
+    }
+    let key = canonical_app_key(raw_path);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<String>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(64)));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+
+    let resolved_str = dos_device_path(raw_path.trim())
+        .unwrap_or_else(|| raw_path.trim().strip_prefix(r"\??\").unwrap_or(raw_path.trim()).to_string());
+    let path = std::path::Path::new(&resolved_str);
+    let discovered = uwp_package_display_name(&resolved_str)
+        .or_else(|| (path.is_absolute() && path.is_file()).then(|| read_pe_version_string(path)).flatten());
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 1024 {
+            guard.clear();
+        }
+        guard.insert(key, discovered.clone());
+    }
+    discovered
+}
+
+/// Converts a raw exe stem like `mpc-hc64.exe` or `LenovoVantage.exe` into a readable fallback name.
+pub fn humanize_exe_stem(exe_or_path: &str) -> String {
+    let base = exe_or_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_or_path)
+        .trim();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base)
+        .trim();
+    let spaced = split_camel_words(stem);
+    if spaced.is_empty() {
+        return stem.to_string();
+    }
+    spaced
+        .split_whitespace()
+        .map(|w| {
+            let mut cs = w.chars();
+            match cs.next() {
+                None => String::new(),
+                Some(_) if w.chars().all(|c| !c.is_ascii_lowercase()) && w.len() <= 5 => w.to_string(),
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), cs.as_str()),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +591,20 @@ mod tests {
             sibling_exe_path(agent, "omnimeter-studio.exe"),
             std::path::Path::new(r"C:\Apps\OmniMeter\omnimeter-studio.exe")
         );
+    }
+
+    #[test]
+    fn resolves_uwp_names_and_humanizes_exe_stems() {
+        assert_eq!(
+            uwp_package_display_name(r"C:\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.4.2_x64__nzyj5cx40ttqa\AppleMusic.exe").as_deref(),
+            Some("Apple Music")
+        );
+        assert_eq!(
+            uwp_package_display_name(r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.24.0_x64__cv1g1gvanyjgm\WhatsApp.Root.exe").as_deref(),
+            Some("WhatsApp")
+        );
+        assert_eq!(clean_pe_display_string("Microsoft® Windows® Operating System"), None);
+        assert_eq!(clean_pe_display_string("OBS Studio (64-bit)").as_deref(), Some("OBS Studio"));
+        assert_eq!(humanize_exe_stem(r"C:\Tools\lenovo-vantage.exe"), "Lenovo Vantage");
     }
 }

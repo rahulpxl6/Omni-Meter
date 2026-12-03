@@ -15,7 +15,7 @@ use gpui_kit::{
     div, hsla, px, AnyElement, ClipboardItem, Context, Hsla, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, ScrollEvent, Styled,
 };
-use omnimeter_core::config::{self, AppCategory, AppLimitRule, LimitAction};
+use omnimeter_core::config::{self, AppCategory, AppLimitRule, LimitAction, ProductivityTier};
 use omnimeter_core::format;
 use omnimeter_ipc::control::ControlCommand;
 use omnimeter_ipc::shm::{AppActivityState, StudioPage};
@@ -157,7 +157,7 @@ fn aggregate_smart_categories(
             if c.active_secs == 0 {
                 continue;
             }
-            let cat = AppCategory::classify_context_for_app(&c.context, &c.app_key, &c.app_name);
+            let cat = wb.category_for_context(&c.context, &c.app_key, &c.app_name);
             ctx_by_app
                 .entry(c.app_key.to_ascii_lowercase())
                 .or_default()
@@ -215,6 +215,28 @@ fn aggregate_smart_categories(
         .collect();
     out.sort_by_key(|a| std::cmp::Reverse(a.1));
     out
+}
+
+fn compute_focus_score(cats: &[(AppCategory, u64, usize)]) -> Option<(u32, u64, u64, u64)> {
+    let mut deep_focus = 0u64;
+    let mut collab = 0u64;
+    let mut leisure = 0u64;
+    for &(cat, secs, _) in cats {
+        match cat.productivity_tier() {
+            ProductivityTier::FocusWork => deep_focus = deep_focus.saturating_add(secs),
+            ProductivityTier::Collaborative => collab = collab.saturating_add(secs),
+            ProductivityTier::Leisure => leisure = leisure.saturating_add(secs),
+            ProductivityTier::Neutral => {}
+        }
+    }
+    let scored_total = deep_focus.saturating_add(collab).saturating_add(leisure);
+    if scored_total == 0 {
+        return None;
+    }
+    let score = (((deep_focus as f64 + collab as f64 * 0.5) / scored_total as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u32;
+    Some((score, deep_focus, collab, leisure))
 }
 
 fn compute_day_rhythm(rows: &[tsdb::FocusPeriodRow]) -> [u64; 4] {
@@ -505,13 +527,16 @@ impl OmniStudio {
         };
         let cats = aggregate_smart_categories(active_apps, &active_contexts, &self.cfg.wellbeing);
         let cats_total: u64 = cats.iter().map(|(_, s, _)| *s).sum::<u64>().max(1);
-        let work_secs: u64 = cats
+        let focus_breakdown = compute_focus_score(&cats);
+        let focus_score_pct = focus_breakdown.map(|(s, _, _, _)| s);
+        let uncategorized_secs: u64 = cats
             .iter()
-            .filter(|(c, _, _)| *c == AppCategory::WorkDev)
+            .filter(|(c, _, _)| *c == AppCategory::Other)
             .map(|(_, s, _)| *s)
             .sum();
+        let deep_work_secs: u64 = focus_breakdown.map(|(_, d, _, _)| d).unwrap_or(0);
         let work_pct = if total_active > 0 {
-            ((work_secs as f64 / cats_total as f64) * 100.0).round() as u32
+            ((deep_work_secs as f64 / cats_total as f64) * 100.0).round() as u32
         } else {
             0
         };
@@ -526,11 +551,20 @@ impl OmniStudio {
                 format!("Focusing · {} done", self.snap.screen.focus_sessions_today),
                 cx.theme().green,
             )
+        } else if let Some(score) = focus_score_pct {
+            (
+                format::duration_secs(longest_streak),
+                format!(
+                    "Focus Score {score}% · {work_pct}% Deep · {} done",
+                    if fresh { self.snap.screen.focus_sessions_today } else { 0 }
+                ),
+                if score >= 65 { cx.theme().green } else { cx.theme().chart_1 },
+            )
         } else {
             (
                 format::duration_secs(longest_streak),
                 format!(
-                    "{work_pct}% Work · {} focus today",
+                    "{work_pct}% Deep Work · {} focus today",
                     if fresh { self.snap.screen.focus_sessions_today } else { 0 }
                 ),
                 cx.theme().chart_1,
@@ -611,8 +645,18 @@ impl OmniStudio {
                                     "Focus & Wellbeing".into()
                                 },
                             ))
-                            .when(work_secs > 0, |r| {
-                                r.child(meta_chip(&format!("Deep Work {work_pct}%"), Some(cx.theme().chart_2), cx))
+                            .when_some(focus_score_pct, |r, score| {
+                                let col = if score >= 70 {
+                                    cx.theme().green
+                                } else if score >= 45 {
+                                    cx.theme().chart_2
+                                } else {
+                                    cx.theme().yellow
+                                };
+                                r.child(meta_chip(&format!("Focus Score {score}%"), Some(col), cx))
+                            })
+                            .when(deep_work_secs > 0, |r| {
+                                r.child(meta_chip(&format!("Deep Work {work_pct}%"), Some(cx.theme().primary), cx))
                             })
                             .when_some(peak_bucket, |r, pk| {
                                 r.child(meta_chip(
@@ -711,7 +755,10 @@ impl OmniStudio {
         let browser_context_cats: HashMap<String, HashMap<AppCategory, u64>> = if self.cfg.wellbeing.smart_context_categories {
             let mut m: HashMap<String, HashMap<AppCategory, u64>> = HashMap::new();
             for c in &active_contexts {
-                let ccat = AppCategory::classify_context_for_app(&c.context, &c.app_key, &c.app_name);
+                let ccat = self
+                    .cfg
+                    .wellbeing
+                    .category_for_context(&c.context, &c.app_key, &c.app_name);
                 *m.entry(c.app_key.to_ascii_lowercase())
                     .or_default()
                     .entry(ccat)
@@ -746,7 +793,10 @@ impl OmniStudio {
             .iter()
             .filter(|c| {
                 self.st_category_filter.is_none_or(|wanted| {
-                    AppCategory::classify_context_for_app(&c.context, &c.app_key, &c.app_name) == wanted
+                    self.cfg
+                        .wellbeing
+                        .category_for_context(&c.context, &c.app_key, &c.app_name)
+                        == wanted
                 })
             })
             .collect();
@@ -816,6 +866,20 @@ impl OmniStudio {
                                         this.save_and_apply(window, cx);
                                     })),
                             )
+                            .when(uncategorized_secs > 0, |row| {
+                                row.child(
+                                    Button::new("st-fix-uncat")
+                                        .xsmall()
+                                        .warning()
+                                        .label("Review uncategorized")
+                                        .tooltip("Filter Top Apps to Uncategorized items so you can assign proper categories")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.st_category_filter = Some(AppCategory::Other);
+                                            this.st_apps_tab = 0;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .when_some(self.st_category_filter, |row, _| {
                                 row.child(
                                     Button::new("st-cat-clear")
@@ -830,6 +894,59 @@ impl OmniStudio {
                             }),
                     ),
             )
+            .when_some(focus_breakdown, |p, (score, deep_s, collab_s, leisure_s)| {
+                let scored_total = deep_s.saturating_add(collab_s).saturating_add(leisure_s).max(1);
+                let tiers = [
+                    ("Deep Focus", deep_s, cx.theme().green),
+                    ("Collab", collab_s, cx.theme().chart_2),
+                    ("Leisure", leisure_s, cx.theme().red),
+                ];
+                p.child(
+                    v_flex()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(hairline)
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Focus Balance"))
+                                .child(meta_chip(
+                                    &format!("Pulse {score}%"),
+                                    Some(if score >= 70 { cx.theme().green } else if score >= 45 { cx.theme().chart_2 } else { cx.theme().yellow }),
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(cx.theme().muted)
+                                .gap(px(1.))
+                                .children(tiers.into_iter().filter(|t| t.1 > 0).map(|(_, secs, col)| {
+                                    let share = (secs as f32 / scored_total as f32).clamp(0.02, 1.0);
+                                    div().w(gpui_kit::relative(share)).h_full().bg(col.opacity(0.88))
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(tiers.into_iter().filter(|t| t.1 > 0).map(|(lbl, secs, col)| {
+                                    let pct = ((secs as f64 / scored_total as f64) * 100.0).round() as u32;
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(col))
+                                        .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("{lbl} {pct}%")))
+                                })),
+                        ),
+                )
+            })
             .when(cats.is_empty(), |p| {
                 p.child(
                     div()
@@ -1302,19 +1419,42 @@ impl OmniStudio {
                             })
                             .children(filtered_contexts.into_iter().enumerate().map(|(i, c)| {
                                 let share_pct = (c.active_secs as f32 / contexts_total as f32 * 100.0).clamp(0.0, 100.0);
-                                let cat = AppCategory::classify_context_for_app(&c.context, &c.app_key, &c.app_name);
+                                let cat = self
+                                    .cfg
+                                    .wellbeing
+                                    .category_for_context(&c.context, &c.app_key, &c.app_name);
                                 let cat_col = category_color(cat, is_dark);
                                 let host_name = config::friendly_app_name(&c.app_key, &c.app_name);
                                 let app_icon = {
                                     let mut cache = self.icon_cache.borrow_mut();
                                     studio_app_icon(&mut cache, &c.app_key, &c.app_file, 18.0, cx)
                                 };
+                                let ctx_key = c.context.trim().to_ascii_lowercase();
+                                let is_editing = self
+                                    .st_selected_context
+                                    .as_ref()
+                                    .is_some_and(|k| k == &ctx_key);
+                                let is_overridden = self.cfg.wellbeing.context_overrides.contains_key(&ctx_key);
+                                let hover_bg = cx.theme().secondary_hover;
+                                let click_key = ctx_key.clone();
                                 v_flex()
                                     .id(("st-ctx-row", i))
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_2()
                                     .gap_1p5()
+                                    .rounded_md()
+                                    .when(is_editing, |r| r.bg(cx.theme().primary.opacity(0.08)))
                                     .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.st_selected_context.as_ref().is_some_and(|k| k == &click_key) {
+                                            this.st_selected_context = None;
+                                        } else {
+                                            this.st_selected_context = Some(click_key.clone());
+                                        }
+                                        cx.notify();
+                                    }))
                                     .child(
                                         h_flex()
                                             .justify_between()
@@ -1349,6 +1489,37 @@ impl OmniStudio {
                                             .bg(cx.theme().muted)
                                             .child(div().w(gpui_kit::relative(share_pct / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.86))),
                                     )
+                                    .when(is_editing, |row| {
+                                        let auto_key = ctx_key.clone();
+                                        row.child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1()
+                                                .pt_1()
+                                                .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child("Category:"))
+                                                .child({
+                                                    let b = Button::new(("st-ctx-auto", i)).xsmall();
+                                                    let b = if !is_overridden { b.primary() } else { b.outline() };
+                                                    b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cfg.wellbeing.context_overrides.remove(&auto_key);
+                                                        this.save_and_apply(window, cx);
+                                                    }))
+                                                })
+                                                .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, choice)| {
+                                                    let active = cat == choice;
+                                                    let k = ctx_key.clone();
+                                                    let b = Button::new(("st-ctx-cat", i * 32 + ci)).xsmall();
+                                                    let b = if active { b.primary() } else { b.outline() };
+                                                    b.label(choice.label()).on_click(cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cfg.wellbeing.context_overrides.insert(k.clone(), choice);
+                                                        this.save_and_apply(window, cx);
+                                                    }))
+                                                })),
+                                        )
+                                    })
                             }));
 
                         p.child(
@@ -2328,8 +2499,8 @@ impl OmniStudio {
 #[cfg(test)]
 mod tests {
     use super::{
-        aggregate_smart_categories, compute_day_rhythm, filter_apps_by_state, project_live_focus_rows,
-        today_live_focus_delta,
+        aggregate_smart_categories, compute_day_rhythm, compute_focus_score, filter_apps_by_state,
+        project_live_focus_rows, today_live_focus_delta,
     };
     use crate::HistScale;
     use chrono::NaiveDate;
@@ -2360,7 +2531,8 @@ mod tests {
         assert_eq!(compute_day_rhythm(&projected), [0, 675, 0, 0]);
 
         let mut wb = WellbeingConfig::default();
-        wb.category_overrides.insert("c:\\games\\custom.exe".into(), AppCategory::WorkDev);
+        wb.category_overrides.insert("c:\\games\\custom.exe".into(), AppCategory::CodeDev);
+        wb.context_overrides.insert("custom-docs.example".into(), AppCategory::AiResearch);
         let apps = vec![
             tsdb::AppFocusRow {
                 key: r"C:\Apps\brave.exe".into(),
@@ -2383,7 +2555,7 @@ mod tests {
                 app_key: r"C:\Apps\brave.exe".into(),
                 app_name: "Brave".into(),
                 context: "YouTube".into(),
-                active_secs: 240,
+                active_secs: 200,
                 ..Default::default()
             },
             tsdb::ContextFocusRow {
@@ -2393,11 +2565,23 @@ mod tests {
                 active_secs: 100,
                 ..Default::default()
             },
+            tsdb::ContextFocusRow {
+                app_key: r"C:\Apps\brave.exe".into(),
+                app_name: "Brave".into(),
+                context: "custom-docs.example".into(),
+                active_secs: 40,
+                ..Default::default()
+            },
         ];
         let smart_cats = aggregate_smart_categories(&apps, &contexts, &wb);
-        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::WorkDev && *secs == 350));
-        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::Media && *secs == 240));
+        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::CodeDev && *secs == 350));
+        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::Entertainment && *secs == 200));
+        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::AiResearch && *secs == 40));
         assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::Browsers && *secs == 60));
+
+        let (score, deep, collab, leisure) = compute_focus_score(&smart_cats).unwrap();
+        assert_eq!((deep, collab, leisure), (390, 60, 200));
+        assert_eq!(score, 65); // (390 + 30) / 650 = 64.6% -> 65%
 
         let app_refs: Vec<&tsdb::AppFocusRow> = apps.iter().collect();
         let bg_only = filter_apps_by_state(&app_refs, 2);
