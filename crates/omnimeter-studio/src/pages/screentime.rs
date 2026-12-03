@@ -334,6 +334,275 @@ fn normalize_and_merge_contexts(
     out
 }
 
+#[derive(Clone, Debug)]
+struct ContextCategoryGroup<'a> {
+    category: AppCategory,
+    total_secs: u64,
+    items: Vec<&'a tsdb::ContextFocusRow>,
+}
+
+#[derive(Clone, Debug)]
+struct ContextAppGroup<'a> {
+    group_key: String,
+    app_key: String,
+    app_name: String,
+    app_file: String,
+    app_cat: AppCategory,
+    total_secs: u64,
+    items: Vec<&'a tsdb::ContextFocusRow>,
+}
+
+fn group_contexts_by_category<'a>(
+    ctxs: &[&'a tsdb::ContextFocusRow],
+    wb: &config::WellbeingConfig,
+) -> Vec<ContextCategoryGroup<'a>> {
+    let mut map: HashMap<AppCategory, Vec<&'a tsdb::ContextFocusRow>> = HashMap::new();
+    for &c in ctxs {
+        let cat = wb.category_for_context(&c.context, &c.app_key, &c.app_name);
+        map.entry(cat).or_default().push(c);
+    }
+    let mut groups: Vec<ContextCategoryGroup<'a>> = map
+        .into_iter()
+        .map(|(category, mut items)| {
+            items.sort_by(|a, b| {
+                b.active_secs
+                    .cmp(&a.active_secs)
+                    .then_with(|| a.context.cmp(&b.context))
+            });
+            let total_secs = items.iter().map(|c| c.active_secs).sum();
+            ContextCategoryGroup {
+                category,
+                total_secs,
+                items,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.total_secs
+            .cmp(&a.total_secs)
+            .then_with(|| a.category.label().cmp(b.category.label()))
+    });
+    groups
+}
+
+fn group_contexts_by_app<'a>(
+    ctxs: &[&'a tsdb::ContextFocusRow],
+    wb: &config::WellbeingConfig,
+) -> Vec<ContextAppGroup<'a>> {
+    let mut map: HashMap<String, ContextAppGroup<'a>> = HashMap::new();
+    for &c in ctxs {
+        let gkey = if c.app_key.trim().is_empty() {
+            c.app_name.trim().to_ascii_lowercase()
+        } else {
+            c.app_key.trim().to_ascii_lowercase()
+        };
+        let entry = map.entry(gkey.clone()).or_insert_with(|| ContextAppGroup {
+            group_key: gkey,
+            app_key: c.app_key.clone(),
+            app_name: config::friendly_app_name(&c.app_key, &c.app_name),
+            app_file: c.app_file.clone(),
+            app_cat: AppCategory::classify(&c.app_key, &c.app_name),
+            total_secs: 0,
+            items: Vec::new(),
+        });
+        if entry.app_file.is_empty() && !c.app_file.is_empty() {
+            entry.app_file = c.app_file.clone();
+        }
+        entry.total_secs = entry.total_secs.saturating_add(c.active_secs);
+        entry.items.push(c);
+    }
+    let mut groups: Vec<ContextAppGroup<'a>> = map
+        .into_values()
+        .map(|mut g| {
+            // Reflect explicit user override on host app if present; otherwise static app category.
+            g.app_cat = if wb.category_overrides.contains_key(&g.app_key.to_ascii_lowercase()) {
+                wb.category_for(&g.app_key, &g.app_name)
+            } else {
+                AppCategory::classify(&g.app_key, &g.app_name)
+            };
+            g.items.sort_by(|a, b| {
+                b.active_secs
+                    .cmp(&a.active_secs)
+                    .then_with(|| a.context.cmp(&b.context))
+            });
+            g
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.total_secs
+            .cmp(&a.total_secs)
+            .then_with(|| a.app_name.cmp(&b.app_name))
+    });
+    groups
+}
+
+impl OmniStudio {
+    #[allow(clippy::too_many_arguments)]
+    fn render_st_context_row(
+        &self,
+        row_id: usize,
+        rank: Option<usize>,
+        c: &tsdb::ContextFocusRow,
+        show_host_app: bool,
+        show_category_chip: bool,
+        bar_denom: u64,
+        share_denom: u64,
+        has_bottom_border: bool,
+        hairline: Hsla,
+        is_dark: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let share_pct = (c.active_secs as f32 / share_denom.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+        let bar_pct = (c.active_secs as f32 / bar_denom.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+        let cat = self
+            .cfg
+            .wellbeing
+            .category_for_context(&c.context, &c.app_key, &c.app_name);
+        let cat_col = category_color(cat, is_dark);
+        let host_name = config::friendly_app_name(&c.app_key, &c.app_name);
+        let app_key_lower = c.app_key.to_ascii_lowercase();
+        let can_filter_host = show_host_app
+            && !c.app_key.trim().is_empty()
+            && self
+                .st_ctx_app_filter
+                .as_ref()
+                .is_none_or(|(k, _)| k != &app_key_lower);
+        let app_icon = if show_host_app {
+            let mut cache = self.icon_cache.borrow_mut();
+            Some(studio_app_icon(&mut cache, &c.app_key, &c.app_file, 18.0, cx))
+        } else {
+            None
+        };
+        let ctx_key = c.context.trim().to_ascii_lowercase();
+        let is_editing = self
+            .st_selected_context
+            .as_ref()
+            .is_some_and(|k| k == &ctx_key);
+        let is_overridden = self.cfg.wellbeing.context_overrides.contains_key(&ctx_key);
+        let hover_bg = cx.theme().secondary_hover;
+        let click_key = ctx_key.clone();
+
+        v_flex()
+            .id(("st-ctx-row", row_id))
+            .cursor_pointer()
+            .px_2()
+            .py_2()
+            .gap_1p5()
+            .rounded_md()
+            .when(is_editing, |r| r.bg(cx.theme().primary.opacity(0.08)))
+            .when(has_bottom_border, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.st_selected_context.as_ref().is_some_and(|k| k == &click_key) {
+                    this.st_selected_context = None;
+                } else {
+                    this.st_selected_context = Some(click_key.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .when_some(rank, |r, rk| {
+                                r.child(
+                                    div()
+                                        .text_xs()
+                                        .font_features(tabular_nums())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .w(px(24.))
+                                        .child(format!("#{:02}", rk + 1)),
+                                )
+                            })
+                            .when_some(app_icon, |r, icon| r.child(icon))
+                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(c.context.clone()))
+                            .when(show_host_app, |r| {
+                                r.child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).truncate().child(format!("· {host_name}")))
+                            })
+                            .when(show_category_chip, |r| {
+                                r.child(meta_chip(cat.label(), Some(cat_col), cx))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(c.active_secs)))
+                            .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(cx.theme().muted)
+                    .child(div().w(gpui_kit::relative(bar_pct / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.86))),
+            )
+            .when(is_editing, |row| {
+                let auto_key = ctx_key.clone();
+                row.child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .pt_1()
+                        .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(if is_overridden {
+                            "Category (Custom):"
+                        } else {
+                            "Category:"
+                        }))
+                        .child({
+                            let b = Button::new(("st-ctx-auto", row_id)).xsmall();
+                            let b = if !is_overridden { b.primary() } else { b.outline() };
+                            b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.cfg.wellbeing.context_overrides.remove(&auto_key);
+                                this.save_and_apply(window, cx);
+                            }))
+                        })
+                        .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, choice)| {
+                            let active = is_overridden && cat == choice;
+                            let k = ctx_key.clone();
+                            let b = Button::new(("st-ctx-cat", row_id * 32 + ci)).xsmall();
+                            let b = if active { b.primary() } else { b.outline() };
+                            b.label(choice.label()).on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.cfg.wellbeing.context_overrides.insert(k.clone(), choice);
+                                this.save_and_apply(window, cx);
+                            }))
+                        }))
+                        .when(can_filter_host, |r| {
+                            let fk = app_key_lower.clone();
+                            let fnm = host_name.clone();
+                            r.child(
+                                Button::new(("st-ctx-only-app", row_id))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(format!("Only {host_name}"))
+                                    .tooltip(format!("Filter Sites & Workspaces to {host_name}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.st_ctx_app_filter = Some((fk.clone(), fnm.clone()));
+                                        this.st_apps_scroll.reset();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 impl OmniStudio {
     pub(crate) fn render_screentime(&self, content_width: f32, cx: &Context<Self>) -> AnyElement {
         let (pad, gap) = page_spacing(content_width);
@@ -582,6 +851,12 @@ impl OmniStudio {
             .filter(|(c, _, _)| *c == AppCategory::Other)
             .map(|(_, s, _)| *s)
             .sum();
+        let has_uncat_apps = active_apps
+            .iter()
+            .any(|a| self.cfg.wellbeing.category_for(&a.key, &a.name) == AppCategory::Other);
+        let has_uncat_ctx = active_contexts
+            .iter()
+            .any(|c| self.cfg.wellbeing.category_for_context(&c.context, &c.app_key, &c.app_name) == AppCategory::Other);
         let deep_work_secs: u64 = focus_breakdown.map(|(_, d, _, _)| d).unwrap_or(0);
         let work_pct = if total_active > 0 {
             ((deep_work_secs as f64 / cats_total as f64) * 100.0).round() as u32
@@ -840,6 +1115,14 @@ impl OmniStudio {
             })
             .collect();
         let state_apps = filter_apps_by_state(&category_matched_apps, self.st_state_filter);
+        let mut contexts_by_app_counts: HashMap<String, (usize, u64)> = HashMap::new();
+        for c in &active_contexts {
+            let entry = contexts_by_app_counts
+                .entry(c.app_key.to_ascii_lowercase())
+                .or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(c.active_secs);
+        }
         let filtered_contexts: Vec<&tsdb::ContextFocusRow> = active_contexts
             .iter()
             .filter(|c| {
@@ -848,9 +1131,21 @@ impl OmniStudio {
                         .wellbeing
                         .category_for_context(&c.context, &c.app_key, &c.app_name)
                         == wanted
+                }) && self.st_ctx_app_filter.as_ref().is_none_or(|(wanted_key, _)| {
+                    c.app_key.eq_ignore_ascii_case(wanted_key)
                 })
             })
             .collect();
+        let ctx_cat_groups = if self.st_apps_tab == 1 && self.st_ctx_group_mode == 1 {
+            group_contexts_by_category(&filtered_contexts, &self.cfg.wellbeing)
+        } else {
+            Vec::new()
+        };
+        let ctx_app_groups = if self.st_apps_tab == 1 && self.st_ctx_group_mode == 2 {
+            group_contexts_by_app(&filtered_contexts, &self.cfg.wellbeing)
+        } else {
+            Vec::new()
+        };
         let day_rhythm = if self.st_scale == HistScale::Day {
             compute_day_rhythm(&live_rows)
         } else {
@@ -923,10 +1218,11 @@ impl OmniStudio {
                                         .xsmall()
                                         .warning()
                                         .label("Review uncategorized")
-                                        .tooltip("Filter Top Apps to Uncategorized items so you can assign proper categories")
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .tooltip("Filter uncategorized apps or websites so you can assign proper categories")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             this.st_category_filter = Some(AppCategory::Other);
-                                            this.st_apps_tab = 0;
+                                            this.st_apps_tab = if !has_uncat_apps && has_uncat_ctx { 1 } else { 0 };
+                                            this.st_apps_scroll.reset();
                                             cx.notify();
                                         })),
                                 )
@@ -1141,13 +1437,30 @@ impl OmniStudio {
         };
         let period_state_secs: u64 = state_apps.iter().map(|(_, m)| *m).sum::<u64>().max(1);
         let contexts_total: u64 = active_contexts.iter().map(|c| c.active_secs).sum::<u64>().max(1);
+        let ctx_visible_units: usize = match self.st_ctx_group_mode {
+            1 => ctx_cat_groups
+                .iter()
+                .map(|g| {
+                    let gk = format!("cat:{}", g.category.key());
+                    1 + if self.st_ctx_collapsed.contains(&gk) { 0 } else { g.items.len() }
+                })
+                .sum(),
+            2 => ctx_app_groups
+                .iter()
+                .map(|g| {
+                    let gk = format!("app:{}", g.group_key);
+                    1 + if self.st_ctx_collapsed.contains(&gk) { 0 } else { g.items.len() }
+                })
+                .sum(),
+            _ => filtered_contexts.len(),
+        };
         let selected_app_row = self
             .st_selected_app
             .as_ref()
             .and_then(|(k, _)| active_apps.iter().find(|a| &a.key == k))
             .cloned();
         let panel_scrolls = (self.st_apps_tab == 0 && state_apps.len() > 7)
-            || (self.st_apps_tab == 1 && filtered_contexts.len() > 7);
+            || (self.st_apps_tab == 1 && ctx_visible_units > 7);
 
         let apps_panel = hairline_panel(cx)
             .min_w_0()
@@ -1192,6 +1505,11 @@ impl OmniStudio {
                             )
                             .when_some(self.st_category_filter, |row, cat| {
                                 row.child(meta_chip(cat.label(), Some(category_color(cat, is_dark)), cx))
+                            })
+                            .when_some(self.st_ctx_app_filter.as_ref(), |row, (_, app_lbl)| {
+                                row.when(self.st_apps_tab == 1, |r| {
+                                    r.child(meta_chip(app_lbl, Some(cx.theme().primary), cx))
+                                })
                             }),
                     )
                     .child(
@@ -1201,6 +1519,10 @@ impl OmniStudio {
                             .child(meta_chip(
                                 &if self.st_apps_tab == 0 {
                                     format!("{} apps", state_apps.len())
+                                } else if self.st_ctx_group_mode == 1 {
+                                    format!("{} categories · {} contexts", ctx_cat_groups.len(), filtered_contexts.len())
+                                } else if self.st_ctx_group_mode == 2 {
+                                    format!("{} apps · {} contexts", ctx_app_groups.len(), filtered_contexts.len())
                                 } else {
                                     format!("{} contexts", filtered_contexts.len())
                                 },
@@ -1304,6 +1626,12 @@ impl OmniStudio {
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or(&a.name)
                                     .to_string();
+                                let app_key_lower = a.key.to_ascii_lowercase();
+                                let host_ctx_count = contexts_by_app_counts
+                                    .get(&app_key_lower)
+                                    .map(|(cnt, _)| *cnt)
+                                    .unwrap_or(0);
+                                let is_browser_host = AppCategory::classify(&a.key, &a.name) == AppCategory::Browsers;
                                 let is_selected = self.st_selected_app.as_ref().is_some_and(|(k, _)| k == &a.key);
                                 let hover_bg = cx.theme().secondary_hover;
                                 let mut sub_bits = Vec::new();
@@ -1405,6 +1733,30 @@ impl OmniStudio {
                                                     })
                                                     .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(metric_secs)))
                                                     .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
+                                                    .when(host_ctx_count > 0, |row| {
+                                                        let jump_key = app_key_lower.clone();
+                                                        let jump_lbl = display_name.clone();
+                                                        let lbl = if is_browser_host {
+                                                            format!("{host_ctx_count} sites")
+                                                        } else {
+                                                            format!("{host_ctx_count} ctx")
+                                                        };
+                                                        row.child(
+                                                            Button::new(("st-app-ctxs", i))
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label(lbl)
+                                                                .tooltip(format!("Open sites & workspaces inside {jump_lbl}"))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.st_apps_tab = 1;
+                                                                    this.st_ctx_group_mode = 0;
+                                                                    this.st_ctx_app_filter = Some((jump_key.clone(), jump_lbl.clone()));
+                                                                    this.st_apps_scroll.reset();
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    })
                                                     .child(
                                                         Button::new(("st-app-act", i))
                                                             .xsmall()
@@ -1453,6 +1805,115 @@ impl OmniStudio {
                     })
             })
             .when(self.st_apps_tab == 1, |panel| {
+                let any_filter_active = self.st_category_filter.is_some() || self.st_ctx_app_filter.is_some();
+                let all_group_keys: Vec<String> = match self.st_ctx_group_mode {
+                    1 => ctx_cat_groups.iter().map(|g| format!("cat:{}", g.category.key())).collect(),
+                    2 => ctx_app_groups.iter().map(|g| format!("app:{}", g.group_key)).collect(),
+                    _ => Vec::new(),
+                };
+                let all_collapsed = !all_group_keys.is_empty()
+                    && all_group_keys.iter().all(|k| self.st_ctx_collapsed.contains(k));
+                let uncat_ctx_count = active_contexts
+                    .iter()
+                    .filter(|c| self.cfg.wellbeing.category_for_context(&c.context, &c.app_key, &c.app_name) == AppCategory::Other)
+                    .count();
+                let ctx_toolbar = h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                TabBar::new("st-ctx-group-mode")
+                                    .segmented()
+                                    .xsmall()
+                                    .selected_index(self.st_ctx_group_mode.min(2))
+                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                        this.st_ctx_group_mode = (*ix).min(2);
+                                        this.st_apps_scroll.reset();
+                                        cx.notify();
+                                    }))
+                                    .child(Tab::new().label("Top List"))
+                                    .child(Tab::new().label("By Category"))
+                                    .child(Tab::new().label("By App")),
+                            )
+                            .when_some(self.st_ctx_app_filter.as_ref(), |row, (_, app_lbl)| {
+                                row.child(
+                                    Button::new("st-ctx-clear-app")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::X)
+                                        .label(format!("App: {app_lbl}"))
+                                        .tooltip("Clear host app filter")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.st_ctx_app_filter = None;
+                                            this.st_apps_scroll.reset();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(any_filter_active, |row| {
+                                row.child(
+                                    Button::new("st-ctx-clear-all")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Show all")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.st_category_filter = None;
+                                            this.st_ctx_app_filter = None;
+                                            this.st_apps_scroll.reset();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(uncat_ctx_count > 0 && self.st_category_filter != Some(AppCategory::Other), |row| {
+                                row.child(
+                                    Button::new("st-ctx-review-other")
+                                        .xsmall()
+                                        .warning()
+                                        .label(format!("Uncategorized ({uncat_ctx_count})"))
+                                        .tooltip("Filter to uncategorized sites & workspaces")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.st_category_filter = Some(AppCategory::Other);
+                                            this.st_apps_scroll.reset();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(all_group_keys.len() > 1, |row| {
+                                let keys = all_group_keys.clone();
+                                row.child(
+                                    Button::new("st-ctx-collapse-all")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if all_collapsed { "Expand all" } else { "Collapse all" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if all_collapsed {
+                                                for k in &keys {
+                                                    this.st_ctx_collapsed.remove(k);
+                                                }
+                                            } else {
+                                                for k in &keys {
+                                                    this.st_ctx_collapsed.insert(k.clone());
+                                                }
+                                            }
+                                            this.st_apps_scroll.reset();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+
                 panel
                     .when(!self.cfg.wellbeing.track_window_context, |p| {
                         p.child(
@@ -1474,6 +1935,7 @@ impl OmniStudio {
                                 ),
                         )
                     })
+                    .child(ctx_toolbar)
                     .when(filtered_contexts.is_empty(), |p| {
                         p.child(
                             div()
@@ -1484,9 +1946,8 @@ impl OmniStudio {
                         )
                     })
                     .when(!filtered_contexts.is_empty(), |p| {
-                        let count = filtered_contexts.len();
-                        let needs_scroll = count > 7;
-                        let list_col = v_flex()
+                        let needs_scroll = ctx_visible_units > 7;
+                        let mut list_col = v_flex()
                             .w_full()
                             .when(needs_scroll, |col| {
                                 col.pr(px(12.)).on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
@@ -1494,111 +1955,272 @@ impl OmniStudio {
                                         this.st_apps_scroll.on_wheel(ev, window, cx, |s| &mut s.st_apps_scroll);
                                     }
                                 }))
-                            })
-                            .children(filtered_contexts.into_iter().enumerate().map(|(i, c)| {
-                                let share_pct = (c.active_secs as f32 / contexts_total as f32 * 100.0).clamp(0.0, 100.0);
-                                let cat = self
-                                    .cfg
-                                    .wellbeing
-                                    .category_for_context(&c.context, &c.app_key, &c.app_name);
-                                let cat_col = category_color(cat, is_dark);
-                                let host_name = config::friendly_app_name(&c.app_key, &c.app_name);
-                                let app_icon = {
-                                    let mut cache = self.icon_cache.borrow_mut();
-                                    studio_app_icon(&mut cache, &c.app_key, &c.app_file, 18.0, cx)
-                                };
-                                let ctx_key = c.context.trim().to_ascii_lowercase();
-                                let is_editing = self
-                                    .st_selected_context
-                                    .as_ref()
-                                    .is_some_and(|k| k == &ctx_key);
-                                let is_overridden = self.cfg.wellbeing.context_overrides.contains_key(&ctx_key);
+                            });
+
+                        let filtered_total: u64 = filtered_contexts.iter().map(|c| c.active_secs).sum::<u64>().max(1);
+                        if self.st_ctx_group_mode == 1 {
+                            let group_cnt = ctx_cat_groups.len();
+                            let mut next_row_id = 0usize;
+                            list_col = list_col.children(ctx_cat_groups.into_iter().enumerate().map(|(gi, grp)| {
+                                let gkey = format!("cat:{}", grp.category.key());
+                                let collapsed = self.st_ctx_collapsed.contains(&gkey);
+                                let cat_col = category_color(grp.category, is_dark);
+                                let cat_share = (grp.total_secs as f32 / contexts_total as f32 * 100.0).clamp(0.0, 100.0);
+                                let grp_bar_denom = grp.items.first().map(|c| c.active_secs).unwrap_or(1).max(1);
+                                let grp_total = grp.total_secs.max(1);
                                 let hover_bg = cx.theme().secondary_hover;
-                                let click_key = ctx_key.clone();
+                                let toggle_key = gkey.clone();
+                                let item_count = grp.items.len();
+                                let mut children_els = Vec::with_capacity(if collapsed { 0 } else { item_count });
+                                if !collapsed {
+                                    for (idx, c) in grp.items.iter().enumerate() {
+                                        let el = self.render_st_context_row(
+                                            next_row_id,
+                                            None,
+                                            c,
+                                            true,
+                                            false,
+                                            grp_bar_denom,
+                                            grp_total,
+                                            idx + 1 < item_count,
+                                            hairline,
+                                            is_dark,
+                                            cx,
+                                        );
+                                        next_row_id += 1;
+                                        children_els.push(el);
+                                    }
+                                }
+                                let filt_cat = grp.category;
                                 v_flex()
-                                    .id(("st-ctx-row", i))
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py_2()
-                                    .gap_1p5()
-                                    .rounded_md()
-                                    .when(is_editing, |r| r.bg(cx.theme().primary.opacity(0.08)))
-                                    .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.st_selected_context.as_ref().is_some_and(|k| k == &click_key) {
-                                            this.st_selected_context = None;
-                                        } else {
-                                            this.st_selected_context = Some(click_key.clone());
-                                        }
-                                        cx.notify();
-                                    }))
+                                    .w_full()
+                                    .when(gi + 1 < group_cnt, |g| g.pb_2().mb_1().border_b_1().border_color(hairline.opacity(0.6)))
+                                    .gap_1()
                                     .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
+                                        v_flex()
+                                            .id(("st-ctx-cat-hdr", gi))
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_1()
+                                            .rounded_md()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.st_ctx_collapsed.contains(&toggle_key) {
+                                                    this.st_ctx_collapsed.remove(&toggle_key);
+                                                } else {
+                                                    this.st_ctx_collapsed.insert(toggle_key.clone());
+                                                }
+                                                cx.notify();
+                                            }))
                                             .child(
                                                 h_flex()
-                                                    .gap_2()
+                                                    .justify_between()
                                                     .items_center()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).child(format!("#{:02}", i + 1)))
-                                                    .child(app_icon)
-                                                    .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(c.context.clone()))
-                                                    .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).truncate().child(format!("· {host_name}")))
-                                                    .child(meta_chip(cat.label(), Some(cat_col), cx)),
+                                                    .gap_2()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(div().w(px(14.)).text_xs().text_center().text_color(cx.theme().muted_foreground).child(if collapsed { "▸" } else { "▾" }))
+                                                            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(cat_col))
+                                                            .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).truncate().child(grp.category.label()))
+                                                            .child(meta_chip(&format!("{item_count} {}", if item_count == 1 { "item" } else { "items" }), None, cx)),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .flex_shrink_0()
+                                                            .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(grp.total_secs)))
+                                                            .child(meta_chip(&if cat_share > 0.0 && cat_share < 1.0 { "<1%".into() } else { format!("{cat_share:.0}%") }, Some(cat_col), cx))
+                                                            .when(self.st_category_filter != Some(filt_cat), |r| {
+                                                                r.child(
+                                                                    Button::new(("st-ctx-cat-iso", gi))
+                                                                        .xsmall()
+                                                                        .ghost()
+                                                                        .label("Filter")
+                                                                        .tooltip(format!("Filter Screen Time to {}", filt_cat.label()))
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.st_category_filter = Some(filt_cat);
+                                                                            this.st_apps_scroll.reset();
+                                                                            cx.notify();
+                                                                        })),
+                                                                )
+                                                            }),
+                                                    ),
                                             )
                                             .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .flex_shrink_0()
-                                                    .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(c.active_secs)))
-                                                    .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx)),
+                                                div()
+                                                    .w_full()
+                                                    .h(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().muted)
+                                                    .child(div().w(gpui_kit::relative(cat_share / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.9))),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(3.0))
-                                            .rounded_full()
-                                            .bg(cx.theme().muted)
-                                            .child(div().w(gpui_kit::relative(share_pct / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.86))),
-                                    )
-                                    .when(is_editing, |row| {
-                                        let auto_key = ctx_key.clone();
-                                        row.child(
-                                            h_flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_1()
-                                                .pt_1()
-                                                .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child("Category:"))
-                                                .child({
-                                                    let b = Button::new(("st-ctx-auto", i)).xsmall();
-                                                    let b = if !is_overridden { b.primary() } else { b.outline() };
-                                                    b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.cfg.wellbeing.context_overrides.remove(&auto_key);
-                                                        this.save_and_apply(window, cx);
-                                                    }))
-                                                })
-                                                .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, choice)| {
-                                                    let active = is_overridden && cat == choice;
-                                                    let k = ctx_key.clone();
-                                                    let b = Button::new(("st-ctx-cat", i * 32 + ci)).xsmall();
-                                                    let b = if active { b.primary() } else { b.outline() };
-                                                    b.label(choice.label()).on_click(cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.cfg.wellbeing.context_overrides.insert(k.clone(), choice);
-                                                        this.save_and_apply(window, cx);
-                                                    }))
-                                                })),
+                                    .when(!collapsed, |g| {
+                                        g.child(
+                                            v_flex()
+                                                .ml_3()
+                                                .pl_2()
+                                                .border_l_1()
+                                                .border_color(cat_col.opacity(0.35))
+                                                .children(children_els),
                                         )
                                     })
                             }));
+                        } else if self.st_ctx_group_mode == 2 {
+                            let group_cnt = ctx_app_groups.len();
+                            let mut next_row_id = 0usize;
+                            list_col = list_col.children(ctx_app_groups.into_iter().enumerate().map(|(gi, grp)| {
+                                let gkey = format!("app:{}", grp.group_key);
+                                let collapsed = self.st_ctx_collapsed.contains(&gkey);
+                                let app_share = (grp.total_secs as f32 / filtered_total as f32 * 100.0).clamp(0.0, 100.0);
+                                let grp_bar_denom = grp.items.first().map(|c| c.active_secs).unwrap_or(1).max(1);
+                                let grp_total = grp.total_secs.max(1);
+                                let app_cat_col = category_color(grp.app_cat, is_dark);
+                                let app_icon = {
+                                    let mut cache = self.icon_cache.borrow_mut();
+                                    studio_app_icon(&mut cache, &grp.app_key, &grp.app_file, 18.0, cx)
+                                };
+                                let hover_bg = cx.theme().secondary_hover;
+                                let toggle_key = gkey.clone();
+                                let item_count = grp.items.len();
+                                let noun = if grp.app_cat == AppCategory::Browsers {
+                                    if item_count == 1 { "site" } else { "sites" }
+                                } else if item_count == 1 {
+                                    "workspace"
+                                } else {
+                                    "workspaces"
+                                };
+                                let mut children_els = Vec::with_capacity(if collapsed { 0 } else { item_count });
+                                if !collapsed {
+                                    for (idx, c) in grp.items.iter().enumerate() {
+                                        let el = self.render_st_context_row(
+                                            next_row_id,
+                                            None,
+                                            c,
+                                            false,
+                                            true,
+                                            grp_bar_denom,
+                                            grp_total,
+                                            idx + 1 < item_count,
+                                            hairline,
+                                            is_dark,
+                                            cx,
+                                        );
+                                        next_row_id += 1;
+                                        children_els.push(el);
+                                    }
+                                }
+                                let fk = grp.app_key.to_ascii_lowercase();
+                                let fnm = grp.app_name.clone();
+                                let can_isolate = !fk.is_empty()
+                                    && self.st_ctx_app_filter.as_ref().is_none_or(|(cur, _)| cur != &fk);
+                                v_flex()
+                                    .w_full()
+                                    .when(gi + 1 < group_cnt, |g| g.pb_2().mb_1().border_b_1().border_color(hairline.opacity(0.6)))
+                                    .gap_1()
+                                    .child(
+                                        v_flex()
+                                            .id(("st-ctx-app-hdr", gi))
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_1()
+                                            .rounded_md()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.st_ctx_collapsed.contains(&toggle_key) {
+                                                    this.st_ctx_collapsed.remove(&toggle_key);
+                                                } else {
+                                                    this.st_ctx_collapsed.insert(toggle_key.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(div().w(px(14.)).text_xs().text_center().text_color(cx.theme().muted_foreground).child(if collapsed { "▸" } else { "▾" }))
+                                                            .child(app_icon)
+                                                            .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).truncate().child(grp.app_name.clone()))
+                                                            .child(meta_chip(&format!("{item_count} {noun}"), None, cx))
+                                                            .child(meta_chip(grp.app_cat.label(), Some(app_cat_col), cx)),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .flex_shrink_0()
+                                                            .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(grp.total_secs)))
+                                                            .child(meta_chip(&if app_share > 0.0 && app_share < 1.0 { "<1%".into() } else { format!("{app_share:.0}%") }, Some(app_cat_col), cx))
+                                                            .when(can_isolate, |r| {
+                                                                r.child(
+                                                                    Button::new(("st-ctx-app-iso", gi))
+                                                                        .xsmall()
+                                                                        .ghost()
+                                                                        .label("Focus")
+                                                                        .tooltip(format!("Show only {fnm} sites & workspaces"))
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.st_ctx_app_filter = Some((fk.clone(), fnm.clone()));
+                                                                            this.st_apps_scroll.reset();
+                                                                            cx.notify();
+                                                                        })),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().muted)
+                                                    .child(div().w(gpui_kit::relative(app_share / 100.0)).h_full().rounded_full().bg(app_cat_col.opacity(0.9))),
+                                            ),
+                                    )
+                                    .when(!collapsed, |g| {
+                                        g.child(
+                                            v_flex()
+                                                .ml_3()
+                                                .pl_2()
+                                                .border_l_1()
+                                                .border_color(app_cat_col.opacity(0.35))
+                                                .children(children_els),
+                                        )
+                                    })
+                            }));
+                        } else {
+                            let count = filtered_contexts.len();
+                            list_col = list_col.children(filtered_contexts.into_iter().enumerate().map(|(i, c)| {
+                                self.render_st_context_row(
+                                    i,
+                                    Some(i),
+                                    c,
+                                    true,
+                                    true,
+                                    contexts_total,
+                                    contexts_total,
+                                    i + 1 < count,
+                                    hairline,
+                                    is_dark,
+                                    cx,
+                                )
+                            }));
+                        }
 
                         p.child(
                             div()
@@ -2592,7 +3214,8 @@ impl OmniStudio {
 mod tests {
     use super::{
         aggregate_smart_categories, compute_day_rhythm, compute_focus_score, filter_apps_by_state,
-        normalize_and_merge_contexts, project_live_focus_rows, today_live_focus_delta,
+        group_contexts_by_app, group_contexts_by_category, normalize_and_merge_contexts,
+        project_live_focus_rows, today_live_focus_delta,
     };
     use crate::HistScale;
     use chrono::NaiveDate;
@@ -2714,5 +3337,22 @@ mod tests {
         let min_only = filter_apps_by_state(&app_refs, 3);
         assert_eq!(min_only.len(), 1);
         assert_eq!(min_only[0].1, 600);
+
+        let ctx_refs: Vec<&tsdb::ContextFocusRow> = contexts.iter().collect();
+        let cat_groups = group_contexts_by_category(&ctx_refs, &wb);
+        assert_eq!(cat_groups.len(), 3);
+        assert_eq!(cat_groups[0].category, AppCategory::Entertainment);
+        assert_eq!(cat_groups[0].total_secs, 200);
+        assert_eq!(cat_groups[1].category, AppCategory::CodeDev);
+        assert_eq!(cat_groups[1].total_secs, 100);
+        assert_eq!(cat_groups[2].category, AppCategory::AiResearch);
+        assert_eq!(cat_groups[2].total_secs, 40);
+
+        let app_groups = group_contexts_by_app(&ctx_refs, &wb);
+        assert_eq!(app_groups.len(), 1);
+        assert_eq!(app_groups[0].app_name, "Brave Browser");
+        assert_eq!(app_groups[0].total_secs, 340);
+        assert_eq!(app_groups[0].items.len(), 3);
+        assert_eq!(app_groups[0].items[0].context, "YouTube");
     }
 }

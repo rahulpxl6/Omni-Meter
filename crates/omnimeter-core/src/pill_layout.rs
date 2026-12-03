@@ -325,7 +325,59 @@ pub struct PillMetrics {
     pub chips: Vec<ChipSlot>,
 }
 
-/// Horizontal spacing tokens shared between `pill_layout` and `omnimeter-agent::render`.
+/// Vertical placement inside a stacked metric badge (`capsule_y`-relative DIPs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackedBadgeLayout {
+    pub lbl_y: f32,
+    pub lbl_h: f32,
+    pub val_y: f32,
+    pub val_h: f32,
+    pub bar_y: f32,
+    pub bar_h: f32,
+}
+
+impl PillMetrics {
+    /// Returns balanced vertical bands for stacked stat chips (`has_bar` vs barless),
+    /// shared 1:1 between Windows Agent rendering and Studio Pill Preview.
+    pub fn stacked_badge_layout(&self, has_bar: bool) -> StackedBadgeLayout {
+        let ch = self.capsule_h.max(16.0);
+        let lbl_h = (self.label_pt * 1.24).min((ch * 0.34).max(6.5));
+        let bar_h = (ch * 0.062).clamp(1.8, 2.5);
+        let pad_v = (ch * 0.082).clamp(1.4, 3.8);
+
+        if has_bar {
+            let lbl_y = pad_v;
+            let lbl_bottom = lbl_y + lbl_h;
+            let bar_y = (ch - pad_v - bar_h - 0.5).max(lbl_bottom + 2.0);
+            let avail = (bar_y - lbl_bottom).max(6.0);
+            let val_h = (self.val_pt * 1.28).min((avail - 0.8).max(6.0));
+            let val_y = lbl_bottom + ((avail - val_h) * 0.5).max(0.4) - 0.25;
+            StackedBadgeLayout {
+                lbl_y,
+                lbl_h,
+                val_y,
+                val_h,
+                bar_y,
+                bar_h,
+            }
+        } else {
+            let gap = (ch * 0.072).clamp(1.2, 3.2);
+            let max_val_h = (ch - lbl_h - pad_v * 2.0 - gap).max(6.0);
+            let val_h = (self.val_pt * 1.28).min(max_val_h);
+            let group_h = lbl_h + gap + val_h;
+            let lbl_y = ((ch - group_h) * 0.5).max(pad_v);
+            let val_y = lbl_y + lbl_h + gap;
+            StackedBadgeLayout {
+                lbl_y,
+                lbl_h,
+                val_y,
+                val_h,
+                bar_y: ch - pad_v - bar_h,
+                bar_h,
+            }
+        }
+    }
+}
 pub const STACKED_VAL_UNIT_GAP: f32 = 3.0;
 pub const STACKED_SPARK_GAP: f32 = 6.0;
 pub const INLINE_VAL_UNIT_GAP: f32 = 2.0;
@@ -394,7 +446,7 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
                     0.0
                 }
         }
-        MetricChip::Ping => if single_chip { fs * 3.70 } else if dense { fs * 3.55 } else { fs * 3.80 },
+        MetricChip::Ping => if single_chip { fs * 3.90 } else if dense { fs * 3.75 } else { fs * 3.95 },
         MetricChip::Cpu | MetricChip::Gpu => {
             if cfg.show_temps_in_pill {
                 if single_chip { fs * 4.00 } else if dense { fs * 3.80 } else { fs * 4.05 }
@@ -408,8 +460,8 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
         }
         MetricChip::Ram => if single_chip { fs * 3.45 } else if dense { fs * 3.30 } else { fs * 3.55 },
         MetricChip::Battery => if single_chip { fs * 3.45 } else if dense { fs * 3.25 } else { fs * 3.50 },
-        MetricChip::Disk => if single_chip { fs * 4.00 } else if dense { fs * 3.80 } else { fs * 4.05 },
-        MetricChip::Focus => if single_chip { fs * 3.95 } else if dense { fs * 3.70 } else { fs * 3.95 },
+        MetricChip::Disk => if single_chip { fs * 4.35 } else if dense { fs * 4.15 } else { fs * 4.35 },
+        MetricChip::Focus => if single_chip { fs * 4.05 } else if dense { fs * 3.85 } else { fs * 4.05 },
     }
 }
 
@@ -926,6 +978,46 @@ mod tests {
         assert!(m.label_pt >= 7.6 && m.label_pt < m.val_pt);
         assert!(m.unit_pt >= 8.0 && m.unit_pt < m.val_pt);
         assert_eq!(m.chips.len(), 3);
+
+        for fs in [8.5_f32, 10.5, 16.0] {
+            let scaled_cfg = Config {
+                font_size: fs,
+                chips: vec![
+                    MetricChip::Net,
+                    MetricChip::Cpu,
+                    MetricChip::Ram,
+                    MetricChip::Focus,
+                    MetricChip::Gpu,
+                    MetricChip::Disk,
+                    MetricChip::Battery,
+                    MetricChip::Ping,
+                ],
+                ..Default::default()
+            };
+            let sm = PillMetrics::compute(&scaled_cfg, &scaled_cfg.chips, true, None);
+            let with_bar = sm.stacked_badge_layout(true);
+            assert!(with_bar.lbl_y > 0.0);
+            assert!(with_bar.lbl_y + with_bar.lbl_h < with_bar.val_y);
+            assert!(with_bar.val_y + with_bar.val_h < with_bar.bar_y);
+            assert!(with_bar.bar_y + with_bar.bar_h < sm.capsule_h);
+
+            let barless = sm.stacked_badge_layout(false);
+            let top_pad = barless.lbl_y;
+            let bot_pad = sm.capsule_h - (barless.val_y + barless.val_h);
+            assert!(
+                (top_pad - bot_pad).abs() < 0.05,
+                "barless badge not centered vertically at {fs}pt: top={top_pad} bot={bot_pad}"
+            );
+            assert!(barless.lbl_y + barless.lbl_h < barless.val_y);
+
+            if (fs - 10.5).abs() < 0.01 {
+                // Disk slot must have room for 5-6 char values before divider in dense mode.
+                assert!(sm.chips[5].width >= 43.0, "disk slot too narrow: {}", sm.chips[5].width);
+            }
+        }
+        let shallow = PillMetrics::compute(&cfg, &cfg.chips, false, Some(22.0));
+        let shallow_bar = shallow.stacked_badge_layout(true);
+        assert!(shallow_bar.bar_y + shallow_bar.bar_h <= shallow.capsule_h + 0.01);
 
         // Docked pills always match the Windows taskbar polarity transparently without an opposing box.
         let docked_obsidian_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, false);

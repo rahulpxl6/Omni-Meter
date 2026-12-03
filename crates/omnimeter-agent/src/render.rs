@@ -589,8 +589,7 @@ impl PillRenderer {
                             fmts,
                             slot.x,
                             m.capsule_y,
-                            m.capsule_h,
-                            row_h,
+                            &m,
                             slot.width,
                             &disp,
                             &pal,
@@ -918,14 +917,14 @@ impl PillRenderer {
         fmts: &FontFormats,
         x: f32,
         capsule_y: f32,
-        capsule_h: f32,
-        row_h: f32,
+        m: &PillMetrics,
         cw: f32,
         disp: &pill_layout::ChipDisplay,
         pal: &PillPalette,
     ) {
-        let lbl_y = capsule_y + 2.5;
-        let lbl_h = (row_h * 0.68).max(9.0);
+        let badge = m.stacked_badge_layout(disp.bar_fraction.is_some());
+        let lbl_y = capsule_y + badge.lbl_y;
+        let lbl_h = badge.lbl_h;
         if let Ok(l) = self.layout(disp.label, &fmts.tag, cw, lbl_h) {
             brush.SetColor(&rgba(pal.muted, 0.88));
             rt.DrawTextLayout(pt(x, lbl_y), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -947,17 +946,17 @@ impl PillRenderer {
             );
         }
 
-        let val_y = capsule_y + capsule_h * 0.28;
-        let val_h = (row_h * 0.95).max(12.0);
-        if let Ok(l) = self.layout(&disp.value, &fmts.chip_val, cw + 4.0, val_h) {
+        let val_y = capsule_y + badge.val_y;
+        let val_h = badge.val_h;
+        if let Ok(l) = self.layout(&disp.value, &fmts.chip_val, cw + 2.0, val_h) {
             brush.SetColor(&rgba(disp.value_rgb, 0.98));
             rt.DrawTextLayout(pt(x, val_y), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
 
         if let Some(frac) = disp.bar_fraction {
             let bw = cw.max(18.0);
-            let bh = 2.2;
-            let by = capsule_y + capsule_h - 5.2;
+            let bh = badge.bar_h;
+            let by = capsule_y + badge.bar_y;
             brush.SetColor(&rgba(pal.track, pal.track_alpha));
             rt.FillRoundedRectangle(&rrect(x, by, x + bw, by + bh, 1.1), brush);
             if frac > 0.0 {

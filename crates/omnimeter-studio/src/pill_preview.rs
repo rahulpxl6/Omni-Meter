@@ -297,6 +297,7 @@ fn render_capsule(
                     h_flex()
                         .w(px(cw))
                         .h_full()
+                        .py(px(2.5 * z))
                         .justify_between()
                         .items_center()
                         .child(if cfg.upload_first {
@@ -309,51 +310,66 @@ fn render_capsule(
                         })
                         .into_any_element()
                 }
-                _ => v_flex()
-                    .w(px(cw))
-                    .h_full()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(muted_col).child(disp.label))
-                            .child(if let Some(tt) = disp.temp_text {
-                                let tcol = disp.temp_rgb.map(|c| rgb_hsla(c, 1.0)).unwrap_or(muted_col);
-                                div().text_size(l_sz).font_family(m.label_family).font_features(tabular_nums()).font_medium().text_color(tcol).child(tt).into_any_element()
-                            } else if let Some(dot) = disp.status_dot_rgb {
-                                div().w(px(4.4 * z)).h(px(4.4 * z)).rounded_full().bg(rgb_hsla(dot, 0.96)).into_any_element()
-                            } else {
-                                div().into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(v_sz)
-                            .line_height(px(m.val_pt * 1.08 * z))
-                            .font_family(m.value_family)
-                            .font_features(tabular_nums())
-                            .font_semibold()
-                            .text_color(rgb_hsla(disp.value_rgb, 1.0))
-                            .child(disp.value),
-                    )
-                    .when_some(disp.bar_fraction, |col, frac| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .h(px(2.5 * z))
-                                .rounded_full()
-                                .bg(track_col)
-                                .child(
-                                    div()
-                                        .w(gpui_kit::relative(frac.clamp(0.0, 1.0)))
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(rgb_hsla(disp.accent_rgb, 1.0)),
-                                ),
+                _ => {
+                    let badge = m.stacked_badge_layout(disp.bar_fraction.is_some());
+                    div()
+                        .relative()
+                        .w(px(cw))
+                        .h(px(m.capsule_h * z))
+                        .child(
+                            h_flex()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(badge.lbl_y * z))
+                                .h(px(badge.lbl_h * z))
+                                .justify_between()
+                                .items_center()
+                                .child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(muted_col).child(disp.label))
+                                .child(if let Some(tt) = disp.temp_text {
+                                    let tcol = disp.temp_rgb.map(|c| rgb_hsla(c, 1.0)).unwrap_or(muted_col);
+                                    div().text_size(l_sz).font_family(m.label_family).font_features(tabular_nums()).font_medium().text_color(tcol).child(tt).into_any_element()
+                                } else if let Some(dot) = disp.status_dot_rgb {
+                                    div().w(px(4.4 * z)).h(px(4.4 * z)).rounded_full().bg(rgb_hsla(dot, 0.96)).into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
                         )
-                    })
-                    .into_any_element(),
+                        .child(
+                            h_flex()
+                                .absolute()
+                                .left_0()
+                                .top(px(badge.val_y * z))
+                                .h(px(badge.val_h * z))
+                                .items_center()
+                                .text_size(v_sz)
+                                .font_family(m.value_family)
+                                .font_features(tabular_nums())
+                                .font_semibold()
+                                .text_color(rgb_hsla(disp.value_rgb, 1.0))
+                                .child(disp.value),
+                        )
+                        .when_some(disp.bar_fraction, |col, frac| {
+                            col.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top(px(badge.bar_y * z))
+                                    .h(px(badge.bar_h * z))
+                                    .rounded_full()
+                                    .bg(track_col)
+                                    .child(
+                                        div()
+                                            .w(gpui_kit::relative(frac.clamp(0.0, 1.0)))
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(rgb_hsla(disp.accent_rgb, 1.0)),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                }
             }
         }
     };
@@ -364,7 +380,7 @@ fn render_capsule(
         .min_w(px(m.capsule_w * z))
         .h(px(m.capsule_h * z))
         .px(px(m.pad_h * z))
-        .py(px((if m.inline { 4.0 } else { 5.0 }) * z))
+        .when(m.inline, |b| b.py(px(4.0 * z)))
         .items_center()
         .rounded(px(m.corner_radius * z))
         .when(!is_floating || appearance.border, |body| body.border_1().border_color(border_col))
