@@ -52,7 +52,7 @@ fn number(v: f64, decimals: Decimals) -> String {
 }
 
 pub fn speed(bytes_per_sec: f64, mode: UnitMode, decimals: Decimals) -> Speed {
-    speed_with_base(bytes_per_sec, mode, decimals, false)
+    speed_with_base(bytes_per_sec, mode, decimals, true)
 }
 
 pub fn speed_with_base(bytes_per_sec: f64, mode: UnitMode, decimals: Decimals, decimal_gb: bool) -> Speed {
@@ -85,7 +85,12 @@ pub fn widest_values(decimals: Decimals) -> &'static [&'static str] {
 }
 
 pub fn units(mode: UnitMode) -> &'static [&'static str] {
+    units_with_base(mode, true)
+}
+
+pub fn units_with_base(mode: UnitMode, decimal_gb: bool) -> &'static [&'static str] {
     match mode {
+        UnitMode::Bytes if decimal_gb => &DECIMAL_BYTE_UNITS[..3],
         UnitMode::Bytes => &BYTE_UNITS[..3],
         UnitMode::Bits => &BIT_UNITS[..3],
     }
@@ -117,10 +122,14 @@ pub fn bytes_parts_decimal(n: u64) -> (String, &'static str) {
 }
 
 pub fn sensor_bytes(n: u64) -> String {
-    if n == u64::MAX { "—".into() } else { bytes(n) }
+    sensor_bytes_with_unit(n, true)
 }
 
 pub fn bytes(n: u64) -> String {
+    bytes_decimal(n)
+}
+
+pub fn bytes_binary(n: u64) -> String {
     let (v, u) = bytes_parts(n);
     format!("{v} {u}")
 }
@@ -131,7 +140,7 @@ pub fn bytes_decimal(n: u64) -> String {
 }
 
 pub fn bytes_with_unit(n: u64, decimal_gb: bool) -> String {
-    if decimal_gb { bytes_decimal(n) } else { bytes(n) }
+    if decimal_gb { bytes_decimal(n) } else { bytes_binary(n) }
 }
 
 pub fn sensor_bytes_with_unit(n: u64, decimal_gb: bool) -> String {
@@ -171,7 +180,7 @@ pub fn ram_summary_with_unit(summary: &str, decimal_gb: bool) -> String {
 }
 
 pub fn speed_short(bytes_per_sec: f64, mode: UnitMode) -> String {
-    speed_short_with_base(bytes_per_sec, mode, false)
+    speed_short_with_base(bytes_per_sec, mode, true)
 }
 
 pub fn speed_short_with_base(bytes_per_sec: f64, mode: UnitMode, decimal_gb: bool) -> String {
@@ -340,9 +349,13 @@ mod tests {
     #[test]
     fn formats_speeds_and_hardware() {
         assert_eq!(speed(12_500_000.0, UnitMode::Bits, Decimals::Auto).to_string(), "100 Mbps");
+        assert_eq!(speed(1_000_000.0, UnitMode::Bytes, Decimals::Auto).to_string(), "1.00 MB/s");
         assert_eq!(speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, false).to_string(), "977 KiB/s");
         assert_eq!(speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, true).to_string(), "1.00 MB/s");
-        assert_eq!(bytes(4_520_000_000), "4.21 GiB");
+        assert_eq!(units(UnitMode::Bytes), ["KB/s", "MB/s", "GB/s"]);
+        assert_eq!(units_with_base(UnitMode::Bytes, false), ["KiB/s", "MiB/s", "GiB/s"]);
+        assert_eq!(bytes(4_520_000_000), "4.52 GB");
+        assert_eq!(bytes_binary(4_520_000_000), "4.21 GiB");
         assert_eq!(bytes_decimal(4_520_000_000), "4.52 GB");
         assert_eq!(bytes_with_unit(100_000_000_000, true), "100.0 GB");
         assert_eq!(ram_pair_text(8_589_934_592, 17_179_869_184, false), "8.0 / 16.0 GiB");

@@ -73,7 +73,7 @@ pub fn period_start(period: Period, d: NaiveDate, start_day: u32) -> NaiveDate {
 }
 
 pub fn limit_text(bytes: u64) -> String {
-    limit_text_with_unit(bytes, false)
+    limit_text_with_unit(bytes, true)
 }
 
 pub fn limit_text_with_unit(bytes: u64, decimal_gb: bool) -> String {
@@ -89,7 +89,7 @@ pub fn limit_text_with_unit(bytes: u64, decimal_gb: bool) -> String {
         if bytes.is_multiple_of(GIB) {
             format!("{} GiB", bytes / GIB)
         } else {
-            format::bytes(bytes)
+            format::bytes_binary(bytes)
         }
     }
 }
@@ -117,7 +117,7 @@ impl Usage {
     }
 
     pub fn summary(&self) -> String {
-        self.summary_with_unit(false)
+        self.summary_with_unit(true)
     }
 
     pub fn summary_with_unit(&self, decimal_gb: bool) -> String {
@@ -185,7 +185,7 @@ pub fn level(fraction: f64) -> u32 {
 }
 
 pub fn message(u: &Usage, level: u32) -> (String, String) {
-    message_with_unit(u, level, false)
+    message_with_unit(u, level, true)
 }
 
 pub fn message_with_unit(u: &Usage, level: u32, decimal_gb: bool) -> (String, String) {

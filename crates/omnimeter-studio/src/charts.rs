@@ -739,7 +739,7 @@ impl<T: 'static> StackedTrafficChart<T> {
             series_labels: ("Download", Some("Upload")),
             fixed_max: None,
             interactive: true,
-            decimal_gb: false,
+            decimal_gb: true,
             id: id.into(),
             data: data.into_iter().collect(),
             band: band_rc.clone(),

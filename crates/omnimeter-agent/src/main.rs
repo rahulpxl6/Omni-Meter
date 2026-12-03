@@ -2582,9 +2582,17 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             add_to(sub_place, 32, "Floating Desk Gadget", Some(cfg.placement == Placement::Floating));
         }
 
-        if let Some(sub_units) = add_sub(pill_menu, "Speed units") {
-            add_to(sub_units, 40, "Bytes per second", Some(cfg.unit == format::UnitMode::Bytes));
-            add_to(sub_units, 41, "Bits per second", Some(cfg.unit == format::UnitMode::Bits));
+        if let Some(sub_units) = add_sub(pill_menu, "Speed & data units") {
+            let bytes_lbl = if cfg.limits.decimal_gb {
+                "Bytes per second (KB/s, MB/s)"
+            } else {
+                "Bytes per second (KiB/s, MiB/s)"
+            };
+            add_to(sub_units, 40, bytes_lbl, Some(cfg.unit == format::UnitMode::Bytes));
+            add_to(sub_units, 41, "Bits per second (Kbps, Mbps)", Some(cfg.unit == format::UnitMode::Bits));
+            let _ = AppendMenuW(sub_units, MF_SEPARATOR, 0, None);
+            add_to(sub_units, 42, "Decimal GB / MB / KB (1000³)", Some(cfg.limits.decimal_gb));
+            add_to(sub_units, 43, "Binary GiB / MiB / KiB (1024³)", Some(!cfg.limits.decimal_gb));
         }
 
         add_to(pill_menu, 6, "Separate pills", Some(cfg.pill_grouping == PillGrouping::Separate));
@@ -2692,6 +2700,14 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             }
             41 => {
                 cfg.unit = format::UnitMode::Bits;
+                dirty_cfg = true;
+            }
+            42 => {
+                cfg.limits.decimal_gb = true;
+                dirty_cfg = true;
+            }
+            43 => {
+                cfg.limits.decimal_gb = false;
                 dirty_cfg = true;
             }
             3 => {

@@ -277,7 +277,7 @@ fn smbios_ram_summary() -> String {
         _ => "",
     };
     if populated_kib == 0 { return String::new(); }
-    let capacity = omnimeter_core::format::bytes(populated_kib * 1024);
+    let capacity = omnimeter_core::format::bytes_binary(populated_kib * 1024);
     let slot_txt = if total_slots >= active_slots && active_slots > 0 {
         format!("{active_slots}/{total_slots} slots")
     } else {

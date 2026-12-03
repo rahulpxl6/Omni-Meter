@@ -609,7 +609,7 @@ impl ActivityTable {
             capture_live: false,
             unit: format::UnitMode::Bytes,
             decimals: format::Decimals::Auto,
-            decimal_gb: false,
+            decimal_gb: true,
             all_procs: Vec::new(),
             procs: Vec::new(),
             all_groups: Vec::new(),

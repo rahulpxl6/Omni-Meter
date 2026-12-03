@@ -153,12 +153,12 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(Button::new("gen-unit-gib").small().when(!self.cfg.limits.decimal_gb, |b| b.primary()).when(self.cfg.limits.decimal_gb, |b| b.outline()).label("GiB (1024³)").on_click(cx.listener(|this, _, window, cx| {
-                                        this.cfg.limits.decimal_gb = false;
-                                        this.save_and_apply(window, cx);
-                                    })))
                                     .child(Button::new("gen-unit-gb").small().when(self.cfg.limits.decimal_gb, |b| b.primary()).when(!self.cfg.limits.decimal_gb, |b| b.outline()).label("GB (1000³)").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.limits.decimal_gb = true;
+                                        this.save_and_apply(window, cx);
+                                    })))
+                                    .child(Button::new("gen-unit-gib").small().when(!self.cfg.limits.decimal_gb, |b| b.primary()).when(self.cfg.limits.decimal_gb, |b| b.outline()).label("GiB (1024³)").on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.limits.decimal_gb = false;
                                         this.save_and_apply(window, cx);
                                     })))
                                     .into_any_element(),

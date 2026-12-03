@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+pub const DECIMAL_MB: f64 = 1_000_000.0;
 pub const MB: f64 = 1024.0 * 1024.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -503,9 +504,9 @@ impl Default for Heat {
     fn default() -> Self {
         Self {
             enabled: true,
-            busy: 1.0 * MB,
-            heavy: 10.0 * MB,
-            extreme: 40.0 * MB,
+            busy: 1.0 * DECIMAL_MB,
+            heavy: 10.0 * DECIMAL_MB,
+            extreme: 40.0 * DECIMAL_MB,
         }
     }
 }
@@ -528,7 +529,7 @@ impl Default for Limit {
 
 impl Limit {
     pub fn bytes(&self) -> Option<u64> {
-        self.bytes_with_unit(false)
+        self.bytes_with_unit(true)
     }
 
     pub fn bytes_with_unit(&self, decimal_gb: bool) -> Option<u64> {
@@ -591,9 +592,9 @@ impl Default for Limits {
 
 impl Limits {
     pub fn any(&self) -> bool {
-        self.daily.bytes().is_some()
-            || self.weekly.bytes().is_some()
-            || self.monthly.bytes().is_some()
+        self.daily.bytes_with_unit(self.decimal_gb).is_some()
+            || self.weekly.bytes_with_unit(self.decimal_gb).is_some()
+            || self.monthly.bytes_with_unit(self.decimal_gb).is_some()
     }
 }
 
@@ -1949,6 +1950,11 @@ mod tests {
         assert!(!s.animations);
         assert_eq!(s.placement, Placement::Floating);
         assert!(s.show_temps_in_pill);
+        assert_eq!(s.unit, UnitMode::Bytes);
+        assert!(s.limits.decimal_gb);
+        assert_eq!(s.heat.busy, 1.0 * DECIMAL_MB);
+        assert_eq!(s.heat.heavy, 10.0 * DECIMAL_MB);
+        assert_eq!(s.heat.extreme, 40.0 * DECIMAL_MB);
 
         let empty = Config {
             chips: Vec::new(),
