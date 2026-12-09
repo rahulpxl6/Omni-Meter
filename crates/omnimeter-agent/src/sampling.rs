@@ -409,7 +409,7 @@ impl Sampler {
                         battery_life_secs: hw.power.life_secs.unwrap_or(u32::MAX),
                         battery_ac_online: u32::from(hw.power.ac_online),
                         battery_charging: u32::from(hw.power.charging),
-                        _pad_tail: 0,
+                        hotkey_status: 0,
                     };
                     let label = network::selection_label(&cfg.connection, &net.active());
                     let desktop = if demo {

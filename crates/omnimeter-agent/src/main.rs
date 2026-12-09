@@ -747,6 +747,18 @@ impl Agent {
         let mut sample = frame.sample;
         sample.storage_status = self.writer.status();
         sample.pill_dock_no_space = u32::from(self.dock_no_space);
+        sample.hotkey_status = if config::is_isolated_instance() {
+            0
+        } else {
+            let mut hk = 0u32;
+            if self.cfg.palette_shortcut != PaletteShortcut::Off && !self.palette_shortcut_registered {
+                hk |= omnimeter_ipc::shm::HOTKEY_PALETTE_UNAVAILABLE;
+            }
+            if self.cfg.osd_shortcut != OsdShortcut::Off && !self.osd_shortcut_registered {
+                hk |= omnimeter_ipc::shm::HOTKEY_OSD_UNAVAILABLE;
+            }
+            hk
+        };
         let probe = frame.probe;
         let traffic = frame.traffic;
         let net_r = frame.net;

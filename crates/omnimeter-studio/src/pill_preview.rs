@@ -224,7 +224,7 @@ fn render_capsule(
                             r.child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(dn_col).child("↓"))
                         })
                         .child(div().text_size(v_sz).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(dn_text_col).child(dn_fmt.value.clone()))
-                        .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(dn_fmt.unit.trim_end_matches("/s").to_string()));
+                        .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(dn_fmt.unit));
                     let up_pair = h_flex()
                         .gap_0p5()
                         .items_baseline()
@@ -232,7 +232,7 @@ fn render_capsule(
                             r.child(div().text_size(l_sz).font_family(m.label_family).font_semibold().text_color(up_col).child("↑"))
                         })
                         .child(div().text_size(v_sz).font_family(m.value_family).font_features(tabular_nums()).font_semibold().text_color(up_text_col).child(up_fmt.value.clone()))
-                        .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(up_fmt.unit.trim_end_matches("/s").to_string()));
+                        .child(div().text_size(u_sz).font_family(m.label_family).text_color(muted_col).child(up_fmt.unit));
                     let speeds = if cfg.upload_first {
                         h_flex().gap(px(pill_layout::INLINE_PAIR_GAP * z)).items_baseline().child(up_pair).child(dn_pair)
                     } else {
@@ -510,7 +510,7 @@ pub(crate) fn render_osd_preview(
                 );
                 items.push((
                     "NET",
-                    format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")),
+                    format!("{}{}", sp.value, sp.unit),
                     rgb_hsla([118, 224, 174], 1.0),
                 ));
             }
@@ -528,7 +528,7 @@ pub(crate) fn render_osd_preview(
                 );
                 items.push((
                     "DSK",
-                    format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")),
+                    format!("{}{}", sp.value, sp.unit),
                     rgb_hsla([122, 188, 255], 1.0),
                 ));
             }

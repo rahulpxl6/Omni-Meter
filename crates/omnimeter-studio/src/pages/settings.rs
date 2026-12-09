@@ -98,6 +98,15 @@ impl OmniStudio {
     pub(crate) fn render_settings(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
         let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
+        let hk_status = if self.snap.is_fresh() {
+            self.snap.latest().map_or(0, |s| s.hotkey_status)
+        } else {
+            0
+        };
+        let pal_hk_conflict = self.cfg.palette_shortcut != PaletteShortcut::Off
+            && (hk_status & omnimeter_ipc::shm::HOTKEY_PALETTE_UNAVAILABLE) != 0;
+        let osd_hk_conflict = self.cfg.osd_shortcut != OsdShortcut::Off
+            && (hk_status & omnimeter_ipc::shm::HOTKEY_OSD_UNAVAILABLE) != 0;
 
         v_flex()
             .w_full()
@@ -270,10 +279,15 @@ impl OmniStudio {
                             ))
                             .child(settings_row_for(vw,
                                 "Global Command Palette shortcut",
-                                if self.cfg.palette_shortcut == PaletteShortcut::AltSpace {
-                                    "Alt+Space may conflict with the Windows window system menu — Ctrl+Alt+Space or Ctrl+Shift+Space recommended."
+                                &if pal_hk_conflict {
+                                    format!(
+                                        "Registration conflict: {} could not be registered because another app already owns it. Choose Ctrl+Alt+Space or Ctrl+Shift+Space.",
+                                        self.cfg.palette_shortcut.label()
+                                    )
+                                } else if self.cfg.palette_shortcut == PaletteShortcut::AltSpace {
+                                    "Alt+Space may conflict with the Windows window system menu — Ctrl+Alt+Space or Ctrl+Shift+Space recommended.".to_string()
                                 } else {
-                                    "Open the palette from any app. Ctrl+K also works inside Studio."
+                                    "Open the palette from any app. Ctrl+K also works inside Studio.".to_string()
                                 },
                                 h_flex().gap_1p5().flex_wrap().children([
                                     PaletteShortcut::CtrlAltSpace, PaletteShortcut::CtrlShiftSpace,
@@ -479,7 +493,14 @@ impl OmniStudio {
                             )
                                 .child(settings_row_for(vw, 
                                     "Overlay hotkey & present rate",
-                                    "Toggle the Gaming OSD globally and show foreground DXGI Present calls per second when available.",
+                                    &if osd_hk_conflict {
+                                        format!(
+                                            "Registration conflict: {} could not be registered because another app already owns it. Choose another hotkey or Off.",
+                                            self.cfg.osd_shortcut.label()
+                                        )
+                                    } else {
+                                        "Toggle the Gaming OSD globally and show foreground DXGI Present calls per second when available.".to_string()
+                                    },
                                     h_flex()
                                         .gap_2()
                                         .items_center()

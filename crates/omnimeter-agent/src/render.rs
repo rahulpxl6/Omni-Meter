@@ -753,8 +753,7 @@ impl PillRenderer {
                 rt.DrawTextLayout(pt(cx, mid_y), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
             cx += slot.net_val_w + pill_layout::INLINE_VAL_UNIT_GAP;
-            let short_u = sp.unit.trim_end_matches("/s");
-            if let Ok(l) = self.layout(short_u, &fmts.inline_unit, slot.net_unit_w, mid_h) {
+            if let Ok(l) = self.layout(sp.unit, &fmts.inline_unit, slot.net_unit_w, mid_h) {
                 brush.SetColor(&rgba(pal.muted, 0.88));
                 rt.DrawTextLayout(pt(cx, mid_y + 0.5), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
@@ -1012,7 +1011,7 @@ impl PillRenderer {
                 MetricChip::Net => {
                     let sp = format::speed_with_base(s.down_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
                     let up = format::speed_with_base(s.up_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
-                    segs.push(("NET", format!("↓{}{} ↑{}{}", sp.value, sp.unit.trim_end_matches("/s"), up.value, up.unit.trim_end_matches("/s")), [118, 224, 174]));
+                    segs.push(("NET", format!("↓{}{} ↑{}{}", sp.value, sp.unit, up.value, up.unit), [118, 224, 174]));
                 }
                 MetricChip::Ping => {
                     let val = if s.ping_ms.is_finite() { format!("{:.0}ms", s.ping_ms) } else { "—".into() };
@@ -1020,7 +1019,7 @@ impl PillRenderer {
                 }
                 MetricChip::Disk => {
                     let sp = format::speed_with_base(s.disk_bps as f64, format::UnitMode::Bytes, format::Decimals::One, s.cfg.limits.decimal_gb);
-                    segs.push(("DSK", format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")), [122, 188, 255]));
+                    segs.push(("DSK", format!("{}{}", sp.value, sp.unit), [122, 188, 255]));
                 }
                 MetricChip::Battery => {
                     let val = if s.battery_pct.is_finite() { format!("{:.0}%", s.battery_pct) } else { "—".into() };
@@ -1224,8 +1223,9 @@ mod tests {
                 "inline Net value overflowed in {font_choice}"
             );
             assert!(
-                measure_w("Mbps", &fmts.inline_unit) <= net_slot.net_unit_w + 0.5,
-                "inline Net Bits unit overflowed in {font_choice}"
+                measure_w("Kbps", &fmts.inline_unit) <= net_slot.net_unit_w + 0.5
+                    && measure_w("MB/s", &fmts.inline_unit) <= net_slot.net_unit_w + 0.5,
+                "inline Net unit overflowed in {font_choice}"
             );
             assert!(
                 measure_w("RAM", &fmts.inline_tag) + 3.5 + measure_w("15.9G", &fmts.inline_val)
@@ -1233,12 +1233,12 @@ mod tests {
                 "inline RAM overflowed in {font_choice}"
             );
             assert!(
-                6.5 + measure_w("MS", &fmts.inline_tag) + 3.5 + measure_w("120ms", &fmts.inline_val)
+                6.5 + measure_w("RTT", &fmts.inline_tag) + 3.5 + measure_w("120ms", &fmts.inline_val)
                     <= m.chips[1].width + 0.5,
                 "inline Ping overflowed in {font_choice}"
             );
             assert!(
-                measure_w("DSK", &fmts.inline_tag) + 3.5 + measure_w("88.8MB", &fmts.inline_val)
+                measure_w("DSK", &fmts.inline_tag) + 3.5 + measure_w("88.8MB/s", &fmts.inline_val)
                     <= m.chips[4].width + 0.5,
                 "inline Disk overflowed in {font_choice}"
             );

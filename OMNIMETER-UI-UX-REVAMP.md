@@ -557,7 +557,7 @@ Each numbered item is a stopping point for a short session. The plan specifies t
 
 - [x] **P06 · Package the migration baseline.** Run workspace tests, strict Clippy and locked release packaging. Smoke-test startup, tray, palette, pill and OSD. *Start in §§11, 13 · workspace and packaging.* **Check:** The packaged release opens with the baseline configuration and any regression has a recorded resolution before visual changes.
 
-  Evidence (9 December 2026): Workspace tests (`14` agent, `17` core, `8` ipc, `22` passed / `2` ignored sensors, `1` service, `17` storage, `27` studio), strict `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings`, and locked Inno packaging passed on `gpui-kit 0.12.0` (`OmniMeter-Setup-2.0.4.exe` SHA-256 `FAF7CEDD0434E1F1230B559D036994EB0A71659A85957E8DCCE5A944DEB9DAE1`, `14.69 MiB`). Isolated Studio, HUD, and Agent launched cleanly.
+  Evidence (9 December 2026): Workspace tests (`14` agent, `17` core, `8` ipc, `22` passed / `2` ignored sensors, `1` service, `17` storage, `27` studio), strict `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings`, and locked Inno packaging passed on `gpui-kit 0.12.0` (`OmniMeter-Setup-2.0.4.exe` SHA-256 `C5D3E44AE24B504EAFB171830FBEBAE85906E18FD6B003CF49E7F21330D33301`, `14.69 MiB`). Isolated Studio, HUD, Floating Pill, and click-through Gaming OSD launched cleanly.
 
 ### Milestone 1 · Build the common visual language
 
@@ -659,7 +659,7 @@ Each numbered item is a stopping point for a short session. The plan specifies t
 
 - [x] **P30 · Live compute and supporting panels.** Arrange gauges, compute timeline, cores, wellbeing, storage and power by reading priority. Label current and inspected sample times. *Start in §§8, 18 · overview.rs.* **Check:** A missing sample gives a reason, every core and volume is reachable and a desktop with no battery has a coherent layout.
 
-  Evidence (9 December 2026): Applied `page_header_for`, `section_heading`, compact core/drive grids (`vw < 620.0`), and centered `hairline_panel` standby state in `sparse`/`fresh` captures.
+  Evidence (9 December 2026): Applied `page_header_for`, `section_heading` (`CPU use by logical core`), compact core/drive grids (`vw < 620.0`), and centered `hairline_panel` standby state in `sparse`/`fresh` captures.
 
 - [x] **P31 · Processes toolbar and live tables.** Update KPIs, tabs, pause, refresh, contextual search, column headers, sorting and row selection. *Start in §§4, 8, 18 · activity.rs.* **Check:** Filter similar names, sort and let samples refresh. The selected process retains its instance identity.
 
@@ -693,11 +693,11 @@ Each numbered item is a stopping point for a short session. The plan specifies t
 
 - [x] **P38 · General preferences.** Group startup/close/tray, speed and capacity units, precision, clock, palette sizing/shortcut, background and motion. Bind each display sample to the actual preference. *Start in §§8, 14, 19 · settings.rs.* **Check:** Save custom dimensions and units, reopen Studio and resolve a shortcut conflict from its own field.
 
-  Evidence (9 December 2026): Applied `settings_row_for(vw, ...)`, live unit/precision/clock previews, `Alt+Space` Windows conflict note, `IconName::AppWindow` preview button, and verified at `640`, `760`, `1242`.
+  Evidence (9 December 2026): Applied `settings_row_for(vw, ...)`, live unit/precision/clock previews, `Alt+Space` Windows conflict guidance, live SHM `HOTKEY_PALETTE_UNAVAILABLE` conflict reporting at the shortcut field, `IconName::AppWindow` preview button, and verified at `640`, `760`, `1242`.
 
 - [x] **P39 · Monitoring, overlay and alerts.** Align OSD controls, gateway, heat thresholds, LAN scopes, alerts and event timeline. Make dependencies and timestamps readable. *Start in §§8, 18–19 · settings.rs.* **Check:** Toggle each master setting. Test an alert and inspect a recorded event. The UI distinguishes their origin.
 
-  Evidence (9 December 2026): Added disabled reason captions and `settings_row_for` responsive layout.
+  Evidence (9 December 2026): Added disabled reason captions, `settings_row_for` responsive layout, and live SHM `HOTKEY_OSD_UNAVAILABLE` conflict reporting at `Overlay hotkey & present rate`.
 
 - [x] **P40 · Wellbeing capture and privacy.** Group tracking, pause, title capture, idle/media rules, background activity, exclusions, attribution and stored history controls. *Start in §§6, 18–19 · settings.rs.* **Check:** Change title capture during a test session. Explain future collection and the scope of any separate clearing action.
 
@@ -731,11 +731,11 @@ Each numbered item is a stopping point for a short session. The plan specifies t
 
 - [x] **P47 · Palette window and search.** Refine compact/classic/custom sizes, header, telemetry strip, query, result groups, shortcuts, empty state and keyboard footer. *Start in §§9, 15, 17 · hud.rs.* **Check:** At compact width a changing rate leaves the search field fixed. Type, navigate, execute or dismiss, then check focus return.
 
-  Evidence (9 December 2026): Confirmed `gpui-component` formats `Ctrl+Alt+Shift+Win` on Windows, replaced `.h(px(22.)).overflow_hidden()` on live strip with `.min_h(px(22.)).flex_wrap()`, replaced footer `⌘` with `Search`, refined zero-match copy, and verified `dense_hud.png`.
+  Evidence (9 December 2026): Confirmed `gpui-component` formats `Ctrl+Alt+Shift+Win` on Windows, replaced `.h(px(22.)).overflow_hidden()` on live strip with `.min_h(px(22.)).flex_wrap()`, added query-only `Clear` button, dynamic footer `Enter` action hint from selected item, clean non-advertising default empty copy, replaced footer `⌘` with `Search`, and verified `final_hud_query.png`.
 
 - [x] **P48 · Palette commands and destinations.** Use consistent verbs, names and shortcuts for navigation, focus controls, quick settings and process lookup. Show availability with a reason. *Start in §§9, 15, 17 · hud.rs and routing.* **Check:** Run an action, open a page, search an ambiguous app and invoke an unavailable command. Each outcome matches its preview.
 
-  Evidence (9 December 2026): Audited commands and feedback paths; `hud::command_feedback_tests` passes.
+  Evidence (9 December 2026): Audited commands and feedback paths; clarified `"Trim process working sets"` description (`Move idle process pages from active RAM into standby`), and `hud::command_feedback_tests` passes.
 
 - [x] **P49 · App and process inspector.** Separate identity, values, copy/reveal links, related history and process action. Keep a usable narrow composition. *Start in §§9, 15, 17 · hud.rs and activity.rs.* **Check:** With duplicate names and an exited process, verify details, dismiss a confirmation and return to the original result or list.
 
@@ -747,7 +747,7 @@ Each numbered item is a stopping point for a short session. The plan specifies t
 
 - [x] **P51 · Eight metric renderings.** Apply the metric ledger to network/curve, latency/jitter, CPU, RAM, GPU, storage, battery and screen time/focus. Preserve configured units, optional marks and density. *Start in §16 · core pill layout, preview and agent render.* **Check:** Check each metric alone and all eight together at two scales. Preview and actual pill agree on order, units, missing values and readable bounds.
 
-  Evidence (9 December 2026): Verified `omnimeter-core` (`17/17`), `omnimeter-agent` (`14/14`), and Studio preview parity tests.
+  Evidence (9 December 2026): Verified `omnimeter-core` (`17/17`), `omnimeter-agent` (`14/14` incl. DirectWrite checks on `RTT 120ms`, `Kbps`/`MB/s` inline Net, and `88.8MB/s` Disk), and `final_designer_inline.png` live preview parity.
 
 - [x] **P52 · Docking and auto-hide.** Handle left/right placement, free-space limits, taskbar offset, secondary monitors, Explorer recreation and reveal/hide timing. *Start in §§9, 16 · agent taskbar.* **Check:** Record the first bottom-edge reveal after idle and subsequent reveals. Compare taskbar and pill timing, fit and hit testing on each available monitor.
 
@@ -759,7 +759,7 @@ Each numbered item is a stopping point for a short session. The plan specifies t
 
 - [x] **P54 · Gaming OSD.** Apply corner anchoring, metric order, opacity, click-through, optional present rate, missing metrics and display-scale rules. *Start in §§9, 16, 19 · agent render and overlay controls.* **Check:** Toggle by hotkey over another app, change corner and resolution, then disable. The foreground app retains input.
 
-  Evidence (9 December 2026): Added DirectWrite `osd_segments` / `measure_osd_segments` dynamic sizing in `render.rs` so wide multi-chip OSD layouts (`Present/s` + 8 chips) do not clip (`render::tests::osd_all_chips_measure_and_draw_without_clipping`). Full-screen Direct3D game hotkey testing remains open.
+  Evidence (9 December 2026): Added DirectWrite `osd_segments` / `measure_osd_segments` dynamic sizing preserving `/s` units across `NET`/`DSK` (`render::tests::osd_all_chips_measure_and_draw_without_clipping`), plus live isolated verification of Floating Pill (`474x45`, topmost, non-transparent) and Gaming OSD (`537x30`, topmost, `WS_EX_TRANSPARENT`). Full-screen Direct3D game hotkey testing remains open.
 
 - [x] **P55 · Tray menu and notification feedback.** Group destinations, focus/recording, pill quick settings, placement-specific choices, OSD and exit. Align notification language with the matching setting. *Start in §§9, 15, 19 · agent main and tray.* **Check:** Use tray with Studio closed, change units, reopen the matching page and check state. Verify launch and background/exit behavior separately.
 
@@ -785,5 +785,5 @@ Each numbered item is a stopping point for a short session. The plan specifies t
 
 - [ ] **P60 · Install, upgrade and close coverage.** Test the packaged artifact on a fresh profile and a disposable upgrade with saved history, theme and pill placement. Repeat customization and keyboard journeys. Reconcile every §18 panel, §19 field and baseline inventory entry against its owner. *Start in §§9–13, 16–20 · installer and every surface owner.* **Check:** A clean profile starts with its own history; upgrade preserves settings and data. Each requirement has a passing check, or a named open defect that keeps this box open. Record the tested artifact and next action.
 
-  Evidence (9 December 2026): Built `installer\Output\OmniMeter-Setup-2.0.4.exe` (SHA-256 `FAF7CEDD0434E1F1230B559D036994EB0A71659A85957E8DCCE5A944DEB9DAE1`, `14.69 MiB`) and deployed matching SHA-256 EXEs (`8F53F47812E473048140F91E7942EEC893431D90B0334C18D03D8CA092D13595` agent, `E3CA6FB9A7E75241A50D6117676D9C39E177B0CF5CC900967852FD477F3E164D` studio, `1E3F7386600E136858221AD1CC81515EDB9D527D1298CFBBB218EC9973528B00` service) to `target\release\` and `%LOCALAPPDATA%\Programs\OmniMeter\`, relaunching live `omnimeter.exe --background` and `omnimeter-studio.exe`. Clean-profile / disposable GUI installer upgrade run and interactive `P56` Narrator check remain open.
+  Evidence (9 December 2026): Built `installer\Output\OmniMeter-Setup-2.0.4.exe` (SHA-256 `C5D3E44AE24B504EAFB171830FBEBAE85906E18FD6B003CF49E7F21330D33301`, `14.69 MiB`) and deployed matching SHA-256 EXEs (`EC0454334C64EBB18712CE24775C35CDBAFD1635BC7DED931F500E2F470AE77F` agent, `57E682727999AD3532E4EF63332C57F8291DB3DCD299992AD8A5AE326DE5E6F0` studio, `D49FCD1BE4951A1070F7F43F894D51CC07E25D90043ABBF67D6E69217AC53CAA` service) to `target\release\` and `%LOCALAPPDATA%\Programs\OmniMeter\`, relaunching live `omnimeter.exe --background` and `omnimeter-studio.exe`. Clean-profile / disposable GUI installer upgrade run and interactive `P56` Narrator check remain open.
 

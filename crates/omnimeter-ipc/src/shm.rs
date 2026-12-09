@@ -40,6 +40,8 @@ pub const VALID_WIFI: u32 = 1 << 4;
 pub const VALID_GATEWAY_PING: u32 = 1 << 5;
 pub const VALID_BATTERY_HEALTH: u32 = 1 << 6;
 pub const VALID_THERMAL: u32 = 1 << 7;
+pub const HOTKEY_PALETTE_UNAVAILABLE: u32 = 1 << 0;
+pub const HOTKEY_OSD_UNAVAILABLE: u32 = 1 << 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
@@ -167,7 +169,8 @@ pub struct TelemetrySample {
     pub battery_life_secs: u32,
     pub battery_ac_online: u32,
     pub battery_charging: u32,
-    pub _pad_tail: u32,
+    /// Bitmask of `HOTKEY_*_UNAVAILABLE` flags reported by the background agent.
+    pub hotkey_status: u32,
 }
 
 pub fn ping_target_id(target: &str) -> u64 {

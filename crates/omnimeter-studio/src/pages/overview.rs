@@ -816,7 +816,7 @@ impl OmniStudio {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_activity_sorted(AppSortCol::Cpu, cx);
                     }))
-                    .child(section_heading(None, "Logical Core Execution", cx))
+                    .child(section_heading(None, "CPU use by logical core", cx))
                     .child(
                         h_flex()
                             .gap_2()

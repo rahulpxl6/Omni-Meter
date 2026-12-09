@@ -579,7 +579,7 @@ fn build_palette_entries(
         (
             IconName::Zap,
             "Trim process working sets",
-            "Release idle standby RAM back to the OS",
+            "Move idle process pages from active RAM into standby",
             "Memory",
             &["trim", "ram", "memory", "clean", "free", "standby"],
             PaletteAction::Message("trim_ram".into()),
@@ -1435,7 +1435,27 @@ pub(crate) fn build_palette_panel(
     let close_btn_cb = on_close.clone();
 
     let cur_query = data.cmd_state.read(cx).query(cx).to_string();
+    let is_end_query = matches!(
+        cur_query.split_whitespace().next().map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("kill" | "end")
+    );
+    let clear_cmd = data.cmd_state.clone();
     let (groups, action_rows) = build_palette_entries(&cur_query, &data);
+    let selected_ix = data.cmd_state.read(cx).selected_index();
+    let enter_hint: &'static str = if data.pending_kill.is_some() {
+        "Confirm end task"
+    } else {
+        match selected_ix.and_then(|ix| action_rows.get(ix.section).and_then(|s| s.get(ix.row))) {
+            Some(PaletteAction::Navigate(_)) | Some(PaletteAction::NavigateSection(_, _)) => "Open page",
+            Some(PaletteAction::InspectProcess(_)) | Some(PaletteAction::InspectService { .. }) => "Inspect details",
+            Some(PaletteAction::KillAllByName(_)) => "Select to end",
+            Some(PaletteAction::FindTaskToEnd) => "Search task to end",
+            Some(PaletteAction::PinPeak) => "Pin & inspect",
+            Some(PaletteAction::ExportHistoryCsv) | Some(PaletteAction::ExportDiagnosticsJson) => "Export file",
+            Some(_) => "Run command",
+            None => "Open or run",
+        }
+    };
     let action_map = Rc::new(action_rows);
     let on_action_rc = Rc::new(on_action);
     let size_cb = on_action_rc.clone();
@@ -1447,7 +1467,7 @@ pub(crate) fn build_palette_panel(
         .filterable(false)
         .highlight_matches(true)
         .placeholder("Search pages, commands, apps, or services")
-        .empty(|_, _, cx| {
+        .empty(move |_, _, cx| {
             v_flex()
                 .w_full()
                 .py_6()
@@ -1465,7 +1485,11 @@ pub(crate) fn build_palette_panel(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Try a page name, command, app name, service ID, PID, or `end <app>`."),
+                        .child(if is_end_query {
+                            "No running app matched. Check the name after `end ` or open Apps & Processes."
+                        } else {
+                            "Try a page name, action, app name, service ID, or PID."
+                        }),
                 )
         })
         .h_full()
@@ -1527,6 +1551,24 @@ pub(crate) fn build_palette_panel(
                                 .gap_1p5()
                                 .items_center()
                                 .flex_shrink_0()
+                                .when(!cur_query.is_empty(), |row| {
+                                    let cmd_clear = clear_cmd.clone();
+                                    row.child(
+                                        Button::new("hud-query-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::X)
+                                            .label("Clear")
+                                            .tooltip("Clear search query")
+                                            .accessibility_label("Clear search query")
+                                            .on_click(move |_, window, cx| {
+                                                cmd_clear.update(cx, |s, cx| {
+                                                    s.set_query("", window, cx);
+                                                    s.focus(window, cx);
+                                                });
+                                            }),
+                                    )
+                                })
                                 .child(
                                     Button::new("hud-size-cycle")
                                         .outline()
@@ -1739,7 +1781,7 @@ pub(crate) fn build_palette_panel(
                                     .gap_1p5()
                                     .items_center()
                                     .child(Kbd::new(Keystroke::parse("enter").unwrap()))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Open or run")),
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(enter_hint)),
                             )
                         })
                         .child(

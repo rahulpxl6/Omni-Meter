@@ -388,7 +388,7 @@ fn inline_net_metrics(fs: f32) -> (f32, f32) {
     let inline_val_pt = (fs * 0.94).max(8.8);
     let inline_unit_pt = (fs * 0.76).max(8.0);
     let val_w = (inline_val_pt * 2.45).max(22.0);
-    let unit_w = (inline_unit_pt * 2.90).max(24.5);
+    let unit_w = (inline_unit_pt * 3.55).max(30.0);
     (val_w, unit_w)
 }
 
@@ -425,10 +425,10 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
                         0.0
                     }
             }
-            MetricChip::Ping => (fs * 5.2).max(54.0),
+            MetricChip::Ping => (fs * 5.6).max(58.0),
             MetricChip::Cpu | MetricChip::Gpu => (fs * 4.8).max(48.0),
             MetricChip::Ram | MetricChip::Battery => (fs * 4.8).max(49.0),
-            MetricChip::Disk => (fs * 5.6).max(60.0),
+            MetricChip::Disk => (fs * 6.5).max(70.0),
             MetricChip::Focus => (fs * 5.4).max(56.0),
         };
     }
@@ -460,7 +460,7 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
         }
         MetricChip::Ram => if single_chip { fs * 3.45 } else if dense { fs * 3.30 } else { fs * 3.55 },
         MetricChip::Battery => if single_chip { fs * 3.45 } else if dense { fs * 3.25 } else { fs * 3.50 },
-        MetricChip::Disk => if single_chip { fs * 4.35 } else if dense { fs * 4.15 } else { fs * 4.35 },
+        MetricChip::Disk => if single_chip { fs * 5.05 } else if dense { fs * 4.80 } else { fs * 5.05 },
         MetricChip::Focus => if single_chip { fs * 4.05 } else if dense { fs * 3.85 } else { fs * 4.05 },
     }
 }
@@ -681,7 +681,7 @@ pub fn chip_display(
             let value = if live.ping_ms.is_finite() && live.ping_ms >= 0.0 { format!("{:.0}ms", live.ping_ms) } else { "—".into() };
             ChipDisplay {
                 label: "PING",
-                inline_label: "MS",
+                inline_label: "RTT",
                 value,
                 temp_text: None,
                 value_rgb: val_col,
@@ -772,7 +772,7 @@ pub fn chip_display(
             ChipDisplay {
                 label: "DISK",
                 inline_label: "DSK",
-                value: format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")),
+                value: format!("{}{}", sp.value, sp.unit),
                 temp_text: None,
                 value_rgb: pal.ink,
                 temp_rgb: None,
