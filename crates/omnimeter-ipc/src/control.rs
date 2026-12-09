@@ -32,6 +32,9 @@ pub enum ControlCommand {
     Ping,
     ReloadConfig { history_changed: bool },
     HistoryImported,
+    ClearHistory {
+        titles_only: bool,
+    },
     OpenStudio {
         page: String,
         hud: bool,

@@ -474,9 +474,17 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                 let needs_geometry = geometry.iter().any(|&(h, primary, _, visible)| {
                     primary && visible && prev_list.iter().find(|p| p.hwnd == h).is_none_or(|p| p.buttons.is_empty())
                 });
-                let run_uia = due_settle || ((win_dirty || now.duration_since(last_uia) >= Duration::from_millis(2400))
-                    && settle_rescan_at.is_none())
-                    || (needs_geometry && now.duration_since(last_uia) >= Duration::from_millis(260));
+                let on_screen = geometry.iter().any(|&(_, _, _, visible)| visible);
+                // On the first reveal there may be no safe cached placement. Query immediately
+                // when the taskbar is visible, then retry once Explorer has finished settling.
+                let run_uia = on_screen
+                    && (due_settle
+                        || (needs_geometry
+                            && (revealed
+                                || now.duration_since(last_uia) >= Duration::from_millis(260)))
+                        || ((win_dirty
+                            || now.duration_since(last_uia) >= Duration::from_millis(2400))
+                            && settle_rescan_at.is_none()));
                 let collect = |previous: &[TaskbarInfo], run_uia: bool| {
                     geometry.iter().map(|&(h, primary, rect, visible)| {
                         let prev = previous.iter().find(|p| p.hwnd == h);

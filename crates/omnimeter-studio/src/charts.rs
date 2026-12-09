@@ -96,6 +96,37 @@ fn chart_axis_gap() -> f32 {
     axis_gutter(px(TEXT_SIZE))
 }
 
+/// Constrains cursor passed to `plot::tooltip::Tooltip` so tooltips flip cleanly
+/// and never overflow near narrow edges or short chart heights.
+pub fn constrained_tooltip_cursor(
+    cursor: Point<Pixels>,
+    within: Size<Pixels>,
+    est_w: f32,
+    est_h: f32,
+    gap: f32,
+) -> Point<Pixels> {
+    let w = within.width.as_f32().max(1.0);
+    let h = within.height.as_f32().max(1.0);
+    let margin = 4.0_f32;
+    let cx = cursor.x.as_f32();
+    let cy = cursor.y.as_f32();
+    let x = if cx < w * 0.5 {
+        let max_cx = (w - margin - est_w - gap).max(margin);
+        cx.clamp(margin, max_cx)
+    } else {
+        let min_cx = (est_w + gap + margin).min(w - margin);
+        cx.clamp(min_cx, w - margin)
+    };
+    let y = if cy < h * 0.5 {
+        let max_cy = (h - margin - est_h - gap).max(margin);
+        cy.clamp(margin, max_cy)
+    } else {
+        let min_cy = (est_h + gap + margin).min(h - margin);
+        cy.clamp(min_cy, h - margin)
+    };
+    point(px(x), px(y))
+}
+
 #[derive(Clone)]
 pub struct ChartSeries<T: 'static> {
     pub name: SharedString,
@@ -153,6 +184,7 @@ pub struct TelemetryAreaChart<T: 'static> {
     min_y_label_gap: f32,
     y_label_gap: f32,
     pinned_index: Option<usize>,
+    focused_index: Option<usize>,
     crosshair_index: Option<usize>,
     selection_range: Option<(usize, usize)>,
     bounds_out: Option<ChartLayoutOut>,
@@ -189,6 +221,7 @@ impl<T: 'static> TelemetryAreaChart<T> {
             min_y_label_gap: MIN_VALUE_AXIS_GAP,
             y_label_gap: MIN_VALUE_AXIS_GAP,
             pinned_index: None,
+            focused_index: None,
             crosshair_index: None,
             selection_range: None,
             bounds_out: None,
@@ -202,6 +235,11 @@ impl<T: 'static> TelemetryAreaChart<T> {
 
     pub fn pinned_index(mut self, idx: Option<usize>) -> Self {
         self.pinned_index = idx;
+        self
+    }
+
+    pub fn focused_index(mut self, idx: Option<usize>) -> Self {
+        self.focused_index = idx;
         self
     }
 
@@ -538,6 +576,39 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                 }
             }
 
+            // Paint keyboard focus hairline + halo
+            if let Some(focus_ix) = self.focused_index.filter(|&i| i < data_ref.len()) {
+                if let Some(tx) = x_scale.tick_at(focus_ix) {
+                    let fx = bounds.left() + px(tx);
+                    if self.pinned_index != Some(focus_ix) {
+                        let mut line_b = PathBuilder::stroke(px(1.5));
+                        line_b.move_to(point(fx, px(min_y_px)));
+                        line_b.line_to(point(fx, px(base_y_px)));
+                        if let Ok(p) = line_b.build() {
+                            window.paint_path(p, cx.theme().ring.opacity(0.85));
+                        }
+                    }
+                    let d = &data_ref[focus_ix];
+                    for s in series_refs {
+                        let v = (s.y)(d);
+                        if v.is_finite() {
+                            if let Some(py) = y_scale.tick(&v) {
+                                let center = bounds.origin + point(px(tx), px(py));
+                                window.paint_quad(
+                                    fill(
+                                        Bounds::new(center - point(px(5.0), px(5.0)), size(px(10.0), px(10.0))),
+                                        gpui_kit::transparent_black(),
+                                    )
+                                    .border_widths(Edges::all(px(1.5)))
+                                    .border_color(cx.theme().ring)
+                                    .corner_radii(Corners::all(px(5.0))),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             // Paint synchronized hover crosshair hairline + dots
             if let Some(cx_ix) = self.crosshair_index.filter(|&i| i < data_ref.len() && self.pinned_index != Some(i)) {
                 if let Some(tx) = x_scale.tick_at(cx_ix) {
@@ -634,7 +705,8 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
         if !self.interactive { return None; }
         let d = self.data.get(state.index)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
-        let mut tip = Tooltip::new(cursor, bounds.size)
+        let tip_cursor = constrained_tooltip_cursor(cursor, bounds.size, 185.0, 88.0, 8.0);
+        let mut tip = Tooltip::new(tip_cursor, bounds.size)
             .gap(px(8.0))
             .cross_line(CrossLine::new(state.cross_line).height(height))
             .dots(state.dots.iter().enumerate().map(|(i, p)| {
@@ -710,6 +782,7 @@ pub struct StackedTrafficChart<T: 'static> {
     data: Vec<T>,
     band: Rc<dyn Fn(&T) -> SharedString>,
     title: Rc<dyn Fn(&T) -> SharedString>,
+    has_values: Rc<dyn Fn(&T) -> bool>,
     rx: Rc<dyn Fn(&T) -> f64>,
     tx: Rc<dyn Fn(&T) -> f64>,
     format_bytes: Rc<dyn Fn(f64) -> SharedString>,
@@ -717,6 +790,7 @@ pub struct StackedTrafficChart<T: 'static> {
     hover_index: Option<usize>,
     hover_focus: f32,
     pinned_index: Option<usize>,
+    focused_index: Option<usize>,
     hit_out: Option<Rc<RefCell<Option<BandHitTest>>>>,
 }
 
@@ -744,6 +818,7 @@ impl<T: 'static> StackedTrafficChart<T> {
             data: data.into_iter().collect(),
             band: band_rc.clone(),
             title: band_rc,
+            has_values: Rc::new(|_| true),
             rx: Rc::new(rx),
             tx: Rc::new(tx),
             format_bytes: Rc::new(format_bytes),
@@ -751,6 +826,7 @@ impl<T: 'static> StackedTrafficChart<T> {
             hover_index: None,
             hover_focus: 0.0,
             pinned_index: None,
+            focused_index: None,
             hit_out: None,
         }
     }
@@ -770,8 +846,18 @@ impl<T: 'static> StackedTrafficChart<T> {
         self
     }
 
+    pub fn focused_index(mut self, idx: Option<usize>) -> Self {
+        self.focused_index = idx;
+        self
+    }
+
     pub fn band_hit_test(mut self, out: Rc<RefCell<Option<BandHitTest>>>) -> Self {
         self.hit_out = Some(out);
+        self
+    }
+
+    pub fn tooltip_has_values(mut self, has_values: impl Fn(&T) -> bool + 'static) -> Self {
+        self.has_values = Rc::new(has_values);
         self
     }
 
@@ -780,16 +866,23 @@ impl<T: 'static> StackedTrafficChart<T> {
         self
     }
 
-    pub fn independent_series(mut self, first: &'static str, second: Option<&'static str>, fixed_max: Option<f64>) -> Self {
-        self.stacked = false;
-        self.custom_axis = true;
-        self.series_labels = (first, second);
-        self.fixed_max = fixed_max;
-        self
+    pub fn independent_series(
+        self,
+        first: &'static str,
+        second: Option<&'static str>,
+        fixed_max: Option<f64>,
+    ) -> Self {
+        self.series(first, second, fixed_max, false)
     }
 
-    pub fn stacked_series(mut self, first: &'static str, second: Option<&'static str>, fixed_max: Option<f64>) -> Self {
-        self.stacked = true;
+    pub fn series(
+        mut self,
+        first: &'static str,
+        second: Option<&'static str>,
+        fixed_max: Option<f64>,
+        stacked: bool,
+    ) -> Self {
+        self.stacked = stacked;
         self.custom_axis = true;
         self.series_labels = (first, second);
         self.fixed_max = fixed_max;
@@ -847,7 +940,11 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let mut max_w = MIN_VALUE_AXIS_GAP;
         for i in 0..5 {
             let val = hi * (1.0 - i as f64 / 4.0);
-            let txt = if self.stacked { format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb) } else { (self.format_bytes)(val) };
+            let txt = if self.stacked && !self.custom_axis {
+                format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb)
+            } else {
+                (self.format_bytes)(val)
+            };
             max_w = max_w.max(measure_text_width(&txt, px(TEXT_SIZE), window) + TEXT_GAP * 3.0);
         }
         self.y_label_gap = max_w;
@@ -924,6 +1021,20 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
 
         let rx_color = cx.theme().primary;
         let tx_color = cx.theme().chart_2;
+        if let Some(focus_ix) = self.focused_index.filter(|&i| self.pinned_index != Some(i)) {
+            if let Some(bx) = band_scale.tick(&focus_ix) {
+                let bar_x = bx + (band_scale.band_width() - bw) * 0.5;
+                let band_bounds = Bounds {
+                    origin: bounds.origin + point(px(bar_x - 3.0), px(top_pad)),
+                    size: Size::new(px(bw + 6.0), px((height - top_pad).max(0.0))),
+                };
+                window.paint_quad(
+                    gpui_kit::fill(band_bounds, gpui_kit::transparent_black())
+                        .border_widths(Edges::all(px(1.5)))
+                        .border_color(cx.theme().ring),
+                );
+            }
+        }
         if let Some(pin_ix) = self.pinned_index {
             if let Some(bx) = band_scale.tick(&pin_ix) {
                 let bar_x = bx + (band_scale.band_width() - bw) * 0.5;
@@ -1082,15 +1193,23 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let tx_v = (self.tx)(d).max(0.0);
         let total_v = rx_v + tx_v;
 
-        let tip = Tooltip::new(cursor, bounds.size)
+        let tip_cursor = constrained_tooltip_cursor(cursor, bounds.size, 185.0, 92.0, 8.0);
+        let tip = Tooltip::new(tip_cursor, bounds.size)
             .gap(px(8.0))
             .cross_line(
                 CrossLine::new(state.cross_line)
                     .band(band_scale.band_width().min(36.0))
                     .height(height),
             )
-            .title((self.title)(d))
-            .row(cx.theme().primary, self.series_labels.0, (self.format_bytes)(rx_v));
+            .title((self.title)(d));
+        if !(self.has_values)(d) {
+            return Some(tip.into_any_element());
+        }
+        let tip = tip.row(
+            cx.theme().primary,
+            self.series_labels.0,
+            (self.format_bytes)(rx_v),
+        );
         let tip = if let Some(second) = self.series_labels.1 {
             tip.row(cx.theme().chart_2, second, (self.format_bytes)(tx_v))
         } else { tip };

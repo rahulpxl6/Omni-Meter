@@ -1,12 +1,12 @@
 use super::{
-    pick_open_restore_path, pick_save_backup_path, settings_row, stepper_value_badge, studio_switch,
-    SettingsSection,
+    pick_open_restore_path, pick_save_backup_path, section_heading, settings_row_for,
+    stepper_value_badge, studio_switch, SettingsSection,
 };
 use crate::brand::{tabular_nums, temp_accent, usage_accent};
 use crate::{
-    hairline_panel, meta_chip, page_header, page_spacing, OmniStudio, STUDIO_CONTENT_MAX,
+    hairline_panel, meta_chip, page_header_for, page_spacing, OmniStudio, STUDIO_CONTENT_MAX,
 };
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -54,6 +54,31 @@ fn friendly_alert_kind(kind: &str) -> String {
     }
 }
 
+fn clear_saved_history(titles_only: bool) -> Result<(), String> {
+    match control::send_command(&ControlCommand::ClearHistory { titles_only }) {
+        Ok(reply) if reply.ok => Ok(()),
+        Ok(reply) => Err(reply.message),
+        Err(err) if err.starts_with("agent pipe unreachable:") && err.contains("0x80070002") => {
+            tsdb::clear_history_offline(&config::db_path(), titles_only).map_err(|e| e.to_string())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn next_monthly_reset_label(month_starts: u32) -> String {
+    let today = chrono::Local::now().date_naive();
+    let day = month_starts.clamp(1, 28);
+    let target = if today.day() < day {
+        chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), day)
+    } else if today.month() == 12 {
+        chrono::NaiveDate::from_ymd_opt(today.year() + 1, 1, day)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(today.year(), today.month() + 1, day)
+    }
+    .unwrap_or(today);
+    target.format("%b %d, %Y").to_string()
+}
+
 impl OmniStudio {
     pub(crate) fn refresh_quota_usage(&mut self) {
         self.quota_checked = Some(std::time::Instant::now());
@@ -80,7 +105,8 @@ impl OmniStudio {
             .mx_auto()
             .p(pad)
             .gap(gap)
-            .child(page_header(
+            .child(page_header_for(
+                vw,
                 "Manage display, monitoring, data limits and history",
                 IconName::Settings,
                 "Preferences",
@@ -119,11 +145,11 @@ impl OmniStudio {
             .when(self.settings_section == SettingsSection::General, |page| page.child(
                 v_flex()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Startup and appearance"))
+                    .child(section_heading(None, "Startup and appearance", cx))
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Start with Windows",
                                 "Launch OmniMeter background agent automatically when signing in",
                                 studio_switch("set-autostart", self.cfg.start_with_windows, cx)
@@ -135,7 +161,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Keep Pill running on Studio close",
                                 "When disabled, closing Studio cleanly shuts down Agent, Pill, and HUD together",
                                 studio_switch("set-keep-bg", self.cfg.keep_background_on_close, cx)
@@ -147,7 +173,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Show System Tray Icon",
                                 "Display OmniMeter quick-menu icon inside the Windows notification area",
                                 studio_switch("set-tray-icon", self.cfg.show_tray_icon, cx)
@@ -159,9 +185,12 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Display Speed Units",
-                                "Format bandwidth as Bytes/sec (KB/s, MB/s or KiB/s, MiB/s) or Bits/sec (Mbps)",
+                                &format!(
+                                    "Example at the current settings: {}",
+                                    format::speed_with_base(1_234_567.0, self.cfg.unit, self.cfg.decimals, self.cfg.limits.decimal_gb)
+                                ),
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
@@ -177,9 +206,12 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw,
                                 "Data & Capacity Units",
-                                "Use decimal GB / MB / KB (1000-based) or binary GiB / MiB / KiB (1024-based) across App, Pill & HUD",
+                                &format!(
+                                    "Use decimal GB (1000³) or binary GiB (1024³) everywhere · Example: {}",
+                                    format::bytes_with_unit(1_500_000_000, self.cfg.limits.decimal_gb)
+                                ),
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
@@ -195,9 +227,12 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw,
                                 "Speed precision",
-                                "Choose how many decimal places speed readings display.",
+                                &format!(
+                                    "Choose how many decimal places speed readings display · Example: {}",
+                                    format::speed_with_base(12_345_678.0, self.cfg.unit, self.cfg.decimals, self.cfg.limits.decimal_gb)
+                                ),
                                 h_flex().gap_1p5().flex_wrap().children([
                                     (format::Decimals::Auto, "Auto"),
                                     (format::Decimals::One, "1 decimal"),
@@ -214,10 +249,11 @@ impl OmniStudio {
                                 })).into_any_element(),
                                 Some(hairline.opacity(0.6)), cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw,
                                 "Time format",
                                 &format!(
-                                    "Choose 12-hour (AM/PM) or 24-hour clocks across Live Monitor, History, Screen Time, Alerts, and Preview (System is currently {}).",
+                                    "Preview {} · applies across Live Monitor, History, Screen Time, Alerts, and Preview (System is {}).",
+                                    format::clock_hour_point(14, self.cfg.use_24h_clock()),
                                     if omnimeter_core::sys::windows_uses_24h() { "24-hour" } else { "12-hour" }
                                 ),
                                 h_flex().gap_1p5().flex_wrap().children(ClockFormat::ALL.into_iter().map(|fmt| {
@@ -232,9 +268,13 @@ impl OmniStudio {
                                 })).into_any_element(),
                                 Some(hairline.opacity(0.6)), cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw,
                                 "Global Command Palette shortcut",
-                                "Open the palette from any app. Ctrl+K also works inside Studio.",
+                                if self.cfg.palette_shortcut == PaletteShortcut::AltSpace {
+                                    "Alt+Space may conflict with the Windows window system menu — Ctrl+Alt+Space or Ctrl+Shift+Space recommended."
+                                } else {
+                                    "Open the palette from any app. Ctrl+K also works inside Studio."
+                                },
                                 h_flex().gap_1p5().flex_wrap().children([
                                     PaletteShortcut::CtrlAltSpace, PaletteShortcut::CtrlShiftSpace,
                                     PaletteShortcut::AltSpace, PaletteShortcut::Off,
@@ -250,7 +290,7 @@ impl OmniStudio {
                                 })).into_any_element(),
                                 Some(hairline.opacity(0.6)), cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Command Palette size",
                                 "Switch between Compact (548×528), Classic (710×580), or Custom dimensions.",
                                 h_flex().gap_1p5().flex_wrap().items_center().children([
@@ -271,7 +311,7 @@ impl OmniStudio {
                                     Button::new("palette-size-preview")
                                         .ghost()
                                         .small()
-                                        .icon(IconName::Command)
+                                        .icon(IconName::AppWindow)
                                         .label("Preview")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_palette(cx);
@@ -281,7 +321,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)), cx,
                             ))
                             .when(self.cfg.palette_size == PaletteSizeMode::Custom, |panel| {
-                                panel.child(settings_row(
+                                panel.child(settings_row_for(vw, 
                                     "Custom Palette dimensions",
                                     "Adjust custom width (420–1080 px) and height (360–860 px).",
                                     h_flex()
@@ -293,12 +333,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("W"))
-                                                .child(Button::new("pal-w-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("pal-w-dec").small().outline().accessibility_label("Decrease palette width").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.palette_custom_width = this.cfg.palette_custom_width.saturating_sub(20).max(420);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{} px", self.cfg.palette_custom_width), cx))
-                                                .child(Button::new("pal-w-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("pal-w-inc").small().outline().accessibility_label("Increase palette width").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.palette_custom_width = (this.cfg.palette_custom_width + 20).min(1080);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -308,12 +348,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("H"))
-                                                .child(Button::new("pal-h-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("pal-h-dec").small().outline().accessibility_label("Decrease palette height").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.palette_custom_height = this.cfg.palette_custom_height.saturating_sub(20).max(360);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{} px", self.cfg.palette_custom_height), cx))
-                                                .child(Button::new("pal-h-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("pal-h-inc").small().outline().accessibility_label("Increase palette height").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.palette_custom_height = (this.cfg.palette_custom_height + 20).min(860);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -323,7 +363,7 @@ impl OmniStudio {
                                     cx,
                                 ))
                             })
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Background texture",
                                 "Add a fine grain to Studio and dark floating pills.",
                                 studio_switch("set-dither-fx", self.cfg.dither_fx, cx)
@@ -335,7 +375,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Animate changes",
                                 "Ease pill network speeds and hover effects, and animate Studio panels. The pill respects Windows animation settings.",
                                 studio_switch("set-anim", self.cfg.animations, cx)
@@ -357,7 +397,7 @@ impl OmniStudio {
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Desktop performance overlay",
                                 "Show a separate click-through Gaming OSD overlay in the selected screen corner.",
                                 studio_switch("toggle-osd", self.cfg.show_osd, cx)
@@ -368,7 +408,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)), cx,
                             ))
                             .child(
-                                div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
+                                div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                     "Overlay screen corner",
                                     "Choose where the Gaming OSD anchors on the active monitor.",
                                     h_flex()
@@ -398,7 +438,7 @@ impl OmniStudio {
                                 )),
                             )
                             .child(
-                                div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
+                                div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                     "Overlay metrics",
                                     "Select which metrics appear in the Gaming OSD (at least one required).",
                                     h_flex()
@@ -437,7 +477,7 @@ impl OmniStudio {
                                     cx,
                                 )),
                             )
-                                .child(settings_row(
+                                .child(settings_row_for(vw, 
                                     "Overlay hotkey & present rate",
                                     "Toggle the Gaming OSD globally and show foreground DXGI Present calls per second when available.",
                                     h_flex()
@@ -477,18 +517,22 @@ impl OmniStudio {
                                     Some(hairline.opacity(0.6)),
                                     cx,
                                 ))
-                            .child(div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row(
+                            .child(div().when(!self.cfg.show_osd, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                 "Overlay background opacity",
-                                "Adjust Gaming OSD backdrop transparency (25%–100%).",
+                                if self.cfg.show_osd {
+                                    "Adjust Gaming OSD background opacity from 25% to 100%."
+                                } else {
+                                    "Enable Desktop performance overlay to adjust background opacity."
+                                },
                                 h_flex()
                                     .gap_1()
                                     .items_center()
-                                    .child(Button::new("osd-op-dec").small().outline().disabled(!self.cfg.show_osd).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("osd-op-dec").small().outline().disabled(!self.cfg.show_osd || self.cfg.osd_opacity <= 25).accessibility_label("Decrease overlay background opacity").label("−").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.osd_opacity = this.cfg.osd_opacity.saturating_sub(15).max(25);
                                         this.save_and_apply(window, cx);
                                     })))
                                     .child(stepper_value_badge(format!("{}%", self.cfg.osd_opacity), cx))
-                                    .child(Button::new("osd-op-inc").small().outline().disabled(!self.cfg.show_osd).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("osd-op-inc").small().outline().disabled(!self.cfg.show_osd || self.cfg.osd_opacity >= 100).accessibility_label("Increase overlay background opacity").label("+").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.osd_opacity = (this.cfg.osd_opacity + 15).min(100);
                                         this.save_and_apply(window, cx);
                                     })))
@@ -496,7 +540,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             )))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Probe local gateway latency",
                                 "Simultaneously ping your active router gateway alongside WAN to isolate local Wi-Fi vs ISP delays.",
                                 studio_switch("set-ping-gw", self.cfg.ping_gateway, cx)
@@ -508,7 +552,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Speed Heat highlighting",
                                 "Tint pill throughput numbers from neutral to warm coral when traffic crosses Busy / Heavy / Extreme speeds.",
                                 h_flex()
@@ -552,7 +596,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Exclude LAN from Live Speeds",
                                 "Show internet-only live rates in the pill and Studio. Requires active traffic capture.",
                                 studio_switch("set-wan-live", self.cfg.exclude_lan_from_live_speeds, cx)
@@ -564,7 +608,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Exclude LAN from App History",
                                 "Show internet-only traffic in the app history list. Recorded interface totals stay the same.",
                                 studio_switch("set-wan-hist", self.cfg.exclude_lan_from_app_history, cx)
@@ -576,7 +620,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Telemetry Toast Alerts",
                                 "Show Windows toast notifications when thermals, latency, or sustained CPU cross thresholds",
                                 h_flex()
@@ -632,9 +676,13 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(
-                                div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row(
+                                div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row_for(vw,
                                     "Alert Thresholds",
-                                    "Trigger bounds for CPU °C, GPU °C, NVMe °C, ICMP ping, and sustained high CPU (5m cooldown)",
+                                    if self.cfg.alerts.enabled {
+                                        "Trigger bounds for CPU °C, GPU °C, NVMe °C, ICMP ping, and sustained high CPU (5m cooldown)"
+                                    } else {
+                                        "Disabled while master Telemetry Toast Alerts are muted."
+                                    },
                                     h_flex()
                                         .gap_3()
                                         .items_center()
@@ -729,7 +777,7 @@ impl OmniStudio {
                                 )),
                             )
                             .child(
-                                div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row(
+                                div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                     "Battery 80% / 20% alerts",
                                     if self.cfg.alerts.enabled {
                                         "Notify when battery reaches 80% on AC or drops to 20% on battery."
@@ -748,7 +796,7 @@ impl OmniStudio {
                                 )),
                             )
                             .child(
-                                div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row(
+                                div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                     "Per-app hourly alert",
                                     if self.cfg.alerts.enabled {
                                         "Warn if any single application exceeds this hourly transfer."
@@ -916,7 +964,7 @@ impl OmniStudio {
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Daily Traffic Limit",
                                 "Alert when daily combined or download usage exceeds cap",
                                 h_flex()
@@ -939,7 +987,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Weekly Traffic Limit",
                                 "Alert when weekly usage exceeds cap",
                                 h_flex()
@@ -962,9 +1010,12 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw,
                                 "Monthly Traffic Limit & Billing Cycle",
-                                "Configure monthly quota threshold and billing cycle reset day (1–28)",
+                                &format!(
+                                    "Monthly quota threshold and billing cycle reset day (1–28) · Next cycle resets {}",
+                                    next_monthly_reset_label(self.cfg.limits.month_starts)
+                                ),
                                 h_flex()
                                     .gap_2()
                                     .items_center()
@@ -991,12 +1042,12 @@ impl OmniStudio {
                                         h_flex()
                                             .gap_1()
                                             .items_center()
-                                            .child(Button::new("ms-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                            .child(Button::new("ms-dec").small().outline().disabled(self.cfg.limits.month_starts <= 1).accessibility_label("Move billing reset one day earlier").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.limits.month_starts = this.cfg.limits.month_starts.saturating_sub(1).max(1);
                                                 this.save_and_apply(window, cx);
                                             })))
                                             .child(stepper_value_badge(format!("Day {}", self.cfg.limits.month_starts), cx))
-                                            .child(Button::new("ms-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                            .child(Button::new("ms-inc").small().outline().disabled(self.cfg.limits.month_starts >= 28).accessibility_label("Move billing reset one day later").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.limits.month_starts = (this.cfg.limits.month_starts + 1).min(28);
                                                 this.save_and_apply(window, cx);
                                             }))),
@@ -1005,7 +1056,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Count downloads only",
                                 "Exclude uploads when calculating quota usage.",
                                 studio_switch("lim-dl-only", self.cfg.limits.download_only, cx)
@@ -1015,7 +1066,7 @@ impl OmniStudio {
                                     })).into_any_element(),
                                 Some(hairline.opacity(0.6)), cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Quota bar on pill",
                                 "Draw a subtle quota progress bar along the bottom edge of the taskbar pill.",
                                 studio_switch("lim-bar", self.cfg.limits.bar, cx)
@@ -1025,7 +1076,7 @@ impl OmniStudio {
                                     })).into_any_element(),
                                 Some(hairline.opacity(0.6)), cx,
                             ))
-                            .child(div().when(!self.cfg.limits.bar, |el| el.opacity(0.55)).child(settings_row(
+                            .child(div().when(!self.cfg.limits.bar, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                 "Quota bar tracks",
                                 "Choose whether the pill bottom progress bar shows the tightest active limit or a specific period.",
                                 h_flex()
@@ -1053,9 +1104,9 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             )))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Quota profile label",
-                                "Tag this quota configuration for the active connection (for example Home Fiber or Mobile Hotspot).",
+                                "Give these quota settings a label, such as Home Fiber or Mobile Hotspot. The label is for reference only.",
                                 h_flex()
                                     .gap_1p5()
                                     .flex_wrap()
@@ -1082,7 +1133,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Quota threshold alerts",
                                 "Show Windows toast warnings at 80% and 100%+ of an enabled data limit.",
                                 studio_switch("lim-notify", self.cfg.limits.notify, cx)
@@ -1092,7 +1143,7 @@ impl OmniStudio {
                                     })).into_any_element(),
                                 Some(hairline.opacity(0.6)), cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Detailed history retention",
                                 "Number of days to keep minute-by-minute traffic readings.",
                                 h_flex()
@@ -1144,7 +1195,7 @@ impl OmniStudio {
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Version & service status",
                                 self.update_check_status.as_deref().unwrap_or(
                                     concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Inspect this installation and telemetry service")
@@ -1169,9 +1220,9 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(self.telemetry_diagnostics(cx))
-                            .child(settings_row(
-                                "Backup & Restore Traffic Archive",
-                                "Export a SQLite snapshot or import missing days from an OmniMeter backup. Existing days are kept.",
+                            .child(settings_row_for(vw, 
+                                "Backup & Restore History",
+                                "Backups include traffic, Screen Time, saved website and window titles, and alert events. Import adds missing days and keeps existing records for days already present.",
                                 h_flex()
                                     .gap_2()
                                     .flex_wrap()
@@ -1185,7 +1236,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "OmniMeter Self-Cost",
                                 &format!(
                                     "Agent {} ({:.1}%) · Studio {} ({:.1}%) · Service {} · UI build {:.2} ms",
@@ -1317,7 +1368,7 @@ impl OmniStudio {
                                             Button::new("cfg-reset-confirm")
                                                 .danger()
                                                 .small()
-                                                .label("Confirm Reset Defaults")
+                                                .label("Confirm Reset Preferences (Keeps DB)")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.confirm_reset_defaults = false;
                                                     let bounds = this.cfg.studio_bounds;
@@ -1332,10 +1383,11 @@ impl OmniStudio {
                                                         this.cfg.custom_theme.dark,
                                                     );
                                                     this.trace_input.update(cx, |s, cx| s.set_value(this.cfg.ping_target.clone(), window, cx));
+                                                    this.ping_error = None;
                                                     this.save_and_apply(window, cx);
                                                     this.pending_ping_sync = true;
                                                     this.status_is_err = false;
-                                                    this.status_toast = Some("Preferences reset to defaults".into());
+                                                    this.status_toast = Some("Preferences reset to defaults (History database preserved)".into());
                                                     cx.notify();
                                                 })),
                                         )
@@ -1373,32 +1425,19 @@ impl OmniStudio {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.confirm_clear_history = false;
                                                     this.status_is_err = false;
-                                                    this.status_toast = Some("Clearing traffic history...".into());
+                                                    this.status_toast = Some("Clearing traffic and Screen Time history...".into());
                                                     cx.spawn(async move |view, cx| {
                                                         let res = cx
-                                                            .background_spawn(async {
-                                                                tsdb::open_writer(&config::db_path())
-                                                                    .map_err(|e| format!("DB open error: {e}"))
-                                                                    .and_then(|db| {
-                                                                        tsdb::clear_history(&db)
-                                                                            .map_err(|e| format!("Clear failed: {e}"))
-                                                                    })
-                                                                    .map(|()| {
-                                                                        let _ = control::send_command(
-                                                                            &ControlCommand::ReloadConfig {
-                                                                                history_changed: true,
-                                                                            },
-                                                                        );
-                                                                    })
-                                                            })
+                                                            .background_spawn(async { clear_saved_history(false) })
                                                             .await;
                                                         let _ = view.update(cx, |this, cx| {
                                                             match res {
                                                                 Ok(()) => {
                                                                     this.reload_history_async(cx);
+                                                                    this.reload_screentime_async(cx);
                                                                     this.status_is_err = false;
                                                                     this.status_toast = Some(
-                                                                        "Cleared all recorded traffic history".into(),
+                                                                        "Cleared all recorded traffic and Screen Time history".into(),
                                                                     );
                                                                 }
                                                                 Err(msg) => {
@@ -1435,10 +1474,11 @@ impl OmniStudio {
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Enable Digital Wellbeing tracking",
                                 "Record foreground active seconds, switches, and focus sessions into local history",
                                 studio_switch("set-wb-enabled", self.cfg.wellbeing.enabled, cx)
+                                    .accessibility_label("Enable Screen Time tracking")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.enabled = v;
                                         this.save_and_apply(window, cx);
@@ -1447,10 +1487,11 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Pause Screen Time tracking",
                                 "Temporarily halt foreground logging without clearing existing history",
                                 studio_switch("set-wb-paused", self.cfg.wellbeing.paused, cx)
+                                    .accessibility_label("Pause Screen Time recording")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.paused = v;
                                         this.save_and_apply(window, cx);
@@ -1459,10 +1500,17 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
-                                "Track websites & editor workspaces",
-                                "Extract normalized sites (e.g. YouTube, GitHub) and IDE workspace names from active window titles",
+                            .child(settings_row_for(vw, 
+                                "Track websites, workspaces & window titles",
+                                if !self.cfg.wellbeing.track_window_context {
+                                    "New sites and titles are not recorded. Previously saved entries remain until retention removes them or you clear them below."
+                                } else if !self.cfg.wellbeing.enabled || self.cfg.wellbeing.paused {
+                                    "Site and title recording resumes when Screen Time tracking is active."
+                                } else {
+                                    "Save recognized sites and shortened browser, editor, and document titles on this device."
+                                },
                                 studio_switch("set-wb-ctx", self.cfg.wellbeing.track_window_context, cx)
+                                    .accessibility_label("Record websites, workspaces, and window titles")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.track_window_context = v;
                                         this.save_and_apply(window, cx);
@@ -1471,7 +1519,74 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
+                                "Website and title history retention",
+                                if self.cfg.wellbeing.context_retention_days.is_none() {
+                                    "Using the existing history retention policy. Choose a separate duration to replace it."
+                                } else {
+                                    "Keep site, workspace, and window-title records for this many calendar days."
+                                },
+                                h_flex().gap_1().flex_wrap().children([7, 30, 90, 365].into_iter().map(|days| {
+                                    Button::new(format!("context-retention-{days}"))
+                                        .xsmall()
+                                        .label(format!("{days}d"))
+                                        .when(self.cfg.wellbeing.context_retention_days == Some(days), |b| b.primary())
+                                        .when(self.cfg.wellbeing.context_retention_days != Some(days), |b| b.outline())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_clear_context_history = false;
+                                            this.cfg.wellbeing.context_retention_days = Some(days);
+                                            this.save_and_apply(window, cx);
+                                        }))
+                                })).into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row_for(vw, 
+                                "Clear website and title history",
+                                "Delete stored website, workspace, and window titles from this device. App time totals are kept.",
+                                h_flex().gap_1().flex_wrap()
+                                    .when(!self.confirm_clear_context_history, |r| r.child(
+                                        Button::new("clear-contexts").small().outline().label("Clear titles")
+                                            .disabled(self.maintenance_busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_context_history = true;
+                                                cx.notify();
+                                            }))
+                                    ))
+                                    .when(self.confirm_clear_context_history, |r| r
+                                        .child(Button::new("clear-contexts-cancel").small().outline().label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_context_history = false;
+                                                cx.notify();
+                                            })))
+                                        .child(Button::new("clear-contexts-confirm").small().danger().label("Delete saved titles")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_context_history = false;
+                                                this.maintenance_busy = true;
+                                                cx.spawn(async move |view, cx| {
+                                                    let result = cx.background_spawn(async { clear_saved_history(true) }).await;
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        this.maintenance_busy = false;
+                                                        this.status_is_err = result.is_err();
+                                                        this.status_toast = Some(match result {
+                                                            Ok(()) => {
+                                                                this.st_contexts.clear();
+                                                                this.st_hour_contexts.clear();
+                                                                this.st_selected_context = None;
+                                                                "Cleared saved website, workspace and window titles".into()
+                                                            }
+                                                            Err(err) => format!("Could not clear title history: {err}"),
+                                                        });
+                                                        cx.notify();
+                                                    });
+                                                }).detach();
+                                                cx.notify();
+                                            })))
+                                    ).into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row_for(vw, 
                                 "Count fullscreen & media playback while idle",
                                 "Keep counting active time when watching fullscreen video or active audio streams without mouse input",
                                 studio_switch("set-wb-media", self.cfg.wellbeing.count_media_while_idle, cx)
@@ -1483,7 +1598,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Track background, split-screen & minimized states",
                                 "Detect side-by-side visible windows, active background audio/downloads/builds, and minimized taskbar apps",
                                 studio_switch("set-wb-bg-states", self.cfg.wellbeing.track_background_states, cx)
@@ -1495,7 +1610,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Hide transient Windows shell overlays",
                                 "Filter SearchHost, ShellHost, LockApp, StartMenu and installer .tmp windows from Screen Time",
                                 studio_switch("set-wb-filter-os", self.cfg.wellbeing.ignore_os_shell_overlays, cx)
@@ -1507,7 +1622,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Exclude OmniMeter from Screen Time",
                                 "Prevent time spent viewing OmniMeter Studio itself from skewing your Top Apps and Categories",
                                 studio_switch("set-wb-exclude-self", self.cfg.wellbeing.exclude_self_app, cx)
@@ -1519,7 +1634,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Smart site-aware category attribution",
                                 "Attribute browser time by website category (e.g. YouTube to Video & Streaming, GitHub to Code & Dev, Gemini to AI & Research, X to Social Media)",
                                 studio_switch("set-wb-smart-cat", self.cfg.wellbeing.smart_context_categories, cx)
@@ -1531,7 +1646,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Idle inactivity threshold",
                                 "Stop counting time when keyboard/mouse stays idle beyond this duration",
                                 h_flex()
@@ -1555,9 +1670,9 @@ impl OmniStudio {
                     .child(
                         hairline_panel(cx)
                             .overflow_hidden()
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Default Focus session length",
-                                "Preset duration started from the tray menu, Command Palette, and Overview quick-launch",
+                                &format!("The tray menu, Command Palette, and Live Monitor start a {}-minute session by default.", self.cfg.wellbeing.focus_minutes),
                                 h_flex()
                                     .flex_wrap()
                                     .gap_1()
@@ -1574,7 +1689,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "20-20-20 Eye-Rest reminder",
                                 "Notify to look away briefly after continuous active screen use",
                                 h_flex()
@@ -1593,7 +1708,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Daily total Screen Time limit",
                                 "Warn when cumulative active screen time reaches your daily cap",
                                 h_flex()
@@ -1613,7 +1728,7 @@ impl OmniStudio {
                                 cx,
                             ))
                             .when(self.cfg.wellbeing.daily_screen_limit_mins > 0, |panel| {
-                                panel.child(settings_row(
+                                panel.child(settings_row_for(vw, 
                                     "Daily cap notification mode",
                                     "Choose between a single notification or repeating 15-minute reminders once over cap",
                                     h_flex()
@@ -1633,7 +1748,7 @@ impl OmniStudio {
                                     cx,
                                 ))
                             })
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Bedtime Wind-Down reminder",
                                 "Notify when actively using your PC inside your configured night wind-down window",
                                 h_flex()
@@ -1642,6 +1757,7 @@ impl OmniStudio {
                                     .gap_2()
                                     .child(
                                         studio_switch("set-wb-bed", self.cfg.wellbeing.bedtime_enabled, cx)
+                                            .accessibility_label("Enable bedtime wind-down reminder")
                                             .on_click(cx.listener(|this, &v, window, cx| {
                                                 this.cfg.wellbeing.bedtime_enabled = v;
                                                 this.save_and_apply(window, cx);
@@ -1682,7 +1798,7 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
-                            .child(settings_row(
+                            .child(settings_row_for(vw, 
                                 "Per-app daily limits & category overrides",
                                 &format!(
                                     "{} app limits · {} custom app/site category rules configured",
@@ -1696,6 +1812,7 @@ impl OmniStudio {
                                     .icon(IconName::Monitor)
                                     .label("Open Screen Time")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.push_nav_return("Preferences", cx);
                                         this.navigate_to_page(StudioPage::ScreenTime, cx);
                                         cx.notify();
                                     }))

@@ -1,7 +1,8 @@
 use crate::brand::{tabular_nums, usage_accent};
 use crate::charts::{ChartSeries, TelemetryAreaChart};
+use crate::pages::{chart_readout_slot, section_heading, step_chart_focus, COMPACT_PAGE_MAX_WIDTH};
 use crate::{
-    hairline_panel, meta_chip, page_header, page_spacing, AppSortCol, ChartPoint, HistScale,
+    hairline_panel, meta_chip, page_header_for, page_spacing, AppSortCol, ChartPoint, HistScale,
     OmniStudio, STUDIO_CONTENT_MAX,
 };
 use chrono::{Local, TimeZone, Timelike};
@@ -11,11 +12,49 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled};
+use gpui_kit::{
+    div, px, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Styled,
+};
 use omnimeter_core::config::MB;
 use omnimeter_core::format;
 use omnimeter_ipc::control::ControlCommand;
 use omnimeter_ipc::shm::StudioPage;
+
+fn handle_live_chart_key(
+    this: &mut OmniStudio,
+    ev: &KeyDownEvent,
+    cx: &mut Context<OmniStudio>,
+    slice_offset: usize,
+    chart_pts_len: usize,
+) {
+    let key = ev.keystroke.key.as_str();
+    let cur_rel = this
+        .live_focus_ix
+        .and_then(|ix| ix.checked_sub(slice_offset))
+        .filter(|&i| i < chart_pts_len);
+    if let Some(next_rel) = step_chart_focus(cur_rel, key, chart_pts_len) {
+        match next_rel {
+            Some(rel) => {
+                this.live_focus_ix = Some(slice_offset + rel);
+                this.live_crosshair_ix = Some(rel);
+            }
+            None => {
+                this.live_focus_ix = None;
+                this.live_crosshair_ix = None;
+                this.pinned_spike = None;
+                this.live_scrub_range = None;
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    } else if matches!(key, "enter" | "space") && chart_pts_len > 0 {
+        let rel = cur_rel.unwrap_or(chart_pts_len - 1);
+        this.live_focus_ix = Some(slice_offset + rel);
+        this.pin_chart_index(slice_offset + rel);
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
 
 impl OmniStudio {
     pub(crate) fn render_overview(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
@@ -40,14 +79,20 @@ impl OmniStudio {
         let range_ix = ranges.iter().position(|(s, _)| *s == self.live_window_secs).unwrap_or(0);
 
         let cores = &self.snap.core_pcts;
+        let compact_page = vw < COMPACT_PAGE_MAX_WIDTH;
         let core_cols = if vw >= 840.0 {
             6
         } else if vw >= 460.0 {
             4
         } else {
-            3
+            2
         };
-        let core_rows: Vec<&[f32]> = cores.chunks(core_cols).take(12).collect();
+        let shown_cores_len = if compact_page {
+            cores.len().min(8)
+        } else {
+            cores.len()
+        };
+        let core_rows: Vec<&[f32]> = cores[..shown_cores_len].chunks(core_cols).collect();
         let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
 
@@ -59,6 +104,7 @@ impl OmniStudio {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.push_nav_return("Live Monitor", cx);
                 this.hist_scale = HistScale::Day;
                 this.hist_anchor = Local::now().date_naive();
                 this.hist_pinned_hour = None;
@@ -74,6 +120,7 @@ impl OmniStudio {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.push_nav_return("Live Monitor", cx);
                 this.hist_scale = HistScale::Day;
                 this.hist_anchor = Local::now().date_naive();
                 this.hist_pinned_hour = None;
@@ -95,6 +142,7 @@ impl OmniStudio {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.push_nav_return("Live Monitor", cx);
                 this.navigate_to_page(StudioPage::Diagnostics, cx);
                 cx.notify();
             }));
@@ -276,7 +324,7 @@ impl OmniStudio {
         });
         let peak_dn = view_data.iter().map(|d| d.down_mb).fold(0.0f64, f64::max);
         let peak_up = view_data.iter().map(|d| d.up_mb).fold(0.0f64, f64::max);
-        let has_traffic = peak_dn > 0.0001 || peak_up > 0.0001;
+        let has_samples = view_data.iter().any(|p| p.down_mb.is_finite() || p.up_mb.is_finite());
 
         let is_bits = unit == format::UnitMode::Bits;
         let peak_dn_bytes = peak_dn * MB;
@@ -325,7 +373,30 @@ impl OmniStudio {
             .map(|(i, _)| slice_offset + i);
         let chart_pts_len = view_data.len();
         let crosshair_ix = self.live_crosshair_ix.filter(|&i| i < view_data.len());
-        let crosshair_pt = crosshair_ix.and_then(|i| view_data.get(i)).cloned();
+        let focused_ix = self
+            .live_focus_ix
+            .and_then(|ix| ix.checked_sub(slice_offset))
+            .filter(|&i| i < chart_pts_len);
+        let inspect_ix = focused_ix.or(crosshair_ix).or(pinned_ix);
+        let net_readout = if let Some(pt) = inspect_ix.and_then(|i| view_data.get(i)) {
+            let dn = format::speed_with_base(pt.down_mb * MB, unit, decimals, dec).to_string();
+            let up = format::speed_with_base(pt.up_mb * MB, unit, decimals, dec).to_string();
+            format!("{} · ↓ {} · ↑ {}", pt.t, dn, up)
+        } else if has_samples {
+            "Focus chart: ←/→ step · Enter pin · Esc clear".into()
+        } else {
+            "Waiting for network telemetry samples…".into()
+        };
+        let compute_readout = if let Some(pt) = inspect_ix.and_then(|i| view_data.get(i)) {
+            let cpu_s = if pt.cpu_pct.is_finite() { format!("{:.1}%", pt.cpu_pct) } else { "—".into() };
+            let gpu_s = if pt.gpu_pct.is_finite() { format!("{:.1}%", pt.gpu_pct) } else { "—".into() };
+            format!("{} · CPU {} · GPU {}", pt.t, cpu_s, gpu_s)
+        } else if has_samples {
+            "Focus chart: ←/→ step · Enter pin · Esc clear".into()
+        } else {
+            "Waiting for compute telemetry samples…".into()
+        };
+        let chart_focus_ring = cx.theme().ring;
         let zoom_badge = self.live_scrub_range.and_then(|_| {
             let first = view_data.first()?;
             let last = view_data.last()?;
@@ -346,7 +417,7 @@ impl OmniStudio {
                             .items_center()
                             .flex_wrap()
                             .min_w_0()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(scope))
+                            .child(section_heading(None, scope, cx))
                             .child(meta_chip(net_unit_lbl, None, cx))
                             .when_some(zoom_badge, |header, z| header.child(meta_chip(&format!("Zoom {z}"), Some(cx.theme().primary), cx)))
                             .when(self.live_paused, |header| header.child(meta_chip("Paused · Space", Some(cx.theme().yellow), cx)))
@@ -371,10 +442,10 @@ impl OmniStudio {
                                         })),
                                 )
                             })
-                            .when(has_traffic, |row| row
+                            .when(has_samples, |row| row
                                 .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx).min_w(px(138.0)).whitespace_nowrap())
                                 .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx).min_w(px(138.0)).whitespace_nowrap()))
-                            .when(!has_traffic, |row| row.child(meta_chip("No samples in this window", None, cx)))
+                            .when(!has_samples, |row| row.child(meta_chip("No samples in this window", None, cx)))
                             .when_some(peak_ix, |row, ix| {
                                 row.child(
                                     Button::new("ov-pin-peak")
@@ -405,6 +476,13 @@ impl OmniStudio {
                     ),
             )
             .when_some(self.pinned_spike.clone(), |col, spike| {
+                let rate = |bps: f64| {
+                    if bps.is_finite() {
+                        format::speed_with_base(bps, unit, decimals, dec).to_string()
+                    } else {
+                        "No sample".to_string()
+                    }
+                };
                 let use_24h = self.cfg.use_24h_clock();
                 let pin_hour_lbl = chrono::Local
                     .timestamp_millis_opt(spike.ts_ms)
@@ -430,9 +508,9 @@ impl OmniStudio {
                                 .flex_wrap()
                                 .text_xs()
                                 .child(Icon::new(IconName::Crosshair).xsmall().text_color(cx.theme().primary))
-                                .child(div().font_semibold().text_color(cx.theme().foreground).child(format!("Pinned {}", spike.label)))
-                                .child(meta_chip(&format!("↓ {}", format::speed_with_base(spike.down_bps, unit, decimals, dec)), Some(cx.theme().chart_1), cx))
-                                .child(meta_chip(&format!("↑ {}", format::speed_with_base(spike.up_bps, unit, decimals, dec)), Some(cx.theme().chart_2), cx))
+                                .child(div().text_size(px(12.)).line_height(px(16.)).font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format!("Pinned {}", spike.label)))
+                                .child(meta_chip(&format!("↓ {}", rate(spike.down_bps)), Some(cx.theme().chart_1), cx))
+                                .child(meta_chip(&format!("↑ {}", rate(spike.up_bps)), Some(cx.theme().chart_2), cx))
                                 .child(div().text_color(cx.theme().muted_foreground).child(format!("{} · {}", spike.scope, spike.adapter))),
                         )
                         .child(
@@ -467,10 +545,19 @@ impl OmniStudio {
             .child(
                 div()
                     .id("ov-net-chart-hit")
+                    .focusable()
+                    .tab_stop(true)
+                    .rounded_md()
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .focus_visible(move |s| s.border_color(chart_focus_ring))
                     .cursor_pointer()
                     .w_full()
                     .h(px(plot_h))
                     .pt_1()
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        handle_live_chart_key(this, ev, cx, slice_offset, chart_pts_len);
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
                         let plot_left = bounds.left().as_f32() + y_gap;
@@ -531,6 +618,7 @@ impl OmniStudio {
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
                             .min_y_label_gap(50.0)
                             .pinned_index(pinned_ix)
+                            .focused_index(focused_ix)
                             .crosshair_index(crosshair_ix)
                             .selection_range(drag_preview_range)
                             .track_layout(self.net_chart_hit.clone())
@@ -560,19 +648,20 @@ impl OmniStudio {
                                 format::speed_with_base(bps, unit, decimals, dec).to_string()
                             }),
                     ),
-            );
+            )
+            .child(chart_readout_slot(net_readout, inspect_ix.is_some(), cx));
 
         let compute_cpu_chip = if latest.valid_mask & omnimeter_ipc::shm::VALID_CPU != 0
             && latest.cpu_pct.is_finite()
         {
-            format!("CPU {:.0}%", latest.cpu_pct)
+            format!("Current CPU {:.0}%", latest.cpu_pct)
         } else {
-            "CPU —".into()
+            "Current CPU unavailable".into()
         };
         let compute_gpu_chip = if gpu_util_raw.is_finite() {
-            format!("GPU {:.0}%", gpu_util_raw)
+            format!("Current GPU {:.0}%", gpu_util_raw)
         } else {
-            "GPU —".into()
+            "Current GPU unavailable".into()
         };
         let compute_chart = v_flex()
             .gap_2()
@@ -583,17 +672,12 @@ impl OmniStudio {
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Compute Utilization"))
+                    .child(section_heading(None, "Compute Utilization", cx))
                     .child(
                         h_flex()
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
-                            .when_some(crosshair_pt, |row, pt| {
-                                let cpu_s = if pt.cpu_pct.is_finite() { format!("{:.0}%", pt.cpu_pct) } else { "—".into() };
-                                let gpu_s = if pt.gpu_pct.is_finite() { format!("{:.0}%", pt.gpu_pct) } else { "—".into() };
-                                row.child(meta_chip(&format!("{} · CPU {cpu_s} · GPU {gpu_s}", pt.t), Some(cx.theme().foreground), cx))
-                            })
                             .child(meta_chip(&compute_cpu_chip, Some(cx.theme().chart_3), cx))
                             .child(meta_chip(&compute_gpu_chip, Some(cx.theme().chart_4), cx)),
                     ),
@@ -601,10 +685,19 @@ impl OmniStudio {
             .child(
                 div()
                     .id("ov-compute-chart-hit")
+                    .focusable()
+                    .tab_stop(true)
+                    .rounded_md()
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .focus_visible(move |s| s.border_color(chart_focus_ring))
                     .cursor_pointer()
                     .w_full()
                     .h(px(plot_h))
                     .pt_1()
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        handle_live_chart_key(this, ev, cx, slice_offset, chart_pts_len);
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         let (bounds, y_gap) = (this.compute_chart_hit.0.get(), this.compute_chart_hit.1.get());
                         let plot_left = bounds.left().as_f32() + y_gap;
@@ -663,6 +756,7 @@ impl OmniStudio {
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
                             .min_y_label_gap(50.0)
                             .pinned_index(pinned_ix)
+                            .focused_index(focused_ix)
                             .crosshair_index(crosshair_ix)
                             .selection_range(drag_preview_range)
                             .track_layout(self.compute_chart_hit.clone())
@@ -681,7 +775,8 @@ impl OmniStudio {
                             .reference_lines(vec![50.0, 100.0])
                             .tooltip_value(|_, _, v| format!("{v:.1}%")),
                     ),
-            );
+            )
+            .child(chart_readout_slot(compute_readout, inspect_ix.is_some(), cx));
 
         let network_panel = hairline_panel(cx).overflow_hidden()
             .child(network_header)
@@ -721,7 +816,7 @@ impl OmniStudio {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_activity_sorted(AppSortCol::Cpu, cx);
                     }))
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Logical Core Execution"))
+                    .child(section_heading(None, "Logical Core Execution", cx))
                     .child(
                         h_flex()
                             .gap_2()
@@ -812,12 +907,16 @@ impl OmniStudio {
                     None => div().flex_1().into_any_element(),
                 }))
             }))
-            .when(cores.len() > core_cols * 12, |col| {
+            .when(cores.len() > shown_cores_len || cores.len() > core_cols * 12, |col| {
                 col.child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("Showing first {} of {} logical threads · see System & Health for full list", core_cols * 12, cores.len())),
+                        .child(format!(
+                            "Showing {} of {} logical threads · open System & Health for full list",
+                            shown_cores_len.min(core_cols * 12),
+                            cores.len()
+                        )),
                 )
             });
 
@@ -840,17 +939,18 @@ impl OmniStudio {
                     .border_color(hairline)
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.push_nav_return("Live Monitor", cx);
                         this.navigate_to_page(StudioPage::Hardware, cx);
                         cx.notify();
                     }))
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Storage & Power"))
+                    .child(section_heading(None, "Storage & Power", cx))
                     .child(meta_chip(
                         &format!("I/O {}", format::speed_with_base((latest.disk_read_bps + latest.disk_write_bps) as f64, self.cfg.unit, self.cfg.decimals, dec)),
                         None,
                         cx,
                     )),
             )
-            .children(self.snap.disks.iter().take(4).enumerate().map(|(i, d)| {
+            .children(self.snap.disks.iter().take(if compact_page { 2 } else { 4 }).enumerate().map(|(i, d)| {
                 let used = d.total_bytes.saturating_sub(d.free_bytes);
                 let pct = if d.total_bytes > 0 { (used as f64 / d.total_bytes as f64 * 100.0) as f32 } else { 0.0 };
                 let rw = format::speed_with_base((d.read_bps + d.write_bps) as f64, self.cfg.unit, self.cfg.decimals, dec);
@@ -886,12 +986,13 @@ impl OmniStudio {
                     )
                     .child(Progress::new(format!("ov-disk-{i}")).xsmall().color(usage_accent(pct, cx)).value(pct))
             }))
-            .when(self.snap.disks.len() > 4, |v| {
+            .when(self.snap.disks.len() > if compact_page { 2 } else { 4 }, |v| {
+                let shown_d = if compact_page { 2 } else { 4 };
                 v.child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("+{} more drives · view in System & Health", self.snap.disks.len() - 4)),
+                        .child(format!("+{} more drives · view in System & Health", self.snap.disks.len() - shown_d)),
                 )
             })
             .when((latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0, |v| {
@@ -1081,6 +1182,7 @@ impl OmniStudio {
                                     .icon(IconName::Monitor)
                                     .label("Screen Time")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.push_nav_return("Live Monitor", cx);
                                         this.navigate_to_page(StudioPage::ScreenTime, cx);
                                         cx.notify();
                                     })),
@@ -1156,6 +1258,7 @@ impl OmniStudio {
                                     .icon(IconName::ChevronRight)
                                     .label("Details")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.push_nav_return("Live Monitor", cx);
                                         this.navigate_to_page(StudioPage::Hardware, cx);
                                         cx.notify();
                                     })),
@@ -1170,7 +1273,8 @@ impl OmniStudio {
             .p(pad)
             .gap(gap)
             // Clean Editorial Header Strip (no box wrapper)
-            .child(page_header(
+            .child(page_header_for(
+                vw,
                 "Throughput, latency and system load",
                 IconName::Activity,
                 "Live Monitor",

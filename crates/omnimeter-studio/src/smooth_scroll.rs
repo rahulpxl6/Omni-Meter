@@ -26,9 +26,14 @@ impl SmoothScroll {
 
     /// Resets scroll offset immediately (used when switching between Studio pages).
     pub fn reset(&mut self) {
-        self.target_y = 0.0;
+        self.restore_y(px(0.));
+    }
+
+    /// GPUI clamps the restored offset once the destination has been laid out.
+    pub fn restore_y(&mut self, y: gpui_kit::Pixels) {
+        self.target_y = f32::from(y);
         self.animating = false;
-        self.handle.set_offset(point(px(0.), px(0.)));
+        self.handle.set_offset(point(px(0.), y));
     }
 
     /// Handles a mouse wheel / trackpad scroll event cleanly with damped momentum.

@@ -676,18 +676,17 @@ pub fn sample_desktop_snapshot(
 ) -> DesktopActivitySnapshot {
     let idle_secs = user_idle_secs();
     let audio_pids = active_audio_pids();
-    let media_playing = if check_media && idle_secs >= 10 {
-        !audio_pids.is_empty() || is_audio_output_active()
-    } else {
-        !audio_pids.is_empty()
-    };
+    let audio_app_keys: HashSet<_> = audio_pids
+        .iter()
+        .filter_map(|&pid| process_image_path(pid))
+        .map(|path| sys::canonical_app_key(&path))
+        .collect();
 
     unsafe {
         let fg = GetForegroundWindow();
         let foreground = if fg.is_invalid() {
             ForegroundSample {
                 idle_secs,
-                media_playing,
                 is_shell_idle: true,
                 ..Default::default()
             }
@@ -703,7 +702,6 @@ pub fn sample_desktop_snapshot(
                 ForegroundSample {
                     hwnd_raw: fg.0 as isize,
                     idle_secs,
-                    media_playing,
                     is_shell_idle: true,
                     ..Default::default()
                 }
@@ -714,7 +712,6 @@ pub fn sample_desktop_snapshot(
                         hwnd_raw: fg.0 as isize,
                         pid,
                         idle_secs,
-                        media_playing,
                         is_shell_idle: true,
                         ..Default::default()
                     }
@@ -735,6 +732,8 @@ pub fn sample_desktop_snapshot(
                         String::new()
                     };
                     let is_fullscreen = is_window_fullscreen(fg);
+                    let media_playing = check_media
+                        && (audio_pids.contains(&pid) || audio_app_keys.contains(&app_key));
                     ForegroundSample {
                         app_key,
                         app_name,
@@ -757,7 +756,7 @@ pub fn sample_desktop_snapshot(
             filter_os: bool,
             audio_pids: HashSet<u32>,
             above_rects: Vec<RECT>,
-            by_app: HashMap<String, DesktopWindowSample>,
+            windows: Vec<DesktopWindowSample>,
         }
         unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
             let ctx = &mut *(lp.0 as *mut EnumCtx);
@@ -815,19 +814,6 @@ pub fn sample_desktop_snapshot(
             };
             let has_active_audio = ctx.audio_pids.contains(&pid);
 
-            let rank = |s: &DesktopWindowSample| -> u8 {
-                if s.is_foreground {
-                    4
-                } else if s.has_active_audio {
-                    3
-                } else if s.is_visible_split {
-                    2
-                } else if !s.is_minimized {
-                    1
-                } else {
-                    0
-                }
-            };
             let cand = DesktopWindowSample {
                 app_key: app_key.clone(),
                 app_name,
@@ -840,20 +826,7 @@ pub fn sample_desktop_snapshot(
                 is_visible_split,
                 has_active_audio,
             };
-            match ctx.by_app.get_mut(&app_key) {
-                Some(existing) => {
-                    let cand_rank = rank(&cand);
-                    let ex_rank = rank(existing);
-                    let audio = existing.has_active_audio || cand.has_active_audio;
-                    if cand_rank > ex_rank || (cand_rank == ex_rank && existing.context.is_empty() && !cand.context.is_empty()) {
-                        *existing = cand;
-                    }
-                    existing.has_active_audio = audio;
-                }
-                None => {
-                    ctx.by_app.insert(app_key, cand);
-                }
-            }
+            ctx.windows.push(cand);
             true.into()
         }
 
@@ -863,22 +836,24 @@ pub fn sample_desktop_snapshot(
             filter_os: filter_os_overlays,
             audio_pids,
             above_rects: Vec::with_capacity(16),
-            by_app: HashMap::with_capacity(16),
+            windows: Vec::with_capacity(16),
         };
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut enum_ctx as *mut EnumCtx as isize));
 
-        // Merge child/audio-session-owned audio PIDs with matching app if a browser audio helper PID differs from window PID.
-        let mut audio_app_keys: HashSet<String> = HashSet::new();
-        for &apid in &enum_ctx.audio_pids {
-            if let Some(raw_path) = process_image_path(apid) {
-                if !raw_path.is_empty() {
-                    audio_app_keys.insert(sys::canonical_app_key(&raw_path));
-                }
-            }
+        // Browser audio can belong to a helper PID. Only assign it to a particular
+        // window when there is a single candidate for that app.
+        let mut windows = enum_ctx.windows;
+        let mut app_window_count = HashMap::new();
+        for window in &windows {
+            *app_window_count
+                .entry(window.app_key.clone())
+                .or_insert(0usize) += 1;
         }
-        let mut windows: Vec<DesktopWindowSample> = enum_ctx.by_app.into_values().collect();
         for w in &mut windows {
-            if !w.has_active_audio && audio_app_keys.contains(&w.app_key) {
+            if !w.has_active_audio
+                && app_window_count[&w.app_key] == 1
+                && audio_app_keys.contains(&w.app_key)
+            {
                 w.has_active_audio = true;
             }
         }

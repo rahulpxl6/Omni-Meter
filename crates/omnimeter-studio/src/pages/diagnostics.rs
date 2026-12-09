@@ -1,8 +1,9 @@
 use crate::brand::{rssi_accent, tabular_nums};
 use crate::charts::smooth_sparkline;
+use crate::pages::{info_popover, section_heading, truncate_middle};
 use crate::{
-    hairline_panel, inset_well, meta_chip, page_header, page_spacing, OmniStudio, SocketFilter,
-    STUDIO_CONTENT_MAX,
+    hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, OmniStudio,
+    SocketFilter, STUDIO_CONTENT_MAX,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,6 +15,14 @@ use gpui_kit::{div, px, ClipboardItem, Context, IntoElement, ParentElement, Styl
 use omnimeter_core::config::Connection;
 use omnimeter_core::format;
 use omnimeter_sensors::network::AdapterKind;
+
+fn socket_endpoint(address: &str, port: u16) -> String {
+    if address.contains(':') {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    }
+}
 
 impl OmniStudio {
     pub(crate) fn render_diagnostics(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
@@ -126,6 +135,9 @@ impl OmniStudio {
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
+                            .when(self.cfg.ping_gateway && self.snap.gateway_ip.is_empty(), |row| {
+                                row.child(meta_chip("Gateway unavailable", None, cx))
+                            })
                             .when(self.cfg.ping_gateway && !self.snap.gateway_ip.is_empty(), |row| {
                                 let gw_ok = latest.valid_mask & omnimeter_ipc::shm::VALID_GATEWAY_PING != 0 && latest.gateway_ping_ms.is_finite();
                                 let gw_txt = if gw_ok {
@@ -169,17 +181,26 @@ impl OmniStudio {
                                     .child(ping_headline),
                             )
                             .child(
-                                div()
-                                    .id("diag-ping-quality-tip")
+                                h_flex()
                                     .min_w_0()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_features(tabular_nums())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(ping_quality)
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Jitter measures RFC-style consecutive ICMP delta variation; Loss counts timed-out probes out of the last 60 attempts.").build(window, cx)
-                                    }),
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_features(tabular_nums())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(ping_quality),
+                                    )
+                                    .child(info_popover(
+                                        "diag-ping-quality-info",
+                                        "Jitter & Loss",
+                                        "Explain ICMP jitter and packet loss calculation",
+                                        "Jitter measures RFC-style consecutive ICMP delta variation; Loss counts timed-out probes out of the last 60 attempts.".into(),
+                                        cx,
+                                    )),
                             ),
                     )
                     .child(
@@ -242,7 +263,15 @@ impl OmniStudio {
                                     })),
                             ),
                     ),
-            );
+            )
+            .when_some(self.ping_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().red)
+                        .child(err),
+                )
+            });
 
         let wifi_col = rssi_accent(self.snap.wifi_rssi_dbm, cx);
         let wifi_cell = v_flex()
@@ -331,7 +360,8 @@ impl OmniStudio {
             .mx_auto()
             .p(pad)
             .gap(gap)
-            .child(page_header(
+            .child(page_header_for(
+                vw,
                 "Inspect adapters, response times and connections",
                 IconName::Network,
                 "Network & Ping",
@@ -398,8 +428,7 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(Icon::new(IconName::Crosshair).small().text_color(cx.theme().primary))
-                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Path Traceroute & DNS Latency")),
+                                    .child(section_heading(Some(IconName::Crosshair), "Path Traceroute & DNS Latency", cx)),
                             )
                             .child(
                                 h_flex()
@@ -455,17 +484,34 @@ impl OmniStudio {
                                                 .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(ips_joined)),
                                         )
                                         .child(
-                                            Button::new("dns-copy-ips")
-                                                .xsmall()
-                                                .outline()
-                                                .icon(IconName::Copy)
-                                                .label("Copy IPs")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(ips_copy.clone()));
-                                                    this.status_is_err = false;
-                                                    this.status_toast = Some(format!("Copied resolved IPs: {ips_copy}"));
-                                                    cx.notify();
-                                                })),
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("dns-copy-ips")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .icon(IconName::Copy)
+                                                        .label("Copy IPs")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(ips_copy.clone()));
+                                                            this.status_is_err = false;
+                                                            this.status_toast = Some(format!("Copied resolved IPs: {ips_copy}"));
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("dns-clear-res")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::X)
+                                                        .tooltip("Clear DNS lookup result")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.dns_result = None;
+                                                            this.dns_error = None;
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         ),
                                 ),
                         )
@@ -475,9 +521,42 @@ impl OmniStudio {
                     })
                     .when(!self.trace_hops.is_empty(), |col| {
                         let hops = self.trace_hops.clone();
+                        let trace_host = if self.trace_target_ran.is_empty() {
+                            self.trace_input.read(cx).value().to_string()
+                        } else {
+                            self.trace_target_ran.clone()
+                        };
                         col.child(
                             inset_well(cx)
-                                .gap_1()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .pb_1()
+                                        .border_b_1()
+                                        .border_color(hairline.opacity(0.6))
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(meta_chip(&format!("Traceroute · {trace_host}"), Some(cx.theme().primary), cx))
+                                                .child(meta_chip(&format!("{} hops", hops.len()), None, cx)),
+                                        )
+                                        .child(
+                                            Button::new("trace-clear-res")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::X)
+                                                .tooltip("Clear traceroute hops")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trace_hops.clear();
+                                                    this.trace_error = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
                                 .children(hops.into_iter().map(|hop| {
                                     let rtt_lbl = if hop.timed_out { "*".into() } else { format!("{:.1} ms", hop.rtt_ms) };
                                     h_flex()
@@ -528,7 +607,7 @@ impl OmniStudio {
                             .items_center()
                             .gap_2()
                             .flex_wrap()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Network Adapters & VPN Tunnels"))
+                            .child(section_heading(None, "Network Adapters & VPN Tunnels", cx))
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -709,7 +788,7 @@ impl OmniStudio {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Active Network Connections"))
+                                    .child(section_heading(None, "Active Network Connections", cx))
                                     .child(meta_chip(&format!("{} of {} matches", filtered_sockets.len(), matched_sockets), None, cx))
                                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Click any row for Host Lookup, Copy, or Jump to PID")),
                             )
@@ -749,26 +828,29 @@ impl OmniStudio {
                             })),
                     )
                     .when_some(self.selected_socket.clone(), |col, sel| {
+                        let pid_live = self.pid_names.contains_key(&sel.pid);
                         let proc_label = self
                             .pid_names
                             .get(&sel.pid)
                             .cloned()
-                            .unwrap_or_else(|| "Service / Protected".into());
+                            .unwrap_or_else(|| "Exited / short-lived process".into());
                         let has_remote = sel.remote_addr != "*"
                             && sel.remote_addr != "0.0.0.0"
                             && sel.remote_addr != "::";
                         let remote_disp = if !has_remote && sel.remote_port == 0 {
                             "Unbound / Any".to_string()
                         } else {
-                            format!("{}:{}", sel.remote_addr, sel.remote_port)
+                            socket_endpoint(&sel.remote_addr, sel.remote_port)
                         };
                         let rdns = self.rdns_cache.get(&sel.remote_addr).cloned();
                         let remote_ip = sel.remote_addr.clone();
                         let pid_jump = sel.pid;
+                        let local_disp = socket_endpoint(&sel.local_addr, sel.local_port);
                         let copy_txt = format!(
-                            "{} (PID {}) · {} · Local {}:{} -> Remote {}",
-                            proc_label, sel.pid, sel.proto, sel.local_addr, sel.local_port, remote_disp
+                            "{} (PID {}) · {} · Local {} -> Remote {}",
+                            proc_label, sel.pid, sel.proto, local_disp, remote_disp
                         );
+                        let endpoint_summary = truncate_middle(&format!("{local_disp} → {remote_disp}"), 58);
                         col.child(
                             h_flex()
                                 .px_3()
@@ -789,7 +871,8 @@ impl OmniStudio {
                                         .text_xs()
                                         .child(meta_chip(sel.proto, Some(cx.theme().primary), cx))
                                         .child(div().font_semibold().text_color(cx.theme().foreground).child(format!("{proc_label} · PID {}", sel.pid)))
-                                        .child(div().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(format!("{}:{} → {}", sel.local_addr, sel.local_port, remote_disp)))
+                                        .child(div().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(endpoint_summary))
+                                        .when(!pid_live && pid_jump > 0, |r| r.child(meta_chip("PID exited", Some(cx.theme().yellow), cx)))
                                         .when_some(rdns, |r, host| r.child(meta_chip(&host, Some(cx.theme().chart_2), cx))),
                                 )
                                 .child(
@@ -920,18 +1003,18 @@ impl OmniStudio {
                                     .pid_names
                                     .get(&s.pid)
                                     .cloned()
-                                    .unwrap_or_else(|| "Service / Protected".into());
+                                    .unwrap_or_else(|| "Exited / short-lived".into());
                                 let st_dot = match s.state {
                                     "ESTABLISHED" => Some(cx.theme().green),
                                     "LISTEN" => Some(cx.theme().blue),
                                     "UDP" => Some(cx.theme().chart_2),
                                     _ => Some(cx.theme().yellow),
                                 };
-                                let local_disp = format!("{}:{}", s.local_addr, s.local_port);
+                                let local_disp = socket_endpoint(&s.local_addr, s.local_port);
                                 let remote = if (s.remote_addr == "0.0.0.0" || s.remote_addr == "*" || s.remote_addr == "::") && s.remote_port == 0 {
                                     "—".to_string()
                                 } else {
-                                    format!("{}:{}", s.remote_addr, s.remote_port)
+                                    socket_endpoint(&s.remote_addr, s.remote_port)
                                 };
                                 let is_sel = self.selected_socket.as_ref() == Some(s);
                                 let row_clone = s.clone();

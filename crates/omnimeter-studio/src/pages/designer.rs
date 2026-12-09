@@ -1,27 +1,29 @@
-use super::{hex_hsla, settings_row, stepper_value_badge, studio_switch};
+use super::{hex_hsla, section_heading, settings_row_for, stepper_value_badge, studio_switch};
 use crate::brand::tabular_nums;
 use crate::pill_preview::{render_osd_preview, render_pill_simulation, PillPreviewOpts};
-use crate::theme_engine::{dark_theme_swatches, light_and_custom_swatches, ThemeSwatch};
+use crate::theme_engine::{contrast_ratio_u32, dark_theme_swatches, light_and_custom_swatches, ThemeSwatch};
 use crate::{
-    hairline_panel, inset_well, interactive_card, meta_chip, page_header, page_spacing,
+    hairline_panel, inset_well, interactive_card, meta_chip, page_header_for, page_spacing,
     OmniStudio, STUDIO_CONTENT_MAX,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::slider::{Slider, SliderValue};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, ClipboardItem, Context, Div, IntoElement, ParentElement, ScrollEvent, Styled};
+use gpui_kit::{
+    div, px, ClipboardItem, Context, Div, IntoElement, KeyDownEvent, ParentElement, Styled,
+};
 use omnimeter_core::config::{
     self, CustomTheme, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
     PillProfilePreset, PillShadow, PillShape, PillSpacing, Placement, ThemePreset, FONT_CHOICES,
 };
 
 impl OmniStudio {
-    fn pill_appearance_panel(&self, cx: &Context<Self>) -> Div {
+    fn pill_appearance_panel(&self, vw: f32, cx: &Context<Self>) -> Div {
         let appearance = self.cfg.pill_appearance;
         let floating = self.cfg.placement == Placement::Floating;
         let border = Some(cx.theme().border.opacity(0.6));
@@ -31,14 +33,14 @@ impl OmniStudio {
         };
         hairline_panel(cx)
             .child(h_flex().flex_wrap().gap_2().justify_between().items_center().p_4()
-                .child(div().text_sm().font_semibold().child("Pill appearance"))
+                .child(section_heading(None, "Pill appearance", cx))
                 .child(Button::new("reset-pill-style").small().outline().label("Reset appearance")
                     .disabled(appearance == config::PillAppearance::default())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.cfg.pill_appearance = config::PillAppearance::default();
                         this.save_and_apply(window, cx);
                     }))))
-            .child(settings_row(
+            .child(settings_row_for(vw, 
                 "Shape", "Choose the outline of the pill.",
                 h_flex().gap_2().flex_wrap().children([(PillShape::Rounded, "Rounded rectangle"), (PillShape::Capsule, "Capsule"), (PillShape::Custom, "Custom")]
                     .into_iter().map(|(value, label)| Button::new(format!("pill-shape-{value:?}")).small()
@@ -49,12 +51,12 @@ impl OmniStudio {
                             this.save_and_apply(window, cx);
                         })))).into_any_element(), border, cx,
             ))
-            .when(appearance.shape == PillShape::Custom, |panel| panel.child(settings_row(
+            .when(appearance.shape == PillShape::Custom, |panel| panel.child(settings_row_for(vw, 
                 "Corner radius", "Pills cap the radius at half their height.",
                 h_flex().gap_2().items_center().child(div().w(px(130.)).child(Slider::new(&self.pill_radius_slider)))
                     .child(stepper_value_badge(format!("{radius:.0} px"), cx)).into_any_element(), border, cx,
             )))
-            .child(settings_row(
+            .child(settings_row_for(vw, 
                 "Spacing", "Adjust padding and the gap between metrics.",
                 h_flex().gap_2().flex_wrap().children([(PillSpacing::Compact, "Compact"), (PillSpacing::Balanced, "Balanced"), (PillSpacing::Spacious, "Spacious")]
                     .into_iter().map(|(value, label)| Button::new(format!("pill-spacing-{value:?}")).small()
@@ -65,21 +67,30 @@ impl OmniStudio {
                             this.save_and_apply(window, cx);
                         })))).into_any_element(), border, cx,
             ))
-            .when(floating, |panel| {
-                panel.child(settings_row(
-                    "Shadow", "Separate the pill from the desktop background.",
-                    h_flex().gap_2().flex_wrap().children([(PillShadow::Off, "Off"), (PillShadow::Subtle, "Subtle"), (PillShadow::Medium, "Medium")]
+            .child(div().when(!floating, |row| row.opacity(0.60)).child(settings_row_for(vw,
+                "Shadow",
+                if floating {
+                    "Separate the pill from the desktop background."
+                } else {
+                    "Floating mode only (Docked pills sit inside the Windows taskbar)."
+                },
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .when(!floating, |row| row.child(meta_chip("Floating only", None, cx)))
+                    .children([(PillShadow::Off, "Off"), (PillShadow::Subtle, "Subtle"), (PillShadow::Medium, "Medium")]
                         .into_iter().map(|(value, label)| Button::new(format!("pill-shadow-{value:?}")).small()
+                            .disabled(!floating)
                             .when(appearance.shadow == value, |button| button.primary())
                             .when(appearance.shadow != value, |button| button.outline())
                             .label(label).on_click(cx.listener(move |this, _, window, cx| {
                                 this.cfg.pill_appearance.shadow = value;
                                 this.save_and_apply(window, cx);
                             })))).into_any_element(), border, cx,
-                ))
-            })
+            )))
             .child(
-                div().when(!floating, |row| row.opacity(0.60)).child(settings_row(
+                div().when(!floating, |row| row.opacity(0.60)).child(settings_row_for(vw, 
                     "Background opacity",
                     if floating {
                         "Adjust the fill behind Floating pill readings."
@@ -104,7 +115,7 @@ impl OmniStudio {
                 )),
             )
             .child(
-                div().when(!floating, |row| row.opacity(0.60)).child(settings_row(
+                div().when(!floating, |row| row.opacity(0.60)).child(settings_row_for(vw, 
                     "Border",
                     if floating {
                         "Draw an outline around the floating pill."
@@ -147,7 +158,13 @@ impl OmniStudio {
                     .gap_2()
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(title))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(title),
+                    )
                     .child(meta_chip(badge, None, cx)),
             )
             .children(swatches.chunks(cols).enumerate().map(|(r_ix, chunk)| {
@@ -160,7 +177,10 @@ impl OmniStudio {
                         let preset = swatch.preset;
                         let selected = self.cfg.theme == preset;
                         let is_system = preset == ThemePreset::System;
-                        let spec_border = cx.theme().foreground.opacity(if selected { 0.24 } else { 0.12 });
+                        let spec_border =
+                            cx.theme()
+                                .foreground
+                                .opacity(if selected { 0.24 } else { 0.12 });
                         let specimen = if is_system {
                             h_flex()
                                 .w_full()
@@ -177,8 +197,20 @@ impl OmniStudio {
                                         .items_center()
                                         .gap_1()
                                         .bg(hex_hsla(swatch.bg_rgb))
-                                        .child(div().w(px(16.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.accent_rgb)))
-                                        .child(div().w(px(8.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb))),
+                                        .child(
+                                            div()
+                                                .w(px(16.))
+                                                .h(px(5.))
+                                                .rounded_full()
+                                                .bg(hex_hsla(swatch.accent_rgb)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(8.))
+                                                .h(px(5.))
+                                                .rounded_full()
+                                                .bg(hex_hsla(swatch.secondary_rgb)),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
@@ -189,7 +221,13 @@ impl OmniStudio {
                                         .justify_between()
                                         .gap_1()
                                         .bg(hex_hsla(swatch.card_rgb))
-                                        .child(div().w(px(12.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb)))
+                                        .child(
+                                            div()
+                                                .w(px(12.))
+                                                .h(px(5.))
+                                                .rounded_full()
+                                                .bg(hex_hsla(swatch.secondary_rgb)),
+                                        )
                                         .when(selected, |d| {
                                             d.child(
                                                 div()
@@ -197,7 +235,11 @@ impl OmniStudio {
                                                     .py_0p5()
                                                     .rounded_full()
                                                     .bg(cx.theme().primary.opacity(0.20))
-                                                    .child(Icon::new(IconName::Check).xsmall().text_color(cx.theme().primary)),
+                                                    .child(
+                                                        Icon::new(IconName::Check)
+                                                            .xsmall()
+                                                            .text_color(cx.theme().primary),
+                                                    ),
                                             )
                                         }),
                                 )
@@ -221,8 +263,20 @@ impl OmniStudio {
                                         .gap_1p5()
                                         .rounded_md()
                                         .bg(hex_hsla(swatch.card_rgb))
-                                        .child(div().w(px(20.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.accent_rgb)))
-                                        .child(div().w(px(12.)).h(px(5.)).rounded_full().bg(hex_hsla(swatch.secondary_rgb))),
+                                        .child(
+                                            div()
+                                                .w(px(20.))
+                                                .h(px(5.))
+                                                .rounded_full()
+                                                .bg(hex_hsla(swatch.accent_rgb)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(12.))
+                                                .h(px(5.))
+                                                .rounded_full()
+                                                .bg(hex_hsla(swatch.secondary_rgb)),
+                                        ),
                                 )
                                 .when(selected, |d| {
                                     d.child(
@@ -231,7 +285,11 @@ impl OmniStudio {
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(cx.theme().primary.opacity(0.20))
-                                            .child(Icon::new(IconName::Check).xsmall().text_color(cx.theme().primary)),
+                                            .child(
+                                                Icon::new(IconName::Check)
+                                                    .xsmall()
+                                                    .text_color(cx.theme().primary),
+                                            ),
                                     )
                                 })
                                 .into_any_element()
@@ -248,30 +306,26 @@ impl OmniStudio {
                                 this.save_and_apply(window, cx);
                             }))
                             .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_2p5()
-                                    .child(specimen)
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(cx.theme().foreground)
-                                                    .truncate()
-                                                    .child(swatch.name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .truncate()
-                                                    .child(swatch.subtitle),
-                                            ),
-                                    ),
+                                v_flex().w_full().gap_2p5().child(specimen).child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(swatch.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(swatch.subtitle),
+                                        ),
+                                ),
                             )
                     }))
                     .children((0..missing).map(|_| div().flex_1().min_w_0()))
@@ -283,8 +337,8 @@ impl OmniStudio {
         let active = self.cfg.theme == ThemePreset::Custom;
         let compact = vw < 680.0;
         let accent_swatches: [u32; 10] = [
-            0xFF6363, 0x38BDF8, 0x9E77F5, 0x34D399, 0xF5A623,
-            0xFB3768, 0x5CA4FF, 0xFB923C, 0x22C55E, 0xF472B6,
+            0xFF6363, 0x38BDF8, 0x9E77F5, 0x34D399, 0xF5A623, 0xFB3768, 0x5CA4FF, 0xFB923C,
+            0x22C55E, 0xF472B6,
         ];
         let surface_swatches: [u32; 6] = if custom.dark {
             [0x0E1218, 0x111114, 0x0C101E, 0x0A1416, 0x150D11, 0x0B150F]
@@ -304,8 +358,12 @@ impl OmniStudio {
             } else {
                 cx.theme().border.opacity(0.85)
             };
+            let ring = cx.theme().ring;
             div()
                 .id(id)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_2().border_color(ring))
                 .cursor_pointer()
                 .w(px(22.))
                 .h(px(22.))
@@ -315,6 +373,19 @@ impl OmniStudio {
                 .bg(hex_hsla(rgb))
                 .when(is_selected, |d| d.border_2())
                 .hover(|s| s.opacity(0.88))
+                .tooltip(move |w, cx| Tooltip::new(format!("#{rgb:06X}")).build(w, cx))
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        let mut next = this.cfg.custom_theme.sanitized();
+                        match slot {
+                            CustomSlot::Accent => next.accent_rgb = rgb,
+                            CustomSlot::Secondary => next.secondary_rgb = rgb,
+                            CustomSlot::Surface => next.surface_rgb = rgb,
+                        }
+                        this.preview_custom_theme_live(next, true, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let mut next = this.cfg.custom_theme.sanitized();
                     match slot {
@@ -351,7 +422,17 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Custom Theme Studio"))
+                                    .flex_wrap()
+                                    .child(section_heading(None, "Custom Theme Studio", cx))
+                                    .child({
+                                        let cr = contrast_ratio_u32(custom.accent_rgb, custom.surface_rgb);
+                                        let ok = cr >= 3.4;
+                                        meta_chip(
+                                            &format!("Accent contrast {cr:.1}:1"),
+                                            Some(if ok { cx.theme().green } else { cx.theme().yellow }),
+                                            cx,
+                                        )
+                                    })
                                     .child(meta_chip(
                                         if active { "Active" } else { "Pick any control to activate" },
                                         if active { Some(cx.theme().primary) } else { None },
@@ -362,7 +443,7 @@ impl OmniStudio {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Tune polarity, primary UI & download accent, secondary chart accent, and surface tint live."),
+                                    .child("Applies to Studio, the floating pill, and the gaming overlay. The taskbar pill still follows the Windows taskbar background."),
                             ),
                     )
                     .child(
@@ -431,7 +512,8 @@ impl OmniStudio {
                                 Button::new("custom-theme-reset")
                                     .xsmall()
                                     .outline()
-                                    .label("Reset")
+                                    .label("Reset Custom Palette")
+                                    .tooltip("Reset custom accent/surface palette colors only (preserves theme choice until edited)")
                                     .disabled(custom == CustomTheme::default() && active)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.preview_custom_theme_live(CustomTheme::default(), true, window, cx);
@@ -473,7 +555,7 @@ impl OmniStudio {
                                 .child(div().w(px(20.)).h(px(20.)).rounded_md().border_1().border_color(cx.theme().border).bg(hex_hsla(custom.accent_rgb)))
                                 .child(div().w(px(126.)).child(Slider::new(&self.custom_accent_hue_slider)))
                                 .child(stepper_value_badge(format!("{acc_hue:.0}°"), cx))
-                                .child(div().w(px(90.)).child(Input::new(&self.custom_accent_hex).small())),
+                                .child(div().w(px(90.)).child(Input::new(&self.custom_accent_hex).small().aria_label("Primary accent hex color"))),
                         ),
                     )
                     .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45)))
@@ -524,7 +606,7 @@ impl OmniStudio {
                                 .child(div().w(px(20.)).h(px(20.)).rounded_md().border_1().border_color(cx.theme().border).bg(hex_hsla(custom.secondary_rgb)))
                                 .child(div().w(px(126.)).child(Slider::new(&self.custom_secondary_hue_slider)))
                                 .child(stepper_value_badge(format!("{sec_hue:.0}°"), cx))
-                                .child(div().w(px(90.)).child(Input::new(&self.custom_secondary_hex).small())),
+                                .child(div().w(px(90.)).child(Input::new(&self.custom_secondary_hex).small().aria_label("Secondary accent hex color"))),
                         ),
                     )
                     .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45)))
@@ -558,7 +640,7 @@ impl OmniStudio {
                                 .items_center()
                                 .child(div().w(px(20.)).h(px(20.)).rounded_md().border_1().border_color(cx.theme().border).bg(hex_hsla(custom.surface_rgb)))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Surface hex"))
-                                .child(div().w(px(90.)).child(Input::new(&self.custom_surface_hex).small())),
+                                .child(div().w(px(90.)).child(Input::new(&self.custom_surface_hex).small().aria_label("Surface tint hex color"))),
                         ),
                     ),
             )
@@ -568,32 +650,60 @@ impl OmniStudio {
         let (pad, gap) = page_spacing(vw);
         let hairline = cx.theme().border.opacity(0.70);
         let live_preview = self.snap.is_fresh();
-        let latest = self.snap.latest().filter(|_| live_preview).unwrap_or(omnimeter_ipc::shm::TelemetrySample {
-            valid_mask: omnimeter_ipc::shm::UNAVAILABLE_INTERFACE,
-            cpu_pct: f32::NAN, disk_read_bps: f32::NAN, disk_write_bps: f32::NAN,
-            ..Default::default()
-        });
+        let latest = self.snap.latest().filter(|_| live_preview).unwrap_or(
+            omnimeter_ipc::shm::TelemetrySample {
+                valid_mask: omnimeter_ipc::shm::UNAVAILABLE_INTERFACE,
+                cpu_pct: f32::NAN,
+                disk_read_bps: f32::NAN,
+                disk_write_bps: f32::NAN,
+                ..Default::default()
+            },
+        );
         let custom_theme = self.cfg.custom_theme.sanitized();
         let dark_swatches = dark_theme_swatches();
         let light_swatches = light_and_custom_swatches(custom_theme);
 
-        let all_chips = [
-            (MetricChip::Net, "Network Throughput + Curve", IconName::ArrowDownUp),
-            (MetricChip::Ping, "ICMP Latency & Jitter", IconName::Activity),
+        let mut all_chips = [
+            (
+                MetricChip::Net,
+                "Network Throughput + Curve",
+                IconName::ArrowDownUp,
+            ),
+            (
+                MetricChip::Ping,
+                "ICMP Latency & Jitter",
+                IconName::Activity,
+            ),
             (MetricChip::Cpu, "CPU Utilization", IconName::Cpu),
             (MetricChip::Ram, "Memory usage", IconName::MemoryStick),
             (MetricChip::Gpu, "GPU Load & Temp", IconName::Flame),
             (MetricChip::Disk, "Storage Read/Write", IconName::HardDrive),
-            (MetricChip::Battery, "Battery Level", IconName::BatteryCharging),
+            (
+                MetricChip::Battery,
+                "Battery Level",
+                IconName::BatteryCharging,
+            ),
             (MetricChip::Focus, "Screen Time & Focus", IconName::Monitor),
         ];
+        all_chips.sort_by_key(|(chip, _, _)| {
+            self.cfg
+                .chips
+                .iter()
+                .position(|active| active == chip)
+                .unwrap_or(usize::MAX)
+        });
+        let last_chip = all_chips.len() - 1;
 
         let sim_dark = self.designer_preview_dark;
         let is_inline = self.cfg.layout == MeterLayout::Inline;
         let is_separate = self.cfg.pill_grouping == PillGrouping::Separate;
         let is_floating = self.cfg.placement == Placement::Floating;
         let show_network_options = self.cfg.chips.contains(&MetricChip::Net);
-        let show_temperature_option = self.cfg.chips.iter().any(|chip| matches!(chip, MetricChip::Cpu | MetricChip::Gpu));
+        let show_temperature_option = self
+            .cfg
+            .chips
+            .iter()
+            .any(|chip| matches!(chip, MetricChip::Cpu | MetricChip::Gpu));
         let mut preview_cfg = self.cfg.clone();
         if preview_cfg.pill_appearance.shape == PillShape::Custom {
             if let SliderValue::Single(radius) = self.pill_radius_slider.read(cx).value() {
@@ -601,12 +711,32 @@ impl OmniStudio {
             }
         }
         let preview_width = if is_separate {
-            self.cfg.chips.iter().map(|chip| omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &[*chip], is_floating, None).capsule_w).sum::<f32>()
-                + omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * self.cfg.chips.len().saturating_sub(1) as f32
+            self.cfg
+                .chips
+                .iter()
+                .map(|chip| {
+                    omnimeter_core::pill_layout::PillMetrics::compute(
+                        &self.cfg,
+                        &[*chip],
+                        is_floating,
+                        None,
+                    )
+                    .capsule_w
+                })
+                .sum::<f32>()
+                + omnimeter_core::pill_layout::separate_pill_gap(&self.cfg)
+                    * self.cfg.chips.len().saturating_sub(1) as f32
         } else {
-            omnimeter_core::pill_layout::PillMetrics::compute(&self.cfg, &self.cfg.chips, is_floating, None).capsule_w
+            omnimeter_core::pill_layout::PillMetrics::compute(
+                &self.cfg,
+                &self.cfg.chips,
+                is_floating,
+                None,
+            )
+            .capsule_w
         };
-        let has_custom_pos = self.cfg.floating_pos.is_some() || !self.cfg.separate_positions.is_empty();
+        let has_custom_pos =
+            self.cfg.floating_pos.is_some() || !self.cfg.separate_positions.is_empty();
 
         let chips_panel = hairline_panel(cx)
             .flex_1()
@@ -622,97 +752,156 @@ impl OmniStudio {
                     .bg(cx.theme().muted)
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Metrics and display order"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child("Metrics and display order"),
+                    )
                     .child(meta_chip(
-                        &format!("{} active · {}", self.cfg.chips.len(), if is_separate { "Separate" } else { "Unified" }),
+                        &format!(
+                            "{} active · {}",
+                            self.cfg.chips.len(),
+                            if is_separate { "Separate" } else { "Unified" }
+                        ),
                         Some(cx.theme().primary),
                         cx,
                     )),
             )
-            .children(all_chips.into_iter().enumerate().map(|(i, (chip, label, icon))| {
-                let chip_pos = self.cfg.chips.iter().position(|&c| c == chip);
-                let on = chip_pos.is_some();
-                let total_enabled = self.cfg.chips.len();
-                h_flex()
-                    .flex_wrap()
-                    .px_4()
-                    .py_2p5()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .when(i < 6, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
-                    .child(
+            .children(
+                all_chips
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (chip, label, icon))| {
+                        let chip_pos = self.cfg.chips.iter().position(|&c| c == chip);
+                        let on = chip_pos.is_some();
+                        let total_enabled = self.cfg.chips.len();
                         h_flex()
-                            .flex_1()
-                            .gap_2p5()
+                            .flex_wrap()
+                            .px_4()
+                            .py_2p5()
+                            .justify_between()
                             .items_center()
-                            .min_w(px(140.))
-                            .child(Icon::new(icon).small().text_color(if on { cx.theme().primary } else { cx.theme().muted_foreground }))
-                            .child(div().text_sm().text_color(cx.theme().foreground).truncate().child(label)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_shrink_0()
-                            .when_some(chip_pos, |row, idx| {
-                                let show_arrows = total_enabled > 1;
-                                row.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(cx.theme().primary.opacity(0.12))
-                                        .text_size(px(10.5))
-                                        .font_features(tabular_nums())
-                                        .font_semibold()
-                                        .text_color(cx.theme().primary)
-                                        .child(format!("#{}", idx + 1)),
-                                )
-                                .when(show_arrows, |r| {
-                                    r.child(
-                                        Button::new(format!("chip-up-{chip:?}"))
-                                            .outline()
-                                            .xsmall()
-                                            .icon(IconName::ArrowUp)
-                                            .disabled(idx == 0)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if idx > 0 && idx < this.cfg.chips.len() {
-                                                    this.cfg.chips.swap(idx, idx - 1);
-                                                    this.save_and_apply(window, cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(format!("chip-dn-{chip:?}"))
-                                            .outline()
-                                            .xsmall()
-                                            .icon(IconName::ArrowDown)
-                                            .disabled(idx + 1 >= total_enabled)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if idx + 1 < this.cfg.chips.len() {
-                                                    this.cfg.chips.swap(idx, idx + 1);
-                                                    this.save_and_apply(window, cx);
-                                                }
-                                            })),
-                                    )
-                                })
+                            .gap_2()
+                            .when(i < last_chip, |r| {
+                                r.border_b_1().border_color(hairline.opacity(0.6))
                             })
                             .child(
-                                studio_switch(format!("chip-{chip:?}"), on, cx)
-                                    .on_click(cx.listener(move |this, &val, window, cx| {
-                                        if val {
-                                            if !this.cfg.chips.contains(&chip) {
-                                                this.cfg.chips.push(chip);
-                                            }
-                                        } else if this.cfg.chips.len() > 1 {
-                                            this.cfg.chips.retain(|&c| c != chip);
-                                        }
-                                        this.save_and_apply(window, cx);
-                                    })),
-                            ),
-                    )
-            }));
+                                h_flex()
+                                    .flex_1()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .min_w(px(140.))
+                                    .child(Icon::new(icon).small().text_color(if on {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(label),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .when_some(chip_pos, |row, idx| {
+                                        let show_arrows = total_enabled > 1;
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .bg(cx.theme().primary.opacity(0.12))
+                                                .text_size(px(10.5))
+                                                .font_features(tabular_nums())
+                                                .font_semibold()
+                                                .text_color(cx.theme().primary)
+                                                .child(format!("#{}", idx + 1)),
+                                        )
+                                        .when(
+                                            show_arrows,
+                                            |r| {
+                                                let pair = self.chip_move_handles.get(&chip);
+                                                r.child({
+                                                    let mut b = Button::new(format!("chip-up-{chip:?}"))
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(IconName::ArrowUp)
+                                                        .accessibility_label(format!("Move {label} earlier"))
+                                                        .disabled(idx == 0)
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            if idx > 0 && idx < this.cfg.chips.len() {
+                                                                this.cfg.chips.swap(idx, idx - 1);
+                                                                if idx == 1 {
+                                                                    if let Some((_, dn_h)) = this.chip_move_handles.get(&chip) {
+                                                                        window.focus(dn_h, cx);
+                                                                    }
+                                                                }
+                                                                this.save_and_apply(window, cx);
+                                                            }
+                                                        }));
+                                                    if let Some((up_h, _)) = pair {
+                                                        b = b.track_focus(up_h);
+                                                    }
+                                                    b
+                                                })
+                                                .child({
+                                                    let mut b = Button::new(format!("chip-dn-{chip:?}"))
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(IconName::ArrowDown)
+                                                        .accessibility_label(format!("Move {label} later"))
+                                                        .disabled(idx + 1 >= total_enabled)
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            if idx + 1 < this.cfg.chips.len() {
+                                                                this.cfg.chips.swap(idx, idx + 1);
+                                                                if idx + 2 >= this.cfg.chips.len() {
+                                                                    if let Some((up_h, _)) = this.chip_move_handles.get(&chip) {
+                                                                        window.focus(up_h, cx);
+                                                                    }
+                                                                }
+                                                                this.save_and_apply(window, cx);
+                                                            }
+                                                        }));
+                                                    if let Some((_, dn_h)) = pair {
+                                                        b = b.track_focus(dn_h);
+                                                    }
+                                                    b
+                                                })
+                                            },
+                                        )
+                                    })
+                                    .child(
+                                        studio_switch(format!("chip-{chip:?}"), on, cx)
+                                            .accessibility_label(if on && total_enabled == 1 {
+                                                format!("Show {label}. Enable another metric before turning this one off.")
+                                            } else {
+                                                format!("Show {label}")
+                                            })
+                                            .disabled(on && total_enabled == 1)
+                                            .on_click(
+                                            cx.listener(move |this, &val, window, cx| {
+                                                if val {
+                                                    if !this.cfg.chips.contains(&chip) {
+                                                        this.cfg.chips.push(chip);
+                                                    }
+                                                } else if this.cfg.chips.len() > 1 {
+                                                    this.cfg.chips.retain(|&c| c != chip);
+                                                }
+                                                this.save_and_apply(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                    }),
+            );
 
         let fx_panel = hairline_panel(cx)
             .flex_1()
@@ -728,7 +917,7 @@ impl OmniStudio {
                     .border_color(hairline)
                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Placement, Layout & Typography")),
             )
-            .child(settings_row(
+            .child(settings_row_for(vw, 
                 "Pill Placement",
                 "Dock in free taskbar space or float on the desktop. A docked pill hides when the group cannot fit.",
                 h_flex()
@@ -759,19 +948,30 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .when(is_floating, |panel| panel.child(settings_row(
+            .child(div().when(!is_floating, |row| row.opacity(0.60)).child(settings_row_for(vw,
                 "Always on top",
-                "Keep floating pills above other windows.",
-                studio_switch("des-float-topmost", self.cfg.floating_always_on_top, cx)
-                    .on_click(cx.listener(|this, &enabled, window, cx| {
-                        this.cfg.floating_always_on_top = enabled;
-                        this.save_and_apply(window, cx);
-                    }))
+                if is_floating {
+                    "Keep floating pills above other windows."
+                } else {
+                    "Floating mode only (Taskbar pills dock directly into the Windows taskbar)."
+                },
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .when(!is_floating, |row| row.child(meta_chip("Floating only", None, cx)))
+                    .child(
+                        studio_switch("des-float-topmost", self.cfg.floating_always_on_top, cx)
+                            .disabled(!is_floating)
+                            .on_click(cx.listener(|this, &enabled, window, cx| {
+                                this.cfg.floating_always_on_top = enabled;
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
                     .into_any_element(),
                 Some(hairline.opacity(0.6)),
                 cx,
             )))
-            .when(!is_floating, |panel| panel.child(settings_row(
+            .when(!is_floating, |panel| panel.child(settings_row_for(vw, 
                 "Multi-Monitor Taskbars",
                 "Mirror docked pills across secondary monitor taskbars (when not Floating)",
                 studio_switch("des-multimon", self.cfg.multi_monitor == MultiMonitorMode::AllTaskbars, cx)
@@ -783,7 +983,7 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             )))
-            .when(!is_floating, |panel| panel.child(settings_row(
+            .when(!is_floating, |panel| panel.child(settings_row_for(vw, 
                 "Taskbar offset",
                 "Fine horizontal nudge inside Windows taskbar docking slot",
                 h_flex()
@@ -802,7 +1002,7 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             )))
-            .child(settings_row(
+            .child(settings_row_for(vw, 
                 "Pill Grouping",
                 "Combine metrics inside one unified capsule or split into discrete micro-pills",
                 h_flex()
@@ -833,7 +1033,7 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .child(settings_row(
+            .child(settings_row_for(vw, 
                 "Pill Click Behavior",
                 "Instant single-click modes bypass Windows' double-click delay timer.",
                 h_flex()
@@ -860,7 +1060,7 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .child(settings_row(
+            .child(settings_row_for(vw, 
                 "Density Mode",
                 "Compact 2-row capsule vs ultra-slim single-line strip",
                 h_flex()
@@ -891,7 +1091,7 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .child(settings_row(
+            .child(settings_row_for(vw, 
                 "Pill Font & Size",
                 "Explicit taskbar font choice and optical point scale",
                 v_flex()
@@ -1000,8 +1200,21 @@ impl OmniStudio {
                     .child(
                         v_flex()
                             .gap_0p5()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Quick Profile Presets & JSON"))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Apply curated layouts or share pill configurations as JSON")),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Quick Profile Presets & JSON"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                    "Apply curated layouts or share pill configurations as JSON",
+                                ),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -1016,9 +1229,14 @@ impl OmniStudio {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         match this.cfg.export_pill_json() {
                                             Ok(json) => {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    json,
+                                                ));
                                                 this.status_is_err = false;
-                                                this.status_toast = Some("Copied Pill Studio profile JSON to clipboard".into());
+                                                this.status_toast = Some(
+                                                    "Copied Pill Studio profile JSON to clipboard"
+                                                        .into(),
+                                                );
                                             }
                                             Err(e) => {
                                                 this.status_is_err = true;
@@ -1033,23 +1251,31 @@ impl OmniStudio {
                                     .xsmall()
                                     .outline()
                                     .icon(IconName::Download)
-                                    .label("Import Clipboard")
+                                    .label("Paste Profile JSON")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                                        let Some(txt) =
+                                            cx.read_from_clipboard().and_then(|c| c.text())
+                                        else {
                                             this.status_is_err = true;
-                                            this.status_toast = Some("Clipboard does not contain profile JSON text".into());
+                                            this.status_toast = Some(
+                                                "Clipboard does not contain profile JSON text"
+                                                    .into(),
+                                            );
                                             cx.notify();
                                             return;
                                         };
                                         match this.cfg.import_pill_json(&txt) {
                                             Ok(()) => {
                                                 this.status_is_err = false;
-                                                this.status_toast = Some("Imported Pill Studio profile from clipboard".into());
+                                                this.status_toast = Some(
+                                                    "Imported Pill Studio profile from clipboard"
+                                                        .into(),
+                                                );
                                                 this.save_and_apply(window, cx);
                                             }
                                             Err(e) => {
                                                 this.status_is_err = true;
-                                                this.status_toast = Some(e);
+                                                this.status_toast = Some(format!("Could not paste profile JSON: {e}"));
                                                 cx.notify();
                                             }
                                         }
@@ -1058,163 +1284,157 @@ impl OmniStudio {
                     ),
             )
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .children(PillProfilePreset::ALL.chunks(grid_cols).enumerate().map(|(r_ix, chunk)| {
-                        let missing = grid_cols.saturating_sub(chunk.len());
-                        h_flex()
-                            .w_full()
-                            .items_stretch()
-                            .gap_3()
-                            .children(chunk.iter().enumerate().map(|(c_ix, &preset)| {
-                                let pi = r_ix * grid_cols + c_ix;
-                                interactive_card(format!("pill-preset-{pi}"), false, cx)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        preset.apply(&mut this.cfg);
-                                        this.designer_preview_dark = this.cfg.theme.is_dark_with(
-                                            omnimeter_core::sys::apps_are_dark(),
-                                            this.cfg.custom_theme.dark,
-                                        );
-                                        this.status_is_err = false;
-                                        this.status_toast = Some(format!("Applied {} preset", preset.label()));
-                                        this.save_and_apply(window, cx);
-                                    }))
-                                    .child(
-                                        v_flex()
-                                            .w_full()
-                                            .gap_2()
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .gap_2()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_xs()
-                                                            .font_semibold()
-                                                            .text_color(cx.theme().foreground)
-                                                            .truncate()
-                                                            .child(preset.label()),
-                                                    )
-                                                    .child(div().flex_shrink_0().child(meta_chip(preset_badge(preset), None, cx))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(preset.description()),
-                                            ),
-                                    )
-                            }))
-                            .children((0..missing).map(|_| div().flex_1().min_w_0()))
-                    })),
-            );
-
-        let body_scroll = div()
-            .relative()
-            .flex_1()
-            .min_h(px(180.))
-            .w_full()
-            .on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .id("designer-body-scroll")
-                    .size_full()
-                    .track_scroll(&self.designer_scroll.handle)
-                    .overflow_y_scroll()
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                        if this.cfg.animations {
-                            this.designer_scroll.on_wheel(ev, window, cx, |s| &mut s.designer_scroll);
-                        }
-                    }))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .pr(px(12.))
-                            .pb_6()
-                            .gap(gap)
-                    .when(self.pill_studio_tab == 0, |view| view.child(presets_bar).child(self.pill_appearance_panel(cx)))
-                    .when(self.pill_studio_tab == 2, |view| {
-                        view.child(
-                            v_flex()
+                v_flex().w_full().gap_3().children(
+                    PillProfilePreset::ALL
+                        .chunks(grid_cols)
+                        .enumerate()
+                        .map(|(r_ix, chunk)| {
+                            let missing = grid_cols.saturating_sub(chunk.len());
+                            h_flex()
                                 .w_full()
-                                .gap_4()
-                                .child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .justify_between()
-                                        .items_center()
+                                .items_stretch()
+                                .gap_3()
+                                .children(chunk.iter().enumerate().map(|(c_ix, &preset)| {
+                                    let pi = r_ix * grid_cols + c_ix;
+                                    interactive_card(format!("pill-preset-{pi}"), false, cx)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            preset.apply(&mut this.cfg);
+                                            this.designer_preview_dark =
+                                                this.cfg.theme.is_dark_with(
+                                                    omnimeter_core::sys::apps_are_dark(),
+                                                    this.cfg.custom_theme.dark,
+                                                );
+                                            this.status_is_err = false;
+                                            this.status_toast =
+                                                Some(format!("Applied {} preset", preset.label()));
+                                            this.save_and_apply(window, cx);
+                                        }))
                                         .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(cx.theme().foreground)
-                                                .child("Studio, Floating Pill & Gaming OSD Theme"),
+                                            v_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .gap_2()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().foreground)
+                                                                .truncate()
+                                                                .child(preset.label()),
+                                                        )
+                                                        .child(div().flex_shrink_0().child(
+                                                            meta_chip(
+                                                                preset_badge(preset),
+                                                                None,
+                                                                cx,
+                                                            ),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(preset.description()),
+                                                ),
                                         )
-                                        .child(meta_chip("Syncs Studio + Floating Pill + OSD", Some(cx.theme().primary), cx)),
-                                )
-                                .child(self.render_theme_section(
-                                    "dark-obs",
-                                    "Dark Observatory",
-                                    "8 dark palettes",
-                                    &dark_swatches,
-                                    grid_cols,
-                                    cx,
-                                ))
-                                .child(self.render_theme_section(
-                                    "light-adapt",
-                                    "Daylight, Adaptive & Custom",
-                                    "4 palettes",
-                                    &light_swatches,
-                                    grid_cols,
-                                    cx,
-                                ))
-                                .child(self.custom_theme_studio_panel(vw, cx)),
-                        )
-                    })
-                    .when(self.pill_studio_tab == 1, |view| {
-                        view.child(if vw >= 870.0 {
-                            h_flex().gap(gap).items_start().child(chips_panel).child(fx_panel).into_any_element()
-                        } else {
-                            v_flex().gap(gap).child(chips_panel).child(fx_panel).into_any_element()
-                        })
-                    }),
-                    ),
-            )
-            .child(
-                div().absolute().inset_0().child(
-                    Scrollbar::new(&self.designer_scroll.handle)
-                        .id("designer-scrollbar")
-                        .axis(ScrollbarAxis::Vertical)
-                        .viewport_from_layout(),
+                                }))
+                                .children((0..missing).map(|_| div().flex_1().min_w_0()))
+                        }),
                 ),
             );
+
+        let body = v_flex()
+            .w_full()
+            .gap(gap)
+            .pb_6()
+            .when(self.pill_studio_tab == 0, |view| {
+                view.child(presets_bar)
+                    .child(self.pill_appearance_panel(vw, cx))
+            })
+            .when(self.pill_studio_tab == 2, |view| {
+                view.child(
+                    v_flex()
+                        .w_full()
+                        .gap_4()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child("Studio, Floating Pill & Gaming OSD Theme"),
+                                )
+                                .child(meta_chip(
+                                    "Syncs Studio + Floating Pill + OSD",
+                                    Some(cx.theme().primary),
+                                    cx,
+                                )),
+                        )
+                        .child(self.render_theme_section(
+                            "dark-obs",
+                            "Dark Observatory",
+                            "8 dark palettes",
+                            &dark_swatches,
+                            grid_cols,
+                            cx,
+                        ))
+                        .child(self.render_theme_section(
+                            "light-adapt",
+                            "Daylight, Adaptive & Custom",
+                            "4 palettes",
+                            &light_swatches,
+                            grid_cols,
+                            cx,
+                        ))
+                        .child(self.custom_theme_studio_panel(vw, cx)),
+                )
+            })
+            .when(self.pill_studio_tab == 1, |view| {
+                view.child(if vw >= 870.0 {
+                    h_flex()
+                        .gap(gap)
+                        .items_start()
+                        .child(chips_panel)
+                        .child(fx_panel)
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap(gap)
+                        .child(chips_panel)
+                        .child(fx_panel)
+                        .into_any_element()
+                })
+            });
 
         v_flex()
             .w_full()
             .max_w(px(STUDIO_CONTENT_MAX))
             .mx_auto()
-            .h_full()
-            .overflow_hidden()
             .px(pad)
             .pt(pad)
             .gap(gap)
             .child(
-                div().flex_shrink_0().child(page_header(
+                div().flex_shrink_0().child(page_header_for(
+                    vw,
                     "Design your floating or taskbar pill",
                     IconName::Palette,
                     "Pill Studio",
-                    meta_chip(&format!("{:?} · {} · {:.1}pt", self.cfg.placement, self.cfg.font, self.cfg.font_size), None, cx)
+                    meta_chip(&format!("{} · {} · {:.1} pt", match self.cfg.placement { Placement::Floating => "Floating", Placement::TaskbarLeft => "Taskbar left", Placement::TaskbarRight => "Taskbar right" }, self.cfg.font, self.cfg.font_size), None, cx)
                         .into_any_element(),
                     cx,
                 )),
@@ -1400,7 +1620,7 @@ impl OmniStudio {
                         .on_click(cx.listener(|this, tab: &usize, _, cx| {
                             if this.pill_studio_tab != *tab {
                                 this.pill_studio_tab = *tab;
-                                this.designer_scroll.reset();
+                                this.scroll.reset();
                                 cx.notify();
                             }
                         }))
@@ -1409,6 +1629,6 @@ impl OmniStudio {
                         .child(Tab::new().label("Themes")),
                 ),
             )
-            .child(body_scroll)
+            .child(body)
     }
 }

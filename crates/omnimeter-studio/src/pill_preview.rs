@@ -435,8 +435,7 @@ fn render_capsule(
 
     let (spread, opacity) = appearance.shadow.style();
     if is_floating {
-        let padding = (f32::from(omnimeter_core::config::PillShadow::Medium.style().0) + 1.0) * z;
-        div().p(px(padding)).child(body.when(spread > 0, |body| {
+        div().px(px(m.capsule_x * z)).py(px(m.capsule_y * z)).child(body.when(spread > 0, |body| {
             body.shadow(vec![
                 gpui_kit::BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., opacity))
                     .blur_radius(px(f32::from(spread) * z)),

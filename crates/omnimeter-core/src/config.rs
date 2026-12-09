@@ -1193,6 +1193,8 @@ pub fn is_system_overlay_exe(app_key: &str) -> bool {
             | "startmenuexperiencehost.exe"
             | "textinputhost.exe"
             | "lockapp.exe"
+            | "credentialuibroker.exe"
+            | "credui.exe"
             | "applicationframehost.exe"
             | "sihost.exe"
             | "dwm.exe"
@@ -1204,6 +1206,22 @@ pub fn is_system_overlay_exe(app_key: &str) -> bool {
 }
 
 /// Maps raw executable paths, PE version metadata, UWP packages, and legacy DB names to clean display names.
+pub fn app_history_identity(key: &str, file: &str, name: &str) -> (String, String) {
+    let source = if !key.is_empty() {
+        key
+    } else if !file.is_empty() {
+        file
+    } else {
+        name
+    };
+    let exe = source
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(source)
+        .to_ascii_lowercase();
+    (friendly_app_name(key, name).to_ascii_lowercase(), exe)
+}
+
 pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
     let base = app_key
         .rsplit(['\\', '/'])
@@ -1376,6 +1394,8 @@ pub struct WellbeingConfig {
     pub enabled: bool,
     pub paused: bool,
     pub track_window_context: bool,
+    #[serde(default)]
+    pub context_retention_days: Option<u32>,
     pub track_background_states: bool,
     pub ignore_os_shell_overlays: bool,
     pub exclude_self_app: bool,
@@ -1399,7 +1419,8 @@ impl Default for WellbeingConfig {
         Self {
             enabled: true,
             paused: false,
-            track_window_context: true,
+            track_window_context: false,
+            context_retention_days: Some(30),
             track_background_states: true,
             ignore_os_shell_overlays: true,
             exclude_self_app: true,
@@ -1794,6 +1815,10 @@ fn sanitize(mut c: Config) -> Config {
     c.font_size = c.font_size.clamp(8.5, 16.0);
     c.offset = c.offset.clamp(-2000, 2000);
     c.keep_minutes_days = c.keep_minutes_days.clamp(1, 3650);
+    c.wellbeing.context_retention_days = c
+        .wellbeing
+        .context_retention_days
+        .map(|days| days.clamp(1, 3650));
     c.limits.month_starts = c.limits.month_starts.clamp(1, 28);
     for l in [
         &mut c.limits.daily,
@@ -1976,6 +2001,20 @@ pub fn modified() -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_capture_is_opt_in_and_existing_retention_remains_in_effect() {
+        let fresh = Config::default();
+        assert!(!fresh.wellbeing.track_window_context);
+        assert_eq!(fresh.wellbeing.context_retention_days, Some(30));
+
+        let existing: Config = serde_json::from_value(serde_json::json!({
+            "wellbeing": { "track_window_context": true }
+        }))
+        .unwrap();
+        assert!(existing.wellbeing.track_window_context);
+        assert_eq!(existing.wellbeing.context_retention_days, None);
+    }
 
     #[test]
     fn defaults_and_sanitize() {
@@ -2167,7 +2206,7 @@ mod tests {
 
         let mut cfg = Config::default();
         assert!(cfg.wellbeing.enabled);
-        assert!(cfg.wellbeing.track_window_context);
+        assert!(!cfg.wellbeing.track_window_context);
         assert_eq!(cfg.wellbeing.idle_threshold_secs, 120);
         cfg.wellbeing.idle_threshold_secs = 5;
         cfg.wellbeing.focus_minutes = 999;

@@ -1,19 +1,25 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
-use crate::pages::{category_color, pick_save_csv_path};
-use crate::{hairline_panel, inset_well, meta_chip, page_header, page_spacing, HistScale, OmniStudio, STUDIO_CONTENT_MAX};
+use crate::pages::{
+    archive_heading, category_color, chart_readout_slot, info_popover, pick_save_csv_path,
+    pick_save_json_path, step_chart_focus,
+};
+use crate::{
+    hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, HistScale, OmniStudio,
+    STUDIO_CONTENT_MAX,
+};
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, AnyElement, ClipboardItem, Context, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, ScrollEvent, Styled,
+    div, px, Anchor, AnyElement, Context, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Styled,
 };
 use omnimeter_core::config::{self, AppCategory, AppLimitRule, LimitAction, ProductivityTier};
 use omnimeter_core::format;
@@ -65,7 +71,8 @@ struct FocusBarPoint {
     ac_secs: u64,
     battery_secs: u64,
     focused_secs: u64,
-    bg_split_secs: u64,
+    visible_secs: u64,
+    bg_work_secs: u64,
     extra: String,
 }
 
@@ -150,14 +157,14 @@ fn aggregate_smart_categories(
     let mut ctx_by_app: HashMap<String, Vec<(AppCategory, u64)>> = HashMap::new();
     if wb.smart_context_categories && !contexts.is_empty() {
         for c in contexts {
-            if c.active_secs == 0 {
+            if c.foreground_secs == 0 {
                 continue;
             }
             let cat = wb.category_for_context(&c.context, &c.app_key, &c.app_name);
             ctx_by_app
                 .entry(c.app_key.to_ascii_lowercase())
                 .or_default()
-                .push((cat, c.active_secs));
+                .push((cat, c.foreground_secs));
         }
     }
 
@@ -261,7 +268,8 @@ fn filter_apps_by_state<'a>(
         .filter_map(|&a| {
             let metric = match state_filter {
                 1 => a.active_secs,
-                2 => a.bg_work_secs.saturating_add(a.visible_secs),
+                2 => a.bg_work_secs,
+                4 => a.visible_secs,
                 3 => a.minimized_secs,
                 _ => {
                     if a.active_secs > 0 {
@@ -308,6 +316,10 @@ fn normalize_and_merge_contexts(
             .and_modify(|existing| {
                 existing.active_secs = existing.active_secs.saturating_add(c.active_secs);
                 existing.switches = existing.switches.saturating_add(c.switches);
+                existing.visible_secs = existing.visible_secs.saturating_add(c.visible_secs);
+                existing.bg_audio_secs = existing.bg_audio_secs.saturating_add(c.bg_audio_secs);
+                existing.foreground_secs =
+                    existing.foreground_secs.saturating_add(c.foreground_secs);
                 if existing.app_file.is_empty() && !c.app_file.is_empty() {
                     existing.app_file = c.app_file.clone();
                 }
@@ -319,6 +331,9 @@ fn normalize_and_merge_contexts(
                 context: canon,
                 active_secs: c.active_secs,
                 switches: c.switches,
+                visible_secs: c.visible_secs,
+                bg_audio_secs: c.bg_audio_secs,
+                foreground_secs: c.foreground_secs,
             });
     }
     let mut out: Vec<tsdb::ContextFocusRow> = merged.into_values().collect();
@@ -361,11 +376,11 @@ fn group_contexts_by_category<'a>(
         .into_iter()
         .map(|(category, mut items)| {
             items.sort_by(|a, b| {
-                b.active_secs
-                    .cmp(&a.active_secs)
+                b.foreground_secs
+                    .cmp(&a.foreground_secs)
                     .then_with(|| a.context.cmp(&b.context))
             });
-            let total_secs = items.iter().map(|c| c.active_secs).sum();
+            let total_secs = items.iter().map(|c| c.foreground_secs).sum();
             ContextCategoryGroup {
                 category,
                 total_secs,
@@ -404,7 +419,7 @@ fn group_contexts_by_app<'a>(
         if entry.app_file.is_empty() && !c.app_file.is_empty() {
             entry.app_file = c.app_file.clone();
         }
-        entry.total_secs = entry.total_secs.saturating_add(c.active_secs);
+        entry.total_secs = entry.total_secs.saturating_add(c.foreground_secs);
         entry.items.push(c);
     }
     let mut groups: Vec<ContextAppGroup<'a>> = map
@@ -417,8 +432,8 @@ fn group_contexts_by_app<'a>(
                 AppCategory::classify(&g.app_key, &g.app_name)
             };
             g.items.sort_by(|a, b| {
-                b.active_secs
-                    .cmp(&a.active_secs)
+                b.foreground_secs
+                    .cmp(&a.foreground_secs)
                     .then_with(|| a.context.cmp(&b.context))
             });
             g
@@ -448,8 +463,10 @@ impl OmniStudio {
         is_dark: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let share_pct = (c.active_secs as f32 / share_denom.max(1) as f32 * 100.0).clamp(0.0, 100.0);
-        let bar_pct = (c.active_secs as f32 / bar_denom.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+        let share_pct =
+            (c.foreground_secs as f32 / share_denom.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+        let bar_pct =
+            (c.foreground_secs as f32 / bar_denom.max(1) as f32 * 100.0).clamp(0.0, 100.0);
         let cat = self
             .cfg
             .wellbeing
@@ -531,8 +548,23 @@ impl OmniStudio {
                             .gap_1p5()
                             .items_center()
                             .flex_shrink_0()
-                            .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(c.active_secs)))
-                            .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx)),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_features(tabular_nums())
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format::duration_secs(c.foreground_secs)),
+                            )
+                            .child(meta_chip(
+                                &if share_pct > 0.0 && share_pct < 1.0 {
+                                    "<1%".into()
+                                } else {
+                                    format!("{share_pct:.0}%")
+                                },
+                                None,
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -542,6 +574,40 @@ impl OmniStudio {
                     .rounded_full()
                     .bg(cx.theme().muted)
                     .child(div().w(gpui_kit::relative(bar_pct / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.86))),
+            )
+            .when(
+                c.visible_secs > 0 || c.bg_audio_secs > 0 || c.active_secs > c.foreground_secs,
+                |row| {
+                    row.child(
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .when(c.visible_secs > 0, |chips| {
+                                chips.child(meta_chip(
+                                    &format!("Split {}", format::duration_compact(c.visible_secs)),
+                                    Some(cx.theme().chart_2),
+                                    cx,
+                                ))
+                            })
+                            .when(c.bg_audio_secs > 0, |chips| {
+                                chips.child(meta_chip(
+                                    &format!("Audio {}", format::duration_compact(c.bg_audio_secs)),
+                                    Some(cx.theme().yellow),
+                                    cx,
+                                ))
+                            })
+                            .when(c.active_secs > c.foreground_secs, |chips| {
+                                chips.child(meta_chip(
+                                    &format!(
+                                        "Earlier data {}",
+                                        format::duration_compact(c.active_secs - c.foreground_secs)
+                                    ),
+                                    None,
+                                    cx,
+                                ))
+                            }),
+                    )
+                },
             )
             .when(is_editing, |row| {
                 let auto_key = ctx_key.clone();
@@ -600,14 +666,8 @@ impl OmniStudio {
 }
 
 impl OmniStudio {
-    pub(crate) fn render_screentime(&self, content_width: f32, cx: &Context<Self>) -> AnyElement {
-        let (pad, gap) = page_spacing(content_width);
-        let vw = content_width;
-        let hairline = cx.theme().border.opacity(0.65);
-        let is_dark = cx.theme().background.l < 0.5;
-        let fresh = self.snap.is_fresh();
-        let dec = self.cfg.limits.decimal_gb;
-
+    pub(crate) fn render_screen_period_bar(&self, content_width: f32, cx: &Context<Self>) -> impl IntoElement {
+        let (pad, _) = page_spacing(content_width);
         let scales = [
             (HistScale::Day, "Day"),
             (HistScale::Month, "Month"),
@@ -615,6 +675,236 @@ impl OmniStudio {
             (HistScale::All, "All Time"),
         ];
         let scale_ix = scales.iter().position(|(s, _)| *s == self.st_scale).unwrap_or(0);
+        let today = Local::now().date_naive();
+        let period_pill_label = match self.st_scale {
+            HistScale::Day => {
+                if self.st_anchor == today {
+                    format!("Today · {}", self.st_anchor.format("%b %d"))
+                } else {
+                    self.st_anchor.format("%a, %b %d, %Y").to_string()
+                }
+            }
+            HistScale::Month => self.st_anchor.format("%b %Y").to_string(),
+            HistScale::Year => format!("{}", self.st_anchor.year()),
+            HistScale::All => "All Time".into(),
+        };
+        let is_current_period = match self.st_scale {
+            HistScale::Day => self.st_anchor == today,
+            HistScale::Month => {
+                self.st_anchor.year() == today.year() && self.st_anchor.month() == today.month()
+            }
+            HistScale::Year => self.st_anchor.year() == today.year(),
+            HistScale::All => true,
+        };
+        let can_step_prev = self.st_scale != HistScale::All;
+        let can_step_next = match self.st_scale {
+            HistScale::Day => self.st_anchor < today,
+            HistScale::Month => {
+                (self.st_anchor.year(), self.st_anchor.month()) < (today.year(), today.month())
+            }
+            HistScale::Year => self.st_anchor.year() < today.year(),
+            HistScale::All => false,
+        };
+
+        let controls = h_flex()
+            .w_full()
+            .max_w(px(STUDIO_CONTENT_MAX))
+            .mx_auto()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_2()
+            .px(pad)
+            .py_2()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary.opacity(0.45))
+                            .child(
+                                Button::new("st-prev")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronLeft)
+                                    .tooltip("Previous period")
+                                    .accessibility_label("Previous screen time period")
+                                    .disabled(!can_step_prev)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.st_anchor = match this.st_scale {
+                                            HistScale::Day => {
+                                                this.st_anchor - chrono::Duration::days(1)
+                                            }
+                                            HistScale::Month => if this.st_anchor.month() == 1 {
+                                                NaiveDate::from_ymd_opt(
+                                                    this.st_anchor.year() - 1,
+                                                    12,
+                                                    1,
+                                                )
+                                            } else {
+                                                NaiveDate::from_ymd_opt(
+                                                    this.st_anchor.year(),
+                                                    this.st_anchor.month() - 1,
+                                                    1,
+                                                )
+                                            }
+                                            .unwrap_or(this.st_anchor),
+                                            HistScale::Year => NaiveDate::from_ymd_opt(
+                                                this.st_anchor.year() - 1,
+                                                1,
+                                                1,
+                                            )
+                                            .unwrap_or(this.st_anchor),
+                                            HistScale::All => this.st_anchor,
+                                        };
+                                        this.st_selected_app = None;
+                                        this.scroll.reset();
+                                        this.st_pinned_hour = None;
+                                        this.st_hour_apps.clear();
+                                        this.st_hour_contexts.clear();
+                                        this.st_apps_scroll.reset();
+                                        this.reload_screentime_async(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .text_xs()
+                                    .font_features(tabular_nums())
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(period_pill_label),
+                            )
+                            .child(
+                                Button::new("st-next")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronRight)
+                                    .tooltip("Next period")
+                                    .accessibility_label("Next screen time period")
+                                    .disabled(!can_step_next)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let now = Local::now().date_naive();
+                                        let cand = match this.st_scale {
+                                            HistScale::Day => {
+                                                this.st_anchor + chrono::Duration::days(1)
+                                            }
+                                            HistScale::Month => if this.st_anchor.month() == 12 {
+                                                NaiveDate::from_ymd_opt(
+                                                    this.st_anchor.year() + 1,
+                                                    1,
+                                                    1,
+                                                )
+                                            } else {
+                                                NaiveDate::from_ymd_opt(
+                                                    this.st_anchor.year(),
+                                                    this.st_anchor.month() + 1,
+                                                    1,
+                                                )
+                                            }
+                                            .unwrap_or(this.st_anchor),
+                                            HistScale::Year => NaiveDate::from_ymd_opt(
+                                                this.st_anchor.year() + 1,
+                                                1,
+                                                1,
+                                            )
+                                            .unwrap_or(this.st_anchor),
+                                            HistScale::All => this.st_anchor,
+                                        };
+                                        this.st_anchor = cand.min(now);
+                                        this.st_selected_app = None;
+                                        this.scroll.reset();
+                                        this.st_pinned_hour = None;
+                                        this.st_hour_apps.clear();
+                                        this.st_hour_contexts.clear();
+                                        this.st_apps_scroll.reset();
+                                        this.reload_screentime_async(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("st-today")
+                            .small()
+                            .when(is_current_period && self.st_scale == HistScale::Day, |b| {
+                                b.primary()
+                            })
+                            .when(
+                                !(is_current_period && self.st_scale == HistScale::Day),
+                                |b| b.outline(),
+                            )
+                            .label("Today")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.st_scale = HistScale::Day;
+                                this.st_anchor = Local::now().date_naive();
+                                this.st_selected_app = None;
+                                this.scroll.reset();
+                                this.st_pinned_hour = None;
+                                this.st_hour_apps.clear();
+                                this.st_hour_contexts.clear();
+                                this.st_apps_scroll.reset();
+                                this.reload_screentime_async(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                TabBar::new("st-scale")
+                    .segmented()
+                    .small()
+                    .selected_index(scale_ix)
+                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                        if let Some(&(s, _)) = scales.get(*ix) {
+                            this.st_scale = s;
+                            this.st_selected_app = None;
+                            this.scroll.reset();
+                            this.st_pinned_hour = None;
+                            this.st_hour_apps.clear();
+                            this.st_hour_contexts.clear();
+                            this.st_apps_scroll.reset();
+                            this.reload_screentime_async(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(Tab::new().label("Day"))
+                    .child(Tab::new().label("Month"))
+                    .child(Tab::new().label("Year"))
+                    .child(Tab::new().label("All")),
+            );
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(cx.theme().background)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(controls)
+    }
+
+    pub(crate) fn render_screentime(&self, content_width: f32, cx: &Context<Self>) -> AnyElement {
+        if self.st_busy && self.screen_loaded_period != Some((self.st_scale, self.st_anchor)) {
+            return div()
+                .w_full()
+                .p_6()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Loading selected period…")
+                .into_any_element();
+        }
+        let (pad, gap) = page_spacing(content_width);
+        let vw = content_width;
+        let hairline = cx.theme().border.opacity(0.65);
+        let is_dark = cx.theme().background.l < 0.5;
+        let fresh = self.snap.is_fresh();
+        let dec = self.cfg.limits.decimal_gb;
+
+        let scale_ix = self.st_scale as usize;
 
         let now_local = Local::now();
         let today = now_local.date_naive();
@@ -705,7 +995,6 @@ impl OmniStudio {
                 let (label, full_period) = format_period_bucket(self.st_scale, self.st_anchor, &r.key, use_24h);
                 let bat = r.battery_secs.min(r.active_secs);
                 let ac = r.active_secs.saturating_sub(bat);
-                let bg_split = r.visible_secs.saturating_add(r.bg_work_secs);
                 let mut parts = Vec::new();
                 if r.switches > 0 {
                     parts.push(format!("{} switches", r.switches));
@@ -714,7 +1003,10 @@ impl OmniStudio {
                     parts.push(format!("{} split", format::duration_compact(r.visible_secs)));
                 }
                 if r.bg_work_secs > 0 {
-                    parts.push(format!("{} bg", format::duration_compact(r.bg_work_secs)));
+                    parts.push(format!(
+                        "{} background",
+                        format::duration_compact(r.bg_work_secs)
+                    ));
                 }
                 FocusBarPoint {
                     label,
@@ -722,43 +1014,17 @@ impl OmniStudio {
                     ac_secs: ac,
                     battery_secs: bat,
                     focused_secs: r.active_secs,
-                    bg_split_secs: bg_split,
+                    visible_secs: r.visible_secs,
+                    bg_work_secs: r.bg_work_secs,
                     extra: parts.join(" · "),
                 }
             })
             .collect();
         let active_buckets = bars
             .iter()
-            .filter(|b| b.focused_secs + b.bg_split_secs > 0)
+            .filter(|b| b.focused_secs.max(b.visible_secs).max(b.bg_work_secs) > 0)
             .count();
 
-        let period_pill_label = match self.st_scale {
-            HistScale::Day => {
-                if self.st_anchor == today {
-                    format!("Today · {}", self.st_anchor.format("%b %d"))
-                } else {
-                    self.st_anchor.format("%a, %b %d, %Y").to_string()
-                }
-            }
-            HistScale::Month => self.st_anchor.format("%b %Y").to_string(),
-            HistScale::Year => format!("{}", self.st_anchor.year()),
-            HistScale::All => "All Time".into(),
-        };
-        let is_current_period = match self.st_scale {
-            HistScale::Day => self.st_anchor == today,
-            HistScale::Month => self.st_anchor.year() == today.year() && self.st_anchor.month() == today.month(),
-            HistScale::Year => self.st_anchor.year() == today.year(),
-            HistScale::All => true,
-        };
-        let can_step_prev = self.st_scale != HistScale::All;
-        let can_step_next = match self.st_scale {
-            HistScale::Day => self.st_anchor < today,
-            HistScale::Month => (self.st_anchor.year(), self.st_anchor.month()) < (today.year(), today.month()),
-            HistScale::Year => self.st_anchor.year() < today.year(),
-            HistScale::All => false,
-        };
-
-        // 4-card KPI strip
         let daily_limit_secs = u64::from(self.cfg.wellbeing.daily_screen_limit_mins) * 60;
         let kpi1_sub = if self.st_scale == HistScale::Day && includes_today && daily_limit_secs > 0 {
             let pct = ((total_active as f64 / daily_limit_secs as f64) * 100.0).round();
@@ -775,42 +1041,20 @@ impl OmniStudio {
             cx,
         );
 
-        let multi_total = total_visible.saturating_add(total_bg_work);
         let multi_val = if !self.cfg.wellbeing.enabled {
             "Disabled".into()
-        } else if !self.cfg.wellbeing.track_background_states {
-            if fresh && !self.snap.screen.fg_app_name.is_empty() {
-                config::friendly_app_name(&self.snap.screen.fg_app_key, &self.snap.screen.fg_app_name)
-            } else {
-                "FG Only".into()
-            }
-        } else if multi_total > 0 {
-            format::duration_secs(multi_total)
-        } else if fresh && self.snap.screen.bg_working_count > 0 {
-            format!("{} active", self.snap.screen.bg_working_count)
-        } else if fresh && !self.snap.screen.fg_app_name.is_empty() {
-            config::friendly_app_name(&self.snap.screen.fg_app_key, &self.snap.screen.fg_app_name)
+        } else if self.cfg.wellbeing.track_background_states {
+            format::duration_secs(total_bg_work)
         } else {
-            "0s".into()
+            "Off".into()
         };
-        let multi_sub = if !self.cfg.wellbeing.track_background_states && fresh && !self.snap.screen.fg_context.is_empty() {
-            format!("{} · {}", self.snap.screen.fg_context, format::duration_secs(u64::from(self.snap.screen.current_session_secs)))
-        } else if fresh {
-            format!(
-                "{} split · {} bg · {} min",
-                format::duration_compact(total_visible),
-                format::duration_compact(total_bg_work),
-                self.snap.screen.minimized_active_count
-            )
+        let multi_sub = if self.cfg.wellbeing.track_background_states {
+            format!("{} visible split", format::duration_compact(total_visible))
         } else {
-            format!(
-                "{} split · {} bg work",
-                format::duration_compact(total_visible),
-                format::duration_compact(total_bg_work)
-            )
+            "Foreground tracking only".into()
         };
         let stat_fg = self.kpi_cell(
-            "MULTITASK & BG WORK",
+            "BACKGROUND WORK",
             multi_val,
             multi_sub,
             cx.theme().chart_2,
@@ -840,7 +1084,26 @@ impl OmniStudio {
         };
         let cats = aggregate_smart_categories(active_apps, &active_contexts, &self.cfg.wellbeing);
         let cats_total: u64 = cats.iter().map(|(_, s, _)| *s).sum::<u64>().max(1);
-        let focus_breakdown = compute_focus_score(&cats);
+        let period_breakdown = if showing_hour {
+            let period_apps = self
+                .st_apps
+                .iter()
+                .filter(|a| {
+                    (!self.cfg.wellbeing.ignore_os_shell_overlays
+                        || !config::is_system_overlay_exe(&a.key))
+                        && (!self.cfg.wellbeing.exclude_self_app
+                            || !config::is_self_app_exe(&a.key))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let period_contexts =
+                normalize_and_merge_contexts(&self.st_contexts, &self.cfg.wellbeing);
+            aggregate_smart_categories(&period_apps, &period_contexts, &self.cfg.wellbeing)
+        } else {
+            cats.clone()
+        };
+        let focus_breakdown = compute_focus_score(&period_breakdown);
+        let hour_breakdown = compute_focus_score(&cats);
         let focus_score_pct = focus_breakdown.map(|(s, _, _, _)| s);
         let uncategorized_secs: u64 = cats
             .iter()
@@ -855,41 +1118,42 @@ impl OmniStudio {
             .any(|c| self.cfg.wellbeing.category_for_context(&c.context, &c.app_key, &c.app_name) == AppCategory::Other);
         let deep_work_secs: u64 = focus_breakdown.map(|(_, d, _, _)| d).unwrap_or(0);
         let work_pct = if total_active > 0 {
-            ((deep_work_secs as f64 / cats_total as f64) * 100.0).round() as u32
+            ((deep_work_secs as f64
+                / period_breakdown
+                    .iter()
+                    .map(|(_, secs, _)| *secs)
+                    .sum::<u64>()
+                    .max(1) as f64)
+                * 100.0)
+                .round() as u32
         } else {
             0
         };
         let peak_bucket = bars
             .iter()
-            .filter(|b| b.focused_secs + b.bg_split_secs > 0)
-            .max_by_key(|b| b.focused_secs + b.bg_split_secs);
+            .filter(|b| b.focused_secs.max(b.visible_secs).max(b.bg_work_secs) > 0)
+            .max_by_key(|b| b.focused_secs);
 
-        let (foc_val, foc_sub, foc_col) = if fresh && self.snap.screen.focus_active {
-            (
-                format::countdown_secs(self.snap.screen.focus_remaining_secs),
-                format!("Focusing · {} done", self.snap.screen.focus_sessions_today),
-                cx.theme().green,
-            )
-        } else if let Some(score) = focus_score_pct {
-            (
-                format::duration_secs(longest_streak),
-                format!(
-                    "Focus Score {score}% · {work_pct}% Deep · {} done",
-                    if fresh { self.snap.screen.focus_sessions_today } else { 0 }
-                ),
-                if score >= 65 { cx.theme().green } else { cx.theme().chart_1 },
-            )
+        let is_today = self.st_scale == HistScale::Day && self.st_anchor == today;
+        let foc_val = format::duration_secs(longest_streak);
+        let foc_sub = focus_score_pct.map_or_else(
+            || "Focus score unavailable".to_owned(),
+            |score| format!("Focus Score {score}% · {work_pct}% deep"),
+        );
+        let foc_col = if focus_score_pct.is_some_and(|score| score >= 65) {
+            cx.theme().green
         } else {
-            (
-                format::duration_secs(longest_streak),
-                format!(
-                    "{work_pct}% Deep Work · {} focus today",
-                    if fresh { self.snap.screen.focus_sessions_today } else { 0 }
-                ),
-                cx.theme().chart_1,
-            )
+            cx.theme().chart_1
         };
-        let stat_focus = self.kpi_cell("DEEP WORK & STREAKS", foc_val, foc_sub, foc_col, IconName::Flame, cx);
+        let stat_focus = self.kpi_cell(
+            "LONGEST FOCUS STREAK", foc_val, foc_sub, foc_col, IconName::Flame, cx,
+        ).child(info_popover(
+            "screen-focus-explainer",
+            "How Focus Score works",
+            "Explain Focus Score calculation",
+            "Focus Score gives full weight to deep work and development categories, half weight to collaboration, and compares against leisure time. Neutral categories and Uncategorized time are excluded.".into(),
+            cx,
+        ));
 
         let bat_share = if total_active > 0 {
             ((total_battery as f64 / total_active as f64) * 100.0).round() as u32
@@ -954,36 +1218,22 @@ impl OmniStudio {
                                     .size(px(16.))
                                     .text_color(if focus_active { cx.theme().green } else { cx.theme().primary }),
                             )
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(
-                                if focus_active {
-                                    format!(
-                                        "Focus Session · {} remaining",
-                                        format::countdown_secs(self.snap.screen.focus_remaining_secs)
-                                    )
-                                } else {
-                                    "Focus & Wellbeing".into()
-                                },
-                            ))
-                            .when_some(focus_score_pct, |r, score| {
-                                let col = if score >= 70 {
-                                    cx.theme().green
-                                } else if score >= 45 {
-                                    cx.theme().chart_2
-                                } else {
-                                    cx.theme().yellow
-                                };
-                                r.child(meta_chip(&format!("Focus Score {score}%"), Some(col), cx))
-                            })
-                            .when(deep_work_secs > 0, |r| {
-                                r.child(meta_chip(&format!("Deep Work {work_pct}%"), Some(cx.theme().primary), cx))
-                            })
-                            .when_some(peak_bucket, |r, pk| {
-                                r.child(meta_chip(
-                                    &format!("Peak {} ({})", pk.label, format::duration_compact(pk.focused_secs)),
-                                    None,
-                                    cx,
-                                ))
-                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(if focus_active {
+                                        format!(
+                                            "Focus Session · {} remaining",
+                                            format::countdown_secs(
+                                                self.snap.screen.focus_remaining_secs
+                                            )
+                                        )
+                                    } else {
+                                        "Focus timer".into()
+                                    }),
+                            )
                             .when(self.cfg.wellbeing.bedtime_enabled, |r| {
                                 r.child(meta_chip(
                                     &format!(
@@ -1052,6 +1302,7 @@ impl OmniStudio {
                                     .icon(IconName::SlidersHorizontal)
                                     .label("Rules")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.push_nav_return("Screen Time", cx);
                                         this.settings_section = crate::pages::SettingsSection::Wellbeing;
                                         this.navigate_to_page(StudioPage::Settings, cx);
                                         cx.notify();
@@ -1174,33 +1425,9 @@ impl OmniStudio {
         let weeks: Vec<Vec<Option<(u32, u64)>>> = cal_cells.chunks(7).map(|c| c.to_vec()).collect();
 
         // Category Breakdown + Day Rhythm Card
-        let cat_est_h: f32 = 32.0
-            + 29.0
-            + if focus_breakdown.is_some() { 60.0 } else { 0.0 }
-            + if cats.is_empty() {
-                48.0
-            } else {
-                cats.len() as f32 * 35.0 + cats.len().saturating_sub(1) as f32 * 8.0 + 12.0
-            }
-            + if rhythm_total > 0 { 73.0 } else { 0.0 }
-            + 12.0;
-        let st_row_min_h = cat_est_h.max(468.0);
-        let st_apps_chrome = if self.st_apps_tab == 0 {
-            if self.cfg.wellbeing.track_background_states { 113.0 } else { 77.0 }
-        } else if !self.cfg.wellbeing.track_window_context {
-            196.0
-        } else {
-            113.0
-        };
-        let st_scroll_h = if vw >= 940.0 {
-            (st_row_min_h - st_apps_chrome).max(360.0)
-        } else {
-            396.0
-        };
 
         let cat_panel = hairline_panel(cx)
             .min_w_0()
-            .when(vw >= 940.0, |p| p.h_full().min_h(px(st_row_min_h)))
             .p_4()
             .gap_3()
             .child(
@@ -1212,10 +1439,11 @@ impl OmniStudio {
                     .pb_2()
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Categories"))
+                    .child(archive_heading(IconName::Layers, "Categories", cx))
                     .child(
                         h_flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_1()
                             .child(
                                 Button::new("st-smart-cats-toggle")
@@ -1262,7 +1490,7 @@ impl OmniStudio {
                             }),
                     ),
             )
-            .when_some(focus_breakdown, |p, (score, deep_s, collab_s, leisure_s)| {
+            .when_some(hour_breakdown, |p, (score, deep_s, collab_s, leisure_s)| {
                 let scored_total = deep_s.saturating_add(collab_s).saturating_add(leisure_s).max(1);
                 let tiers = [
                     ("Deep Focus", deep_s, cx.theme().green),
@@ -1367,7 +1595,7 @@ impl OmniStudio {
                                                 .gap_1p5()
                                                 .min_w_0()
                                                 .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(col))
-                                                .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(cat.label()))
+                                                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(cat.label()))
                                                 .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("({cnt})"))),
                                         )
                                         .child(
@@ -1392,10 +1620,10 @@ impl OmniStudio {
             })
             .when(rhythm_total > 0, |p| {
                 let slots = [
-                    ("Morning", "6–12", day_rhythm[0], cx.theme().chart_2),
-                    ("Afternoon", "12–18", day_rhythm[1], cx.theme().primary),
-                    ("Evening", "18–24", day_rhythm[2], cx.theme().yellow),
-                    ("Night", "0–6", day_rhythm[3], cx.theme().chart_1),
+                    ("Morning", format::clock_window(6, 12, use_24h), day_rhythm[0], cx.theme().chart_2),
+                    ("Afternoon", format::clock_window(12, 18, use_24h), day_rhythm[1], cx.theme().primary),
+                    ("Evening", format::clock_window(18, 24, use_24h), day_rhythm[2], cx.theme().yellow),
+                    ("Night", format::clock_window(0, 6, use_24h), day_rhythm[3], cx.theme().chart_1),
                 ];
                 p.child(
                     v_flex()
@@ -1408,7 +1636,25 @@ impl OmniStudio {
                             h_flex()
                                 .justify_between()
                                 .items_center()
-                                .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Day Rhythm"))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Day Rhythm"))
+                                        .child(info_popover(
+                                            "st-daypart-info",
+                                            "Ranges",
+                                            "Explain daypart time windows",
+                                            format!(
+                                                "Morning {} · Afternoon {} · Evening {} · Night {}",
+                                                format::clock_window(6, 12, use_24h),
+                                                format::clock_window(12, 18, use_24h),
+                                                format::clock_window(18, 24, use_24h),
+                                                format::clock_window(0, 6, use_24h),
+                                            ),
+                                            cx,
+                                        )),
+                                )
                                 .child(div().text_size(px(10.5)).font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::duration_compact(rhythm_total))),
                         )
                         .child(
@@ -1419,8 +1665,8 @@ impl OmniStudio {
                                 .overflow_hidden()
                                 .bg(cx.theme().muted)
                                 .gap(px(1.))
-                                .children(slots.into_iter().filter(|s| s.2 > 0).map(|(_, _, secs, col)| {
-                                    let share = (secs as f32 / rhythm_total as f32).clamp(0.02, 1.0);
+                                .children(slots.iter().filter(|s| s.2 > 0).map(|(_, _, secs, col)| {
+                                    let share = (*secs as f32 / rhythm_total as f32).clamp(0.02, 1.0);
                                     div().w(gpui_kit::relative(share)).h_full().bg(col.opacity(0.88))
                                 })),
                         )
@@ -1429,13 +1675,18 @@ impl OmniStudio {
                                 .w_full()
                                 .flex_wrap()
                                 .gap_2()
-                                .children(slots.into_iter().filter(|s| s.2 > 0).map(|(lbl, _, secs, col)| {
+                                .children(slots.into_iter().filter(|s| s.2 > 0).map(|(lbl, range_lbl, secs, col)| {
                                     let pct = ((secs as f64 / rhythm_total as f64) * 100.0).round() as u32;
                                     h_flex()
                                         .items_center()
                                         .gap_1()
                                         .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(col))
-                                        .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("{lbl} {pct}%")))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("{lbl} ({range_lbl}) {pct}%")),
+                                        )
                                 })),
                         ),
                 )
@@ -1459,43 +1710,18 @@ impl OmniStudio {
             state_apps.iter().map(|(_, m)| *m).max().unwrap_or(1).max(1)
         };
         let period_state_secs: u64 = state_apps.iter().map(|(_, m)| *m).sum::<u64>().max(1);
-        let contexts_total: u64 = active_contexts.iter().map(|c| c.active_secs).sum::<u64>().max(1);
-        let ctx_visible_units: usize = match self.st_ctx_group_mode {
-            1 => ctx_cat_groups
-                .iter()
-                .map(|g| {
-                    let gk = format!("cat:{}", g.category.key());
-                    1 + if self.st_ctx_collapsed.contains(&gk) { 0 } else { g.items.len() }
-                })
-                .sum(),
-            2 => ctx_app_groups
-                .iter()
-                .map(|g| {
-                    let gk = format!("app:{}", g.group_key);
-                    1 + if self.st_ctx_collapsed.contains(&gk) { 0 } else { g.items.len() }
-                })
-                .sum(),
-            _ => filtered_contexts.len(),
+        let state_duration_label = match self.st_state_filter {
+            1 => "focused",
+            2 => "background",
+            3 => "minimized",
+            4 => "visible split",
+            _ => "",
         };
-        let selected_app_row = self
-            .st_selected_app
-            .as_ref()
-            .and_then(|(k, _)| active_apps.iter().find(|a| &a.key == k))
-            .cloned();
-        let panel_scrolls = (self.st_apps_tab == 0 && state_apps.len() > 6)
-            || (self.st_apps_tab == 1 && ctx_visible_units > 7);
-
         let apps_panel = hairline_panel(cx)
             .min_w_0()
-            .when(vw >= 940.0, |p| p.h_full().min_h(px(st_row_min_h)))
             .p_4()
             .gap_3()
             .overflow_hidden()
-            .when(panel_scrolls, |p| {
-                p.on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
-                    cx.stop_propagation();
-                }))
-            })
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1520,16 +1746,8 @@ impl OmniStudio {
                                         this.st_apps_scroll.reset();
                                         cx.notify();
                                     }))
-                                    .child(Tab::new().label(if let Some(hr) = self.st_pinned_hour.filter(|_| showing_hour) {
-                                        format!("Top Apps · {}", format::clock_hour_point(hr, use_24h))
-                                    } else {
-                                        "Top Apps".into()
-                                    }))
-                                    .child(Tab::new().label(if let Some(hr) = self.st_pinned_hour.filter(|_| showing_hour) {
-                                        format!("Sites & Workspaces · {} ({})", format::clock_hour_point(hr, use_24h), filtered_contexts.len())
-                                    } else {
-                                        format!("Sites & Workspaces ({})", filtered_contexts.len())
-                                    })),
+                                    .child(Tab::new().label("Top Apps"))
+                                    .child(Tab::new().label("Sites & Workspaces"))
                             )
                             .when_some(self.st_category_filter, |row, cat| {
                                 row.child(meta_chip(cat.label(), Some(category_color(cat, is_dark)), cx))
@@ -1573,16 +1791,17 @@ impl OmniStudio {
                                     TabBar::new("st-app-state-filter")
                                         .segmented()
                                         .xsmall()
-                                        .selected_index(self.st_state_filter.min(3))
+                                        .selected_index(self.st_state_filter.min(4))
                                         .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                            this.st_state_filter = (*ix).min(3);
+                                            this.st_state_filter = (*ix).min(4);
                                             this.st_apps_scroll.reset();
                                             cx.notify();
                                         }))
-                                        .child(Tab::new().label("All States"))
+                                        .child(Tab::new().label("All apps"))
                                         .child(Tab::new().label("Focused"))
-                                        .child(Tab::new().label("BG Work & Split"))
-                                        .child(Tab::new().label("Minimized")),
+                                        .child(Tab::new().label("Background"))
+                                        .child(Tab::new().label("Minimized"))
+                                        .child(Tab::new().label("Visible split")),
                                 )
                                 .when(self.st_state_filter == 0, |row| {
                                     row.child(
@@ -1615,16 +1834,8 @@ impl OmniStudio {
                     })
                     .when(!state_apps.is_empty(), |p| {
                         let count = state_apps.len();
-                        let needs_scroll = count > 6;
                         let list_col = v_flex()
                             .w_full()
-                            .when(needs_scroll, |col| {
-                                col.pr(px(12.)).on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                                    if this.cfg.animations {
-                                        this.st_apps_scroll.on_wheel(ev, window, cx, |s| &mut s.st_apps_scroll);
-                                    }
-                                }))
-                            })
                             .children(state_apps.iter().enumerate().map(|(i, &(a, metric_secs))| {
                                 let share_pct = (metric_secs as f32 / period_state_secs as f32 * 100.0).clamp(0.0, 100.0);
                                 let row_engaged = a
@@ -1662,22 +1873,21 @@ impl OmniStudio {
                                     .map(|(cnt, _)| *cnt)
                                     .unwrap_or(0);
                                 let is_browser_host = AppCategory::classify(&a.key, &a.name) == AppCategory::Browsers;
-                                let is_selected = self.st_selected_app.as_ref().is_some_and(|(k, _)| k == &a.key);
                                 let hover_bg = cx.theme().secondary_hover;
                                 let mut sub_bits = Vec::new();
-                                if a.visible_secs > 0 && self.st_state_filter != 2 {
+                                if a.visible_secs > 0 && self.st_state_filter != 4 {
                                     sub_bits.push(format!("{} split", format::duration_compact(a.visible_secs)));
                                 }
                                 if a.bg_work_secs > 0 && self.st_state_filter != 2 {
-                                    sub_bits.push(format!("{} bg", format::duration_compact(a.bg_work_secs)));
+                                    sub_bits.push(format!("{} background", format::duration_compact(a.bg_work_secs)));
                                 }
                                 if a.minimized_secs > 0 && self.st_state_filter != 3 {
-                                    sub_bits.push(format!("{} min", format::duration_compact(a.minimized_secs)));
+                                    sub_bits.push(format!("{} minimized", format::duration_compact(a.minimized_secs)));
                                 }
                                 if net_tot > 0 && vw >= 620.0 {
                                     sub_bits.push(format!("Net {}", format::bytes_with_unit(net_tot, dec)));
                                 }
-                                let sub_str = sub_bits.join(" · ");
+                                let sub_str = std::iter::once(cat.label()).chain(sub_bits.iter().map(String::as_str)).collect::<Vec<_>>().join(" · ");
                                 let bar_el = if self.st_state_filter == 0 && (a.visible_secs > 0 || a.bg_work_secs > 0) {
                                     let f_w = bar_scale * (a.active_secs as f32 / row_total as f32);
                                     let v_w = bar_scale * (a.visible_secs as f32 / row_total as f32);
@@ -1707,24 +1917,13 @@ impl OmniStudio {
                                         .into_any_element()
                                 };
                                 v_flex()
-                                    .id(("st-app-row", i))
-                                    .cursor_pointer()
+                                    .id(("st-app-row", i)).flex_shrink_0()
                                     .px_2()
                                     .py_2()
                                     .gap_1()
                                     .rounded_md()
-                                    .when(is_selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
                                     .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
                                     .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.st_selected_app.as_ref().is_some_and(|(k, _)| k == &app_key_drill) {
-                                            this.st_selected_app = None;
-                                            this.st_app_series.clear();
-                                            cx.notify();
-                                        } else {
-                                            this.load_st_app_series_async(app_key_drill.clone(), app_name_drill.clone(), cx);
-                                        }
-                                    }))
                                     .child(
                                         h_flex()
                                             .w_full()
@@ -1740,8 +1939,7 @@ impl OmniStudio {
                                                     .overflow_hidden()
                                                     .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
                                                     .child(div().flex_shrink_0().child(app_icon))
-                                                    .child(div().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
-                                                    .child(div().flex_shrink_0().child(meta_chip(cat.label(), Some(cat_col), cx)))
+                                                    .child(div().min_w_0().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
                                                     .when_some(limit_rule, |row, rule| {
                                                         let cap_secs = u64::from(rule.daily_mins) * 60;
                                                         let over = self.st_scale == HistScale::Day && a.active_secs >= cap_secs;
@@ -1754,8 +1952,10 @@ impl OmniStudio {
                                                     .gap_1p5()
                                                     .items_center()
                                                     .flex_shrink_0()
-                                                    .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::duration_secs(metric_secs)))
-                                                    .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
+                                                    .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format!("{} {}", format::duration_secs(metric_secs), if self.st_state_filter != 0 { state_duration_label } else if a.active_secs > 0 { "focused" } else if row_engaged > 0 { "split / background" } else { "minimized" })))
+                                                    .when(self.st_state_filter != 0, |row| {
+                                                        row.child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
+                                                    })
                                                     .when(host_ctx_count > 0, |row| {
                                                         let jump_key = app_key_lower.clone();
                                                         let jump_lbl = display_name.clone();
@@ -1780,6 +1980,13 @@ impl OmniStudio {
                                                                 })),
                                                         )
                                                     })
+                                                    .child(Button::new(("st-app-trend", i)).xsmall().outline()
+                                                        .label("View trend")
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.load_st_app_series_async(app_key_drill.clone(), app_name_drill.clone(), cx);
+                                                            let anchor = this.screen_trend_anchor.clone();
+                                                            window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
+                                                        })))
                                                     .child(
                                                         Button::new(("st-app-act", i))
                                                             .xsmall()
@@ -1809,34 +2016,7 @@ impl OmniStudio {
                             }));
 
                         p.child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .when(!needs_scroll, |d| d.flex_1())
-                                .when(needs_scroll, |d| {
-                                    d.h(px(st_scroll_h)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
-                                        cx.stop_propagation();
-                                    }))
-                                })
-                                .child(
-                                    div()
-                                        .id("st-apps-scroll")
-                                        .w_full()
-                                        .when(needs_scroll, |d| {
-                                            d.h_full().track_scroll(&self.st_apps_scroll.handle).overflow_y_scroll()
-                                        })
-                                        .child(list_col),
-                                )
-                                .when(needs_scroll, |wrap| {
-                                    wrap.child(
-                                        div().absolute().inset_0().child(
-                                            Scrollbar::new(&self.st_apps_scroll.handle)
-                                                .id("st-apps-scrollbar")
-                                                .axis(ScrollbarAxis::Vertical)
-                                                .viewport_from_layout(),
-                                        ),
-                                    )
-                                }),
+                            self.archive_list("screen-app-list", list_col, true, count > 6, cx),
                         )
                     })
             })
@@ -1951,19 +2131,30 @@ impl OmniStudio {
                     );
 
                 panel
+                    .when(!filtered_contexts.is_empty(), |p| {
+                        p.child(
+                            div().text_xs().text_color(cx.theme().muted_foreground).child(
+                                if self.st_ctx_group_mode == 0 {
+                                    "Shares use focused time for the sites and workspaces shown."
+                                } else {
+                                    "Group shares use focused time for all shown groups. Site and workspace shares are within their group."
+                                },
+                            ),
+                        )
+                    })
                     .when(!self.cfg.wellbeing.track_window_context, |p| {
                         p.child(
                             inset_well(cx)
                                 .p_3()
                                 .gap_2()
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                    "Website & project context attribution is currently disabled for privacy.",
+                                    "Recording sites, workspaces, and window titles is off. Previously saved activity is still available.",
                                 ))
                                 .child(
                                     Button::new("st-enable-ctx")
                                         .xsmall()
                                         .primary()
-                                        .label("Enable Website & Workspace Tracking")
+                                        .label("Record Sites & Titles")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cfg.wellbeing.track_window_context = true;
                                             this.save_and_apply(window, cx);
@@ -1971,8 +2162,8 @@ impl OmniStudio {
                                 ),
                         )
                     })
-                    .child(ctx_toolbar)
-                    .when(filtered_contexts.is_empty(), |p| {
+                    .when(self.cfg.wellbeing.track_window_context || !active_contexts.is_empty(), |p| p.child(ctx_toolbar))
+                    .when(filtered_contexts.is_empty() && (self.cfg.wellbeing.track_window_context || !active_contexts.is_empty()), |p| {
                         let hourly_unrecorded = showing_hour
                             && self.cfg.wellbeing.track_window_context
                             && self.st_category_filter.is_none()
@@ -2022,18 +2213,9 @@ impl OmniStudio {
                         )
                     })
                     .when(!filtered_contexts.is_empty(), |p| {
-                        let needs_scroll = ctx_visible_units > 7;
                         let mut list_col = v_flex()
-                            .w_full()
-                            .when(needs_scroll, |col| {
-                                col.pr(px(12.)).on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                                    if this.cfg.animations {
-                                        this.st_apps_scroll.on_wheel(ev, window, cx, |s| &mut s.st_apps_scroll);
-                                    }
-                                }))
-                            });
-
-                        let filtered_total: u64 = filtered_contexts.iter().map(|c| c.active_secs).sum::<u64>().max(1);
+                            .w_full();
+                        let filtered_total: u64 = filtered_contexts.iter().map(|c| c.foreground_secs).sum::<u64>().max(1);
                         if self.st_ctx_group_mode == 1 {
                             let group_cnt = ctx_cat_groups.len();
                             let mut next_row_id = 0usize;
@@ -2041,8 +2223,8 @@ impl OmniStudio {
                                 let gkey = format!("cat:{}", grp.category.key());
                                 let collapsed = self.st_ctx_collapsed.contains(&gkey);
                                 let cat_col = category_color(grp.category, is_dark);
-                                let cat_share = (grp.total_secs as f32 / contexts_total as f32 * 100.0).clamp(0.0, 100.0);
-                                let grp_bar_denom = grp.items.first().map(|c| c.active_secs).unwrap_or(1).max(1);
+                                let cat_share = (grp.total_secs as f32 / filtered_total as f32 * 100.0).clamp(0.0, 100.0);
+                                let grp_bar_denom = grp.items.first().map(|c| c.foreground_secs).unwrap_or(1).max(1);
                                 let grp_total = grp.total_secs.max(1);
                                 let hover_bg = cx.theme().secondary_hover;
                                 let toggle_key = gkey.clone();
@@ -2156,7 +2338,7 @@ impl OmniStudio {
                                 let gkey = format!("app:{}", grp.group_key);
                                 let collapsed = self.st_ctx_collapsed.contains(&gkey);
                                 let app_share = (grp.total_secs as f32 / filtered_total as f32 * 100.0).clamp(0.0, 100.0);
-                                let grp_bar_denom = grp.items.first().map(|c| c.active_secs).unwrap_or(1).max(1);
+                                let grp_bar_denom = grp.items.first().map(|c| c.foreground_secs).unwrap_or(1).max(1);
                                 let grp_total = grp.total_secs.max(1);
                                 let app_cat_col = category_color(grp.app_cat, is_dark);
                                 let app_icon = {
@@ -2281,15 +2463,15 @@ impl OmniStudio {
                             }));
                         } else {
                             let count = filtered_contexts.len();
-                            list_col = list_col.children(filtered_contexts.into_iter().enumerate().map(|(i, c)| {
+                            list_col = list_col.children(filtered_contexts.iter().copied().enumerate().map(|(i, c)| {
                                 self.render_st_context_row(
                                     i,
                                     Some(i),
                                     c,
                                     true,
                                     true,
-                                    contexts_total,
-                                    contexts_total,
+                                    filtered_total,
+                                    filtered_total,
                                     i + 1 < count,
                                     hairline,
                                     is_dark,
@@ -2299,34 +2481,7 @@ impl OmniStudio {
                         }
 
                         p.child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .when(!needs_scroll, |d| d.flex_1())
-                                .when(needs_scroll, |d| {
-                                    d.h(px(st_scroll_h)).on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| {
-                                        cx.stop_propagation();
-                                    }))
-                                })
-                                .child(
-                                    div()
-                                        .id("st-ctx-scroll")
-                                        .w_full()
-                                        .when(needs_scroll, |d| {
-                                            d.h_full().track_scroll(&self.st_apps_scroll.handle).overflow_y_scroll()
-                                        })
-                                        .child(list_col),
-                                )
-                                .when(needs_scroll, |wrap| {
-                                    wrap.child(
-                                        div().absolute().inset_0().child(
-                                            Scrollbar::new(&self.st_apps_scroll.handle)
-                                                .id("st-ctx-scrollbar")
-                                                .axis(ScrollbarAxis::Vertical)
-                                                .viewport_from_layout(),
-                                        ),
-                                    )
-                                }),
+                            self.archive_list("screen-context-list", list_col, true, filtered_contexts.len() > 7, cx),
                         )
                     })
             });
@@ -2336,15 +2491,18 @@ impl OmniStudio {
                 let series = self.st_app_series.clone();
                 let end_day = Local::now().date_naive();
                 let start_day = end_day - chrono::Duration::days(29);
-                let by_day: std::collections::HashMap<&str, (u64, u64, u64, u64)> = series
+                let total_30d_split = series.iter().map(|r| r.visible_secs).sum::<u64>();
+                let total_30d_bg = series.iter().map(|r| r.bg_work_secs).sum::<u64>();
+                let total_30d_minimized = series.iter().map(|r| r.minimized_secs).sum::<u64>();
+                let by_day: std::collections::HashMap<&str, (u64, u64, u64)> = series
                     .iter()
-                    .map(|(day, active, bat, rx, tx)| (day.as_str(), (*active, *bat, *rx, *tx)))
+                    .map(|r| (r.day.as_str(), (r.active_secs, r.net_rx, r.net_tx)))
                     .collect();
                 let mut days_30: Vec<(NaiveDate, u64, u64, u64)> = Vec::with_capacity(30);
                 for offset in 0..30 {
                     let d = start_day + chrono::Duration::days(offset);
                     let k = tsdb::day_key(d);
-                    let (active, _bat, rx, tx) = by_day.get(k.as_str()).copied().unwrap_or((0, 0, 0, 0));
+                    let (active, rx, tx) = by_day.get(k.as_str()).copied().unwrap_or_default();
                     days_30.push((d, active, rx, tx));
                 }
                 let max_day = days_30.iter().map(|(_, s, _, _)| *s).max().unwrap_or(1).max(1);
@@ -2396,17 +2554,37 @@ impl OmniStudio {
                                     .flex_wrap()
                                     .child(sel_icon)
                                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(format!("30-Day Trend · {sel_display}")))
+                                    .child(meta_chip(&format!("{} – {}", start_day.format("%b %d, %Y"), end_day.format("%b %d, %Y")), None, cx))
                                     .child(meta_chip(&format!("Screen {}", format::duration_secs(total_30d_secs)), Some(cx.theme().primary), cx))
-                                    .when_some(selected_app_row.clone(), |r, app_row| {
-                                        r.when(app_row.visible_secs > 0, |row| {
-                                            row.child(meta_chip(&format!("Split {}", format::duration_compact(app_row.visible_secs)), Some(cx.theme().chart_2), cx))
-                                        })
-                                        .when(app_row.bg_work_secs > 0, |row| {
-                                            row.child(meta_chip(&format!("BG Work {}", format::duration_compact(app_row.bg_work_secs)), Some(cx.theme().yellow), cx))
-                                        })
-                                        .when(app_row.minimized_secs > 0, |row| {
-                                            row.child(meta_chip(&format!("Minimized {}", format::duration_compact(app_row.minimized_secs)), None, cx))
-                                        })
+                                    .when(total_30d_split > 0, |r| {
+                                        r.child(meta_chip(
+                                            &format!(
+                                                "Split {}",
+                                                format::duration_compact(total_30d_split)
+                                            ),
+                                            Some(cx.theme().chart_2),
+                                            cx,
+                                        ))
+                                    })
+                                    .when(total_30d_bg > 0, |r| {
+                                        r.child(meta_chip(
+                                            &format!(
+                                                "BG Work {}",
+                                                format::duration_compact(total_30d_bg)
+                                            ),
+                                            Some(cx.theme().yellow),
+                                            cx,
+                                        ))
+                                    })
+                                    .when(total_30d_minimized > 0, |r| {
+                                        r.child(meta_chip(
+                                            &format!(
+                                                "Minimized {}",
+                                                format::duration_compact(total_30d_minimized)
+                                            ),
+                                            None,
+                                            cx,
+                                        ))
                                     })
                                     .when(total_30d_net > 0, |r| {
                                         r.child(meta_chip(&format!("Net {}", format::bytes_with_unit(total_30d_net, dec)), Some(cx.theme().chart_2), cx))
@@ -2424,6 +2602,7 @@ impl OmniStudio {
                                             .icon(IconName::CalendarDays)
                                             .label("Open in Usage History")
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.push_nav_return("Screen Time", cx);
                                                 this.navigate_to_page(StudioPage::History, cx);
                                                 this.load_app_history_async(key_hist.clone(), name_hist.clone(), cx);
                                             })),
@@ -2440,6 +2619,8 @@ impl OmniStudio {
                                     )
                                     .child(
                                         Button::new("st-drill-close")
+                                            .tooltip("Close screen time trend")
+                                            .accessibility_label("Close screen time trend")
                                             .xsmall()
                                             .ghost()
                                             .icon(IconName::X)
@@ -2519,33 +2700,79 @@ impl OmniStudio {
                                     .child("Today"),
                             ),
                     )
-                    // Category Override Pills (no double highlight!)
-                    .child(
+                    // Category Selector + Auto Reset (P24)
+                    .child({
+                        let view = cx.entity().downgrade();
+                        let k_menu = override_key.clone();
+                        let k_auto = override_key.clone();
                         h_flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
-                            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).mr_1().child("Category:"))
-                            .child({
-                                let k = override_key.clone();
-                                let b = Button::new("st-cat-auto").xsmall();
-                                let b = if !is_overridden { b.primary() } else { b.outline() };
-                                b.label(format!("Auto ({})", auto_cat.label())).on_click(cx.listener(move |this, _, window, cx| {
-                                    this.cfg.wellbeing.category_overrides.remove(&k);
-                                    this.save_and_apply(window, cx);
-                                }))
+                            .gap_2()
+                            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child("Category:"))
+                            .child(meta_chip(
+                                &if is_overridden {
+                                    format!("{} (Custom)", current_cat.label())
+                                } else {
+                                    format!("{} (Automatic)", auto_cat.label())
+                                },
+                                Some(category_color(current_cat, is_dark)),
+                                cx,
+                            ))
+                            .child(
+                                Button::new("st-cat-menu")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::SlidersHorizontal)
+                                    .label("Change category ▾")
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let v_auto = view.clone();
+                                        let k_a = k_menu.clone();
+                                        let mut m = menu
+                                            .label("App category override")
+                                            .item(
+                                                PopupMenuItem::new(format!("Use automatic category ({})", auto_cat.label()))
+                                                    .checked(!is_overridden)
+                                                    .on_click(move |_, window, cx| {
+                                                        let k = k_a.clone();
+                                                        let _ = v_auto.update(cx, |this, cx| {
+                                                            this.cfg.wellbeing.category_overrides.remove(&k);
+                                                            this.save_and_apply(window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .separator();
+                                        for cat in AppCategory::ALL {
+                                            let v_cat = view.clone();
+                                            let k_c = k_menu.clone();
+                                            m = m.item(
+                                                PopupMenuItem::new(cat.label())
+                                                    .checked(is_overridden && current_cat == cat)
+                                                    .on_click(move |_, window, cx| {
+                                                        let k = k_c.clone();
+                                                        let _ = v_cat.update(cx, |this, cx| {
+                                                            this.cfg.wellbeing.category_overrides.insert(k, cat);
+                                                            this.save_and_apply(window, cx);
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        m
+                                    }),
+                            )
+                            .when(is_overridden, |row| {
+                                row.child(
+                                    Button::new("st-cat-reset-auto")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Use automatic category")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.wellbeing.category_overrides.remove(&k_auto);
+                                            this.save_and_apply(window, cx);
+                                        })),
+                                )
                             })
-                            .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, cat)| {
-                                let active = is_overridden && current_cat == cat;
-                                let k = override_key.clone();
-                                let b = Button::new(("st-cat-set", ci)).xsmall();
-                                let b = if active { b.primary() } else { b.outline() };
-                                b.label(cat.label()).on_click(cx.listener(move |this, _, window, cx| {
-                                    this.cfg.wellbeing.category_overrides.insert(k.clone(), cat);
-                                    this.save_and_apply(window, cx);
-                                }))
-                            })),
-                    )
+                    })
                     // Per-App Daily Limit & Enforcement Mode
                     .child(
                         h_flex()
@@ -2602,7 +2829,8 @@ impl OmniStudio {
             .mx_auto()
             .p(pad)
             .gap(gap)
-            .child(page_header(
+            .child(page_header_for(
+                vw,
                 match self.st_scale {
                     HistScale::Day => "Screen Time by hour",
                     HistScale::Month => "Screen Time by day",
@@ -2616,29 +2844,18 @@ impl OmniStudio {
                     HistScale::Year => format!("Year {}", self.st_anchor.year()),
                     HistScale::All => "All Recorded Digital Wellbeing".into(),
                 },
-                TabBar::new("st-scale")
-                    .segmented()
-                    .map(|t| if vw < 430.0 { t.xsmall() } else { t.small() })
-                    .selected_index(scale_ix)
-                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                        if let Some(&(s, _)) = scales.get(*ix) {
-                            this.st_scale = s;
-                            this.st_pinned_hour = None;
-                            this.st_hour_apps.clear();
-                            this.st_hour_contexts.clear();
-                            this.st_apps_scroll.reset();
-                            this.reload_screentime_async(cx);
-                            cx.notify();
-                        }
-                    }))
-                    .child(Tab::new().label("Day"))
-                    .child(Tab::new().label("Month"))
-                    .child(Tab::new().label("Year"))
-                    .child(Tab::new().label("All"))
-                    .into_any_element(),
+                div().into_any_element(),
                 cx,
             ))
-            // Toolbar: Period Stepper + Quick Privacy Toggles + Exports
+            .when(showing_hour, |page| {
+                page.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("The selected hour filters the breakdowns below. Summary cards and exports cover the full day."),
+                )
+            })
+            // Capture and export controls
             .child(
                 h_flex()
                     .w_full()
@@ -2647,102 +2864,7 @@ impl OmniStudio {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(hairline)
-                                    .bg(cx.theme().secondary.opacity(0.45))
-                                    .child(
-                                        Button::new("st-prev")
-                                            .small()
-                                            .ghost()
-                                            .icon(IconName::ChevronLeft)
-                                            .disabled(!can_step_prev)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.st_anchor = match this.st_scale {
-                                                    HistScale::Day => this.st_anchor - chrono::Duration::days(1),
-                                                    HistScale::Month => {
-                                                        if this.st_anchor.month() == 1 {
-                                                            NaiveDate::from_ymd_opt(this.st_anchor.year() - 1, 12, 1)
-                                                        } else {
-                                                            NaiveDate::from_ymd_opt(this.st_anchor.year(), this.st_anchor.month() - 1, 1)
-                                                        }
-                                                        .unwrap_or(this.st_anchor)
-                                                    }
-                                                    HistScale::Year => NaiveDate::from_ymd_opt(this.st_anchor.year() - 1, 1, 1).unwrap_or(this.st_anchor),
-                                                    HistScale::All => this.st_anchor,
-                                                };
-                                                this.st_pinned_hour = None;
-                                                this.st_hour_apps.clear();
-                                                this.st_hour_contexts.clear();
-                                                this.st_apps_scroll.reset();
-                                                this.reload_screentime_async(cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2p5()
-                                            .text_xs()
-                                            .font_features(tabular_nums())
-                                            .font_medium()
-                                            .text_color(cx.theme().foreground)
-                                            .child(period_pill_label),
-                                    )
-                                    .child(
-                                        Button::new("st-next")
-                                            .small()
-                                            .ghost()
-                                            .icon(IconName::ChevronRight)
-                                            .disabled(!can_step_next)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let now = Local::now().date_naive();
-                                                let cand = match this.st_scale {
-                                                    HistScale::Day => this.st_anchor + chrono::Duration::days(1),
-                                                    HistScale::Month => {
-                                                        if this.st_anchor.month() == 12 {
-                                                            NaiveDate::from_ymd_opt(this.st_anchor.year() + 1, 1, 1)
-                                                        } else {
-                                                            NaiveDate::from_ymd_opt(this.st_anchor.year(), this.st_anchor.month() + 1, 1)
-                                                        }
-                                                        .unwrap_or(this.st_anchor)
-                                                    }
-                                                    HistScale::Year => NaiveDate::from_ymd_opt(this.st_anchor.year() + 1, 1, 1).unwrap_or(this.st_anchor),
-                                                    HistScale::All => this.st_anchor,
-                                                };
-                                                this.st_anchor = cand.min(now);
-                                                this.st_pinned_hour = None;
-                                                this.st_hour_apps.clear();
-                                                this.st_hour_contexts.clear();
-                                                this.st_apps_scroll.reset();
-                                                this.reload_screentime_async(cx);
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                Button::new("st-today")
-                                    .small()
-                                    .when(is_current_period && self.st_scale == HistScale::Day, |b| b.primary())
-                                    .when(!(is_current_period && self.st_scale == HistScale::Day), |b| b.outline())
-                                    .label("Today")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.st_scale = HistScale::Day;
-                                        this.st_anchor = Local::now().date_naive();
-                                        this.st_pinned_hour = None;
-                                        this.st_hour_apps.clear();
-                                        this.st_hour_contexts.clear();
-                                        this.st_apps_scroll.reset();
-                                        this.reload_screentime_async(cx);
-                                        cx.notify();
-                                    })),
-                            )
+                        h_flex().items_center().flex_wrap().gap_2()
                             .child(
                                 Button::new("st-pause-toggle")
                                     .small()
@@ -2771,94 +2893,78 @@ impl OmniStudio {
                                     })),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                Button::new("st-export-csv")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Download)
-                                    .label("CSV")
-                                    .tooltip("Export Screen Time interval summary CSV")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let def = format!("omnimeter-screentime-{}.csv", this.st_anchor.format("%Y-%m-%d"));
-                                        if let Some(out) = pick_save_csv_path(&def) {
-                                            this.export_screentime_csv_async(out, 0, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("st-export-apps")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Layers)
-                                    .label("Apps")
-                                    .tooltip("Export per-app Screen Time CSV")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let def = format!("omnimeter-screentime-apps-{}.csv", this.st_anchor.format("%Y-%m-%d"));
-                                        if let Some(out) = pick_save_csv_path(&def) {
-                                            this.export_screentime_csv_async(out, 1, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("st-export-sites")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::AppWindow)
-                                    .label("Sites")
-                                    .tooltip("Export websites & workspaces CSV")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let def = format!("omnimeter-screentime-sites-{}.csv", this.st_anchor.format("%Y-%m-%d"));
-                                        if let Some(out) = pick_save_csv_path(&def) {
-                                            this.export_screentime_csv_async(out, 2, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("st-export-json")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::FileText)
-                                    .label("JSON")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let out = config::data_dir().join("omnimeter-screentime-export.json");
-                                        let payload = serde_json::json!({
-                                            "scale": match this.st_scale {
-                                                HistScale::Day => "day",
-                                                HistScale::Month => "month",
-                                                HistScale::Year => "year",
-                                                HistScale::All => "all",
-                                            },
-                                            "anchor": this.st_anchor.format("%Y-%m-%d").to_string(),
-                                            "total_active_secs": total_active,
-                                            "total_battery_secs": total_battery,
-                                            "longest_streak_secs": longest_streak,
-                                            "buckets": this.st_rows,
-                                            "top_apps": this.st_apps,
-                                            "contexts": this.st_contexts,
-                                        });
-                                        match serde_json::to_string_pretty(&payload)
-                                            .map_err(std::io::Error::other)
-                                            .and_then(|s| std::fs::write(&out, s))
-                                        {
-                                            Ok(()) => {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(out.to_string_lossy().to_string()));
-                                                this.status_is_err = false;
-                                                this.status_toast = Some(format!("Exported JSON & copied path: {}", out.display()));
-                                            }
-                                            Err(e) => {
-                                                this.status_is_err = true;
-                                                this.status_toast = Some(format!("JSON export failed: {e}"));
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    .child({
+                        let view = cx.entity().downgrade();
+                        let anchor_day = self.st_anchor;
+                        let scale_scope = match self.st_scale {
+                            HistScale::Day => "Day",
+                            HistScale::Month => "Month",
+                            HistScale::Year => "Year",
+                            HistScale::All => "All Time",
+                        };
+                        Button::new("st-export-menu")
+                            .outline()
+                            .small()
+                            .icon(IconName::Download)
+                            .label("Export ▾")
+                            .tooltip("Export Screen Time interval summary, apps, sites, or JSON snapshot")
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let v0 = view.clone();
+                                let v1 = view.clone();
+                                let v2 = view.clone();
+                                let v3 = view.clone();
+                                menu.label(format!("Screen Time · {scale_scope}"))
+                                    .item(
+                                        PopupMenuItem::new(format!("Interval Summary CSV ({scale_scope})"))
+                                            .icon(IconName::Download)
+                                            .on_click(move |_, _, cx| {
+                                                let def = format!("omnimeter-screentime-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                if let Some(out) = pick_save_csv_path(&def) {
+                                                    let _ = v0.update(cx, |this, cx| {
+                                                        this.export_screentime_async(out, 0, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(format!("Per-App Screen Time CSV ({scale_scope})"))
+                                            .icon(IconName::Layers)
+                                            .on_click(move |_, _, cx| {
+                                                let def = format!("omnimeter-screentime-apps-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                if let Some(out) = pick_save_csv_path(&def) {
+                                                    let _ = v1.update(cx, |this, cx| {
+                                                        this.export_screentime_async(out, 1, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(format!("Sites & Workspaces CSV ({scale_scope})"))
+                                            .icon(IconName::AppWindow)
+                                            .on_click(move |_, _, cx| {
+                                                let def = format!("omnimeter-screentime-sites-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                if let Some(out) = pick_save_csv_path(&def) {
+                                                    let _ = v2.update(cx, |this, cx| {
+                                                        this.export_screentime_async(out, 2, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new(format!("Period Snapshot JSON ({scale_scope})…"))
+                                            .icon(IconName::FileText)
+                                            .on_click(move |_, _, cx| {
+                                                let def = format!("omnimeter-screentime-{}.json", anchor_day.format("%Y-%m-%d"));
+                                                if let Some(out) = pick_save_json_path(&def) {
+                                                    let _ = v3.update(cx, |this, cx| {
+                                                        this.export_screentime_async(out, 3, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                            })
+                    }),
             )
             // 4-Card KPI Strip
             .child(
@@ -2868,6 +2974,7 @@ impl OmniStudio {
                     .child(if vw >= 880.0 {
                         h_flex()
                             .w_full()
+                            .items_stretch()
                             .child(stat_active.border_r_1().border_color(hairline))
                             .child(stat_fg.border_r_1().border_color(hairline))
                             .child(stat_focus.border_r_1().border_color(hairline))
@@ -2879,6 +2986,7 @@ impl OmniStudio {
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .items_stretch()
                                     .border_b_1()
                                     .border_color(hairline)
                                     .child(stat_active.border_r_1().border_color(hairline))
@@ -2887,6 +2995,7 @@ impl OmniStudio {
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .items_stretch()
                                     .child(stat_focus.border_r_1().border_color(hairline))
                                     .child(stat_wellness),
                             )
@@ -2901,10 +3010,10 @@ impl OmniStudio {
                             .into_any_element()
                     }),
             )
-            .child(focus_card)
+            .when(is_today || focus_active, |page| page.child(focus_card))
             // Right Now on Your PC: Live Multitasking Radar
             .when(
-                self.cfg.wellbeing.enabled && !self.cfg.wellbeing.paused && fresh && !self.snap.screen.live_windows.is_empty(),
+                is_today && self.cfg.wellbeing.enabled && !self.cfg.wellbeing.paused && fresh && !self.snap.screen.live_windows.is_empty(),
                 |root_el| {
                     let focused_n = self.snap.screen.live_windows.iter().filter(|w| w.state == AppActivityState::Foreground).count();
                     let split_n = self.snap.screen.live_windows.iter().filter(|w| w.state == AppActivityState::VisibleSplit).count();
@@ -2964,9 +3073,14 @@ impl OmniStudio {
                                             detail_parts.push(format!("CPU {:.0}%", win.cpu_pct));
                                         }
                                         if win.net_bps >= 1024.0 {
-                                            detail_parts.push(format::speed_short_with_base(f64::from(win.net_bps), self.cfg.unit, dec));
+                                            detail_parts.push(format!("Network {}", format::speed_short_with_base(f64::from(win.net_bps), self.cfg.unit, dec)));
                                         }
-                                        detail_parts.push(format::duration_compact(u64::from(win.session_secs.max(1))));
+                                        if win.session_secs > 0 {
+                                            detail_parts.push(format!(
+                                                "In this state for {}",
+                                                format::duration_compact(u64::from(win.session_secs)),
+                                            ));
+                                        }
                                         let tile_w = if vw >= 920.0 {
                                             px(236.)
                                         } else if vw >= 580.0 {
@@ -3006,7 +3120,7 @@ impl OmniStudio {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .child(app_icon)
-                                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(title)),
+                                                            .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(title)),
                                                     )
                                                     .child(meta_chip(win.state.label(), Some(badge_col), cx)),
                                             )
@@ -3015,7 +3129,6 @@ impl OmniStudio {
                                                     .text_size(px(10.5))
                                                     .font_features(tabular_nums())
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .truncate()
                                                     .child(detail_parts.join(" · ")),
                                             )
                                     })),
@@ -3025,7 +3138,8 @@ impl OmniStudio {
             )
             // Stacked Screen Time Chart (Focused vs BG/Split | AC vs Battery)
             .child({
-                let chart_focus_mode = self.st_chart_mode == 0;
+                let chart_focus_mode = self.st_chart_mode < 2;
+                let chart_show_split = self.st_chart_mode == 1;
                 hairline_panel(cx)
                     .min_h(px(292.))
                     .p_4()
@@ -3042,15 +3156,22 @@ impl OmniStudio {
                                     .flex_wrap()
                                     .gap_2()
                                     .items_center()
-                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(match self.st_scale {
+                                    .child(archive_heading(IconName::Activity, match self.st_scale {
                                         HistScale::Day => "Hourly Screen Time",
                                         HistScale::Month => "Daily Screen Time",
                                         HistScale::Year => "Monthly Screen Time",
                                         HistScale::All => "Annual Screen Time",
-                                    }))
+                                    }, cx))
+                            .when_some(peak_bucket, |r, pk| {
+                                r.child(meta_chip(
+                                    &format!("Peak {} ({})", pk.label, format::duration_compact(pk.focused_secs)),
+                                    None,
+                                    cx,
+                                ))
+                            })
                                     .when(chart_focus_mode, |row| {
                                         row.child(meta_chip("Focused", Some(cx.theme().primary), cx))
-                                            .child(meta_chip("BG Work & Split", Some(cx.theme().chart_2), cx))
+                                            .child(meta_chip(if chart_show_split { "Visible split" } else { "Background work" }, Some(cx.theme().chart_2), cx))
                                     })
                                     .when(!chart_focus_mode, |row| {
                                         row.child(meta_chip("AC Power", Some(cx.theme().primary), cx))
@@ -3070,15 +3191,37 @@ impl OmniStudio {
                                 TabBar::new("st-chart-mode")
                                     .segmented()
                                     .xsmall()
-                                    .selected_index(self.st_chart_mode.min(1))
+                                    .selected_index(self.st_chart_mode.min(2))
                                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                        this.st_chart_mode = (*ix).min(1);
+                                        this.st_chart_mode = (*ix).min(2);
                                         cx.notify();
                                     }))
-                                    .child(Tab::new().label("Focused vs BG Work"))
+                                    .child(Tab::new().label("Background Work"))
+                                    .child(Tab::new().label("Visible Split"))
                                     .child(Tab::new().label("AC vs Battery")),
                             ),
                     )
+                    .when(chart_focus_mode, |panel| {
+                        panel.child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Concurrent window states can overlap. Read each bar separately."),
+                                )
+                                .child(info_popover(
+                                    "st-overlap-info",
+                                    "How overlap works",
+                                    "Explain overlapping window activity states",
+                                    "Focused time tracks your active foreground window. Visible Split and Background Work run concurrently when windows are tiled or playing media/compiling in the background, so bars do not sum to clock time.".into(),
+                                    cx,
+                                )),
+                        )
+                    })
                     .child(if bars.is_empty() || active_buckets == 0 {
                         div()
                             .flex_1()
@@ -3102,7 +3245,7 @@ impl OmniStudio {
                             .iter()
                             .map(|b| {
                                 if chart_focus_mode {
-                                    b.focused_secs + b.bg_split_secs
+                                    b.focused_secs.max(if chart_show_split { b.visible_secs } else { b.bg_work_secs })
                                 } else {
                                     b.ac_secs + b.battery_secs
                                 }
@@ -3111,54 +3254,119 @@ impl OmniStudio {
                             .unwrap_or(0);
                         let fixed_max = (self.st_scale == HistScale::Day && max_bar_sum <= 3600).then_some(3600.0);
                         let (lbl_a, lbl_b) = if chart_focus_mode {
-                            ("Focused", Some("BG & Split"))
+                            ("Focused", Some(if chart_show_split { "Visible split" } else { "Background work" }))
                         } else {
                             ("AC Power", Some("Battery"))
                         };
-                        div()
-                            .id("st-chart-hit")
-                            .cursor_pointer()
-                            .w_full()
-                            .h(px(222.))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                let hit_ix = this.st_bar_hit.borrow().as_ref().and_then(|h| h.index_at(ev.position));
-                                if let Some(ix) = hit_ix {
-                                    this.on_screentime_bar_click(ix, cx);
-                                }
-                            }))
-                            .child(
-                                StackedTrafficChart::new(
-                                    format!("st-bar-{}-{}-{}", scale_ix, self.st_anchor, self.st_chart_mode),
-                                    bars,
-                                    |b| b.label.clone().into(),
-                                    move |b| {
-                                        if chart_focus_mode {
-                                            b.focused_secs as f64
-                                        } else {
-                                            b.ac_secs as f64
-                                        }
-                                    },
-                                    move |b| {
-                                        if chart_focus_mode {
-                                            b.bg_split_secs as f64
-                                        } else {
-                                            b.battery_secs as f64
-                                        }
-                                    },
-                                    |v| format::duration_compact(v.max(0.0).round() as u64).into(),
+                        let bar_count = bars.len();
+                        let focused_bar_ix = self.st_focus_bar.filter(|&i| i < bar_count);
+                        let inspect_bar_ix = focused_bar_ix.or(pinned_hour_ix);
+                        let chart_focus_ring = cx.theme().ring;
+                        let readout_text: String = if let Some(b) = inspect_bar_ix.and_then(|i| bars.get(i)) {
+                            let summary = if chart_focus_mode {
+                                let (sec_lbl, sec_val) = if chart_show_split {
+                                    ("Visible split", b.visible_secs)
+                                } else {
+                                    ("Background work", b.bg_work_secs)
+                                };
+                                format!(
+                                    "Focused {} · {} {}",
+                                    format::duration_compact(b.focused_secs),
+                                    sec_lbl,
+                                    format::duration_compact(sec_val)
                                 )
-                                .stacked_series(lbl_a, lbl_b, fixed_max)
-                                .interactive(!self.palette_open && self.palette_t <= 0.01)
-                                .pinned_index(pinned_hour_ix)
-                                .band_hit_test(self.st_bar_hit.clone())
-                                .tooltip_title(|b| {
-                                    if b.extra.is_empty() {
-                                        b.full_period.clone().into()
-                                    } else {
-                                        format!("{} · {}", b.full_period, b.extra).into()
-                                    }
-                                }),
+                            } else {
+                                format!(
+                                    "AC {} · Battery {}",
+                                    format::duration_compact(b.ac_secs),
+                                    format::duration_compact(b.battery_secs)
+                                )
+                            };
+                            format!("{} · {}", b.full_period, summary)
+                        } else {
+                            "Tab to focus chart · ←/→ inspect · Enter drill down · Esc clear".into()
+                        };
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("st-chart-hit")
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .focus_visible(move |s| s.border_color(chart_focus_ring))
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .h(px(222.))
+                                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                        let key = ev.keystroke.key.as_str();
+                                        let cur = this.st_focus_bar.filter(|&i| i < bar_count);
+                                        if let Some(next) = step_chart_focus(cur, key, bar_count) {
+                                            match next {
+                                                Some(ix) => this.st_focus_bar = Some(ix),
+                                                None => {
+                                                    if this.st_pinned_hour.take().is_some() {
+                                                        this.st_hour_apps.clear();
+                                                        this.st_hour_contexts.clear();
+                                                    } else {
+                                                        this.st_focus_bar = None;
+                                                    }
+                                                }
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        } else if matches!(key, "enter" | "space") {
+                                            if let Some(ix) = cur {
+                                                this.on_screentime_bar_click(ix, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        }
+                                    }))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        let hit_ix = this.st_bar_hit.borrow().as_ref().and_then(|h| h.index_at(ev.position));
+                                        if let Some(ix) = hit_ix {
+                                            this.on_screentime_bar_click(ix, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        StackedTrafficChart::new(
+                                            format!("st-bar-{}-{}-{}", scale_ix, self.st_anchor, self.st_chart_mode),
+                                            bars,
+                                            |b| b.label.clone().into(),
+                                            move |b| {
+                                                if chart_focus_mode {
+                                                    b.focused_secs as f64
+                                                } else {
+                                                    b.ac_secs as f64
+                                                }
+                                            },
+                                            move |b| {
+                                                if chart_focus_mode {
+                                                    (if chart_show_split { b.visible_secs } else { b.bg_work_secs }) as f64
+                                                } else {
+                                                    b.battery_secs as f64
+                                                }
+                                            },
+                                            |v| format::duration_compact(v.max(0.0).round() as u64).into(),
+                                        )
+                                        .series(lbl_a, lbl_b, fixed_max, !chart_focus_mode)
+                                        .interactive(!self.palette_open && self.palette_t <= 0.01)
+                                        .pinned_index(pinned_hour_ix)
+                                        .focused_index(focused_bar_ix)
+                                        .band_hit_test(self.st_bar_hit.clone())
+                                        .tooltip_title(|b| {
+                                            if b.extra.is_empty() {
+                                                b.full_period.clone().into()
+                                            } else {
+                                                format!("{} · {}", b.full_period, b.extra).into()
+                                            }
+                                        }),
+                                    ),
                             )
+                            .child(chart_readout_slot(readout_text, inspect_bar_ix.is_some(), cx))
                             .into_any_element()
                     })
             });
@@ -3181,7 +3389,11 @@ impl OmniStudio {
                             .pb_2()
                             .border_b_1()
                             .border_color(hairline)
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(format!("{} Calendar", self.st_anchor.format("%B %Y"))))
+                            .child(archive_heading(
+                                IconName::CalendarDays,
+                                format!("{} Calendar", self.st_anchor.format("%B %Y")),
+                                cx,
+                            ))
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -3206,6 +3418,8 @@ impl OmniStudio {
                         let tile_h = if dense_cal { px(42.) } else { px(50.) };
                         h_flex().gap(if dense_cal { px(2.) } else if compact_cal { px(3.) } else { px(5.) }).children(wk.into_iter().map(|cell| {
                             if let Some((day, secs)) = cell {
+                                let key = format!("{y:04}-{m:02}-{day:02}");
+                                let is_future = key > tsdb::day_key(today);
                                 let is_today = y == today.year() && m == today.month() && day == today.day();
                                 let intensity = (secs as f32 / max_day_secs as f32).clamp(0.0, 1.0);
                                 let tile_bg = if secs == 0 {
@@ -3217,14 +3431,55 @@ impl OmniStudio {
                                     format!(
                                         "{} · {}",
                                         dt.format("%b %d, %Y"),
-                                        if secs > 0 { format::duration_secs(secs) } else { "No screen time".into() }
+                                        if is_future {
+                                            "Future date".into()
+                                        } else if secs > 0 {
+                                            format::duration_secs(secs)
+                                        } else {
+                                            "No screen time".into()
+                                        }
                                     )
                                 } else {
                                     String::new()
                                 };
+                                let ring = cx.theme().ring;
                                 div()
                                     .id(("st-cal-day", day as usize))
-                                    .cursor_pointer()
+                                    .when(is_future, |d| d.opacity(0.4))
+                                    .when(!is_future, |d| {
+                                        d.cursor_pointer()
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(move |s| s.border_color(ring))
+                                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                                    if let Some(d) = NaiveDate::from_ymd_opt(y, m, day) {
+                                                        this.st_anchor = d;
+                                                        this.st_scale = HistScale::Day;
+                                                        this.st_pinned_hour = None;
+                                                        this.st_hour_apps.clear();
+                                                        this.st_hour_contexts.clear();
+                                                        this.st_apps_scroll.reset();
+                                                        this.reload_screentime_async(cx);
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }))
+                                            .hover(|s| s.border_color(cx.theme().foreground.opacity(0.35)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(d) = NaiveDate::from_ymd_opt(y, m, day) {
+                                                    this.st_anchor = d;
+                                                    this.st_scale = HistScale::Day;
+                                                    this.st_pinned_hour = None;
+                                                    this.st_hour_apps.clear();
+                                                    this.st_hour_contexts.clear();
+                                                    this.st_apps_scroll.reset();
+                                                    this.reload_screentime_async(cx);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })
                                     .flex_1()
                                     .min_w_0()
                                     .h(tile_h)
@@ -3233,20 +3488,7 @@ impl OmniStudio {
                                     .border_1()
                                     .border_color(if is_today { cx.theme().primary } else { cx.theme().border.opacity(0.65) })
                                     .bg(tile_bg)
-                                    .hover(|s| s.border_color(cx.theme().foreground.opacity(0.35)))
                                     .tooltip(move |w, cx| Tooltip::new(tip_lbl.clone()).build(w, cx))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(d) = NaiveDate::from_ymd_opt(y, m, day) {
-                                            this.st_anchor = d;
-                                            this.st_scale = HistScale::Day;
-                                            this.st_pinned_hour = None;
-                                            this.st_hour_apps.clear();
-                                            this.st_hour_contexts.clear();
-                                            this.st_apps_scroll.reset();
-                                            this.reload_screentime_async(cx);
-                                            cx.notify();
-                                        }
-                                    }))
                                     .child(
                                         v_flex()
                                             .h_full()
@@ -3268,14 +3510,53 @@ impl OmniStudio {
         };
 
         if let Some(inspector) = app_inspector_panel {
-            root = root.child(inspector);
+            root = root.child(
+                div()
+                    .id("screen-trend")
+                    .anchor_scroll(Some(self.screen_trend_anchor.clone()))
+                    .map(|detail| {
+                        if self.screen_trend_loading {
+                            detail.child(hairline_panel(cx).p_4().child("Loading 30-day activity…"))
+                        } else {
+                            detail.child(inspector)
+                        }
+                    }),
+            );
         }
 
-        if vw >= 940.0 {
+        if let Some(hour) = self.st_pinned_hour.filter(|_| showing_hour) {
             root = root.child(
                 h_flex()
                     .w_full()
-                    .items_stretch()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(meta_chip(
+                        &format!("Breakdown · {}", format::clock_hour_range(hour, use_24h)),
+                        Some(cx.theme().primary),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("clear-breakdown-hour")
+                            .xsmall()
+                            .outline()
+                            .label("Clear selection")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.st_pinned_hour = None;
+                                this.st_hour_apps.clear();
+                                this.st_hour_contexts.clear();
+                                this.st_apps_scroll.reset();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if vw >= super::ARCHIVE_SPLIT_MIN_WIDTH {
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .items_start()
                     .gap(gap)
                     .child(cat_panel.w(px((vw * 0.34).clamp(270., 380.))).flex_shrink_0())
                     .child(apps_panel.flex_1().min_w_0()),
@@ -3353,6 +3634,7 @@ mod tests {
                 app_name: "Brave".into(),
                 context: "YouTube".into(),
                 active_secs: 200,
+                foreground_secs: 200,
                 ..Default::default()
             },
             tsdb::ContextFocusRow {
@@ -3360,6 +3642,7 @@ mod tests {
                 app_name: "Brave".into(),
                 context: "GitHub".into(),
                 active_secs: 100,
+                foreground_secs: 100,
                 ..Default::default()
             },
             tsdb::ContextFocusRow {
@@ -3367,6 +3650,15 @@ mod tests {
                 app_name: "Brave".into(),
                 context: "custom-docs.example".into(),
                 active_secs: 40,
+                foreground_secs: 40,
+                ..Default::default()
+            },
+            tsdb::ContextFocusRow {
+                app_key: r"C:\Apps\brave.exe".into(),
+                app_name: "Brave".into(),
+                context: "Netflix".into(),
+                active_secs: 120,
+                bg_audio_secs: 240,
                 ..Default::default()
             },
         ];
@@ -3386,6 +3678,7 @@ mod tests {
                 app_name: "Brave".into(),
                 context: "Episode 9 | Re:ANIME".into(),
                 active_secs: 60,
+                foreground_secs: 60,
                 ..Default::default()
             },
             tsdb::ContextFocusRow {
@@ -3393,6 +3686,7 @@ mod tests {
                 app_name: "Brave".into(),
                 context: "Episode 1 | Re:ANIME".into(),
                 active_secs: 15,
+                foreground_secs: 15,
                 ..Default::default()
             },
             tsdb::ContextFocusRow {
@@ -3400,6 +3694,7 @@ mod tests {
                 app_name: "OmniMeter Studio".into(),
                 context: "Screen Time".into(),
                 active_secs: 300,
+                foreground_secs: 300,
                 ..Default::default()
             },
         ];
@@ -3413,9 +3708,9 @@ mod tests {
         assert_eq!(all_states[0].1, 400);
         assert_eq!(all_states[1].1, 250);
         let bg_only = filter_apps_by_state(&app_refs, 2);
-        assert_eq!(bg_only.len(), 2);
+        assert_eq!(bg_only.len(), 1);
         assert_eq!(bg_only[0].1, 300);
-        assert_eq!(bg_only[1].1, 100);
+        assert_eq!(filter_apps_by_state(&app_refs, 4)[0].1, 100);
         let min_only = filter_apps_by_state(&app_refs, 3);
         assert_eq!(min_only.len(), 1);
         assert_eq!(min_only[0].1, 600);
@@ -3423,6 +3718,10 @@ mod tests {
         let ctx_refs: Vec<&tsdb::ContextFocusRow> = contexts.iter().collect();
         let cat_groups = group_contexts_by_category(&ctx_refs, &wb);
         assert_eq!(cat_groups.len(), 3);
+        assert!(cat_groups[0]
+            .items
+            .iter()
+            .any(|row| row.context == "Netflix" && row.foreground_secs == 0));
         assert_eq!(cat_groups[0].category, AppCategory::Entertainment);
         assert_eq!(cat_groups[0].total_secs, 200);
         assert_eq!(cat_groups[1].category, AppCategory::CodeDev);
@@ -3434,7 +3733,7 @@ mod tests {
         assert_eq!(app_groups.len(), 1);
         assert_eq!(app_groups[0].app_name, "Brave Browser");
         assert_eq!(app_groups[0].total_secs, 340);
-        assert_eq!(app_groups[0].items.len(), 3);
+        assert_eq!(app_groups[0].items.len(), 4);
         assert_eq!(app_groups[0].items[0].context, "YouTube");
     }
 }

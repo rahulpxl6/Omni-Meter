@@ -1,5 +1,6 @@
 use crate::brand::{tabular_nums, temp_accent};
-use crate::{hairline_panel, meta_chip, page_header, page_spacing, OmniStudio, STUDIO_CONTENT_MAX};
+use crate::pages::{info_popover, kv_row, section_heading, truncate_middle};
+use crate::{hairline_panel, meta_chip, page_header_for, page_spacing, OmniStudio, STUDIO_CONTENT_MAX};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -106,14 +107,16 @@ impl OmniStudio {
                 "AC".into()
             },
             if has_health {
-                let wear = (100.0 - latest.battery_health_pct).max(0.0);
-                let base = format!("{:.1}/{:.1} Wh · {} cyc · {:.0}% wear", latest.battery_full_mwh as f32 / 1000.0, latest.battery_design_mwh as f32 / 1000.0, latest.battery_cycles, wear);
-                if self.snap.screen.today_secs > 0 {
-                    let ac_secs = self.snap.screen.today_secs.saturating_sub(self.snap.screen.battery_secs);
-                    format!("{base} · Screen Bat {} / AC {}", format::duration_compact(self.snap.screen.battery_secs), format::duration_compact(ac_secs))
-                } else {
-                    base
-                }
+                format!(
+                    "{:.1} / {:.1} Wh · {}",
+                    latest.battery_full_mwh as f32 / 1000.0,
+                    latest.battery_design_mwh as f32 / 1000.0,
+                    if latest.battery_cycles > 0 {
+                        format!("{} cycles", latest.battery_cycles)
+                    } else {
+                        "Cycles unavailable".into()
+                    },
+                )
             } else if has_bat {
                 if latest.battery_ac_online != 0 { "AC Connected".into() } else { "On Battery".into() }
             } else {
@@ -320,48 +323,6 @@ impl OmniStudio {
             ));
         }
 
-        let hw_tip_badge = |id: &'static str, title: &'static str, body: String, col: gpui_kit::Hsla, cx: &Context<Self>| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .flex_shrink_0()
-                .p_0p5()
-                .rounded_sm()
-                .text_color(cx.theme().muted_foreground)
-                .hover(move |s| s.text_color(col).bg(col.opacity(0.12)))
-                .tooltip(move |window, cx| {
-                    let body_txt = body.clone();
-                    Tooltip::element(move |_, cx| {
-                        v_flex()
-                            .max_w(px(290.))
-                            .py_1()
-                            .gap_1()
-                            .child(div().text_xs().font_semibold().text_color(cx.theme().popover_foreground).child(title))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(body_txt.clone()))
-                    })
-                    .build(window, cx)
-                })
-                .child(Icon::new(IconName::Info).xsmall())
-        };
-
-        let sensor_tip = |label: &str, temp_c: f32| -> String {
-            match label {
-                "CPU sensor" => format!("{} reports {temp_c:.0}°C. Sensor scope and thermal limits depend on the processor and firmware.", latest.cpu_temperature_label()),
-                "SoC Fabric" => format!("AMD driver-reported SoC temperature ({temp_c:.0}°C)."),
-                "GPU temperature" => format!("Graphics temperature reported by the driver ({temp_c:.0}°C)."),
-                "GPU Hotspot" => format!("Peak junction temperature inside the GPU silicon ({temp_c:.0}°C). Can run 10–15°C warmer than Edge under load."),
-                "ACPI thermal zone" => {
-                    if specs.acpi_zone.is_empty() {
-                        format!("Hottest ACPI thermal zone reported by firmware ({temp_c:.0}°C). Firmware has not identified its physical location.")
-                    } else {
-                        format!("Firmware ACPI zone {} reported {temp_c:.0}°C.", specs.acpi_zone)
-                    }
-                }
-                "Battery" => format!("Internal battery BMS thermistor ({temp_c:.0}°C). Li-Ion longevity degrades fastest above 35°C, especially while at 100% SoC."),
-                _ => format!("Drive temperature reported by the storage controller ({temp_c:.0}°C). Volumes on the same device may share this sensor."),
-            }
-        };
-
         let thermal_section = v_flex()
             .flex_1()
             .min_w_0()
@@ -378,12 +339,12 @@ impl OmniStudio {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Thermals"))
-                            .child(hw_tip_badge(
+                            .child(section_heading(None, "Thermals", cx))
+                            .child(info_popover(
                                 "hw-tip-thermals",
-                                "Hardware Thermal Telemetry",
-                                "Available readings depend on your hardware and drivers. CPU package readings can also come from a running LibreHardwareMonitor provider. ACPI zones are listed separately.".into(),
-                                cx.theme().primary,
+                                "Sensor scope",
+                                "Explain hardware thermal telemetry",
+                                "Available readings depend on your hardware and drivers. CPU package readings can also come from a running LibreHardwareMonitor provider. Shared physical drives report one combined sensor.".into(),
                                 cx,
                             )),
                     )
@@ -394,6 +355,23 @@ impl OmniStudio {
             })
             .children(thermal_rows.into_iter().enumerate().map(|(i, (label, sub, temp_c, disp_c, col))| {
                 let norm = ((disp_c - 20.0) / 80.0 * 100.0).clamp(0.0, 100.0);
+                let sensor_tip = |label: &str, temp_c: f32| -> String {
+                    match label {
+                        "CPU sensor" => format!("{} reports {temp_c:.0}°C. Sensor scope and thermal limits depend on the processor and firmware.", latest.cpu_temperature_label()),
+                        "SoC Fabric" => format!("AMD driver-reported SoC temperature ({temp_c:.0}°C)."),
+                        "GPU temperature" => format!("Graphics temperature reported by the driver ({temp_c:.0}°C)."),
+                        "GPU Hotspot" => format!("Peak junction temperature inside the GPU silicon ({temp_c:.0}°C). Can run 10–15°C warmer than Edge under load."),
+                        "ACPI thermal zone" => {
+                            if specs.acpi_zone.is_empty() {
+                                format!("Hottest ACPI thermal zone reported by firmware ({temp_c:.0}°C). Firmware has not identified its physical location.")
+                            } else {
+                                format!("Firmware ACPI zone {} reported {temp_c:.0}°C.", specs.acpi_zone)
+                            }
+                        }
+                        "Battery" => format!("Internal battery BMS thermistor ({temp_c:.0}°C). Li-Ion longevity degrades fastest above 35°C, especially while at 100% SoC."),
+                        _ => format!("Drive temperature reported by the storage controller ({temp_c:.0}°C). Volumes on the same physical device share this sensor."),
+                    }
+                };
                 let tip_body = sensor_tip(&label, temp_c);
                 let tip_title = label.clone();
                 v_flex()
@@ -494,20 +472,26 @@ impl OmniStudio {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Battery Health"))
-                            .child(hw_tip_badge(
+                            .child(section_heading(None, "Battery Health", cx))
+                            .child(info_popover(
                                 "hw-tip-bat",
-                                "BMS Capacity & Longevity",
-                                "Measured directly from ACPI Battery Management System via IOCTL_BATTERY_QUERY_INFORMATION. Hover any metric below for exact health & care details.".into(),
-                                bat_health_col,
+                                "Measured BMS",
+                                "Explain ACPI Battery Management System readings",
+                                "Measured directly from the ACPI Battery Management System via IOCTL_BATTERY_QUERY_INFORMATION. Hover metrics below for capacity retention and cycle details.".into(),
                                 cx,
                             )),
                     )
-                    .child(meta_chip(
-                        if has_bat { &specs.battery_name } else { "AC Desktop" },
-                        Some(if has_health { bat_health_col } else { cx.theme().green }),
-                        cx,
-                    )),
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(meta_chip("Measured (ACPI BMS)", None, cx))
+                            .child(meta_chip(
+                                if has_bat { &specs.battery_name } else { "AC Desktop" },
+                                Some(if has_health { bat_health_col } else { cx.theme().green }),
+                                cx,
+                            )),
+                    ),
             )
             .when(!has_bat, |col| {
                 col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No internal battery · Direct AC power."))
@@ -650,7 +634,7 @@ impl OmniStudio {
                         })
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child("Cycles"))
                         .child(meta_chip(
-                            &if latest.battery_cycles > 0 { format!("{} cycles", latest.battery_cycles) } else { "—".into() },
+                            &if latest.battery_cycles > 0 { format!("{} cycles", latest.battery_cycles) } else { "Unavailable".into() },
                             Some(cx.theme().primary),
                             cx,
                         )),
@@ -682,29 +666,23 @@ impl OmniStudio {
                     .into_any_element()
             });
 
-        let spec_row = |id: &'static str, k: &'static str, v: String, highlight: bool, last: bool| {
-            let disp = if v.is_empty() { "—".into() } else { v };
-            let tip_v = disp.clone();
-            h_flex()
+        let spec_row = |id: &'static str, k: &'static str, v: String, _highlight: bool, last: bool| {
+            let full = if v.is_empty() { "—".to_string() } else { v };
+            let disp = truncate_middle(&full, 44);
+            let copy_val = full.clone();
+            let tip_v = full;
+            div()
                 .id(id)
-                .justify_between()
-                .items_center()
-                .gap_3()
-                .py_1p5()
+                .cursor_pointer()
                 .when(!last, |r| r.border_b_1().border_color(hairline.opacity(0.5)))
-                .child(div().w(px(68.)).text_xs().text_color(cx.theme().muted_foreground).flex_shrink_0().child(k))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_right()
-                        .text_xs()
-                        .truncate()
-                        .map(|d| if highlight { d.font_semibold().text_color(cx.theme().foreground) } else { d.font_medium().text_color(cx.theme().foreground.opacity(0.92)) })
-                        .child(disp),
-                )
-                .tooltip(move |window, cx| Tooltip::new(tip_v.clone()).build(window, cx))
+                .tooltip(move |window, cx| Tooltip::new(format!("{tip_v} (click to copy)")).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_val.clone()));
+                    this.status_is_err = false;
+                    this.status_toast = Some(format!("Copied {k}: {copy_val}"));
+                    cx.notify();
+                }))
+                .child(kv_row(k, disp, false, None, cx))
         };
 
         let fmt_cache = |kb: u32| -> String {
@@ -733,7 +711,7 @@ impl OmniStudio {
                     .pb_2()
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Device & OS"))
+                    .child(section_heading(None, "Device & OS", cx))
                     .when(!vendor_short.is_empty(), |r| r.child(meta_chip(&vendor_short, Some(cx.theme().primary), cx))),
             )
             .child(spec_row("hw-spec-model", "Model", compact_hw(&specs.system_model), true, false))
@@ -791,7 +769,7 @@ impl OmniStudio {
                     .pb_2()
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Compute & Memory"))
+                    .child(section_heading(None, "Compute & Memory", cx))
                     .child(meta_chip(&topo_str, Some(cx.theme().chart_3), cx)),
             )
             .child(spec_row("hw-spec-cpu", "Processor", compact_hw(&specs.cpu_brand), true, false))
@@ -813,7 +791,7 @@ impl OmniStudio {
                     .pb_2()
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Graphics Adapters"))
+                    .child(section_heading(None, "Graphics Adapters", cx))
                     .child(meta_chip(&format!("{} GPU", self.snap.gpus.len()), Some(cx.theme().chart_4), cx)),
             )
             .children(self.snap.gpus.iter().enumerate().map(|(i, g)| {
@@ -827,8 +805,10 @@ impl OmniStudio {
                     } else {
                         base
                     }
+                } else if g.vram_total_bytes > 0 {
+                    format!("{} capacity", format::bytes_with_unit(g.vram_total_bytes, dec))
                 } else {
-                    format::bytes_with_unit(g.vram_total_bytes, dec)
+                    "Unavailable".into()
                 };
                 let mut clock_parts: Vec<String> = Vec::new();
                 if fresh && g.core_mhz > 0 {
@@ -943,7 +923,7 @@ impl OmniStudio {
                     .pb_2()
                     .border_b_1()
                     .border_color(hairline)
-                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Storage Volumes"))
+                    .child(section_heading(None, "Storage Volumes", cx))
                     .child(meta_chip(&format!("{disk_count} volumes"), Some(cx.theme().primary), cx)),
             )
             .children(self.snap.disks.iter().enumerate().map(|(i, d)| {
@@ -1026,7 +1006,17 @@ impl OmniStudio {
                                     }),
                             )
                             .when(fresh && d.temp_c > 0.0, |r| {
-                                r.child(meta_chip(&format::temp_c(d.temp_c), Some(temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))
+                                let shared_n = if d.physical_index != u32::MAX {
+                                    self.snap.disks.iter().filter(|x| x.physical_index == d.physical_index).count()
+                                } else {
+                                    1
+                                };
+                                let t_lbl = if shared_n > 1 {
+                                    format!("{} · Disk #{} shared", format::temp_c(d.temp_c), d.physical_index)
+                                } else {
+                                    format::temp_c(d.temp_c)
+                                };
+                                r.child(meta_chip(&t_lbl, Some(temp_accent(d.temp_c, self.cfg.alerts.nvme_temp_c, cx)), cx))
                             }),
                     )
                     .child(
@@ -1130,12 +1120,12 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Battery Longevity Analyzer"))
-                                    .child(hw_tip_badge(
+                                    .child(section_heading(None, "Battery Longevity Analyzer", cx))
+                                    .child(info_popover(
                                         "hw-tip-advisor",
-                                        "How Battery Scanning Works",
-                                        "Analyzes BMS design vs full capacity, wear per 100 cycles, AC hold voltage near 100%, reported battery temperature, active Windows power scheme, and installed OEM charge-control utilities.".into(),
-                                        cx.theme().primary,
+                                        "Inferred estimate",
+                                        "Explain Battery Longevity Analyzer estimate",
+                                        "This heuristic score combines ACPI capacity, cycle count, temperature, and power plan settings. It reflects recorded telemetry only — not a remaining battery life prediction.".into(),
                                         cx,
                                     )),
                             )
@@ -1199,7 +1189,7 @@ impl OmniStudio {
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
-                            .child(meta_chip(&if has_health { format!("Estimate {}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
+                            .child(meta_chip(&if has_health { format!("Inferred Estimate {}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
                             .when_some(cap_chip_lbl, |row, (lbl, col)| row.child(meta_chip(&lbl, Some(col), cx)))
                             .when_some(scan.oem_app_name.clone(), |row, app| row.child(meta_chip(&format!("{app} Installed"), Some(cx.theme().primary), cx))),
                     ),
@@ -1286,7 +1276,8 @@ impl OmniStudio {
             .mx_auto()
             .p(pad)
             .gap(gap)
-            .child(page_header(
+            .child(page_header_for(
+                vw,
                 "Temperatures, battery and device details",
                 IconName::Cpu,
                 "System & Health",

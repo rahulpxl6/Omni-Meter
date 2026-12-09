@@ -1,9 +1,9 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::smooth_sparkline;
 use crate::hud::{PaletteInspect, PendingKill};
-use crate::pages::studio_switch;
+use crate::pages::{section_heading, studio_switch};
 use crate::{
-    hairline_panel, meta_chip, page_header, page_spacing, ActivityTabMode, OmniStudio,
+    hairline_panel, meta_chip, page_header_for, page_spacing, ActivityTabMode, OmniStudio,
     STUDIO_CONTENT_MAX,
 };
 use gpui_kit::assets::IconName;
@@ -24,6 +24,12 @@ impl OmniStudio {
         let hairline = cx.theme().border.opacity(0.70);
         let q_text = self.activity_search.read(cx).value().to_string();
         let q_len = q_text.len();
+        let search_label = match self.activity_mode {
+            ActivityTabMode::Services => "Service name, ID, or PID",
+            ActivityTabMode::Startup => "Startup name, command, or scope",
+            ActivityTabMode::ByApp => "App name or path",
+            ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive => "Process name, path, or PID",
+        };
         let q_tokens: Vec<String> = q_text.split_whitespace().map(|s| s.to_ascii_lowercase()).collect();
         let startup_filtered: Vec<&processes::StartupEntry> = self
             .startup_items
@@ -55,17 +61,33 @@ impl OmniStudio {
             ActivityTabMode::Services => 3,
             ActivityTabMode::Startup => 4,
         };
-        let has_selection = (matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) && self.selected_pid.is_some())
-            || (self.activity_mode == ActivityTabMode::Services && self.selected_service.is_some());
-        let table_h = (vh - if has_selection { 408.0 } else { 286.0 }).max(280.0);
-
-        let selected_proc = if matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) {
-            self.selected_pid
-                .and_then(|pid| self.proc_snapshot.iter().find(|p| p.pid == pid))
-                .cloned()
+        let proc_selection = if matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) {
+            self.selected_pid.and_then(|pid| {
+                let live = self.proc_snapshot.iter().find(|p| {
+                    p.pid == pid
+                        && self
+                            .selected_proc_snapshot
+                            .as_ref()
+                            .is_none_or(|prev| prev.name.eq_ignore_ascii_case(&p.name))
+                });
+                if let Some(p) = live {
+                    Some((p.clone(), false))
+                } else if self.selected_proc_exited {
+                    self.selected_proc_snapshot
+                        .as_ref()
+                        .filter(|p| p.pid == pid)
+                        .cloned()
+                        .map(|p| (p, true))
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
+        let has_selection = proc_selection.is_some()
+            || (self.activity_mode == ActivityTabMode::Services && self.selected_service.is_some());
+        let table_h = (vh - if has_selection { 408.0 } else { 286.0 }).max(280.0);
         let selected_svc = if self.activity_mode == ActivityTabMode::Services {
             self.selected_service
                 .as_ref()
@@ -172,7 +194,8 @@ impl OmniStudio {
             .mx_auto()
             .p(pad)
             .gap(gap)
-            .child(page_header(
+            .child(page_header_for(
+                vw,
                 "Inspect running apps, services and traffic",
                 IconName::Layers,
                 "Apps & Processes",
@@ -233,9 +256,12 @@ impl OmniStudio {
                                 };
                                 this.activity_mode = next;
                                 this.selected_pid = None;
+                                this.selected_proc_snapshot = None;
+                                this.selected_proc_exited = false;
                                 this.selected_service = None;
                                 this.selected_app_group = None;
                                 this.pending_kill = None;
+                                this.pending_service_action = None;
                                 if next == ActivityTabMode::Startup {
                                     if this.startup_items.is_empty() {
                                         this.reload_startup_items(cx);
@@ -274,11 +300,14 @@ impl OmniStudio {
                             .items_center()
                             .flex_wrap()
                             .child(
-                                div()
+                                v_flex()
+                                    .gap_1()
                                     .map(|d| if vw < 720.0 { d.flex_1().min_w(px(180.)) } else { d.w(px(240.)) })
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(search_label))
                                     .child(
                                         Input::new(&self.activity_search)
                                             .small()
+                                            .aria_label(search_label)
                                             .cleanable(q_len > 0)
                                             .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground)),
                                     ),
@@ -299,6 +328,8 @@ impl OmniStudio {
                                     .outline()
                                     .small()
                                     .icon(IconName::RefreshCw)
+                                    .tooltip("Refresh results")
+                                    .accessibility_label("Refresh results")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.activity_mode == ActivityTabMode::Startup {
                                             this.reload_startup_items(cx);
@@ -311,7 +342,7 @@ impl OmniStudio {
                     ),
             )
             // Selected Process Action & Inspector Strip
-            .when_some(selected_proc, |col, p| {
+            .when_some(proc_selection, |col, (p, exited)| {
                 let icon = {
                     let mut cache = self.icon_cache.borrow_mut();
                     studio_app_icon(&mut cache, &p.path, &p.name, 22.0, cx)
@@ -363,7 +394,12 @@ impl OmniStudio {
                                                         .items_center()
                                                         .flex_wrap()
                                                         .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(p.name.clone()))
-                                                        .child(div().flex_shrink_0().child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes_with_unit(p.ram_bytes, self.cfg.limits.decimal_gb)), None, cx)))
+                                                        .when(exited, |r| {
+                                                            r.child(div().flex_shrink_0().child(meta_chip(&format!("Exited · PID {pid}"), Some(cx.theme().red), cx)))
+                                                        })
+                                                        .when(!exited, |r| {
+                                                            r.child(div().flex_shrink_0().child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes_with_unit(p.ram_bytes, self.cfg.limits.decimal_gb)), None, cx)))
+                                                        })
                                                         .child(div().flex_shrink_0().child(meta_chip(app_cat.label(), None, cx)))
                                                         .when(today_focus > 0, |r| {
                                                             r.child(div().flex_shrink_0().child(meta_chip(&format!("Screen {}", format::duration_secs(today_focus)), Some(cx.theme().primary), cx)))
@@ -458,6 +494,8 @@ impl OmniStudio {
                                                                                 .label(format!("{spid} ({})", format::bytes_with_unit(sram, dec)))
                                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                                     this.selected_pid = Some(spid);
+                                                                                    this.selected_proc_snapshot = this.proc_snapshot.iter().find(|x| x.pid == spid).cloned();
+                                                                                    this.selected_proc_exited = false;
                                                                                     this.pending_kill = None;
                                                                                     cx.notify();
                                                                                 }))
@@ -475,6 +513,8 @@ impl OmniStudio {
                                         .icon(IconName::X)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.selected_pid = None;
+                                            this.selected_proc_snapshot = None;
+                                            this.selected_proc_exited = false;
                                             this.pending_kill = None;
                                             cx.notify();
                                         })),
@@ -501,6 +541,11 @@ impl OmniStudio {
                                         .find(|g| g.name.eq_ignore_ascii_case(&p.name))
                                         .map(|g| g.count);
                                     if let Some(target_kill) = active_confirm {
+                                        let prompt = match &target_kill {
+                                            PendingKill::Process { pid, tree: false } => format!("End {} (PID {pid})?", p.name),
+                                            PendingKill::Process { pid, tree: true } => format!("End {} (PID {pid}) and its child processes?", p.name),
+                                            PendingKill::AllByName(_) => target_kill.prompt(app_count),
+                                        };
                                         h_flex()
                                             .gap_1p5()
                                             .items_center()
@@ -510,7 +555,7 @@ impl OmniStudio {
                                                     .text_xs()
                                                     .font_semibold()
                                                     .text_color(cx.theme().red)
-                                                    .child(target_kill.prompt(app_count)),
+                                                    .child(prompt),
                                             )
                                             .child(
                                                 Button::new("sel-kill-confirm")
@@ -557,6 +602,12 @@ impl OmniStudio {
                                                         cx.notify();
                                                     })),
                                             )
+                                            .into_any_element()
+                                    } else if exited {
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(meta_chip("Process exited — live actions unavailable", Some(cx.theme().muted_foreground), cx))
                                             .into_any_element()
                                     } else {
                                         let name_arm = p.name.clone();
@@ -627,6 +678,7 @@ impl OmniStudio {
                                     Button::new("sel-sockets")
                                         .outline()
                                         .small()
+                                        .disabled(exited)
                                         .icon(IconName::Network)
                                         .label("Sockets")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -649,7 +701,7 @@ impl OmniStudio {
                                     Button::new("sel-inspect-pal")
                                         .outline()
                                         .small()
-                                        .icon(IconName::Command)
+                                        .icon(IconName::Search)
                                         .label("Inspect")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_palette_with(Some(PaletteInspect::Process(p_insp.clone())), cx);
@@ -706,11 +758,81 @@ impl OmniStudio {
                                         .icon(IconName::X)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.selected_service = None;
+                                            this.pending_service_action = None;
                                             cx.notify();
                                         })),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let active_svc_confirm = self
+                                .pending_service_action
+                                .as_ref()
+                                .filter(|(name, _)| *name == s.name)
+                                .map(|(_, act)| *act);
+                            if let Some(svc_act) = active_svc_confirm {
+                                let act_word = match svc_act {
+                                    ServiceAction::Stop => "Stop",
+                                    ServiceAction::Restart => "Restart",
+                                    ServiceAction::Start => "Start",
+                                };
+                                let svc_exec = s.name.clone();
+                                h_flex()
+                                    .w_full()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(hairline.opacity(0.6))
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().red)
+                                            .child(format!("{act_word} Windows service '{}' ({})?", s.display_name, s.name)),
+                                    )
+                                    .child(
+                                        Button::new("sel-svc-confirm")
+                                            .danger()
+                                            .small()
+                                            .icon(IconName::Zap)
+                                            .label(format!("Confirm {act_word}"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pending_service_action = None;
+                                                let svc = svc_exec.clone();
+                                                cx.spawn(async move |view, cx| {
+                                                    let res = cx.background_spawn(async move {
+                                                        processes::control_service(&svc, svc_act)
+                                                    }).await;
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        match res {
+                                                            Ok(msg) => {
+                                                                this.status_is_err = false;
+                                                                this.status_toast = Some(msg);
+                                                                this.refresh_activity_snapshot(cx);
+                                                            }
+                                                            Err(e) => {
+                                                                this.status_is_err = true;
+                                                                this.status_toast = Some(e);
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }).detach();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sel-svc-cancel")
+                                            .outline()
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pending_service_action = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                            } else {
                             h_flex()
                                 .w_full()
                                 .pt_2()
@@ -726,8 +848,9 @@ impl OmniStudio {
                                             .small()
                                             .icon(IconName::Play)
                                             .label("Start")
-                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 let svc = s_start.clone();
+                                                this.pending_service_action = None;
                                                 cx.spawn(async move |view, cx| {
                                                     let res = cx.background_spawn(async move {
                                                         processes::control_service(&svc, ServiceAction::Start)
@@ -757,27 +880,9 @@ impl OmniStudio {
                                             .small()
                                             .icon(IconName::Square)
                                             .label("Stop")
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                let svc = s_stop.clone();
-                                                cx.spawn(async move |view, cx| {
-                                                    let res = cx.background_spawn(async move {
-                                                        processes::control_service(&svc, ServiceAction::Stop)
-                                                    }).await;
-                                                    let _ = view.update(cx, |this, cx| {
-                                                        match res {
-                                                            Ok(msg) => {
-                                                                this.status_is_err = false;
-                                                                this.status_toast = Some(msg);
-                                                                this.refresh_activity_snapshot(cx);
-                                                            }
-                                                            Err(e) => {
-                                                                this.status_is_err = true;
-                                                                this.status_toast = Some(e);
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                }).detach();
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pending_service_action = Some((s_stop.clone(), ServiceAction::Stop));
+                                                cx.notify();
                                             })),
                                     )
                                 })
@@ -787,34 +892,16 @@ impl OmniStudio {
                                         .small()
                                         .icon(IconName::RefreshCw)
                                         .label("Restart")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            let svc = s_restart.clone();
-                                            cx.spawn(async move |view, cx| {
-                                                let res = cx.background_spawn(async move {
-                                                    processes::control_service(&svc, ServiceAction::Restart)
-                                                }).await;
-                                                let _ = view.update(cx, |this, cx| {
-                                                    match res {
-                                                        Ok(msg) => {
-                                                            this.status_is_err = false;
-                                                            this.status_toast = Some(msg);
-                                                            this.refresh_activity_snapshot(cx);
-                                                        }
-                                                        Err(e) => {
-                                                            this.status_is_err = true;
-                                                            this.status_toast = Some(e);
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            }).detach();
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_service_action = Some((s_restart.clone(), ServiceAction::Restart));
+                                            cx.notify();
                                         })),
                                 )
                                 .child(
                                     Button::new("sel-svc-insp")
                                         .outline()
                                         .small()
-                                        .icon(IconName::Command)
+                                        .icon(IconName::Search)
                                         .label("Inspect")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let svc_entry = s_insp.clone();
@@ -841,8 +928,9 @@ impl OmniStudio {
                                                 });
                                             }).detach();
                                         })),
-                                ),
-                        ),
+                                )
+                            }
+                        }),
                 )
             })
             .when(self.activity_mode == ActivityTabMode::Startup, |col| {
@@ -865,7 +953,7 @@ impl OmniStudio {
                                     h_flex()
                                         .gap_2()
                                         .items_center()
-                                        .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Windows Startup Applications"))
+                                        .child(section_heading(None, "Windows Startup Applications", cx))
                                         .child(meta_chip(&format!("{count} shown"), None, cx)),
                                 )
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("HKCU / HKLM Run Registry Entries")),
@@ -889,9 +977,16 @@ impl OmniStudio {
                         })
                         .children(items.into_iter().enumerate().map(|(i, item)| {
                             let item_clone = item.clone();
+                            let item_name_copy = item.name.clone();
                             let cmd_open = item.command.clone();
+                            let cmd_copy = item.command.clone();
                             let enabled = item.enabled;
                             let scope_lbl = item.scope;
+                            let scope_friendly = if scope_lbl.contains("HKLM") {
+                                "All Users (HKLM · Admin)"
+                            } else {
+                                "Current User (HKCU)"
+                            };
                             v_flex()
                                 .px_4()
                                 .py_2p5()
@@ -901,6 +996,7 @@ impl OmniStudio {
                                     h_flex()
                                         .justify_between()
                                         .items_center()
+                                        .flex_wrap()
                                         .gap_3()
                                         .child(
                                             v_flex()
@@ -913,7 +1009,7 @@ impl OmniStudio {
                                                         .items_center()
                                                         .flex_wrap()
                                                         .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).truncate().child(item.name.clone()))
-                                                        .child(meta_chip(scope_lbl, None, cx))
+                                                        .child(meta_chip(scope_friendly, None, cx))
                                                         .child(meta_chip(if enabled { "Enabled" } else { "Disabled" }, Some(if enabled { cx.theme().green } else { cx.theme().muted_foreground }), cx)),
                                                 )
                                                 .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(item.command.clone())),
@@ -924,15 +1020,31 @@ impl OmniStudio {
                                                 .items_center()
                                                 .flex_shrink_0()
                                                 .child(
+                                                    Button::new(format!("startup-copy-{i}"))
+                                                        .xsmall()
+                                                        .outline()
+                                                        .icon(IconName::Copy)
+                                                        .label("Copy cmd")
+                                                        .accessibility_label(format!("Copy startup command for {}", item.name))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(cmd_copy.clone()));
+                                                            this.status_is_err = false;
+                                                            this.status_toast = Some(format!("Copied command: {item_name_copy}"));
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
                                                     Button::new(format!("startup-open-{i}"))
                                                         .xsmall()
                                                         .outline()
                                                         .icon(IconName::FolderOpen)
-                                                        .label("Folder")
+                                                        .label("Open folder")
+                                                        .accessibility_label(format!("Open folder for {} ({scope_friendly})", item.name))
                                                         .on_click(move |_, _, _| processes::open_file_location(&cmd_open)),
                                                 )
                                                 .child(
                                                     studio_switch(format!("startup-sw-{i}"), enabled, cx)
+                                                        .accessibility_label(format!("Start {} with Windows ({scope_friendly})", item.name))
                                                         .disabled(busy)
                                                         .on_click(cx.listener(move |this, &next, _, cx| {
                                                             this.toggle_startup_item(item_clone.clone(), next, cx);

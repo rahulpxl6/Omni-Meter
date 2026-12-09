@@ -201,6 +201,7 @@ impl Widget {
     pub fn create(
         floating: bool,
         click_through: bool,
+        topmost: bool,
         taskbar: Option<HWND>,
         chip: Option<MetricChip>,
     ) -> Option<Self> {
@@ -209,6 +210,9 @@ impl Widget {
             let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             if floating && click_through {
                 ex |= WS_EX_TRANSPARENT;
+            }
+            if floating && topmost {
+                ex |= WS_EX_TOPMOST;
             }
             let hwnd = CreateWindowExW(
                 ex,
@@ -243,7 +247,7 @@ impl Widget {
                 hover: false,
                 hover_t: 0.0,
                 rect: None,
-                topmost: false,
+                topmost: floating && topmost,
                 screen_coords: false,
             })
         }
@@ -307,7 +311,11 @@ impl Widget {
         let (x, y) = Self::clamp_to_work_area(x, y, w, h);
         let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
         let vis_now = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-        let stacking_changed = self.topmost != topmost || (show && !vis_now);
+        // Explorer and other window managers can change the native stacking state.
+        let native_topmost =
+            unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        let stacking_changed =
+            native_topmost != topmost || self.topmost != topmost || (show && !vis_now);
         if self.rect == Some(r) && !stacking_changed && vis_now == show {
             return;
         }

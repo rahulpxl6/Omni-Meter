@@ -960,14 +960,13 @@ mod tests {
         let shallow = PillMetrics::compute(&cfg, &cfg.chips, false, Some(22.0));
         assert_eq!(shallow.corner_radius, shallow.capsule_h / 2.0);
         let floating = measure(&cfg, true);
-        cfg.pill_appearance.shadow = crate::config::PillShadow::Off;
-        let unshadowed = measure(&cfg, true);
-        cfg.pill_appearance.shadow = crate::config::PillShadow::Medium;
-        let medium = measure(&cfg, true);
         let geometry = |m: &PillMetrics| (m.width, m.height, m.capsule_x, m.capsule_y, m.capsule_w, m.capsule_h);
-        assert_eq!(geometry(&floating), geometry(&unshadowed));
-        assert_eq!(geometry(&floating), geometry(&medium));
-        assert_eq!(measure(&cfg, false).width, compact.width);
+        use crate::config::PillShadow;
+        for shadow in [PillShadow::Off, PillShadow::Subtle, PillShadow::Medium] {
+            cfg.pill_appearance.shadow = shadow;
+            assert_eq!(geometry(&floating), geometry(&measure(&cfg, true)));
+            assert_eq!(geometry(&compact), geometry(&measure(&cfg, false)));
+        }
     }
 
     #[test]

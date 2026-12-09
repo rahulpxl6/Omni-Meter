@@ -4,7 +4,7 @@ use super::{WM_APP_ALERT_CLICK, WM_APP_TRAY};
 use omnimeter_core::config::data_dir;
 use omnimeter_core::pill_layout::{BRAND_BG_RGB, BRAND_BORDER_RGB, BRAND_CORAL_RGB};
 use omnimeter_core::sys::APP_USER_MODEL_ID;
-use omnimeter_ipc::set_wide;
+use omnimeter_ipc::{set_wide, shm::StudioPage};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, IInspectable, PCWSTR};
@@ -28,12 +28,35 @@ pub enum ToastStyle {
     Wellbeing,
 }
 
+pub type AlertTarget = (StudioPage, Option<&'static str>);
+
+pub fn decode_alert_target(page: WPARAM, section: LPARAM) -> Option<AlertTarget> {
+    let page = match page.0 {
+        1 => StudioPage::Overview,
+        2 => StudioPage::Activity,
+        3 => StudioPage::History,
+        4 => StudioPage::Diagnostics,
+        5 => StudioPage::Designer,
+        6 => StudioPage::Settings,
+        7 => StudioPage::Hardware,
+        8 => StudioPage::ScreenTime,
+        _ => return None,
+    };
+    let section = match section.0 {
+        1 => Some("quotas"),
+        2 => Some("monitoring"),
+        _ => None,
+    };
+    Some((page, section))
+}
+
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
     added: bool,
     temporary_until: Option<Instant>,
     tip: String,
+    balloon_target: Option<AlertTarget>,
 }
 
 impl Tray {
@@ -49,6 +72,7 @@ impl Tray {
             added: false,
             temporary_until: None,
             tip: "OmniMeter".into(),
+            balloon_target: None,
         }
     }
 
@@ -75,7 +99,7 @@ impl Tray {
         line2: &str,
         attribution: &str,
         action_label: &str,
-        style: ToastStyle,
+        (style, target): (ToastStyle, AlertTarget),
     ) {
         if send_winrt_toast(
             self.hwnd.0 as isize,
@@ -84,7 +108,7 @@ impl Tray {
             line2,
             attribution,
             action_label,
-            style,
+            (style, target),
         )
         .is_ok()
         {
@@ -105,9 +129,13 @@ impl Tray {
         set_wide(&mut nid.szInfoTitle, title);
         set_wide(&mut nid.szInfo, &combined);
         nid.dwInfoFlags = (if warning { NIIF_WARNING } else { NIIF_INFO }) | NIIF_RESPECT_QUIET_TIME;
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+            self.balloon_target = Some(target);
         }
+    }
+
+    pub fn take_balloon_target(&mut self) -> Option<AlertTarget> {
+        self.balloon_target.take()
     }
 
     pub fn tidy(&mut self, wanted: bool) {
@@ -374,7 +402,7 @@ fn send_winrt_toast(
     line2: &str,
     attribution: &str,
     action_label: &str,
-    style: ToastStyle,
+    (style, (page, section)): (ToastStyle, AlertTarget),
 ) -> windows::core::Result<()> {
     let logo = ensure_toast_logo_uri(style)
         .map(|u| format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>", xml_escape(&u)))
@@ -402,19 +430,24 @@ fn send_winrt_toast(
     doc.LoadXml(&HSTRING::from(xml_str))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     if hwnd_raw != 0 {
-        let _ = toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+        let section_code = match section {
+            Some("quotas") => 1,
+            Some("monitoring") => 2,
+            _ => 0,
+        };
+        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
             move |_, _| {
                 unsafe {
                     let _ = PostMessageW(
                         HWND(hwnd_raw as *mut _),
                         WM_APP_ALERT_CLICK,
-                        WPARAM(0),
-                        LPARAM(0),
+                        WPARAM(page as usize),
+                        LPARAM(section_code),
                     );
                 }
                 Ok(())
             },
-        ));
+        ))?;
     }
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))?;
     notifier.Show(&toast)

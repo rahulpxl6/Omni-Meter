@@ -42,6 +42,7 @@ fn main() {
     let rc_body = format!(
         r#"#pragma code_page(65001)
 1 ICON "{ico}"
+1 24 "{manifest}"
 1 VERSIONINFO
 FILEVERSION {numeric_version}
 PRODUCTVERSION {numeric_version}
@@ -68,6 +69,7 @@ BEGIN
 END
 "#,
         ico = rc_escape(&ico),
+        manifest = rc_escape(&manifest),
     );
     fs::write(&rc_path, rc_body).expect("write rc");
 

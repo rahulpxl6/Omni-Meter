@@ -89,6 +89,7 @@ pub const WM_APP_TOGGLE_OSD: u32 = WM_APP + 5;
 pub const WM_APP_TEST_ALERT: u32 = WM_APP + 6;
 pub const WM_APP_ALERT_CLICK: u32 = WM_APP + 14;
 const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
+const WM_APP_CLEAR_HISTORY: u32 = WM_APP + 24;
 const WM_APP_SAMPLE: u32 = WM_APP + 7;
 const WM_APP_START_FOCUS: u32 = WM_APP + 8;
 const WM_APP_STOP_FOCUS: u32 = WM_APP + 9;
@@ -232,7 +233,7 @@ struct WellbeingRuntime {
     current_context: String,
     current_session_secs: u32,
     live_windows: Vec<LiveWindowApp>,
-    window_state_since: HashMap<String, (AppActivityState, Instant)>,
+    window_state_since: HashMap<isize, (AppActivityState, Instant)>,
     eye_active_secs: u32,
     eye_idle_reset_secs: u32,
     focus_until: Option<Instant>,
@@ -293,7 +294,7 @@ impl WellbeingRuntime {
         }
     }
 
-    fn snapshot(&self, cfg: &Config) -> ScreenTimeSnapshot {
+    fn snapshot(&self, cfg: &Config, session_locked: bool) -> ScreenTimeSnapshot {
         let now = Instant::now();
         let (focus_active, focus_remaining_secs) = match self.focus_until {
             Some(until) if until > now => (true, until.saturating_duration_since(now).as_secs() as u32),
@@ -319,6 +320,18 @@ impl WellbeingRuntime {
                 )
             })
             .count() as u32;
+        let tracking_paused = session_locked || !cfg.wellbeing.enabled || cfg.wellbeing.paused;
+        let show_titles = !tracking_paused && cfg.wellbeing.track_window_context;
+        let mut live_windows = if tracking_paused {
+            Vec::new()
+        } else {
+            self.live_windows.clone()
+        };
+        if !show_titles {
+            for window in &mut live_windows {
+                window.context.clear();
+            }
+        }
         ScreenTimeSnapshot {
             today_secs: self.today_active_secs,
             battery_secs: self.today_battery_secs,
@@ -331,14 +344,26 @@ impl WellbeingRuntime {
             focus_remaining_secs,
             focus_total_secs: self.focus_total_secs,
             focus_sessions_today: self.focus_sessions_today,
-            tracking_paused: !cfg.wellbeing.enabled || cfg.wellbeing.paused,
+            tracking_paused,
             eye_break_in_secs,
             minimized_active_count,
             bg_working_count,
-            fg_app_key: self.current_app_key.clone(),
-            fg_app_name: self.current_app_name.clone(),
-            fg_context: self.current_context.clone(),
-            live_windows: self.live_windows.clone(),
+            fg_app_key: if tracking_paused {
+                String::new()
+            } else {
+                self.current_app_key.clone()
+            },
+            fg_app_name: if tracking_paused {
+                String::new()
+            } else {
+                self.current_app_name.clone()
+            },
+            fg_context: if show_titles {
+                self.current_context.clone()
+            } else {
+                String::new()
+            },
+            live_windows,
         }
     }
 
@@ -406,7 +431,6 @@ struct Agent {
     app_hour_alerted: std::collections::HashSet<String>,
     palette_shortcut_registered: bool,
     osd_shortcut_registered: bool,
-    last_alert_target: Option<(StudioPage, Option<&'static str>)>,
     session_locked: bool,
     battery_saver: bool,
     ticks: u64,
@@ -422,7 +446,10 @@ impl Agent {
         let throttled = Arc::new(AtomicBool::new(false));
         let probe_state = probe::spawn_probe_with_gateway(probe_target.clone(), gateway_ip.clone());
         let writer = tsdb::spawn_writer(config::db_path());
-        let _ = writer.send(WriteMsg::Prune { keep_days: cfg.keep_minutes_days });
+        let _ = writer.send(WriteMsg::Prune {
+            keep_days: cfg.keep_minutes_days,
+            context_days: cfg.wellbeing.context_retention_days,
+        });
         let now = Local::now();
         let demo = std::env::var_os("OMNIMETER_DEMO").is_some();
         let docked_active = Arc::new(AtomicBool::new(cfg.placement != Placement::Floating));
@@ -489,7 +516,6 @@ impl Agent {
             app_hour_alerted: std::collections::HashSet::new(),
             palette_shortcut_registered: false,
             osd_shortcut_registered: false,
-            last_alert_target: None,
             session_locked: false,
             battery_saver: read_battery_saver(),
             ticks: 0,
@@ -525,6 +551,21 @@ impl Agent {
             let focus_today = tsdb::focus_day_totals(&c, &day);
             let focus_apps = tsdb::today_app_focus_map(&c, &day);
             self.wellbeing.day = day.clone();
+            let day_start = date
+                .and_hms_opt(0, 0, 0)
+                .and_then(|midnight| midnight.and_local_timezone(Local).earliest())
+                .map_or(
+                    now.timestamp() - i64::from(now.num_seconds_from_midnight()),
+                    |midnight| midnight.timestamp(),
+                );
+            self.wellbeing.focus_sessions_today =
+                self.wellbeing
+                    .focus_sessions_today
+                    .max(tsdb::focus_completions_between(
+                        &c,
+                        day_start,
+                        now.timestamp().saturating_add(1),
+                    ));
             self.wellbeing.today_active_secs = focus_today.active_secs.saturating_add(self.wellbeing.pending_focus.active_secs);
             self.wellbeing.today_visible_secs = focus_today.visible_secs.saturating_add(self.wellbeing.pending_focus.visible_secs);
             self.wellbeing.today_bg_work_secs = focus_today.bg_work_secs.saturating_add(self.wellbeing.pending_focus.bg_work_secs);
@@ -628,7 +669,10 @@ impl Agent {
 
     fn reload_cfg_from_disk(&mut self, history_changed: bool) {
         let prev_billing_day = self.cfg.limits.month_starts;
-        let prev_retention = self.cfg.keep_minutes_days;
+        let prev_retention = (
+            self.cfg.keep_minutes_days,
+            self.cfg.wellbeing.context_retention_days,
+        );
         let previous_scope = self.cfg.exclude_lan_from_live_speeds;
         let previous_shortcut = self.cfg.palette_shortcut;
         let prev_osd_shortcut = self.cfg.osd_shortcut;
@@ -636,8 +680,15 @@ impl Agent {
         if previous_shortcut != self.cfg.palette_shortcut || prev_osd_shortcut != self.cfg.osd_shortcut {
             self.register_shortcuts();
         }
-        if self.cfg.keep_minutes_days != prev_retention {
-            let _ = self.writer.send(WriteMsg::Prune { keep_days: self.cfg.keep_minutes_days });
+        if (
+            self.cfg.keep_minutes_days,
+            self.cfg.wellbeing.context_retention_days,
+        ) != prev_retention
+        {
+            let _ = self.writer.send(WriteMsg::Prune {
+                keep_days: self.cfg.keep_minutes_days,
+                context_days: self.cfg.wellbeing.context_retention_days,
+            });
         }
         self.cfg_mtime = std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok());
         i18n::configure(&mut self.cfg.language);
@@ -727,7 +778,7 @@ impl Agent {
             self.spark_down.pop_front();
         }
 
-        let screen_snap = self.wellbeing.snapshot(&self.cfg);
+        let screen_snap = self.wellbeing.snapshot(&self.cfg, self.session_locked);
         let alert_active_count = u32::from(self.alert_active_until.is_some_and(|u| u > Instant::now()));
         if let Some(bus) = self.bus.as_mut() {
             bus.publish(&PublishPayload {
@@ -783,7 +834,7 @@ impl Agent {
         let tip_down = format::speed_short_with_base(tip_rates[0] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
         let tip_up = format::speed_short_with_base(tip_rates[1] as f64, self.cfg.unit, self.cfg.limits.decimal_gb);
         let cpu_lbl = i18n::tr("CPU");
-        let screen = self.wellbeing.snapshot(&self.cfg);
+        let screen = self.wellbeing.snapshot(&self.cfg, self.session_locked);
         let focus_suffix = if screen.focus_active {
             format!(" · Focus {}", format::countdown_secs(screen.focus_remaining_secs))
         } else if self.cfg.wellbeing.enabled && !screen.tracking_paused && screen.today_secs > 0 {
@@ -807,7 +858,6 @@ impl Agent {
         if self.cfg.limits.notify {
             for (u, lvl) in self.notified.due(&usage) {
                 let (title, msg) = limits::message_with_unit(&u, lvl, self.cfg.limits.decimal_gb);
-                self.last_alert_target = Some((StudioPage::Settings, Some("quotas")));
                 self.record_alert("quota", if lvl >= 100 { "crit" } else { "warn" }, &title, &msg, 0, String::new());
                 self.tray.notify_card(
                     &title,
@@ -815,7 +865,14 @@ impl Agent {
                     "",
                     "Data Quota · Usage Limit",
                     "Open Quotas",
-                    if lvl >= 100 { ToastStyle::Warning } else { ToastStyle::Telemetry },
+                    (
+                        if lvl >= 100 {
+                            ToastStyle::Warning
+                        } else {
+                            ToastStyle::Telemetry
+                        },
+                        (StudioPage::Settings, Some("quotas")),
+                    ),
                 );
             }
         }
@@ -928,9 +985,15 @@ impl Agent {
             }
             for AlertCandidate { key, sev, title, msg, target, pid, app } in candidates {
                 self.alert_cooldowns.insert(key, Instant::now());
-                self.last_alert_target = Some(target);
                 self.record_alert(key, sev, &title, &msg, pid, app);
-                self.tray.notify_card(&title, &msg, "", "System Alert · Threshold Exceeded", "Open Studio", ToastStyle::Warning);
+                self.tray.notify_card(
+                    &title,
+                    &msg,
+                    "",
+                    "System Alert · Threshold Exceeded",
+                    "Open Studio",
+                    (ToastStyle::Warning, target),
+                );
             }
             if self.cfg.alerts.battery_charge_alerts
                 && (sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0
@@ -942,11 +1005,20 @@ impl Agent {
                     && !self.battery_high_latched
                 {
                     self.battery_high_latched = true;
-                    self.last_alert_target = Some((StudioPage::Hardware, None));
                     let title = i18n::tr("Battery at 80% on AC");
                     let body = i18n::tr("Unplug charger to reduce Li-Ion wear if you don't use an OEM charge limit.");
                     self.record_alert("battery_high", "info", &title, &body, 0, String::new());
-                    self.tray.notify_card(&title, &format!("Battery reached {:.0}% while plugged in.", sample.battery_pct), &body, "System Health · Battery Care", "Open System", ToastStyle::Telemetry);
+                    self.tray.notify_card(
+                        &title,
+                        &format!(
+                            "Battery reached {:.0}% while plugged in.",
+                            sample.battery_pct
+                        ),
+                        &body,
+                        "System Health · Battery Care",
+                        "Open System",
+                        (ToastStyle::Telemetry, (StudioPage::Hardware, None)),
+                    );
                 } else if sample.battery_pct <= 75.0 || sample.battery_ac_online == 0 {
                     self.battery_high_latched = false;
                 }
@@ -956,11 +1028,17 @@ impl Agent {
                     && !self.battery_low_latched
                 {
                     self.battery_low_latched = true;
-                    self.last_alert_target = Some((StudioPage::Hardware, None));
                     let title = i18n::tr("Low Battery (20%)");
                     let body = i18n::tr("Plug in charger soon to avoid deep discharge cycles.");
                     self.record_alert("battery_low", "warn", &title, &body, 0, String::new());
-                    self.tray.notify_card(&title, &format!("Remaining charge {:.0}% on battery.", sample.battery_pct), &body, "System Health · Battery Alert", "Open System", ToastStyle::Warning);
+                    self.tray.notify_card(
+                        &title,
+                        &format!("Remaining charge {:.0}% on battery.", sample.battery_pct),
+                        &body,
+                        "System Health · Battery Alert",
+                        "Open System",
+                        (ToastStyle::Warning, (StudioPage::Hardware, None)),
+                    );
                 } else if sample.battery_pct >= 25.0 || sample.battery_ac_online != 0 {
                     self.battery_low_latched = false;
                 }
@@ -984,7 +1062,6 @@ impl Agent {
                     if *total >= limit_bytes && self.app_hour_alerted.insert(app.key.clone()) {
                         let name = app.key.rsplit(['\\', '/']).next().unwrap_or(&app.key);
                         let friendly = config::friendly_app_name(&app.key, name);
-                        self.last_alert_target = Some((StudioPage::Activity, None));
                         let title = i18n::tr("High Per-App Bandwidth");
                         let line1 = format!(
                             "{friendly} used {} this hour",
@@ -997,7 +1074,14 @@ impl Agent {
                         );
                         let msg = format!("{line1} ({line2})");
                         self.record_alert("app_hourly", "warn", &title, &msg, 0, friendly);
-                        self.tray.notify_card(&title, &line1, &line2, "Data Quota · Hourly Spike", "Open Activity", ToastStyle::Warning);
+                        self.tray.notify_card(
+                            &title,
+                            &line1,
+                            &line2,
+                            "Data Quota · Hourly Spike",
+                            "Open Activity",
+                            (ToastStyle::Warning, (StudioPage::Activity, None)),
+                        );
                     }
                 }
             }
@@ -1176,7 +1260,13 @@ impl Agent {
         }
 
         let now_inst = Instant::now();
-        let mut seen_keys: HashSet<String> = HashSet::with_capacity(desktop.windows.len());
+        let mut seen_keys: HashSet<isize> = HashSet::with_capacity(desktop.windows.len());
+        let mut credited_states = HashSet::new();
+        let mut credited_contexts = HashSet::new();
+        let mut windows_per_app = HashMap::new();
+        for window in &desktop.windows {
+            *windows_per_app.entry(&window.app_key).or_insert(0) += 1;
+        }
         let mut live = Vec::with_capacity(desktop.windows.len());
         let mut any_visible = false;
         let mut any_bg_work = false;
@@ -1185,20 +1275,20 @@ impl Agent {
             let (cpu_pct, net_bps, disk_bps) = app_metrics.get(&w.app_key).copied().unwrap_or((0.0, 0.0, 0.0));
             let state = if w.is_foreground && is_human_active {
                 AppActivityState::Foreground
+            } else if w.is_visible_split && is_human_active {
+                AppActivityState::VisibleSplit
             } else if w.has_active_audio {
                 AppActivityState::BgAudio
             } else if cpu_pct >= 8.0 || net_bps >= 65_536.0 || disk_bps >= 4_194_304.0 {
                 AppActivityState::BgWorking
-            } else if w.is_visible_split && is_human_active {
-                AppActivityState::VisibleSplit
             } else if w.is_minimized {
                 AppActivityState::Minimized
             } else {
                 AppActivityState::BgOpen
             };
 
-            seen_keys.insert(w.app_key.clone());
-            let since = match self.wellbeing.window_state_since.entry(w.app_key.clone()) {
+            seen_keys.insert(w.hwnd_raw);
+            let since = match self.wellbeing.window_state_since.entry(w.hwnd_raw) {
                 std::collections::hash_map::Entry::Occupied(mut occ) => {
                     if occ.get().0 == state {
                         occ.get().1
@@ -1254,26 +1344,37 @@ impl Agent {
                             file: w.app_file.clone(),
                             ..Default::default()
                         });
-                    match state {
-                        AppActivityState::VisibleSplit => {
-                            any_visible = true;
-                            entry.visible_secs = entry.visible_secs.saturating_add(dt);
+                    let work = matches!(
+                        state,
+                        AppActivityState::BgAudio | AppActivityState::BgWorking
+                    );
+                    if credited_states.insert((
+                        &w.app_key,
+                        work,
+                        state == AppActivityState::Minimized,
+                    )) {
+                        match state {
+                            AppActivityState::VisibleSplit => {
+                                any_visible = true;
+                                entry.visible_secs = entry.visible_secs.saturating_add(dt);
+                            }
+                            AppActivityState::BgAudio | AppActivityState::BgWorking => {
+                                any_bg_work = true;
+                                entry.bg_work_secs = entry.bg_work_secs.saturating_add(dt);
+                            }
+                            AppActivityState::Minimized => {
+                                entry.minimized_secs = entry.minimized_secs.saturating_add(dt);
+                            }
+                            _ => {}
                         }
-                        AppActivityState::BgAudio | AppActivityState::BgWorking => {
-                            any_bg_work = true;
-                            entry.bg_work_secs = entry.bg_work_secs.saturating_add(dt);
-                        }
-                        AppActivityState::Minimized => {
-                            entry.minimized_secs = entry.minimized_secs.saturating_add(dt);
-                        }
-                        _ => {}
                     }
+                    // Windows exposes audio sessions by process, not by browser window or tab.
+                    let attributable_audio =
+                        state == AppActivityState::BgAudio && windows_per_app[&w.app_key] == 1;
                     if self.cfg.wellbeing.track_window_context
                         && !w.context.is_empty()
-                        && (state == AppActivityState::VisibleSplit || state == AppActivityState::BgAudio)
-                        && (w.app_key != desktop.foreground.app_key
-                            || w.context != desktop.foreground.context
-                            || !is_human_active)
+                        && (state == AppActivityState::VisibleSplit || attributable_audio)
+                        && credited_contexts.insert((&w.app_key, &w.context, attributable_audio))
                     {
                         let ctx_entry = self
                             .wellbeing
@@ -1286,7 +1387,11 @@ impl Agent {
                                 context: w.context.clone(),
                                 ..Default::default()
                             });
-                        ctx_entry.active_secs = ctx_entry.active_secs.saturating_add(dt);
+                        if attributable_audio {
+                            ctx_entry.bg_audio_secs = ctx_entry.bg_audio_secs.saturating_add(dt);
+                        } else {
+                            ctx_entry.visible_secs = ctx_entry.visible_secs.saturating_add(dt);
+                        }
                     }
                 }
             }
@@ -1331,11 +1436,17 @@ impl Agent {
                 self.wellbeing.focus_total_secs = 0;
                 self.wellbeing.focus_sessions_today = self.wellbeing.focus_sessions_today.saturating_add(1);
                 let title = i18n::tr("Focus Session Complete");
-                let line1 = format!("Completed {mins}m deep focus session.");
+                let line1 = format!("Your {mins}m focus timer ended.");
                 let line2 = "Great work — take a short breather before the next block.";
-                self.last_alert_target = Some((StudioPage::ScreenTime, None));
                 self.record_alert("focus_done", "info", &title, &line1, 0, String::new());
-                self.tray.notify_card(&title, &line1, line2, "Screen Time · Focus Timer", "Open Screen Time", ToastStyle::Wellbeing);
+                self.tray.notify_card(
+                    &title,
+                    &line1,
+                    line2,
+                    "Screen Time · Focus Timer",
+                    "Open Screen Time",
+                    (ToastStyle::Wellbeing, (StudioPage::ScreenTime, None)),
+                );
             }
         }
     }
@@ -1385,6 +1496,11 @@ impl Agent {
 
         if !self.cfg.wellbeing.enabled || self.cfg.wellbeing.paused || self.session_locked {
             self.wellbeing.live_windows.clear();
+            self.wellbeing.window_state_since.clear();
+            self.wellbeing.current_app_key.clear();
+            self.wellbeing.current_app_name.clear();
+            self.wellbeing.current_context.clear();
+            self.wellbeing.current_session_secs = 0;
             return;
         }
 
@@ -1397,6 +1513,7 @@ impl Agent {
         let is_active = user_present && !is_self_excluded;
 
         if !is_active {
+            self.wellbeing.current_context.clear();
             self.update_desktop_states(desktop, live_apps, user_present, dt);
             if !is_self_excluded {
                 self.wellbeing.pending_focus.idle_secs = self.wellbeing.pending_focus.idle_secs.saturating_add(dt);
@@ -1493,9 +1610,15 @@ impl Agent {
                 let line1 = format!("Active for {dur_str} without a break");
                 let line2 = "Look 20 ft away for 20 seconds to rest your eyes.";
                 let msg = format!("{line1} — {line2}");
-                self.last_alert_target = Some((StudioPage::ScreenTime, None));
                 self.record_alert("eye_rest", "info", &title, &msg, 0, String::new());
-                self.tray.notify_card(&title, &line1, line2, "Screen Time · Wellbeing", "Open Screen Time", ToastStyle::Wellbeing);
+                self.tray.notify_card(
+                    &title,
+                    &line1,
+                    line2,
+                    "Screen Time · Wellbeing",
+                    "Open Screen Time",
+                    (ToastStyle::Wellbeing, (StudioPage::ScreenTime, None)),
+                );
             }
         }
 
@@ -1510,9 +1633,15 @@ impl Agent {
             let line1 = format!("Wind-down schedule active ({start_pt})");
             let line2 = format!("Today's screen time: {}", format::duration_secs(self.wellbeing.today_active_secs));
             let msg = format!("{line1} · {line2}");
-            self.last_alert_target = Some((StudioPage::ScreenTime, None));
             self.record_alert("bedtime", "info", &title, &msg, 0, String::new());
-            self.tray.notify_card(&title, &line1, &line2, "Screen Time · Wellbeing", "Open Screen Time", ToastStyle::Wellbeing);
+            self.tray.notify_card(
+                &title,
+                &line1,
+                &line2,
+                "Screen Time · Wellbeing",
+                "Open Screen Time",
+                (ToastStyle::Wellbeing, (StudioPage::ScreenTime, None)),
+            );
         }
 
         // Daily Overall Screen Time Limit
@@ -1524,9 +1653,15 @@ impl Agent {
                 let line1 = format!("Used {} of {} daily goal", format::duration_secs(self.wellbeing.today_active_secs), format::duration_secs(cap_secs));
                 let line2 = "20% daily screen budget remaining.";
                 let msg = format!("{line1} · {line2}");
-                self.last_alert_target = Some((StudioPage::ScreenTime, None));
                 self.record_alert("screen_limit", "warn", &title, &msg, 0, String::new());
-                self.tray.notify_card(&title, &line1, line2, "Screen Time · Daily Goal", "Open Screen Time", ToastStyle::Wellbeing);
+                self.tray.notify_card(
+                    &title,
+                    &line1,
+                    line2,
+                    "Screen Time · Daily Goal",
+                    "Open Screen Time",
+                    (ToastStyle::Wellbeing, (StudioPage::ScreenTime, None)),
+                );
             } else if self.wellbeing.today_active_secs >= cap_secs {
                 let first = !self.wellbeing.daily_notified_100;
                 let due_nudge = self.cfg.wellbeing.daily_limit_action == LimitAction::Nudge
@@ -1538,9 +1673,15 @@ impl Agent {
                     let line1 = format!("Screen time reached {}", format::duration_secs(self.wellbeing.today_active_secs));
                     let line2 = format!("Configured daily limit: {}", format::duration_secs(cap_secs));
                     let msg = format!("{line1} ({line2})");
-                    self.last_alert_target = Some((StudioPage::ScreenTime, None));
                     self.record_alert("screen_limit", "crit", &title, &msg, 0, String::new());
-                    self.tray.notify_card(&title, &line1, &line2, "Screen Time · Limit Reached", "Open Screen Time", ToastStyle::Warning);
+                    self.tray.notify_card(
+                        &title,
+                        &line1,
+                        &line2,
+                        "Screen Time · Limit Reached",
+                        "Open Screen Time",
+                        (ToastStyle::Warning, (StudioPage::ScreenTime, None)),
+                    );
                 }
             }
         }
@@ -1558,9 +1699,15 @@ impl Agent {
                 let line1 = format!("{} active today", format::duration_secs(app_total_val));
                 let line2 = format!("Daily app limit: {}", format::duration_secs(cap_secs));
                 let msg = format!("{line1} ({line2})");
-                self.last_alert_target = Some((StudioPage::ScreenTime, None));
                 self.record_alert("app_limit", "warn", &title, &msg, fg.pid, app_friendly);
-                self.tray.notify_card(&title, &line1, &line2, "Screen Time · App Limit", "Open Screen Time", ToastStyle::Wellbeing);
+                self.tray.notify_card(
+                    &title,
+                    &line1,
+                    &line2,
+                    "Screen Time · App Limit",
+                    "Open Screen Time",
+                    (ToastStyle::Wellbeing, (StudioPage::ScreenTime, None)),
+                );
             } else if app_total_val >= cap_secs {
                 let first = self.wellbeing.app_limit_100.insert(fg.app_key.clone());
                 let due_nudge = rule.action == LimitAction::Nudge
@@ -1577,9 +1724,15 @@ impl Agent {
                         let line1 = format!("Reached {} daily limit", format::duration_secs(cap_secs));
                         let line2 = format!("Total used today: {}", format::duration_secs(app_total_val));
                         let msg = format!("{line1} ({line2})");
-                        self.last_alert_target = Some((StudioPage::ScreenTime, None));
                         self.record_alert("app_limit", "crit", &title, &msg, fg.pid, app_friendly);
-                        self.tray.notify_card(&title, &line1, &line2, "Screen Time · Limit Reached", "Open Screen Time", ToastStyle::Warning);
+                        self.tray.notify_card(
+                            &title,
+                            &line1,
+                            &line2,
+                            "Screen Time · Limit Reached",
+                            "Open Screen Time",
+                            (ToastStyle::Warning, (StudioPage::ScreenTime, None)),
+                        );
                     }
                 }
             }
@@ -1640,7 +1793,10 @@ impl Agent {
                     *prior = if same_period { (prior.0+self.totals.today.0,prior.1+self.totals.today.1) } else { (0,0) };
                 }
             }
-            let _ = self.writer.send(WriteMsg::Prune { keep_days: self.cfg.keep_minutes_days });
+            let _ = self.writer.send(WriteMsg::Prune {
+                keep_days: self.cfg.keep_minutes_days,
+                context_days: self.cfg.wellbeing.context_retention_days,
+            });
             self.totals.day = self.bucket.day.clone();
             self.totals.today = (0, 0);
         }
@@ -1678,7 +1834,7 @@ impl Agent {
         let float_dark = self.pill_env_dark(true);
         let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
         let alert_active = self.alert_active_until.is_some_and(|u| u > Instant::now());
-        let screen_snap = self.wellbeing.snapshot(&self.cfg);
+        let screen_snap = self.wellbeing.snapshot(&self.cfg, self.session_locked);
         let fs_mon = active_fullscreen_monitor();
         let tbs = self.taskbars.lock().map(|g| g.clone()).unwrap_or_default();
         let target_tbs: Vec<_> = if floating {
@@ -1707,7 +1863,9 @@ impl Agent {
                 if need_rebuild {
                     self.widgets.clear();
                     for &c in &chips_list {
-                        if let Some(w) = Widget::create(true, false, None, Some(c)) {
+                        if let Some(w) =
+                            Widget::create(true, false, floating_topmost, None, Some(c))
+                        {
                             self.widgets.push(w);
                         }
                     }
@@ -1776,7 +1934,7 @@ impl Agent {
                     || self.widgets[0].chip.is_some()
                 {
                     self.widgets.clear();
-                    if let Some(w) = Widget::create(true, false, None, None) {
+                    if let Some(w) = Widget::create(true, false, floating_topmost, None, None) {
                         self.widgets.push(w);
                     }
                 }
@@ -1836,7 +1994,8 @@ impl Agent {
             if need_rebuild {
                 self.widgets.clear();
                 for &(tb_hwnd, chip) in &expected {
-                    if let Some(w) = Widget::create(false, false, Some(tb_hwnd), Some(chip)) {
+                    if let Some(w) = Widget::create(false, false, false, Some(tb_hwnd), Some(chip))
+                    {
                         self.widgets.push(w);
                     }
                 }
@@ -1910,7 +2069,7 @@ impl Agent {
             {
                 self.widgets.clear();
                 for tb in &target_tbs {
-                    if let Some(w) = Widget::create(false, false, Some(tb.hwnd), None) {
+                    if let Some(w) = Widget::create(false, false, false, Some(tb.hwnd), None) {
                         self.widgets.push(w);
                     }
                 }
@@ -1955,7 +2114,7 @@ impl Agent {
         // Gaming HUD / Performance OSD v2 (click-through, foreground-monitor anchored, DPI-scaled, custom opacity + FPS)
         if self.cfg.show_osd {
             if self.osd.as_ref().is_none_or(|o| !o.alive()) {
-                self.osd = Widget::create(true, true, None, None);
+                self.osd = Widget::create(true, true, !self.menu_open, None, None);
             }
             if let Some(osd) = self.osd.as_mut() {
                 let target_mon = active_osd_monitor_rect(fs_mon.is_some());
@@ -2008,11 +2167,6 @@ impl Agent {
 
     fn open_studio(&self, page: StudioPage, hud: bool) {
         self.open_studio_target(page, hud, None, None);
-    }
-
-    fn open_last_alert_target(&self) {
-        let (page, section) = self.last_alert_target.unwrap_or((StudioPage::Overview, None));
-        self.open_studio_target(page, false, None, section);
     }
 
     fn open_studio_target(
@@ -2200,9 +2354,52 @@ fn osd_corner_coords(area: RECT, corner: OsdCorner, w: i32, h: i32, scale: f32) 
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_APP_HISTORY_IMPORTED => { with(|a| a.load_totals()); LRESULT(0) }
-        WM_APP_TASKBAR_LAYOUT => { with(|a| a.render_all()); LRESULT(0) }
-        WM_APP_SAMPLE => { with(|a| a.receive_sample()); LRESULT(0) }
+        WM_APP_HISTORY_IMPORTED => {
+            with(|a| a.load_totals());
+            LRESULT(0)
+        }
+        WM_APP_CLEAR_HISTORY => {
+            let titles_only = wp.0 != 0;
+            let cleared = with(|a| {
+                // Commit pending records before deleting so a subsequent replay cannot
+                // bring them back, and leave data intact if storage cannot complete.
+                a.flush_bucket();
+                let (tx, rx) = mpsc::channel();
+                let cleared = a
+                    .writer
+                    .send(WriteMsg::ClearHistory {
+                        titles_only,
+                        ack: tx,
+                    })
+                    .is_ok()
+                    && rx
+                        .recv_timeout(Duration::from_secs(6))
+                        .is_ok_and(|result| result.is_ok());
+                if cleared {
+                    a.wellbeing.current_context.clear();
+                    a.wellbeing.live_windows.clear();
+                    if !titles_only {
+                        let focus_until = a.wellbeing.focus_until;
+                        let focus_total_secs = a.wellbeing.focus_total_secs;
+                        a.wellbeing = WellbeingRuntime::new(Local::now());
+                        a.wellbeing.focus_until = focus_until;
+                        a.wellbeing.focus_total_secs = focus_total_secs;
+                        a.load_totals();
+                    }
+                }
+                cleared
+            })
+            .unwrap_or(false);
+            LRESULT(cleared as isize)
+        }
+        WM_APP_TASKBAR_LAYOUT => {
+            with(|a| a.render_all());
+            LRESULT(0)
+        }
+        WM_APP_SAMPLE => {
+            with(|a| a.receive_sample());
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_TICK => {
             with(|a| a.tick());
             LRESULT(0)
@@ -2259,7 +2456,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     with(|a| a.open_studio(StudioPage::Overview, true));
                 }
                 NIN_BALLOONUSERCLICK => {
-                    with(|a| a.open_last_alert_target());
+                    with(|a| {
+                        if let Some((page, section)) = a.tray.take_balloon_target() {
+                            a.open_studio_target(page, false, None, section);
+                        }
+                    });
                 }
                 WM_CONTEXTMENU => {
                     let x = wp.0 as u16 as i16 as i32;
@@ -2368,7 +2569,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_APP_ALERT_CLICK => {
-            with(|a| a.open_last_alert_target());
+            with(|a| {
+                if let Some((page, section)) = tray::decode_alert_target(wp, lp) {
+                    a.open_studio_target(page, false, None, section);
+                }
+            });
             LRESULT(0)
         }
         WM_APP_RELOAD => {
@@ -2422,7 +2627,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_TEST_ALERT => {
             with(|a| {
-                a.last_alert_target = Some((StudioPage::Settings, Some("monitoring")));
                 let sample = a.last_sample;
                 let line1 = format!(
                     "CPU {:.0}% ({:.0}°C) · GPU {:.0}%",
@@ -2441,7 +2645,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     &line2,
                     "Diagnostics · Monitoring Preview",
                     "Open Monitoring",
-                    ToastStyle::Telemetry,
+                    (
+                        ToastStyle::Telemetry,
+                        (StudioPage::Settings, Some("monitoring")),
+                    ),
                 );
             });
             LRESULT(0)
@@ -2574,15 +2781,16 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             add_to(menu, 17, "Shortcut unavailable", None);
         }
         add_to(menu, 1, "Open Studio", None);
-        add_to(menu, 14, "Customize Pill", None);
+        add_to(menu, 14, "Open Pill Studio", None);
 
         if let Some(sub_pages) = add_sub(menu, "Go to page") {
             add_to(sub_pages, 10, "Live Monitor", None);
             add_to(sub_pages, 11, "Apps && Processes", None);
+            add_to(sub_pages, 16, "System && Health", None);
             add_to(sub_pages, 12, "Usage History", None);
             add_to(sub_pages, 18, "Screen Time", None);
             add_to(sub_pages, 13, "Network && Ping", None);
-            add_to(sub_pages, 16, "System && Health", None);
+            add_to(sub_pages, 14, "Pill Studio", None);
             add_to(sub_pages, 15, "Preferences", None);
         }
 
@@ -2592,7 +2800,7 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         } else {
             add_to(menu, 8, "Start Focus Session", None);
         }
-        add_to(menu, 4, "Pause Screen Tracking", Some(cfg.wellbeing.paused));
+        add_to(menu, 4, "Pause Screen Time Tracking", Some(cfg.wellbeing.paused));
 
         let pill_menu = add_sub(menu, "Pill quick settings").unwrap_or(menu);
         if let Some(sub_chips) = add_sub(pill_menu, "Visible metrics") {
@@ -2636,7 +2844,7 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         } else {
             add_to(pill_menu, 5, "Show on all taskbars", Some(cfg.multi_monitor == MultiMonitorMode::AllTaskbars));
         }
-        add_to(menu, 3, "Performance overlay", Some(cfg.show_osd));
+        add_to(menu, 3, "Desktop Performance Overlay", Some(cfg.show_osd));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add_to(menu, 9, "Exit OmniMeter", None);
 
@@ -2856,6 +3064,19 @@ fn main() {
         let hwnd_raw = hwnd.0 as isize;
         control::spawn_server(move |cmd| match cmd {
             ControlCommand::Ping => ControlReply::ok("pong"),
+            ControlCommand::ClearHistory { titles_only } => {
+                let result = SendMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_CLEAR_HISTORY,
+                    WPARAM(titles_only as usize),
+                    LPARAM(0),
+                );
+                if result.0 != 0 {
+                    ControlReply::ok("Cleared requested history")
+                } else {
+                    ControlReply::err("Could not confirm that history was cleared")
+                }
+            }
             ControlCommand::HistoryImported => {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_HISTORY_IMPORTED, WPARAM(0), LPARAM(0));
                 ControlReply::ok("refreshing history totals")
@@ -2912,9 +3133,9 @@ fn main() {
                 let mut edited=original.clone();
                 edited.show_osd = !edited.show_osd;
                 let msg = if edited.show_osd {
-                    "Performance overlay enabled"
+                    "Desktop Performance Overlay enabled"
                 } else {
-                    "Performance overlay disabled"
+                    "Desktop Performance Overlay disabled"
                 };
                 match config::save_changes(&original,&edited) {
                     Ok(_) => {
@@ -2988,8 +3209,37 @@ fn pick_top_cpu_app(live: &[omnimeter_ipc::shm::LiveApp]) -> Option<(u32, String
 
 #[cfg(test)]
 mod tests {
-    use super::{is_hour_in_window, pick_top_cpu_app};
+    use super::{
+        is_hour_in_window, pick_top_cpu_app, Config, LiveWindowApp, Local, WellbeingRuntime,
+    };
     use omnimeter_ipc::shm::LiveApp;
+
+    #[test]
+    fn screen_snapshot_keeps_window_titles_private_when_capture_is_off() {
+        let mut wellbeing = WellbeingRuntime::new(Local::now());
+        wellbeing.current_app_name = "Demo browser".into();
+        wellbeing.current_context = "Private title".into();
+        wellbeing.live_windows.push(LiveWindowApp {
+            app_name: "Demo browser".into(),
+            context: "Private title".into(),
+            ..Default::default()
+        });
+        let mut config = Config::default();
+
+        let snapshot = wellbeing.snapshot(&config, false);
+        assert!(snapshot.fg_context.is_empty());
+        assert!(snapshot.live_windows[0].context.is_empty());
+        assert_eq!(snapshot.live_windows[0].app_name, "Demo browser");
+
+        config.wellbeing.track_window_context = true;
+        assert_eq!(
+            wellbeing.snapshot(&config, false).fg_context,
+            "Private title"
+        );
+        let locked = wellbeing.snapshot(&config, true);
+        assert!(locked.tracking_paused);
+        assert!(locked.fg_context.is_empty() && locked.live_windows.is_empty());
+    }
 
     #[test]
     fn hour_window_wraps_overnight_cleanly() {

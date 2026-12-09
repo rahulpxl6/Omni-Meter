@@ -967,20 +967,108 @@ impl PillRenderer {
         }
     }
 
-    pub fn measure_osd(&self, s: &OsdScene, scale: f32) -> (i32, i32) {
-        let mut items = s.cfg.osd_chips.len().max(1);
+    fn osd_segments(s: &OsdScene) -> Vec<(&'static str, String, [u8; 3])> {
+        let mut segs: Vec<(&'static str, String, [u8; 3])> = Vec::new();
         if s.cfg.osd_show_fps && s.fps.is_finite() && s.fps > 0.0 {
-            items += 1;
+            let fps_col = if s.fps >= 58.0 {
+                [96, 224, 148]
+            } else if s.fps >= 30.0 {
+                [245, 184, 72]
+            } else {
+                [255, 108, 108]
+            };
+            let ft = if s.frametime_ms.is_finite() && s.frametime_ms > 0.0 {
+                format!("{:.0} · {:.1}ms", s.fps, s.frametime_ms)
+            } else {
+                format!("{:.0}", s.fps)
+            };
+            segs.push(("Present/s", ft, fps_col));
         }
-        let dip_w = (items as f32 * 96.0 + 22.0).clamp(160.0, 620.0);
-        let dip_h = 30.0f32;
-        ((dip_w * scale).ceil() as i32, (dip_h * scale).ceil() as i32)
+        for chip in &s.cfg.osd_chips {
+            match chip {
+                MetricChip::Cpu => {
+                    let val = if s.cpu_temp_c > 0.0 {
+                        format!("{:.0}% {:.0}°", s.cpu_pct.max(0.0), s.cpu_temp_c)
+                    } else {
+                        format!("{:.0}%", s.cpu_pct.max(0.0))
+                    };
+                    segs.push(("CPU", val, [238, 240, 246]));
+                }
+                MetricChip::Gpu => {
+                    let mut val = format!("{:.0}%", s.gpu_pct.max(0.0));
+                    if s.gpu_temp_c > 0.0 {
+                        val.push_str(&format!(" {:.0}°", s.gpu_temp_c));
+                    }
+                    if s.gpu_power_w > 0.5 {
+                        val.push_str(&format!(" {:.0}W", s.gpu_power_w));
+                    }
+                    segs.push(("GPU", val, [202, 166, 255]));
+                }
+                MetricChip::Ram => {
+                    let g = if s.cfg.limits.decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+                    let u = if s.ram_total_bytes > 0 { s.ram_used_bytes as f64 / g } else { 0.0 };
+                    segs.push(("RAM", format!("{u:.1}{}", if s.cfg.limits.decimal_gb { "G" } else { "Gi" }), [122, 188, 255]));
+                }
+                MetricChip::Net => {
+                    let sp = format::speed_with_base(s.down_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
+                    let up = format::speed_with_base(s.up_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
+                    segs.push(("NET", format!("↓{}{} ↑{}{}", sp.value, sp.unit.trim_end_matches("/s"), up.value, up.unit.trim_end_matches("/s")), [118, 224, 174]));
+                }
+                MetricChip::Ping => {
+                    let val = if s.ping_ms.is_finite() { format!("{:.0}ms", s.ping_ms) } else { "—".into() };
+                    segs.push(("PING", val, [245, 194, 102]));
+                }
+                MetricChip::Disk => {
+                    let sp = format::speed_with_base(s.disk_bps as f64, format::UnitMode::Bytes, format::Decimals::One, s.cfg.limits.decimal_gb);
+                    segs.push(("DSK", format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")), [122, 188, 255]));
+                }
+                MetricChip::Battery => {
+                    let val = if s.battery_pct.is_finite() { format!("{:.0}%", s.battery_pct) } else { "—".into() };
+                    segs.push(("BAT", val, [118, 224, 174]));
+                }
+                MetricChip::Focus => {
+                    let (tag, val) = if s.focus_active {
+                        ("FOC", format::countdown_secs(s.focus_remaining_secs))
+                    } else {
+                        ("TIME", format::duration_compact(s.screen_secs))
+                    };
+                    segs.push((tag, val, [238, 240, 246]));
+                }
+            }
+        }
+        segs
+    }
+
+    fn measure_osd_segments(&self, segs: &[(&'static str, String, [u8; 3])]) -> (Vec<f32>, f32) {
+        let mut widths = Vec::with_capacity(segs.len());
+        let measure_text = |text: &str, fmt: &IDWriteTextFormat, max_w: f32| -> Option<f32> {
+            let l = self.layout(text, fmt, max_w, 24.0).ok()?;
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            unsafe { l.GetMetrics(&mut tm) }.ok()?;
+            Some(tm.widthIncludingTrailingWhitespace)
+        };
+        for (tag, val, _) in segs {
+            let cw = if let Some(fmts) = self.fmts.as_ref() {
+                let tw = measure_text(tag, &fmts.inline_tag, 140.0).unwrap_or(28.0);
+                let vw = measure_text(val, &fmts.inline_val, 300.0).unwrap_or(38.0);
+                (tw + 3.5 + vw + 4.0).max(56.0)
+            } else {
+                (tag.len() as f32 * 6.5 + val.len() as f32 * 7.2 + 12.0).max(66.0)
+            };
+            widths.push(cw);
+        }
+        let gap = 10.0f32;
+        let total = 22.0 + widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+        (widths, total.clamp(150.0, 1080.0))
     }
 
     /// Renders the Gaming HUD / Performance OSD v2 overlay with optional live FPS & custom opacity.
     pub fn draw_osd(&mut self, s: &OsdScene, scale: f32) -> Result<(HDC, i32, i32)> {
         self.ensure_fonts(s.cfg)?;
-        let (w, h) = self.measure_osd(s, scale);
+        let segs = Self::osd_segments(s);
+        let (seg_ws, measured_dip_w) = self.measure_osd_segments(&segs);
+        let w = (measured_dip_w * scale).ceil() as i32;
+        let h = (30.0 * scale).ceil() as i32;
         let dc = self.ensure_surface(w, h)?;
         let rt = self.ensure_target()?;
         let Some(fmts) = self.fmts.as_ref() else {
@@ -1002,79 +1090,15 @@ impl PillRenderer {
                 brush.SetColor(&rgba([255, 255, 255], 0.14 * alpha));
                 rt.DrawRoundedRectangle(&card, &brush, 0.9, None);
 
-                let mut segs: Vec<(&'static str, String, [u8; 3])> = Vec::new();
-                if s.cfg.osd_show_fps && s.fps.is_finite() && s.fps > 0.0 {
-                    let fps_col = if s.fps >= 58.0 {
-                        [96, 224, 148]
-                    } else if s.fps >= 30.0 {
-                        [245, 184, 72]
-                    } else {
-                        [255, 108, 108]
-                    };
-                    let ft = if s.frametime_ms.is_finite() && s.frametime_ms > 0.0 {
-                        format!("{:.0} · {:.1}ms", s.fps, s.frametime_ms)
-                    } else {
-                        format!("{:.0}", s.fps)
-                    };
-                    segs.push(("Present/s", ft, fps_col));
-                }
-                for chip in &s.cfg.osd_chips {
-                    match chip {
-                        MetricChip::Cpu => {
-                            let val = if s.cpu_temp_c > 0.0 {
-                                format!("{:.0}% {:.0}°", s.cpu_pct.max(0.0), s.cpu_temp_c)
-                            } else {
-                                format!("{:.0}%", s.cpu_pct.max(0.0))
-                            };
-                            segs.push(("CPU", val, [238, 240, 246]));
-                        }
-                        MetricChip::Gpu => {
-                            let mut val = format!("{:.0}%", s.gpu_pct.max(0.0));
-                            if s.gpu_temp_c > 0.0 {
-                                val.push_str(&format!(" {:.0}°", s.gpu_temp_c));
-                            }
-                            if s.gpu_power_w > 0.5 {
-                                val.push_str(&format!(" {:.0}W", s.gpu_power_w));
-                            }
-                            segs.push(("GPU", val, [202, 166, 255]));
-                        }
-                        MetricChip::Ram => {
-                            let g = if s.cfg.limits.decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
-                            let u = if s.ram_total_bytes > 0 { s.ram_used_bytes as f64 / g } else { 0.0 };
-                            segs.push(("RAM", format!("{u:.1}{}", if s.cfg.limits.decimal_gb { "G" } else { "Gi" }), [122, 188, 255]));
-                        }
-                        MetricChip::Net => {
-                            let sp = format::speed_with_base(s.down_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
-                            let up = format::speed_with_base(s.up_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
-                            segs.push(("NET", format!("↓{}{} ↑{}{}", sp.value, sp.unit.trim_end_matches("/s"), up.value, up.unit.trim_end_matches("/s")), [118, 224, 174]));
-                        }
-                        MetricChip::Ping => {
-                            let val = if s.ping_ms.is_finite() { format!("{:.0}ms", s.ping_ms) } else { "—".into() };
-                            segs.push(("PING", val, [245, 194, 102]));
-                        }
-                        MetricChip::Disk => {
-                            let sp = format::speed_with_base(s.disk_bps as f64, format::UnitMode::Bytes, format::Decimals::One, s.cfg.limits.decimal_gb);
-                            segs.push(("DSK", format!("{}{}", sp.value, sp.unit.trim_end_matches("/s")), [122, 188, 255]));
-                        }
-                        MetricChip::Battery => {
-                            let val = if s.battery_pct.is_finite() { format!("{:.0}%", s.battery_pct) } else { "—".into() };
-                            segs.push(("BAT", val, [118, 224, 174]));
-                        }
-                        MetricChip::Focus => {
-                            let (tag, val) = if s.focus_active {
-                                ("FOC", format::countdown_secs(s.focus_remaining_secs))
-                            } else {
-                                ("TIME", format::duration_compact(s.screen_secs))
-                            };
-                            segs.push((tag, val, [238, 240, 246]));
-                        }
-                    }
-                }
+                let gap = 10.0f32;
+                let avail = (dip_w - 22.0 - gap * segs.len().saturating_sub(1) as f32).max(60.0);
+                let sum_w: f32 = seg_ws.iter().sum::<f32>().max(1.0);
+                let fit_scale = if sum_w > avail { avail / sum_w } else { 1.0 };
                 let mut x = 11.0;
-                let step_w = ((dip_w - 22.0) / segs.len().max(1) as f32).max(60.0);
-                for (tag, val, col) in segs {
-                    self.paint_inline_tag(&rt, &brush, fmts, x, 4.0, step_w - 4.0, dip_h - 8.0, tag, &val, &pal, col, None);
-                    x += step_w;
+                for ((tag, val, col), cw_raw) in segs.iter().zip(seg_ws.iter()) {
+                    let cw = (cw_raw * fit_scale).max(40.0);
+                    self.paint_inline_tag(&rt, &brush, fmts, x, 4.0, cw, dip_h - 8.0, tag, val, &pal, *col, None);
+                    x += cw + gap;
                 }
             }
             rt.EndDraw(None, None)
@@ -1252,5 +1276,47 @@ mod tests {
             };
             r.draw(&scene, w, h).expect("draw 8.5pt inline bits");
         }
+    }
+
+    #[test]
+    fn osd_all_chips_measure_and_draw_without_clipping() {
+        let mut r = PillRenderer::new().expect("create PillRenderer");
+        let cfg = Config {
+            osd_show_fps: true,
+            osd_chips: vec![
+                MetricChip::Cpu,
+                MetricChip::Gpu,
+                MetricChip::Ram,
+                MetricChip::Net,
+                MetricChip::Ping,
+                MetricChip::Disk,
+                MetricChip::Battery,
+                MetricChip::Focus,
+            ],
+            ..Default::default()
+        };
+        let scene = OsdScene {
+            cfg: &cfg,
+            fps: 120.0,
+            frametime_ms: 8.3,
+            cpu_pct: 48.0,
+            cpu_temp_c: 64.0,
+            gpu_pct: 82.0,
+            gpu_temp_c: 71.0,
+            gpu_power_w: 185.0,
+            ram_used_bytes: 18_200_000_000,
+            ram_total_bytes: 34_359_738_368,
+            disk_bps: 42_500_000.0,
+            battery_pct: 88.0,
+            down_bps: 125_000_000.0,
+            up_bps: 24_500_000.0,
+            ping_ms: 14.0,
+            screen_secs: 7_320,
+            focus_active: false,
+            focus_remaining_secs: 0,
+            dark: true,
+        };
+        let (_, w, h) = r.draw_osd(&scene, 1.25).expect("draw_osd");
+        assert!(w > 600 && h >= 36, "OSD width {w}x{h} should expand cleanly for all chips");
     }
 }

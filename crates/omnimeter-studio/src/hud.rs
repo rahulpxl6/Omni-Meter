@@ -16,7 +16,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IndexPath, Sizable, StyledExt};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     actions, div, px, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Hsla,
@@ -571,7 +571,7 @@ fn build_palette_entries(
         (
             IconName::AppWindow,
             "Toggle Website & Workspace Contexts",
-            "Switch between site/workspace grouping vs executable-only tracking",
+            "Toggle local recording of sites, workspaces, and window titles",
             site_badge,
             &["websites", "sites", "titles", "context", "privacy", "screen time"],
             PaletteAction::Message("toggle_site_ctx".into()),
@@ -923,7 +923,9 @@ fn hud_stat_chip(label: &str, value: String, dot: Option<gpui_kit::Hsla>, cx: &A
     h_flex()
         .gap_1()
         .items_center()
-        .px_2()
+        .px_1()
+        .min_w_0()
+        .whitespace_nowrap()
         .py_0p5()
         .rounded_md()
         .bg(cx.theme().background.opacity(0.55))
@@ -934,6 +936,7 @@ fn hud_stat_chip(label: &str, value: String, dot: Option<gpui_kit::Hsla>, cx: &A
         .child(
             div()
                 .text_xs()
+                .truncate()
                 .font_features(tabular_nums())
                 .font_medium()
                 .text_color(cx.theme().foreground)
@@ -958,7 +961,6 @@ fn info_cell(label: &str, value: impl Into<String>, mono: bool, cx: &App) -> Div
                 .text_xs()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
-                .truncate()
                 .map(|d| {
                     if mono {
                         d.font_family(cx.theme().mono_font_family.clone())
@@ -992,6 +994,11 @@ fn render_inspector(
                 .count()
                 .max(1);
             let has_path = !p.path.is_empty();
+            let process_present = procs.iter().any(|current| {
+                current.pid == p.pid
+                    && current.name.eq_ignore_ascii_case(&p.name)
+                    && (p.path.is_empty() || current.path.eq_ignore_ascii_case(&p.path))
+            });
             let path_disp = if has_path { p.path.clone() } else { "System / Protected Image".into() };
             let copy_text = format!("{} (PID {}) — {}", p.name, p.pid, path_disp);
             let cb_kill_all = on_cmd.clone();
@@ -1076,6 +1083,38 @@ fn render_inspector(
                     v_flex()
                         .gap_2()
                         .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Process Actions"))
+                        .when(!process_present, |panel| {
+                            panel.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().yellow.opacity(0.35))
+                                    .bg(cx.theme().yellow.opacity(0.08))
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().yellow.opacity(0.18))
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().yellow)
+                                            .child("Exited"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("This process has ended; termination controls are disabled."),
+                                    ),
+                            )
+                        })
                         .child({
                             let active_confirm = pending_kill
                                 .filter(|k| k.matches_pid(&p.name, pid))
@@ -1100,6 +1139,7 @@ fn render_inspector(
                                             .small()
                                             .icon(IconName::Zap)
                                             .label("Confirm End")
+                                            .disabled(!process_present)
                                             .on_click(move |_, w, cx| {
                                                 cb_exec(PaletteInspectCmd::ConfirmKill(target_kill.clone()), w, cx);
                                             }),
@@ -1121,12 +1161,20 @@ fn render_inspector(
                                             .danger()
                                             .small()
                                             .icon(IconName::Zap)
+                                            .disabled(!process_present)
                                             .label(if sibling_count > 1 {
                                                 format!("End Entire App ({sibling_count})")
                                             } else {
                                                 "End Task".into()
                                             })
-                                            .on_click(move |_, w, cx| cb_kill_all(PaletteInspectCmd::KillAllByName(app_name.clone()), w, cx)),
+                                            .on_click(move |_, w, cx| {
+                                                let action = if sibling_count > 1 {
+                                                    PaletteInspectCmd::KillAllByName(app_name.clone())
+                                                } else {
+                                                    PaletteInspectCmd::KillProcess { pid, tree: false }
+                                                };
+                                                cb_kill_all(action, w, cx);
+                                            }),
                                     )
                                     .when(sibling_count > 1, |row| {
                                         row.child(
@@ -1135,6 +1183,7 @@ fn render_inspector(
                                                 .small()
                                                 .icon(IconName::CircleX)
                                                 .label(format!("End PID {pid}"))
+                                                .disabled(!process_present)
                                                 .on_click(move |_, w, cx| cb_kill(PaletteInspectCmd::KillProcess { pid, tree: false }, w, cx)),
                                         )
                                     })
@@ -1143,7 +1192,8 @@ fn render_inspector(
                                             .outline()
                                             .small()
                                             .icon(IconName::Trash)
-                                            .label("Kill Tree")
+                                            .label("End process tree")
+                                            .disabled(!process_present)
                                             .on_click(move |_, w, cx| cb_tree(PaletteInspectCmd::KillProcess { pid, tree: true }, w, cx)),
                                     )
                                     .when(has_path, |row| {
@@ -1396,7 +1446,28 @@ pub(crate) fn build_palette_panel(
         .bordered(false)
         .filterable(false)
         .highlight_matches(true)
-        .placeholder("Search pages, commands, or apps (end <app>)")
+        .placeholder("Search pages, commands, apps, or services")
+        .empty(|_, _, cx| {
+            v_flex()
+                .w_full()
+                .py_6()
+                .px_4()
+                .gap_1()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child("No matching items found"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Try a page name, command, app name, service ID, PID, or `end <app>`."),
+                )
+        })
         .h_full()
         .max_h(px(data.list_max_h.max(180.0)));
     for g in groups {
@@ -1425,33 +1496,121 @@ pub(crate) fn build_palette_panel(
         .overflow_hidden()
         .child(shader_fx::top_sheen_line(cx.theme().primary))
         .child(
-            v_flex().gap_2().px_4().py_3()
-                .border_b_1().border_color(cx.theme().border).bg(cx.theme().muted)
-                .child(h_flex().justify_between().items_center().gap_2()
-                    .child(h_flex().gap_2().items_center().min_w_0()
-                        .child(brand_mark(22.0))
-                        .child(div().truncate().text_sm().font_semibold().child("Command Palette")))
-                    .child(h_flex().gap_1p5().items_center().flex_shrink_0()
-                        .child(Button::new("hud-size-cycle").outline().xsmall()
-                            .icon(IconName::SlidersHorizontal)
-                            .label(data.cfg.palette_size.label())
-                            .on_click(move |_, window, cx| size_cb(PaletteAction::CyclePaletteSize, window, cx)))
-                        .child(Button::new("hud-close-x").ghost().xsmall().icon(IconName::X)
-                            .on_click(move |_, window, cx| close_btn_cb(window, cx)))))
-                .child(h_flex().gap_1p5().items_center().flex_wrap()
-                    .child(hud_stat_chip(if fresh { "Live" } else { "Standby" }, String::new(),
-                        Some(if fresh { cx.theme().green } else { cx.theme().yellow }), cx))
-                    .child(hud_stat_chip("↓", speed(0), Some(cx.theme().chart_1), cx))
-                    .child(hud_stat_chip("↑", speed(1), Some(cx.theme().chart_2), cx))
-                    .child(hud_stat_chip("CPU", if fresh && latest.cpu_pct.is_finite() { format::percent(latest.cpu_pct) } else { "—".into() }, None, cx))
-                    .child(hud_stat_chip("RAM", if fresh && latest.memory_valid() { format!("{ram_gb:.1} {ram_unit}") } else { "—".into() }, None, cx))
-                    .when(fresh && (data.snap.screen.focus_active || data.snap.screen.today_secs > 0), |row| {
-                        if data.snap.screen.focus_active {
-                            row.child(hud_stat_chip("Focus", format::countdown_secs(data.snap.screen.focus_remaining_secs), Some(cx.theme().green), cx))
-                        } else {
-                            row.child(hud_stat_chip("Screen", format::duration_compact(data.snap.screen.today_secs), Some(cx.theme().primary), cx))
-                        }
-                    }))
+            v_flex()
+                .gap_2()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .min_w_0()
+                                .child(brand_mark(22.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Command Palette"),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new("hud-size-cycle")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::SlidersHorizontal)
+                                        .label(data.cfg.palette_size.label())
+                                        .accessibility_label(format!("Change palette size. Current size {}", data.cfg.palette_size.label()))
+                                        .on_click(move |_, window, cx| {
+                                            size_cb(PaletteAction::CyclePaletteSize, window, cx)
+                                        }),
+                                )
+                                .child(
+                                    Button::new("hud-close-x")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .accessibility_label("Close command palette")
+                                        .on_click(move |_, window, cx| close_btn_cb(window, cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .min_h(px(22.))
+                        .flex_wrap()
+                        .child(hud_stat_chip(
+                            if fresh { "Live" } else { "Standby" },
+                            String::new(),
+                            Some(if fresh {
+                                cx.theme().green
+                            } else {
+                                cx.theme().yellow
+                            }),
+                            cx,
+                        ))
+                        .child(hud_stat_chip("↓", speed(0), Some(cx.theme().chart_1), cx))
+                        .child(hud_stat_chip("↑", speed(1), Some(cx.theme().chart_2), cx))
+                        .child(hud_stat_chip(
+                            "CPU",
+                            if fresh && latest.cpu_pct.is_finite() {
+                                format::percent(latest.cpu_pct)
+                            } else {
+                                "—".into()
+                            },
+                            None,
+                            cx,
+                        ))
+                        .child(hud_stat_chip(
+                            "RAM",
+                            if fresh && latest.memory_valid() {
+                                format!("{ram_gb:.1} {ram_unit}")
+                            } else {
+                                "—".into()
+                            },
+                            None,
+                            cx,
+                        ))
+                        .when(
+                            fresh
+                                && (data.snap.screen.focus_active
+                                    || data.snap.screen.today_secs > 0),
+                            |row| {
+                                if data.snap.screen.focus_active {
+                                    row.child(hud_stat_chip(
+                                        "Focus",
+                                        format::countdown_secs(
+                                            data.snap.screen.focus_remaining_secs,
+                                        ),
+                                        Some(cx.theme().green),
+                                        cx,
+                                    ))
+                                } else {
+                                    row.child(hud_stat_chip(
+                                        "Screen",
+                                        format::duration_compact(data.snap.screen.today_secs),
+                                        Some(cx.theme().primary),
+                                        cx,
+                                    ))
+                                }
+                            },
+                        ),
+                )
                 .when_some(
                     data.pending_kill.filter(|_| data.inspect.is_none()).cloned(),
                     |panel, kill_target| {
@@ -1515,7 +1674,8 @@ pub(crate) fn build_palette_panel(
                     },
                 )
                 .when_some(data.status_msg.map(str::to_string), |panel, msg| panel.child(
-                    div().px_2().py_1().rounded_md().bg(status_fg.opacity(0.12)).text_xs().text_color(status_fg).child(msg))),
+                    gpui_kit::component::live_region::LiveRegion::new("palette-status-message", msg)
+                        .px_2().py_1().rounded_md().bg(status_fg.opacity(0.12)).text_xs().text_color(status_fg))),
         )
         .child(if let Some(target) = data.inspect {
             render_inspector(
@@ -1554,7 +1714,7 @@ pub(crate) fn build_palette_panel(
                         .min_w_0()
                         .gap_1p5()
                         .items_center()
-                        .child(Icon::new(IconName::Command).small().text_color(cx.theme().muted_foreground))
+                        .child(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground))
                         .child(
                             div()
                                 .min_w_0()
@@ -1579,7 +1739,7 @@ pub(crate) fn build_palette_panel(
                                     .gap_1p5()
                                     .items_center()
                                     .child(Kbd::new(Keystroke::parse("enter").unwrap()))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Run")),
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Open or run")),
                             )
                         })
                         .child(

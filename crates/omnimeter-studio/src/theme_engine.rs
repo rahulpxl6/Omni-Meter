@@ -12,26 +12,6 @@ use omnimeter_core::config::{CustomTheme, ThemePreset};
 use omnimeter_core::sys;
 use std::time::Duration;
 
-/// Multi-layer card depth shadow with crisp top light edge.
-pub fn card_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    if is_dark {
-        vec![
-            BoxShadow::new(px(0.), px(8.), hsla(0., 0., 0., 0.48))
-                .blur_radius(px(14.))
-                .spread_radius(px(-5.)),
-        ]
-    } else {
-        vec![
-            BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.07))
-                .blur_radius(px(8.))
-                .spread_radius(px(-2.)),
-            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.04))
-                .blur_radius(px(2.))
-                .spread_radius(px(0.)),
-        ]
-    }
-}
-
 /// Tactile raised cap shadow for interactive controls, active toggles, and pills.
 pub fn control_shadow(is_dark: bool) -> Vec<BoxShadow> {
     if is_dark {
@@ -84,7 +64,7 @@ fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
         c.sidebar_accent_foreground = hsla(0., 0., 0.98, 1.0);
         c.button_foreground = hsla(0., 0., 0.95, 1.0);
         c.button_secondary_foreground = hsla(0., 0., 0.95, 1.0);
-        c.tab_foreground = hsla(240. / 360., 0.05, 0.56, 1.0);
+        c.tab_foreground = hsla(240. / 360., 0.05, 0.76, 1.0);
         c.tab_active_foreground = hsla(0., 0., 1.0, 1.0);
         c.table_head_foreground = hsla(240. / 360., 0.06, 0.66, 1.0);
         // Raycast semantic chart & telemetry spectrum (warm coral, sage mint, amber, amethyst)
@@ -108,7 +88,7 @@ fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
         c.sidebar_accent_foreground = hsla(240. / 360., 0.08, 0.09, 1.0);
         c.button_foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
         c.button_secondary_foreground = hsla(240. / 360., 0.08, 0.10, 1.0);
-        c.tab_foreground = hsla(240. / 360., 0.06, 0.42, 1.0);
+        c.tab_foreground = hsla(240. / 360., 0.06, 0.35, 1.0);
         c.tab_active_foreground = hsla(240. / 360., 0.10, 0.06, 1.0);
         c.table_head_foreground = hsla(240. / 360., 0.06, 0.38, 1.0);
         c.blue = hsla(212. / 360., 0.90, 0.48, 1.0);
@@ -189,7 +169,7 @@ fn apply_dark_surfaces(
     c.button_primary_hover = accent.opacity(0.88);
     c.button_primary_active = accent.opacity(0.76);
     c.button_primary_foreground = accent_fg;
-    c.ring = accent.opacity(0.60);
+    c.ring = hsla(accent.h, accent.s.min(0.30), 0.88, 1.0);
     c.caret = accent;
     c.progress_bar = accent;
     c.switch = hsla(hue, sat, btn_hover_l, 1.0);
@@ -203,49 +183,97 @@ fn hsla_from_rgb(rgb: u32) -> Hsla {
     hsla(h / 360.0, s, l, 1.0)
 }
 
-fn contrast_foreground(bg: Hsla) -> Hsla {
-    let c = (1.0 - (2.0 * bg.l - 1.0).abs()) * bg.s;
-    let h_prime = bg.h.rem_euclid(1.0) * 6.0;
-    let x = c * (1.0 - (h_prime.rem_euclid(2.0) - 1.0).abs());
-    let (r1, g1, b1) = if h_prime < 1.0 {
-        (c, x, 0.0)
-    } else if h_prime < 2.0 {
-        (x, c, 0.0)
-    } else if h_prime < 3.0 {
-        (0.0, c, x)
-    } else if h_prime < 4.0 {
-        (0.0, x, c)
-    } else if h_prime < 5.0 {
-        (x, 0.0, c)
+fn hsla_to_rgba(c: Hsla) -> [f32; 4] {
+    let chrom = (1.0 - (2.0 * c.l - 1.0).abs()) * c.s;
+    let hp = c.h.rem_euclid(1.0) * 6.0;
+    let x = chrom * (1.0 - (hp.rem_euclid(2.0) - 1.0).abs());
+    let (r1, g1, b1) = if hp < 1.0 {
+        (chrom, x, 0.0)
+    } else if hp < 2.0 {
+        (x, chrom, 0.0)
+    } else if hp < 3.0 {
+        (0.0, chrom, x)
+    } else if hp < 4.0 {
+        (0.0, x, chrom)
+    } else if hp < 5.0 {
+        (x, 0.0, chrom)
     } else {
-        (c, 0.0, x)
+        (chrom, 0.0, x)
     };
-    let m = bg.l - c * 0.5;
-    let to_lin = |v: f32| {
-        let v = (v + m).clamp(0.0, 1.0);
+    let m = c.l - chrom * 0.5;
+    [
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+        c.a.clamp(0.0, 1.0),
+    ]
+}
+
+pub(crate) fn contrast_ratio_u32(fg_rgb: u32, bg_rgb: u32) -> f32 {
+    let to_rgb = |hex: u32| {
+        [
+            ((hex >> 16) & 0xFF) as f32 / 255.0,
+            ((hex >> 8) & 0xFF) as f32 / 255.0,
+            (hex & 0xFF) as f32 / 255.0,
+        ]
+    };
+    let l1 = rel_luminance(to_rgb(fg_rgb));
+    let l2 = rel_luminance(to_rgb(bg_rgb));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn rel_luminance(rgb: [f32; 3]) -> f32 {
+    let lin = |v: f32| {
         if v <= 0.04045 {
             v / 12.92
         } else {
             ((v + 0.055) / 1.055).powf(2.4)
         }
     };
-    let lum = 0.2126 * to_lin(r1) + 0.7152 * to_lin(g1) + 0.0722 * to_lin(b1);
-    if lum > 0.34 {
-        hsla(0., 0., 0.06, 1.0)
-    } else {
-        hsla(0., 0., 0.98, 1.0)
-    }
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+fn contrast_foreground(bg: Hsla) -> Hsla {
+    let [r, g, b, _] = hsla_to_rgba(bg);
+    let lum = rel_luminance([r, g, b]);
+    let dark_contrast = (lum + 0.05) / 0.05;
+    let light_contrast = 1.05 / (lum + 0.05);
+    hsla(
+        0.,
+        0.,
+        if dark_contrast >= light_contrast {
+            0.0
+        } else {
+            1.0
+        },
+        1.0,
+    )
 }
 
 fn clamp_custom_studio_accent(rgb: u32, dark: bool) -> Hsla {
     let (h, s, l) = CustomTheme::rgb_to_hsl(rgb);
-    if dark && l < 0.34 {
-        hsla(h / 360.0, s.clamp(0.45, 0.92), 0.56, 1.0)
-    } else if !dark && l > 0.64 {
-        hsla(h / 360.0, s.clamp(0.45, 0.92), 0.42, 1.0)
+    let hue = h / 360.0;
+    let sat = s.clamp(0.35, 0.92);
+    // Target >= 3.2:1 graphical contrast against card surfaces (`#FFFFFF` in light, ~0.10 L in dark).
+    let ref_lum = if dark { 0.012 } else { 1.0 };
+    let cr_for = |cand_l: f32| {
+        let [r, g, b, _] = hsla_to_rgba(hsla(hue, sat, cand_l, 1.0));
+        let lum = rel_luminance([r, g, b]);
+        let (hi, lo) = if lum >= ref_lum { (lum, ref_lum) } else { (ref_lum, lum) };
+        (hi + 0.05) / (lo + 0.05)
+    };
+    let mut adj_l = l;
+    if dark {
+        while cr_for(adj_l) < 3.4 && adj_l < 0.88 {
+            adj_l = (adj_l + 0.03).min(0.88);
+        }
     } else {
-        hsla(h / 360.0, s, l, 1.0)
+        while cr_for(adj_l) < 3.4 && adj_l > 0.14 {
+            adj_l = (adj_l - 0.03).max(0.14);
+        }
     }
+    hsla(hue, if (adj_l - l).abs() > 0.001 { sat } else { s }, adj_l, 1.0)
 }
 
 fn apply_light_surfaces(
@@ -304,7 +332,7 @@ fn apply_light_surfaces(
     c.button_primary_hover = accent.opacity(0.90);
     c.button_primary_active = accent.opacity(0.78);
     c.button_primary_foreground = accent_fg;
-    c.ring = accent.opacity(0.45);
+    c.ring = hsla(accent.h, accent.s.min(0.30), 0.20, 1.0);
     c.caret = accent;
     c.progress_bar = accent;
     c.chart_grid = hsla(hue, sat * 0.80, 0.78, 0.42);
@@ -312,6 +340,133 @@ fn apply_light_surfaces(
     c.switch_thumb = hsla(0., 0., 1.0, 1.0);
     c.slider_bar = accent;
     c.slider_thumb = hsla(0., 0., 1.0, 1.0);
+}
+
+/// Populates `ThemeColor` tokens for `preset` and `custom` without requiring a GPUI `App`.
+pub fn populate_theme_colors(
+    colors: &mut ThemeColor,
+    preset: ThemePreset,
+    custom: CustomTheme,
+    apps_dark: bool,
+) {
+    let custom = custom.sanitized();
+    let resolved = match preset {
+        ThemePreset::System => {
+            if apps_dark {
+                ThemePreset::ObsidianDither
+            } else {
+                ThemePreset::FluentLight
+            }
+        }
+        other => other,
+    };
+
+    match resolved {
+        ThemePreset::ObsidianDither => {
+            // Obsidian Ember: warm carbon charcoal + Coral Rose accent (#FF6363)
+            let coral = hsla(358. / 360., 0.88, 0.67, 1.0);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 245. / 360., 0.055, 0.046, coral, contrast_foreground(coral));
+            colors.progress_bar = coral;
+            colors.chart_1 = coral;
+            colors.chart_2 = hsla(214. / 360., 0.84, 0.66, 1.0);
+        }
+        ThemePreset::CyberHud => {
+            // Midnight Amethyst: deep violet-slate + Iris accent
+            let amethyst = hsla(262. / 360., 0.82, 0.70, 1.0);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 258. / 360., 0.075, 0.046, amethyst, contrast_foreground(amethyst));
+            colors.chart_1 = amethyst;
+            colors.chart_2 = hsla(196. / 360., 0.86, 0.64, 1.0);
+            colors.progress_bar = amethyst;
+        }
+        ThemePreset::AuroraTeal => {
+            // Aurora Teal: nocturnal abyssal teal + Emerald mint flux
+            let mint = hsla(160. / 360., 0.66, 0.52, 1.0);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 192. / 360., 0.14, 0.046, mint, contrast_foreground(mint));
+            colors.chart_1 = mint;
+            colors.chart_2 = hsla(190. / 360., 0.82, 0.60, 1.0);
+            colors.progress_bar = mint;
+        }
+        ThemePreset::CobaltDusk => {
+            // Cobalt Dusk: deep indigo slate + Cerulean pulse & mint contrast
+            let cobalt = hsla(214. / 360., 0.90, 0.65, 1.0);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 222. / 360., 0.16, 0.048, cobalt, contrast_foreground(cobalt));
+            colors.chart_1 = cobalt;
+            colors.chart_2 = hsla(164. / 360., 0.68, 0.54, 1.0);
+            colors.progress_bar = cobalt;
+        }
+        ThemePreset::FluentDark => {
+            // Carbon Monolith: pure architectural graphite + Platinum crisp CTA
+            let platinum = hsla(0., 0., 0.93, 1.0);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 240. / 360., 0.02, 0.045, platinum, contrast_foreground(platinum));
+            colors.progress_bar = hsla(214. / 360., 0.82, 0.66, 1.0);
+            colors.chart_1 = hsla(0., 0., 0.88, 1.0);
+            colors.chart_2 = hsla(214. / 360., 0.78, 0.62, 1.0);
+        }
+        ThemePreset::SolarAmber => {
+            // Solar Amber: obsidian warm charcoal + Molten Gold (#F5A623) + Sky Cyan
+            let amber = hsla_from_rgb(0xF5A623);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 32. / 360., 0.14, 0.047, amber, contrast_foreground(amber));
+            colors.chart_1 = amber;
+            colors.chart_2 = hsla_from_rgb(0x38BDF8);
+            colors.progress_bar = amber;
+        }
+        ThemePreset::CrimsonNoir => {
+            // Crimson Noir: espresso obsidian + Electric Ruby (#FB3768) + Ice Azure
+            let ruby = hsla_from_rgb(0xFB3768);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 345. / 360., 0.14, 0.047, ruby, contrast_foreground(ruby));
+            colors.chart_1 = ruby;
+            colors.chart_2 = hsla_from_rgb(0x60A5FA);
+            colors.progress_bar = ruby;
+        }
+        ThemePreset::ForestMoss => {
+            // Forest Moss: pine slate + Emerald Glow (#34D399) + Warm Marigold
+            let emerald = hsla_from_rgb(0x34D399);
+            apply_shared_semantic(colors, true);
+            apply_dark_surfaces(colors, 152. / 360., 0.16, 0.046, emerald, contrast_foreground(emerald));
+            colors.chart_1 = emerald;
+            colors.chart_2 = hsla_from_rgb(0xFBBF24);
+            colors.progress_bar = emerald;
+        }
+        ThemePreset::GlacierMist => {
+            // Glacier Mist: frosted cool slate + Royal Azure (#2563EB) + Jade Teal
+            let azure = hsla_from_rgb(0x2563EB);
+            apply_shared_semantic(colors, false);
+            apply_light_surfaces(colors, 216. / 360., 0.22, 0.945, azure, contrast_foreground(azure));
+            colors.chart_1 = azure;
+            colors.chart_2 = hsla_from_rgb(0x0D9488);
+        }
+        ThemePreset::Custom => {
+            let dark = custom.dark;
+            let (sh, ss, _) = CustomTheme::rgb_to_hsl(custom.surface_rgb);
+            let accent = clamp_custom_studio_accent(custom.accent_rgb, dark);
+            let secondary = clamp_custom_studio_accent(custom.secondary_rgb, dark);
+            let accent_fg = contrast_foreground(accent);
+            apply_shared_semantic(colors, dark);
+            if dark {
+                apply_dark_surfaces(colors, sh / 360.0, ss.min(0.28), 0.049, accent, accent_fg);
+            } else {
+                apply_light_surfaces(colors, sh / 360.0, ss.min(0.24), 0.950, accent, accent_fg);
+            }
+            colors.chart_1 = accent;
+            colors.chart_2 = secondary;
+            colors.progress_bar = accent;
+        }
+        ThemePreset::FluentLight | ThemePreset::System => {
+            // Nordic Daylight: architectural off-white + pure white elevated cards + Coral-Crimson
+            let crimson = hsla(353. / 360., 0.71, 0.43, 1.0);
+            apply_shared_semantic(colors, false);
+            apply_light_surfaces(colors, 240. / 360., 0.075, 0.955, crimson, contrast_foreground(crimson));
+            colors.chart_1 = crimson;
+            colors.chart_2 = hsla(216. / 360., 0.78, 0.52, 1.0);
+        }
+    }
 }
 
 /// Applies the selected `ThemePreset` and `CustomTheme`, typography, and motion tokens.
@@ -322,9 +477,10 @@ pub fn apply_theme(
     cx: &mut App,
 ) {
     let custom = custom.sanitized();
+    let apps_dark = sys::apps_are_dark();
     let resolved = match preset {
         ThemePreset::System => {
-            if sys::apps_are_dark() {
+            if apps_dark {
                 ThemePreset::ObsidianDither
             } else {
                 ThemePreset::FluentLight
@@ -348,113 +504,7 @@ pub fn apply_theme(
         t.motion.duration_fast = Duration::from_millis(130);
         t.motion.duration_normal = Duration::from_millis(260);
         t.motion.duration_slow = Duration::from_millis(360);
-
-        match resolved {
-            ThemePreset::ObsidianDither => {
-                // Obsidian Ember: warm carbon charcoal + Coral Rose accent (#FF6363)
-                let coral = hsla(358. / 360., 0.88, 0.67, 1.0);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 245. / 360., 0.055, 0.046, coral, contrast_foreground(coral));
-                t.colors.progress_bar = coral;
-                t.colors.chart_1 = coral;
-                t.colors.chart_2 = hsla(214. / 360., 0.84, 0.66, 1.0);
-            }
-            ThemePreset::CyberHud => {
-                // Midnight Amethyst: deep violet-slate + Iris accent
-                let amethyst = hsla(262. / 360., 0.82, 0.70, 1.0);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 258. / 360., 0.075, 0.046, amethyst, contrast_foreground(amethyst));
-                t.colors.chart_1 = amethyst;
-                t.colors.chart_2 = hsla(196. / 360., 0.86, 0.64, 1.0);
-                t.colors.progress_bar = amethyst;
-            }
-            ThemePreset::AuroraTeal => {
-                // Aurora Teal: nocturnal abyssal teal + Emerald mint flux
-                let mint = hsla(160. / 360., 0.66, 0.52, 1.0);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 192. / 360., 0.14, 0.046, mint, contrast_foreground(mint));
-                t.colors.chart_1 = mint;
-                t.colors.chart_2 = hsla(190. / 360., 0.82, 0.60, 1.0);
-                t.colors.progress_bar = mint;
-            }
-            ThemePreset::CobaltDusk => {
-                // Cobalt Dusk: deep indigo slate + Cerulean pulse & mint contrast
-                let cobalt = hsla(214. / 360., 0.90, 0.65, 1.0);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 222. / 360., 0.16, 0.048, cobalt, contrast_foreground(cobalt));
-                t.colors.chart_1 = cobalt;
-                t.colors.chart_2 = hsla(164. / 360., 0.68, 0.54, 1.0);
-                t.colors.progress_bar = cobalt;
-            }
-            ThemePreset::FluentDark => {
-                // Carbon Monolith: pure architectural graphite + Platinum crisp CTA
-                let platinum = hsla(0., 0., 0.93, 1.0);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 240. / 360., 0.02, 0.045, platinum, contrast_foreground(platinum));
-                t.colors.progress_bar = hsla(214. / 360., 0.82, 0.66, 1.0);
-                t.colors.chart_1 = hsla(0., 0., 0.88, 1.0);
-                t.colors.chart_2 = hsla(214. / 360., 0.78, 0.62, 1.0);
-            }
-            ThemePreset::SolarAmber => {
-                // Solar Amber: obsidian warm charcoal + Molten Gold (#F5A623) + Sky Cyan
-                let amber = hsla_from_rgb(0xF5A623);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 32. / 360., 0.14, 0.047, amber, contrast_foreground(amber));
-                t.colors.chart_1 = amber;
-                t.colors.chart_2 = hsla_from_rgb(0x38BDF8);
-                t.colors.progress_bar = amber;
-            }
-            ThemePreset::CrimsonNoir => {
-                // Crimson Noir: espresso obsidian + Electric Ruby (#FB3768) + Ice Azure
-                let ruby = hsla_from_rgb(0xFB3768);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 345. / 360., 0.14, 0.047, ruby, contrast_foreground(ruby));
-                t.colors.chart_1 = ruby;
-                t.colors.chart_2 = hsla_from_rgb(0x60A5FA);
-                t.colors.progress_bar = ruby;
-            }
-            ThemePreset::ForestMoss => {
-                // Forest Moss: pine slate + Emerald Glow (#34D399) + Warm Marigold
-                let emerald = hsla_from_rgb(0x34D399);
-                apply_shared_semantic(&mut t.colors, true);
-                apply_dark_surfaces(&mut t.colors, 152. / 360., 0.16, 0.046, emerald, contrast_foreground(emerald));
-                t.colors.chart_1 = emerald;
-                t.colors.chart_2 = hsla_from_rgb(0xFBBF24);
-                t.colors.progress_bar = emerald;
-            }
-            ThemePreset::GlacierMist => {
-                // Glacier Mist: frosted cool slate + Royal Azure (#2563EB) + Jade Teal
-                let azure = hsla_from_rgb(0x2563EB);
-                apply_shared_semantic(&mut t.colors, false);
-                apply_light_surfaces(&mut t.colors, 216. / 360., 0.22, 0.945, azure, contrast_foreground(azure));
-                t.colors.chart_1 = azure;
-                t.colors.chart_2 = hsla_from_rgb(0x0D9488);
-            }
-            ThemePreset::Custom => {
-                let dark = custom.dark;
-                let (sh, ss, _) = CustomTheme::rgb_to_hsl(custom.surface_rgb);
-                let accent = clamp_custom_studio_accent(custom.accent_rgb, dark);
-                let secondary = clamp_custom_studio_accent(custom.secondary_rgb, dark);
-                let accent_fg = contrast_foreground(accent);
-                apply_shared_semantic(&mut t.colors, dark);
-                if dark {
-                    apply_dark_surfaces(&mut t.colors, sh / 360.0, ss.min(0.28), 0.049, accent, accent_fg);
-                } else {
-                    apply_light_surfaces(&mut t.colors, sh / 360.0, ss.min(0.24), 0.950, accent, accent_fg);
-                }
-                t.colors.chart_1 = accent;
-                t.colors.chart_2 = secondary;
-                t.colors.progress_bar = accent;
-            }
-            ThemePreset::FluentLight | ThemePreset::System => {
-                // Nordic Daylight: architectural off-white + pure white elevated cards + Coral-Crimson
-                let crimson = hsla(353. / 360., 0.71, 0.43, 1.0);
-                apply_shared_semantic(&mut t.colors, false);
-                apply_light_surfaces(&mut t.colors, 240. / 360., 0.075, 0.955, crimson, contrast_foreground(crimson));
-                t.colors.chart_1 = crimson;
-                t.colors.chart_2 = hsla(216. / 360., 0.78, 0.52, 1.0);
-            }
-        }
+        populate_theme_colors(&mut t.colors, preset, custom, apps_dark);
     });
 }
 
@@ -625,4 +675,106 @@ pub fn theme_swatch_for(preset: ThemePreset, custom: CustomTheme) -> ThemeSwatch
         .chain(light_and_custom_swatches(custom))
         .find(|s| s.preset == preset)
         .unwrap_or_else(|| dark_theme_swatches()[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composite_over(fg: Hsla, bg_rgb: [f32; 3]) -> [f32; 3] {
+        let [r, g, b, a] = hsla_to_rgba(fg);
+        [
+            r * a + bg_rgb[0] * (1.0 - a),
+            g * a + bg_rgb[1] * (1.0 - a),
+            b * a + bg_rgb[2] * (1.0 - a),
+        ]
+    }
+
+    fn contrast(fg: Hsla, bg: Hsla, base_rgb: [f32; 3]) -> f32 {
+        let bg_rgb = composite_over(bg, base_rgb);
+        let fg_rgb = composite_over(fg, bg_rgb);
+        let l1 = rel_luminance(fg_rgb);
+        let l2 = rel_luminance(bg_rgb);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn resolved_colors(preset: ThemePreset, custom: CustomTheme, dark_sys: bool) -> ThemeColor {
+        let mut c = ThemeColor::default();
+        populate_theme_colors(&mut c, preset, custom, dark_sys);
+        c
+    }
+
+    #[test]
+    fn all_themes_and_custom_palettes_meet_wcag_contrast() {
+        let presets = [
+            (ThemePreset::ObsidianDither, true, CustomTheme::default()),
+            (ThemePreset::CyberHud, true, CustomTheme::default()),
+            (ThemePreset::AuroraTeal, true, CustomTheme::default()),
+            (ThemePreset::CobaltDusk, true, CustomTheme::default()),
+            (ThemePreset::FluentDark, true, CustomTheme::default()),
+            (ThemePreset::SolarAmber, true, CustomTheme::default()),
+            (ThemePreset::CrimsonNoir, true, CustomTheme::default()),
+            (ThemePreset::ForestMoss, true, CustomTheme::default()),
+            (ThemePreset::FluentLight, false, CustomTheme::default()),
+            (ThemePreset::GlacierMist, false, CustomTheme::default()),
+            (ThemePreset::System, true, CustomTheme::default()),
+            (ThemePreset::System, false, CustomTheme::default()),
+            (
+                ThemePreset::Custom,
+                true,
+                CustomTheme {
+                    dark: true,
+                    accent_rgb: 0x101820,
+                    secondary_rgb: 0x052E16,
+                    surface_rgb: 0x1E3A8A,
+                },
+            ),
+            (
+                ThemePreset::Custom,
+                false,
+                CustomTheme {
+                    dark: false,
+                    accent_rgb: 0xFACC15,
+                    secondary_rgb: 0x99F6E4,
+                    surface_rgb: 0xFDF2F8,
+                },
+            ),
+        ];
+
+        for (preset, dark_sys, custom) in presets {
+            let c = resolved_colors(preset, custom, dark_sys);
+            let canvas = composite_over(c.background, [0.0, 0.0, 0.0]);
+            for (name, bg) in [
+                ("background", c.background),
+                ("secondary", c.secondary),
+                ("muted", c.muted),
+                ("popover", c.popover),
+                ("sidebar", c.sidebar),
+            ] {
+                let fg_cr = contrast(c.foreground, bg, canvas);
+                assert!(fg_cr >= 4.5, "{preset:?} {name} foreground contrast {fg_cr:.2}");
+                let mut_cr = contrast(c.muted_foreground, bg, canvas);
+                assert!(mut_cr >= 4.5, "{preset:?} {name} muted_foreground contrast {mut_cr:.2}");
+                let ring_cr = contrast(c.ring, bg, canvas);
+                assert!(ring_cr >= 3.0, "{preset:?} {name} ring contrast {ring_cr:.2}");
+            }
+            let tab_cr = contrast(c.tab_foreground, c.tab_bar_segmented, canvas);
+            assert!(tab_cr >= 4.5, "{preset:?} segmented tab contrast {tab_cr:.2}");
+            let tab_act_cr = contrast(c.tab_active_foreground, c.tab_active, canvas);
+            assert!(tab_act_cr >= 4.5, "{preset:?} active tab contrast {tab_act_cr:.2}");
+            let btn_cr = contrast(c.button_primary_foreground, c.button_primary, canvas);
+            assert!(btn_cr >= 4.5, "{preset:?} primary button contrast {btn_cr:.2}");
+            for (role, color) in [
+                ("chart_1", c.chart_1),
+                ("chart_2", c.chart_2),
+                ("green", c.green),
+                ("yellow", c.yellow),
+                ("red", c.red),
+            ] {
+                let cr = contrast(color, c.secondary, canvas);
+                assert!(cr >= 3.0, "{preset:?} {role} on secondary contrast {cr:.2}");
+            }
+        }
+    }
 }
