@@ -1,0 +1,807 @@
+use super::limits::{AppLimitRule, LimitAction};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProductivityTier {
+    FocusWork,
+    Collaborative,
+    #[default]
+    Neutral,
+    Leisure,
+}
+
+impl ProductivityTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FocusWork => "Deep Focus",
+            Self::Collaborative => "Collaborative",
+            Self::Neutral => "Neutral / System",
+            Self::Leisure => "Personal & Leisure",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppCategory {
+    #[serde(alias = "work_dev")]
+    CodeDev,
+    AiResearch,
+    Creative,
+    Office,
+    Communication,
+    Social,
+    #[serde(alias = "media")]
+    Entertainment,
+    Audio,
+    Gaming,
+    Browsers,
+    Utilities,
+    #[default]
+    Other,
+}
+
+impl AppCategory {
+    pub const ALL: [Self; 12] = [
+        Self::CodeDev,
+        Self::AiResearch,
+        Self::Creative,
+        Self::Office,
+        Self::Communication,
+        Self::Social,
+        Self::Entertainment,
+        Self::Audio,
+        Self::Gaming,
+        Self::Browsers,
+        Self::Utilities,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CodeDev => "Code & Dev",
+            Self::AiResearch => "AI & Research",
+            Self::Creative => "Design & Creative",
+            Self::Office => "Docs & Office",
+            Self::Communication => "Communication",
+            Self::Social => "Social Media",
+            Self::Entertainment => "Video & Streaming",
+            Self::Audio => "Music & Audio",
+            Self::Gaming => "Gaming",
+            Self::Browsers => "Web Browsing",
+            Self::Utilities => "System & Utilities",
+            Self::Other => "Uncategorized",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::CodeDev => "code_dev",
+            Self::AiResearch => "ai_research",
+            Self::Creative => "creative",
+            Self::Office => "office",
+            Self::Communication => "communication",
+            Self::Social => "social",
+            Self::Entertainment => "entertainment",
+            Self::Audio => "audio",
+            Self::Gaming => "gaming",
+            Self::Browsers => "browsers",
+            Self::Utilities => "utilities",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn productivity_tier(self) -> ProductivityTier {
+        match self {
+            Self::CodeDev | Self::AiResearch | Self::Creative | Self::Office => ProductivityTier::FocusWork,
+            Self::Communication | Self::Browsers => ProductivityTier::Collaborative,
+            Self::Utilities | Self::Audio | Self::Other => ProductivityTier::Neutral,
+            Self::Social | Self::Entertainment | Self::Gaming => ProductivityTier::Leisure,
+        }
+    }
+
+    /// Hue in `[0.0, 1.0)` matching OmniMeter's palette accents.
+    pub fn hue(self) -> f32 {
+        match self {
+            Self::CodeDev => 214.0 / 360.0,
+            Self::AiResearch => 252.0 / 360.0,
+            Self::Creative => 294.0 / 360.0,
+            Self::Office => 198.0 / 360.0,
+            Self::Communication => 158.0 / 360.0,
+            Self::Social => 348.0 / 360.0,
+            Self::Entertainment => 326.0 / 360.0,
+            Self::Audio => 138.0 / 360.0,
+            Self::Gaming => 272.0 / 360.0,
+            Self::Browsers => 184.0 / 360.0,
+            Self::Utilities => 36.0 / 360.0,
+            Self::Other => 220.0 / 360.0,
+        }
+    }
+
+    pub fn classify(app_key: &str, name: &str) -> Self {
+        let exe = app_key.rsplit(['\\', '/']).next().unwrap_or(app_key).to_ascii_lowercase();
+        let low_name = name.to_ascii_lowercase();
+        let path_low = app_key.to_ascii_lowercase();
+
+        if matches!(
+            exe.as_str(),
+            "chrome.exe" | "msedge.exe" | "brave.exe" | "firefox.exe" | "opera.exe"
+                | "opera_gx.exe" | "vivaldi.exe" | "arc.exe" | "tor.exe" | "zen.exe"
+                | "waterfox.exe" | "librewolf.exe"
+        ) {
+            return Self::Browsers;
+        }
+        if matches!(
+            exe.as_str(),
+            "code.exe" | "cursor.exe" | "windsurf.exe" | "antigravity.exe" | "zed.exe"
+                | "devenv.exe" | "rider64.exe" | "idea64.exe" | "clion64.exe"
+                | "pycharm64.exe" | "rustrover64.exe" | "webstorm64.exe" | "goland64.exe"
+                | "datagrip64.exe" | "studio64.exe" | "sublime_text.exe" | "notepad++.exe"
+                | "nvim.exe" | "vim.exe" | "windowsterminal.exe" | "powershell.exe"
+                | "pwsh.exe" | "cmd.exe" | "wezterm-gui.exe" | "alacritty.exe" | "wt.exe"
+                | "kitty.exe" | "dbeaver.exe" | "postman.exe" | "insomnia.exe" | "bruno.exe"
+                | "docker desktop.exe" | "githubdesktop.exe" | "fork.exe" | "sourcetree.exe"
+                | "pgadmin4.exe" | "cargo.exe" | "rustc.exe" | "node.exe" | "python.exe"
+                | "python3.exe" | "go.exe" | "git.exe" | "gh.exe" | "wsl.exe" | "ubuntu.exe"
+        ) || exe.starts_with("language_server")
+            || path_low.contains("jetbrains")
+            || path_low.contains("microsoft vs code")
+            || low_name.contains("visual studio")
+            || low_name.contains("android studio")
+            || low_name.contains("docker")
+        {
+            return Self::CodeDev;
+        }
+        if matches!(
+            exe.as_str(),
+            "obsidian.exe" | "notion.exe" | "anki.exe" | "zotero.exe" | "logseq.exe"
+                | "ollama.exe" | "ollama app.exe" | "lmstudio.exe" | "lm studio.exe"
+                | "claude.exe" | "chatgpt.exe" | "codex.exe" | "perplexity.exe"
+        ) || low_name.contains("obsidian")
+            || low_name.contains("notion")
+            || low_name.contains("ollama")
+            || low_name.contains("lm studio")
+            || path_low.contains("openai.codex")
+        {
+            return Self::AiResearch;
+        }
+        if matches!(
+            exe.as_str(),
+            "figma.exe" | "canva.exe" | "blender.exe" | "unity.exe" | "godot.exe"
+                | "unrealeditor.exe" | "photoshop.exe" | "illustrator.exe" | "premiere.exe"
+                | "adobe premiere pro.exe" | "afterfx.exe" | "lightroom.exe" | "resolve.exe"
+                | "krita.exe" | "gimp-2.10.exe" | "inkscape.exe" | "obs64.exe" | "obs32.exe"
+                | "streamlabs obs.exe" | "audacity.exe" | "fl64.exe" | "capcut.exe"
+        ) || path_low.contains(r"\adobe\")
+            || low_name.contains("figma")
+            || low_name.contains("blender")
+            || low_name.contains("obs studio")
+            || low_name.contains("davinci resolve")
+            || low_name.contains("photoshop")
+        {
+            return Self::Creative;
+        }
+        if matches!(
+            exe.as_str(),
+            "winword.exe" | "excel.exe" | "powerpnt.exe" | "onenote.exe" | "msaccess.exe"
+                | "mspub.exe" | "visio.exe" | "soffice.exe" | "swriter.exe" | "scalc.exe"
+                | "acrobat.exe" | "acrord32.exe" | "sumatrapdf.exe" | "foxitpdfreader.exe"
+                | "todoist.exe" | "linear.exe"
+                | "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe"
+        ) || low_name.contains("libreoffice")
+            || low_name.contains("acrobat")
+            || path_low.contains(r"\microsoft office\")
+        {
+            return Self::Office;
+        }
+        if matches!(
+            exe.as_str(),
+            "discord.exe" | "slack.exe" | "ms-teams.exe" | "teams.exe" | "telegram.exe"
+                | "whatsapp.root.exe" | "whatsapp.exe" | "signal.exe" | "zoom.exe"
+                | "webex.exe" | "olk.exe" | "outlook.exe" | "thunderbird.exe" | "skype.exe"
+                | "hxmail.exe" | "hxcalendarappimm.exe"
+        ) || low_name.contains("whatsapp")
+            || low_name.contains("discord")
+            || low_name.contains("slack")
+            || low_name.contains("telegram")
+            || low_name.contains("microsoft teams")
+            || low_name.contains("outlook")
+        {
+            return Self::Communication;
+        }
+        if matches!(
+            exe.as_str(),
+            "spotify.exe" | "music.ui.exe" | "applemusic.exe" | "itunes.exe" | "musicbee.exe"
+                | "foobar2000.exe" | "aimp.exe" | "fxsound.exe" | "tidal.exe"
+                | "voicemeeter.exe" | "voicemeeter8.exe"
+        ) || low_name.contains("spotify")
+            || low_name.contains("apple music")
+            || low_name.contains("soundcloud")
+        {
+            return Self::Audio;
+        }
+        if matches!(
+            exe.as_str(),
+            "vlc.exe" | "mpv.exe" | "mpc-hc64.exe" | "mpc-be64.exe" | "potplayermini64.exe"
+                | "video.ui.exe" | "stremio.exe" | "plex.exe" | "netflix.exe" | "kodi.exe"
+        ) || low_name.contains("media player")
+            || low_name.contains("vlc")
+        {
+            return Self::Entertainment;
+        }
+        if matches!(
+            exe.as_str(),
+            "steam.exe" | "steamwebhelper.exe" | "epicgameslauncher.exe" | "riotclientservices.exe"
+                | "valorant.exe" | "valorant-win64-shipping.exe" | "leagueclient.exe"
+                | "minecraft.exe" | "xboxpcapp.exe" | "battle.net.exe" | "eaapp.exe"
+                | "eadesktop.exe" | "upc.exe" | "galaxyclient.exe" | "robloxplayerbeta.exe"
+                | "genshinimpact.exe" | "cs2.exe" | "gamingservices.exe" | "gamebar.exe"
+                | "gameinputrawinputproxy.exe"
+        ) || path_low.contains(r"\steamapps\")
+            || path_low.contains(r"\epic games\")
+            || path_low.contains(r"\riot games\")
+            || path_low.contains(r"\xboxgames\")
+            || path_low.contains(r"\battle.net\")
+        {
+            return Self::Gaming;
+        }
+        if matches!(
+            exe.as_str(),
+            "explorer.exe" | "taskmgr.exe" | "systemsettings.exe" | "control.exe"
+                | "regedit.exe" | "omnimeter-studio.exe" | "omnimeter.exe" | "notepad.exe"
+                | "calc.exe" | "calculatorapp.exe" | "snippingtool.exe" | "screenclippinghost.exe"
+                | "powertoys.exe" | "everything.exe" | "7zfm.exe" | "winrar.exe"
+                | "peazip.exe" | "qbittorrent.exe" | "utorrent.exe" | "idman.exe"
+                | "searchhost.exe" | "shellexperiencehost.exe" | "mmc.exe"
+                | "textinputhost.exe" | "sechealthui.exe" | "shellhost.exe"
+                | "startmenuexperiencehost.exe" | "lockapp.exe" | "hwinfo64.exe"
+                | "msi afterburner.exe" | "nvidia app.exe" | "lenovovantage.exe"
+                | "armourycrate.exe" | "logioptionsplus.exe" | "lghub.exe"
+                | "svchost.exe" | "msedgewebview2.exe" | "speedtest.exe"
+                | "omnimeter-service.exe" | "system" | "speedmeter.exe"
+                | "braveupdate.exe" | "updater.exe" | "googleupdate.exe"
+                | "taskhostw.exe" | "backgroundtaskhost.exe" | "wermgr.exe" | "rundll32.exe"
+                | "sihclient.exe" | "mousocoreworker.exe" | "usoclient.exe" | "wuauclt.exe"
+                | "tiworker.exe" | "apphostregistrationverifier.exe"
+                | "windowspackagemanagerserver.exe" | "softlandingtask.exe"
+                | "microsoftstartfeedprovider.exe" | "mpdefendercoreservice.exe"
+                | "msmpeng.exe" | "mpcmdrun.exe" | "mspcmanagerservice.exe"
+                | "mspcmanagercore.exe" | "asusverifyjwt.exe" | "asussoftwaremanager.exe"
+        ) || low_name.contains("windows security")
+            || low_name.contains("task manager")
+            || low_name.contains("powertoys")
+            || low_name.contains("nvidia")
+            || path_low.starts_with(r"c:\windows\")
+            || path_low.starts_with("pid:")
+        {
+            return Self::Utilities;
+        }
+        Self::Other
+    }
+
+    pub fn classify_context(context: &str) -> Self {
+        Self::classify_context_for_app(context, "browser.exe", "Browser")
+    }
+
+    pub fn classify_context_for_app(context: &str, app_key: &str, app_name: &str) -> Self {
+        let host = Self::classify(app_key, app_name);
+        // Dedicated desktop apps (IDE, DAW, Media Player, Game) own their workspace/document titles
+        // unless this is a general Browser or Communication/Office host.
+        if !matches!(host, Self::Browsers | Self::Other) {
+            return host;
+        }
+
+        let low = context.to_ascii_lowercase();
+        let trim_low = low.trim();
+        if trim_low == "new tab" || trim_low == "browser settings" || trim_low.is_empty() {
+            return Self::Browsers;
+        }
+
+        // Order matters: check specific compound brands ("youtube music") before "youtube".
+        if low.contains("youtube music")
+            || low.contains("music.youtube")
+            || low.contains("spotify")
+            || low.contains("apple music")
+            || low.contains("soundcloud")
+            || low.contains("tidal")
+            || low.contains("deezer")
+            || low.contains("bandcamp")
+            || low.contains("audible")
+        {
+            return Self::Audio;
+        }
+        if low.contains("youtube")
+            || low.contains("netflix")
+            || low.contains("prime video")
+            || low.contains("primevideo")
+            || low.contains("disney+")
+            || low.contains("twitch")
+            || low.contains("crunchyroll")
+            || low.contains("hianime")
+            || low.contains("ani.pm")
+            || low.contains("aniwave")
+            || low.contains("aniwatch")
+            || low.contains("animepahe")
+            || low.contains("miruro")
+            || low.contains("kotoplay")
+            || low.contains("re:anime")
+            || low.contains("anikai")
+            || low.contains("9anime")
+            || low.contains("gogoanime")
+            || low.contains("sub & dub")
+            || low.contains("hotstar")
+            || low.contains("jiocinema")
+            || low.contains("sonyliv")
+            || low.contains("hulu")
+            || low.contains("bilibili")
+            || low.contains("kick.com")
+            || low.contains("vimeo")
+            || low.contains("plex")
+            || low.contains("stremio")
+        {
+            return Self::Entertainment;
+        }
+        if low.contains("github")
+            || low.contains("gitlab")
+            || low.contains("bitbucket")
+            || low.contains("stackoverflow")
+            || low.contains("stack overflow")
+            || low.contains("localhost")
+            || low.contains("127.0.0.1")
+            || low.contains("crates.io")
+            || low.contains("npmjs")
+            || low.contains("pypi.org")
+            || low.contains("vercel")
+            || low.contains("supabase")
+            || low.contains("cloudflare")
+            || low.contains("aws")
+            || low.contains("azure")
+            || low.contains("google cloud")
+            || low.contains("firebase")
+            || low.contains("netlify")
+            || low.contains("railway")
+            || low.contains("leetcode")
+            || low.contains("codeforces")
+            || low.contains("codepen")
+            || low.contains("replit")
+            || low.contains("codesandbox")
+            || low.contains("docker")
+        {
+            return Self::CodeDev;
+        }
+        if low.contains("chatgpt")
+            || low.contains("openai")
+            || low.contains("claude")
+            || low.contains("gemini")
+            || low.contains("perplexity")
+            || low.contains("deepseek")
+            || low.contains("grok")
+            || low.contains("copilot")
+            || low.contains("v0.app")
+            || low.contains("v0 by vercel")
+            || low.contains("build full-stack web apps")
+            || low.contains("lovable")
+            || low.contains("bolt.new")
+            || low.contains("huggingface")
+            || low.contains("hugging face")
+            || low.contains("notebooklm")
+            || low.contains("poe.com")
+            || low.contains("docs.rs")
+            || low.contains("mdn")
+            || low.contains("arxiv")
+            || low.contains("wikipedia")
+            || low.contains("readthedocs")
+            || low.contains("devdocs")
+            || low.contains("w3schools")
+            || low.contains("geeksforgeeks")
+            || low.contains("hacker news")
+            || low.contains("notion")
+            || low.contains("obsidian")
+        {
+            return Self::AiResearch;
+        }
+        if low.contains("figma")
+            || low.contains("canva")
+            || low.contains("dribbble")
+            || low.contains("behance")
+            || low.contains("excalidraw")
+            || low.contains("miro")
+            || low.contains("photopea")
+            || low.contains("framer")
+        {
+            return Self::Creative;
+        }
+        if low.contains("google docs")
+            || low.contains("google sheets")
+            || low.contains("google slides")
+            || low.contains("google drive")
+            || low.contains("google calendar")
+            || low.contains("linear")
+            || low.contains("jira")
+            || low.contains("atlassian")
+            || low.contains("asana")
+            || low.contains("trello")
+            || low.contains("clickup")
+            || low.contains("todoist")
+            || low.contains("airtable")
+        {
+            return Self::Office;
+        }
+        if low.contains("whatsapp")
+            || low.contains("discord")
+            || low.contains("slack")
+            || low.contains("teams")
+            || low.contains("telegram")
+            || low.contains("gmail")
+            || low.contains("mail.google")
+            || low.contains("outlook")
+            || low.contains("proton")
+            || low.contains("zoom")
+            || low.contains("google meet")
+            || low.contains("linkedin")
+        {
+            return Self::Communication;
+        }
+        if low.contains("x / twitter")
+            || trim_low == "x"
+            || low.contains("twitter.com")
+            || low.contains("x.com")
+            || low.contains("reddit")
+            || low.contains("instagram")
+            || low.contains("facebook")
+            || low.contains("threads")
+            || low.contains("bluesky")
+            || low.contains("tiktok")
+            || low.contains("pinterest")
+        {
+            return Self::Social;
+        }
+        if low.contains("chess.com")
+            || low.contains("lichess")
+            || low.contains("itch.io")
+            || low.contains("roblox")
+            || low.contains("steampowered")
+            || low.contains("epic games")
+            || low.contains("nexus mods")
+            || low.contains("curseforge")
+        {
+            return Self::Gaming;
+        }
+
+        // Tier 3 Semantic Keyword Heuristics for unknown sites/domains
+        if low.contains("anime")
+            || low.contains("episode")
+            || low.contains("stream")
+            || low.contains("watch ")
+            || low.contains("movies")
+            || low.contains("tv series")
+        {
+            return Self::Entertainment;
+        }
+        if low.contains("music") || low.contains("podcast") || low.contains("radio") || low.contains("lyrics") {
+            return Self::Audio;
+        }
+        if low.contains("docs")
+            || low.contains("documentation")
+            || low.contains("reference")
+            || low.contains("tutorial")
+            || low.contains("wiki")
+            || low.contains("research")
+        {
+            return Self::AiResearch;
+        }
+        if low.contains("api") || low.contains("console") || low.contains("sdk") || low.contains("deploy") {
+            return Self::CodeDev;
+        }
+        if low.contains("inbox") || low.contains("chat") || low.contains("messages") || low.contains("mail") {
+            return Self::Communication;
+        }
+
+        if host == Self::Other { Self::Browsers } else { host }
+    }
+}
+
+/// Returns true for OmniMeter's own executables so Screen Time reports can exclude self-observation.
+pub fn is_self_app_exe(app_key: &str) -> bool {
+    let base = app_key
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_key)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "omnimeter-studio.exe" | "omnimeter.exe" | "omnimeter-service.exe"
+    )
+}
+
+/// Normalizes legacy and noisy browser context labels into canonical site/app names.
+pub fn canonical_context_name(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let low = t.to_ascii_lowercase();
+    if low == "x" || low == "home / x" || low == "explore / x" || low == "notifications / x" {
+        return "X / Twitter".into();
+    }
+    if low == "stream sub & dub in hd" || low.contains("kotoplay") {
+        return "KotoPlay".into();
+    }
+    if low.contains("re:anime") {
+        return "Re:ANIME".into();
+    }
+    if low.contains("miruro") {
+        return "Miruro".into();
+    }
+    if low.contains("v0.app") || low.contains("build full-stack web apps") || low.contains("v0 by vercel") {
+        return "v0.app".into();
+    }
+    if matches!(
+        low.as_str(),
+        "new tab" | "new incognito tab" | "new inprivate tab" | "new private tab" | "start page"
+    ) {
+        return "New Tab".into();
+    }
+    if matches!(low.as_str(), "untitled" | "about:blank" | "everything.more") {
+        return "Web Page".into();
+    }
+    t.to_string()
+}
+
+/// Returns true for transient Windows shell flyouts / overlays that clutter Screen Time metrics.
+pub fn is_system_overlay_exe(app_key: &str) -> bool {
+    let base = app_key
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_key)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "searchhost.exe"
+            | "searchui.exe"
+            | "shellhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "credentialuibroker.exe"
+            | "credui.exe"
+            | "applicationframehost.exe"
+            | "sihost.exe"
+            | "dwm.exe"
+            | "ctfmon.exe"
+            | "taskhostw.exe"
+            | "dllhost.exe"
+            | "conhost.exe"
+    ) || base.ends_with(".tmp")
+}
+
+/// Maps raw executable paths, PE version metadata, UWP packages, and legacy DB names to clean display names.
+pub fn app_history_identity(key: &str, file: &str, name: &str) -> (String, String) {
+    let source = if !key.is_empty() {
+        key
+    } else if !file.is_empty() {
+        file
+    } else {
+        name
+    };
+    let exe = source
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(source)
+        .to_ascii_lowercase();
+    (friendly_app_name(key, name).to_ascii_lowercase(), exe)
+}
+
+pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
+    let base = app_key
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_key)
+        .trim();
+    let base_low = base.to_ascii_lowercase();
+    let mapped = match base_low.as_str() {
+        "brave.exe" => Some("Brave Browser"),
+        "chrome.exe" => Some("Google Chrome"),
+        "msedge.exe" => Some("Microsoft Edge"),
+        "firefox.exe" => Some("Firefox"),
+        "opera.exe" => Some("Opera"),
+        "opera_gx.exe" => Some("Opera GX"),
+        "vivaldi.exe" => Some("Vivaldi"),
+        "arc.exe" => Some("Arc"),
+        "zen.exe" => Some("Zen Browser"),
+        "code.exe" => Some("VS Code"),
+        "cursor.exe" => Some("Cursor"),
+        "antigravity.exe" => Some("Antigravity"),
+        "windsurf.exe" => Some("Windsurf"),
+        "zed.exe" => Some("Zed"),
+        "devenv.exe" => Some("Visual Studio"),
+        "studio64.exe" => Some("Android Studio"),
+        "windowsterminal.exe" | "wt.exe" => Some("Windows Terminal"),
+        "powershell.exe" | "pwsh.exe" => Some("PowerShell"),
+        "cargo.exe" => Some("Cargo"),
+        "rustc.exe" => Some("Rust Compiler"),
+        "python.exe" | "python3.exe" => Some("Python"),
+        "node.exe" => Some("Node.js"),
+        "docker desktop.exe" => Some("Docker Desktop"),
+        "postman.exe" => Some("Postman"),
+        "dbeaver.exe" => Some("DBeaver"),
+        "figma.exe" => Some("Figma"),
+        "canva.exe" => Some("Canva"),
+        "blender.exe" => Some("Blender"),
+        "obs64.exe" | "obs32.exe" => Some("OBS Studio"),
+        "obsidian.exe" => Some("Obsidian"),
+        "notion.exe" => Some("Notion"),
+        "ollama.exe" | "ollama app.exe" => Some("Ollama"),
+        "lmstudio.exe" | "lm studio.exe" => Some("LM Studio"),
+        "claude.exe" => Some("Claude"),
+        "chatgpt.exe" => Some("ChatGPT"),
+        "codex.exe" => Some("OpenAI Codex"),
+        "explorer.exe" => Some("File Explorer"),
+        "taskmgr.exe" => Some("Task Manager"),
+        "systemsettings.exe" => Some("Windows Settings"),
+        "searchhost.exe" => Some("Windows Search"),
+        "shellhost.exe" | "shellexperiencehost.exe" => Some("Windows Shell"),
+        "startmenuexperiencehost.exe" => Some("Start Menu"),
+        "sechealthui.exe" => Some("Windows Security"),
+        "snippingtool.exe" => Some("Snipping Tool"),
+        "powertoys.exe" => Some("PowerToys"),
+        "everything.exe" => Some("Everything"),
+        "7zfm.exe" => Some("7-Zip"),
+        "winrar.exe" => Some("WinRAR"),
+        "qbittorrent.exe" => Some("qBittorrent"),
+        "notepad.exe" => Some("Notepad"),
+        "notepad++.exe" => Some("Notepad++"),
+        "calc.exe" | "calculatorapp.exe" => Some("Calculator"),
+        "fxsound.exe" => Some("FxSound"),
+        "mmc.exe" => Some("Management Console"),
+        "whatsapp.root.exe" | "whatsapp.exe" => Some("WhatsApp"),
+        "discord.exe" => Some("Discord"),
+        "telegram.exe" => Some("Telegram"),
+        "slack.exe" => Some("Slack"),
+        "ms-teams.exe" | "teams.exe" => Some("Microsoft Teams"),
+        "zoom.exe" => Some("Zoom"),
+        "olk.exe" | "outlook.exe" => Some("Outlook"),
+        "thunderbird.exe" => Some("Thunderbird"),
+        "spotify.exe" => Some("Spotify"),
+        "applemusic.exe" | "music.ui.exe" => Some("Apple Music"),
+        "vlc.exe" => Some("VLC Media Player"),
+        "mpv.exe" => Some("mpv"),
+        "mpc-hc64.exe" => Some("MPC-HC"),
+        "omnimeter-studio.exe" => Some("OmniMeter Studio"),
+        "omnimeter.exe" => Some("OmniMeter Agent"),
+        "omnimeter-service.exe" => Some("OmniMeter Telemetry Service"),
+        "svchost.exe" => Some("Windows Service Host"),
+        "system" => Some("Windows Kernel & System"),
+        "msedgewebview2.exe" => Some("Edge WebView2"),
+        "speedtest.exe" => Some("Speedtest CLI"),
+        "language_server.exe" | "language_server_windows_x64.exe" => Some("Language Server"),
+        "winword.exe" => Some("Microsoft Word"),
+        "excel.exe" => Some("Microsoft Excel"),
+        "powerpnt.exe" => Some("PowerPoint"),
+        "onenote.exe" => Some("OneNote"),
+        "acrobat.exe" | "acrord32.exe" => Some("Adobe Acrobat"),
+        "steam.exe" | "steamwebhelper.exe" => Some("Steam"),
+        "epicgameslauncher.exe" => Some("Epic Games"),
+        "riotclientservices.exe" => Some("Riot Client"),
+        "gamingservices.exe" => Some("Microsoft Gaming Services"),
+        "gamebar.exe" => Some("Xbox Game Bar"),
+        "gameinputrawinputproxy.exe" => Some("GameInput Service"),
+        "braveupdate.exe" => Some("Brave Updater"),
+        "updater.exe" | "googleupdate.exe" => Some("Google Updater"),
+        "taskhostw.exe" => Some("Windows Task Host"),
+        "backgroundtaskhost.exe" => Some("Windows Background Task"),
+        "wermgr.exe" => Some("Windows Error Reporting"),
+        "rundll32.exe" => Some("Windows Host Process"),
+        "sihclient.exe" | "mousocoreworker.exe" | "usoclient.exe" | "wuauclt.exe" | "tiworker.exe" => Some("Windows Update"),
+        "microsoftstartfeedprovider.exe" => Some("Windows News & Feeds"),
+        "windowspackagemanagerserver.exe" => Some("Windows Package Manager"),
+        "apphostregistrationverifier.exe" => Some("App Registration Verifier"),
+        "softlandingtask.exe" => Some("Windows Experience Helper"),
+        "msmpeng.exe" => Some("Microsoft Defender"),
+        "mpdefendercoreservice.exe" => Some("Microsoft Defender Core"),
+        "mpcmdrun.exe" => Some("Microsoft Defender CLI"),
+        "mspcmanagerservice.exe" | "mspcmanagercore.exe" => Some("Microsoft PC Manager"),
+        "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe" => Some("Microsoft Office"),
+        "asusverifyjwt.exe" | "asussoftwaremanager.exe" => Some("ASUS System Service"),
+        "speedmeter.exe" => Some("SpeedMeter"),
+        _ if base_low.starts_with("pid:") => Some("Transient System Process"),
+        _ => None,
+    };
+    if let Some(name) = mapped {
+        return name.to_string();
+    }
+    if let Some(pe_name) = crate::sys::pe_friendly_app_name(app_key) {
+        return pe_name;
+    }
+    let fb = fallback_name.trim();
+    if !fb.is_empty()
+        && !fb.to_ascii_lowercase().ends_with(".exe")
+        && !fb.eq_ignore_ascii_case(&base_low)
+        && !fb.eq_ignore_ascii_case(base_low.strip_suffix(".exe").unwrap_or(&base_low))
+    {
+        return fb.to_string();
+    }
+    let candidate = if !base.is_empty() { base } else { fb };
+    crate::sys::humanize_exe_stem(candidate)
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WellbeingConfig {
+    pub enabled: bool,
+    pub paused: bool,
+    pub track_window_context: bool,
+    #[serde(default)]
+    pub context_retention_days: Option<u32>,
+    pub track_background_states: bool,
+    pub ignore_os_shell_overlays: bool,
+    pub exclude_self_app: bool,
+    pub smart_context_categories: bool,
+    pub idle_threshold_secs: u32,
+    pub count_media_while_idle: bool,
+    pub focus_minutes: u32,
+    pub eye_rest_interval_mins: u32,
+    pub bedtime_enabled: bool,
+    pub bedtime_start_hour: u8,
+    pub bedtime_end_hour: u8,
+    pub daily_screen_limit_mins: u32,
+    pub daily_limit_action: LimitAction,
+    pub app_limits: BTreeMap<String, AppLimitRule>,
+    pub category_overrides: BTreeMap<String, AppCategory>,
+    pub context_overrides: BTreeMap<String, AppCategory>,
+}
+
+impl Default for WellbeingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paused: false,
+            track_window_context: false,
+            context_retention_days: Some(30),
+            track_background_states: true,
+            ignore_os_shell_overlays: true,
+            exclude_self_app: true,
+            smart_context_categories: true,
+            idle_threshold_secs: 120,
+            count_media_while_idle: true,
+            focus_minutes: 25,
+            eye_rest_interval_mins: 20,
+            bedtime_enabled: false,
+            bedtime_start_hour: 23,
+            bedtime_end_hour: 7,
+            daily_screen_limit_mins: 0,
+            daily_limit_action: LimitAction::Notify,
+            app_limits: BTreeMap::new(),
+            category_overrides: BTreeMap::new(),
+            context_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl WellbeingConfig {
+    pub fn category_for(&self, app_key: &str, name: &str) -> AppCategory {
+        self.category_overrides
+            .get(&app_key.to_ascii_lowercase())
+            .copied()
+            .unwrap_or_else(|| AppCategory::classify(app_key, name))
+    }
+
+    pub fn category_for_context(&self, context: &str, app_key: &str, app_name: &str) -> AppCategory {
+        let k = context.trim().to_ascii_lowercase();
+        if !k.is_empty() {
+            if let Some(&override_cat) = self.context_overrides.get(&k) {
+                return override_cat;
+            }
+        }
+        AppCategory::classify_context_for_app(context, app_key, app_name)
+    }
+
+    pub fn app_limit_for(&self, app_key: &str) -> Option<&AppLimitRule> {
+        self.app_limits
+            .get(&app_key.to_ascii_lowercase())
+            .filter(|r| r.daily_mins > 0)
+    }
+}
+

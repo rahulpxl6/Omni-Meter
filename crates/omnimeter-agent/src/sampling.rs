@@ -166,7 +166,7 @@ impl Sampler {
                     }
 
                     let net_r = if demo {
-                        super::demo_reading(tick)
+                        crate::scene::demo_reading(tick)
                     } else {
                         net.sample(&cfg.connection)
                     };

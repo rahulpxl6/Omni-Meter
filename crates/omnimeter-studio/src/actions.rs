@@ -1,0 +1,1492 @@
+use crate::brand::{self, tabular_nums};
+use crate::loaders::query_hour_apps;
+use crate::shell::{
+    hwnd_is_hidden_or_minimized,
+    window_restore_rect,
+};
+use crate::{
+    config_file_mtime, hairline_panel, is_telemetry_service_running, manage_service_elevated,
+    meta_chip, page_spacing, pages, start_service_elevated, theme_engine, ActivityTabMode,
+    AppSortCol, HistScale, NavReturn, OmniStudio,
+    PinnedSpike, SocketFilter, STUDIO_CONTENT_MAX,
+};
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::table::ColumnSort;
+use gpui_kit::component::{h_flex, ActiveTheme, Sizable, StyledExt};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    div, px, AnyElement, App, ClipboardItem, Context, Focusable, IntoElement, ParentElement, Styled, Window,
+};
+use omnimeter_core::config::{self, Config, MB};
+use omnimeter_core::format;
+use omnimeter_ipc::control::{self, ControlCommand, StudioNavRequest};
+use omnimeter_ipc::shm::StudioPage;
+use omnimeter_sensors::network::{self};
+use omnimeter_sensors::processes::summarize_self_cost;
+use omnimeter_sensors::sockets::{self};
+use omnimeter_storage::{self as tsdb};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+impl OmniStudio {
+    pub(crate) fn launch_agent(&mut self) {
+        let launch = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe.with_file_name("omnimeter.exe"))
+                .arg("--background")
+                .spawn()
+        });
+        self.status_is_err = launch.is_err();
+        self.status_toast = Some(match launch {
+            Ok(_) => "Background agent started".into(),
+            Err(e) => format!("Could not start the agent: {e}"),
+        });
+    }
+
+    pub(crate) fn trigger_service_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        if self.service_busy {
+            return;
+        }
+        self.service_busy = true;
+        self.status_is_err = false;
+        self.status_toast = Some(match action {
+            "start" => "Starting telemetry service...".into(),
+            "uninstall" => "Removing telemetry service...".into(),
+            _ => "Installing telemetry service...".into(),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (res, inst, run) = cx
+                .background_spawn(async move {
+                    let res = match action {
+                        "start" => start_service_elevated(),
+                        "uninstall" => manage_service_elevated(false),
+                        _ => manage_service_elevated(true),
+                    };
+                    let (inst, run) = is_telemetry_service_running();
+                    (res, inst, run)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.service_busy = false;
+                this.svc_installed = inst;
+                this.svc_running = run;
+                this.status_is_err = res.is_err();
+                this.status_toast = Some(match res {
+                    Ok(()) => match action {
+                        "start" => "Telemetry Service started".into(),
+                        "uninstall" => "Telemetry Service removed".into(),
+                        _ => "Telemetry Service installed".into(),
+                    },
+                    Err(e) => e,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_system_theme(&mut self, cx: &mut Context<Self>) {
+        let sys_dark = omnimeter_core::sys::apps_are_dark();
+        if sys_dark == self.last_system_dark {
+            return;
+        }
+        self.last_system_dark = sys_dark;
+        if self.cfg.theme == config::ThemePreset::System {
+            self.designer_preview_dark = sys_dark;
+            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, None, cx);
+            self.pending_theme_window_sync = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_config_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(disk_mtime) = config_file_mtime() else { return };
+        if self.cfg_mtime == Some(disk_mtime) {
+            return;
+        }
+        self.cfg_mtime = Some(disk_mtime);
+        let next = config::load();
+        let theme_changed =
+            next.theme != self.cfg.theme || next.custom_theme != self.cfg.custom_theme;
+        let ping_changed = next.ping_target != self.cfg.ping_target;
+        let previous=self.cfg.clone();
+        self.saved_cfg = next.clone();
+        self.cfg = next;
+        self.refresh_config_dependents(&previous,cx);
+        if theme_changed {
+            self.last_system_dark = omnimeter_core::sys::apps_are_dark();
+            self.designer_preview_dark = self
+                .cfg
+                .theme
+                .is_dark_with(self.last_system_dark, self.cfg.custom_theme.dark);
+            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, None, cx);
+            self.pending_theme_window_sync = true;
+        }
+        if ping_changed {
+            self.pending_ping_sync = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn scan_battery_env(&mut self) {
+        self.battery_env = omnimeter_sensors::battery_advisor::probe_battery_environment(&self.snap.specs);
+    }
+
+    pub(crate) fn scan_battery_env_async(&self, cx: &mut Context<Self>) {
+        let specs = self.snap.specs.clone();
+        cx.spawn(async move |this, cx| {
+            let env = cx
+                .background_spawn(async move {
+                    omnimeter_sensors::battery_advisor::probe_battery_environment(&specs)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.battery_env = env;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_service_status_async(&mut self, cx: &mut Context<Self>) {
+        if self.svc_check_busy {
+            return;
+        }
+        self.svc_check_busy = true;
+        cx.spawn(async move |this, cx| {
+            let (inst, run) = cx.background_spawn(async { is_telemetry_service_running() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.svc_check_busy = false;
+                this.svc_installed = inst;
+                this.svc_running = run;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_config_dependents(&mut self, previous: &Config, cx: &mut Context<Self>) {
+        if previous.limits != self.cfg.limits {
+            self.quota_checked = None;
+            if self.settings_section == pages::SettingsSection::Quotas { self.refresh_quota_usage(); }
+        }
+        let scope_changed = previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
+        if scope_changed || previous.clock_format != self.cfg.clock_format {
+            self.rebuild_live_points();
+        }
+        if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history { self.reload_history(); }
+        if previous.theme != self.cfg.theme || previous.custom_theme != self.cfg.custom_theme {
+            self.designer_preview_dark = self
+                .cfg
+                .theme
+                .is_dark_with(omnimeter_core::sys::apps_are_dark(), self.cfg.custom_theme.dark);
+        }
+        self.activity_table.update(cx, |table,cx| {
+            let data=table.delegate_mut();
+            data.unit=self.cfg.unit;
+            data.decimals=self.cfg.decimals;
+            data.decimal_gb=self.cfg.limits.decimal_gb;
+            if scope_changed { data.measured_pids.clear(); }
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn sync_custom_theme_widgets(
+        &mut self,
+        custom: config::CustomTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let custom = custom.sanitized();
+        self.applied_custom_theme = custom;
+        let (acc_h, _, _) = config::CustomTheme::rgb_to_hsl(custom.accent_rgb);
+        let (sec_h, _, _) = config::CustomTheme::rgb_to_hsl(custom.secondary_rgb);
+        self.custom_accent_hue_slider
+            .update(cx, |s, cx| s.set_value(acc_h.round().clamp(0., 359.), window, cx));
+        self.custom_secondary_hue_slider
+            .update(cx, |s, cx| s.set_value(sec_h.round().clamp(0., 359.), window, cx));
+        if !self.custom_accent_hex.focus_handle(cx).is_focused(window) {
+            let hex = config::CustomTheme::format_hex(custom.accent_rgb);
+            self.custom_accent_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+        }
+        if !self.custom_secondary_hex.focus_handle(cx).is_focused(window) {
+            let hex = config::CustomTheme::format_hex(custom.secondary_rgb);
+            self.custom_secondary_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+        }
+        if !self.custom_surface_hex.focus_handle(cx).is_focused(window) {
+            let hex = config::CustomTheme::format_hex(custom.surface_rgb);
+            self.custom_surface_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+        }
+    }
+
+    pub(crate) fn preview_custom_theme_live(
+        &mut self,
+        next: config::CustomTheme,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = next.sanitized();
+        self.cfg.theme = config::ThemePreset::Custom;
+        self.cfg.custom_theme = next;
+        self.designer_preview_dark = next.dark;
+        self.sync_custom_theme_widgets(next, window, cx);
+        if persist {
+            self.save_and_apply(window, cx);
+        } else {
+            theme_engine::apply_theme(config::ThemePreset::Custom, next, Some(window), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match config::save_changes(&self.saved_cfg,&self.cfg) {
+            Ok(merged) => {
+                let previous=self.saved_cfg.clone();
+                self.cfg=merged;
+                self.saved_cfg=self.cfg.clone();
+                self.cfg_mtime=config_file_mtime();
+                self.refresh_config_dependents(&previous,cx);
+                if self.cfg.start_with_windows != previous.start_with_windows {
+                    omnimeter_core::sys::set_autostart(self.cfg.start_with_windows);
+                }
+                self.status_is_err = false;
+                theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
+                cx.spawn(async move |this, cx| {
+                    let ok = cx
+                        .background_spawn(async {
+                            control::send_command(&ControlCommand::ReloadConfig {
+                                history_changed: false,
+                            })
+                            .is_ok_and(|r| r.ok)
+                        })
+                        .await;
+                    if !ok {
+                        let _ = this.update(cx, |this, cx| {
+                            this.status_is_err = false;
+                            this.status_toast = Some(
+                                "Settings saved. The agent will load them when it is available."
+                                    .into(),
+                            );
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(e) => {
+                let edited=self.cfg.clone();
+                self.cfg=self.saved_cfg.clone();
+                self.refresh_config_dependents(&edited,cx);
+                theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
+                self.status_is_err=true;
+                self.status_toast=Some(format!("Settings were not saved: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_alert_events_async(&mut self, cx: &mut Context<Self>) {
+        self.alert_events_loaded = true;
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_spawn(async {
+                    tsdb::open_readonly(&config::db_path())
+                        .map(|db| tsdb::recent_alert_events(&db, 25))
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.alert_events = rows;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_alert_events_async(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async {
+                    tsdb::open_writer(&config::db_path())
+                        .and_then(|db| tsdb::clear_alert_events(&db))
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.alert_events.clear();
+                        this.status_is_err = false;
+                        this.status_toast = Some("Alert event timeline cleared".into());
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Failed clearing alert events: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn check_version_status_async(&mut self, cx: &mut Context<Self>) {
+        if self.update_check_busy {
+            return;
+        }
+        self.update_check_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ver = env!("CARGO_PKG_VERSION");
+            let svc_ok = cx
+                .background_spawn(async { is_telemetry_service_running() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_check_busy = false;
+                this.update_check_status = Some(format!(
+                    "Running OmniMeter v{ver} (x64 Release) · Service: {}",
+                    if svc_ok.1 { "running" } else if svc_ok.0 { "installed" } else { "not installed" }
+                ));
+                this.status_is_err = false;
+                this.status_toast = Some(format!("Read local status for OmniMeter v{ver}"));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn validate_probe_host(raw: &str) -> Result<String, &'static str> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("Enter an IPv4/IPv6 address or hostname.");
+        }
+        if s.contains("://") || s.contains('/') || s.chars().any(char::is_whitespace) {
+            return Err("Enter a bare IP address or hostname without spaces or URL schemes.");
+        }
+        if s.parse::<std::net::IpAddr>().is_ok() {
+            return Ok(s.to_string());
+        }
+        let host = s.strip_suffix('.').unwrap_or(s);
+        let valid_host = !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|lbl| {
+                !lbl.is_empty()
+                    && lbl.len() <= 63
+                    && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !lbl.starts_with('-')
+                    && !lbl.ends_with('-')
+            });
+        if valid_host {
+            Ok(s.to_string())
+        } else {
+            Err("Invalid target format. Use an IP address (e.g. 1.1.1.1) or hostname (e.g. cloudflare.com).")
+        }
+    }
+
+    pub(crate) fn apply_ping_target(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match Self::validate_probe_host(target) {
+            Ok(valid) => {
+                self.ping_error = None;
+                self.cfg.ping_target = valid.clone();
+                self.ping_input.update(cx, |s, cx| s.set_value(valid, window, cx));
+                self.save_and_apply(window, cx);
+            }
+            Err(msg) => {
+                self.ping_error = Some(format!(
+                    "{msg} Keeping active probe target {}.",
+                    self.cfg.ping_target
+                ));
+                self.status_is_err = true;
+                self.status_toast = Some(msg.into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn run_traceroute_async(&mut self, host: String, cx: &mut Context<Self>) {
+        let host = match Self::validate_probe_host(&host) {
+            Ok(h) => h,
+            Err(msg) => {
+                self.trace_error = Some(msg.into());
+                cx.notify();
+                return;
+            }
+        };
+        if self.trace_busy {
+            return;
+        }
+        self.trace_busy = true;
+        self.trace_target_ran = host.clone();
+        self.trace_error = None;
+        self.trace_hops.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { omnimeter_sensors::probe::traceroute(&host, 20) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.trace_busy = false;
+                match res {
+                    Ok(hops) => {
+                        this.trace_hops = hops;
+                        this.trace_error = None;
+                    }
+                    Err(e) => {
+                        this.trace_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_dns_lookup_async(&mut self, host: String, cx: &mut Context<Self>) {
+        let host = match Self::validate_probe_host(&host) {
+            Ok(h) => h,
+            Err(msg) => {
+                self.dns_error = Some(msg.into());
+                cx.notify();
+                return;
+            }
+        };
+        if self.dns_busy {
+            return;
+        }
+        self.dns_busy = true;
+        self.dns_error = None;
+        self.dns_result = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let host_res = host.clone();
+            let res = cx
+                .background_spawn(async move { omnimeter_sensors::sockets::dns_lookup_timed(&host) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.dns_busy = false;
+                match res {
+                    Ok((ips, ms)) => {
+                        this.dns_result = Some((host_res, ips, ms));
+                        this.dns_error = None;
+                    }
+                    Err(e) => {
+                        this.dns_error = Some(format!("{host_res}: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.diagnostics_busy { return; }
+        self.diagnostics_busy = true;
+        let apps = self.snap.apps.clone();
+        cx.spawn(async move |this, cx| {
+            let (sockets, adapters, names) = cx.background_spawn(async move {
+                let sockets = sockets::list_all_sockets();
+                let adapters = network::list_adapters();
+                let mut names = HashMap::new();
+                for a in &apps {
+                    let base = a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key);
+                    if !base.is_empty() {
+                        names.insert(a.pid, base.to_string());
+                    }
+                }
+                for s in &sockets {
+                    if names.contains_key(&s.pid) {
+                        continue;
+                    }
+                    if s.pid == 0 {
+                        names.insert(0, "No process owner".into());
+                        continue;
+                    }
+                    if s.pid == 4 {
+                        names.insert(4, "System".into());
+                        continue;
+                    }
+                    unsafe {
+                        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, s.pid) {
+                            let mut buf = [0u16; 260];
+                            let mut len = buf.len() as u32;
+                            let ok = QueryFullProcessImageNameW(
+                                h,
+                                PROCESS_NAME_WIN32,
+                                PWSTR(buf.as_mut_ptr()),
+                                &mut len,
+                            )
+                            .is_ok();
+                            let _ = CloseHandle(h);
+                            if ok && len > 0 {
+                                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                                let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+                                if !base.is_empty() {
+                                    names.insert(s.pid, base.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                (sockets, adapters, names)
+            }).await;
+            let _ = this.update(cx, |this,cx| {
+                this.sockets = sockets;
+                this.adapters = adapters;
+                this.pid_names = names;
+                this.diagnostics_busy = false;
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn jump_to_activity_app(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let from_label = match self.page {
+            StudioPage::History => "Usage History",
+            StudioPage::ScreenTime => "Screen Time",
+            StudioPage::Diagnostics => "Network & Ping",
+            _ => "Previous View",
+        };
+        self.push_nav_return(from_label, cx);
+        let q = query.trim().to_string();
+        self.activity_mode = ActivityTabMode::AllProcesses;
+        self.selected_pid = None;
+        self.selected_service = None;
+        self.selected_app_group = None;
+        self.activity_search.update(cx, |inp, cx| inp.set_value(q.clone(), window, cx));
+        self.activity_table.update(cx, |t, cx| {
+            t.clear_selection(cx);
+            t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
+            t.delegate_mut().set_filter(q);
+            t.refresh(cx);
+        });
+        self.navigate_to_page(StudioPage::Activity, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn jump_to_diagnostics_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_nav_return("Apps & Processes", cx);
+        self.socket_filter = SocketFilter::All;
+        self.selected_socket = None;
+        self.socket_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
+        self.navigate_to_page(StudioPage::Diagnostics, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_activity_sorted(&mut self, sort_col: AppSortCol, cx: &mut Context<Self>) {
+        self.push_nav_return("Live Monitor", cx);
+        self.activity_mode = ActivityTabMode::AllProcesses;
+        self.selected_pid = None;
+        self.selected_service = None;
+        self.selected_app_group = None;
+        let procs = self.proc_snapshot.clone();
+        let groups = self.app_groups.clone();
+        let svcs = self.svc_snapshot.clone();
+        self.activity_table.update(cx, |t, cx| {
+            t.clear_selection(cx);
+            let d = t.delegate_mut();
+            d.set_mode(ActivityTabMode::AllProcesses);
+            d.set_sort(sort_col, ColumnSort::Descending);
+            d.set_data(procs, groups, svcs);
+            t.refresh(cx);
+        });
+        self.navigate_to_page(StudioPage::Activity, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_live_pause(&mut self, cx: &mut Context<Self>) {
+        self.live_paused = !self.live_paused;
+        if !self.live_paused {
+            if self.live_window_secs > 60 {
+                self.maybe_reload_recent_minutes(false);
+            }
+            self.rebuild_live_points();
+            self.live_points_dirty = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_activity_pause(&mut self, cx: &mut Context<Self>) {
+        self.activity_paused = !self.activity_paused;
+        if !self.activity_paused {
+            self.refresh_activity_snapshot(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_history_day(&mut self, date: NaiveDate, cx: &mut Context<Self>) {
+        if date > Local::now().date_naive() {
+            return;
+        }
+        self.hist_anchor = date;
+        self.hist_scale = HistScale::Day;
+        self.hist_pinned_hour = None;
+        self.hist_hour_apps.clear();
+        self.hist_selected_app = None;
+        self.hist_app_series.clear();
+        self.hist_apps_scroll.reset();
+        self.reload_history_async(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_history_bar_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.hist_rows.get(ix).cloned() else {
+            return;
+        };
+        match self.hist_scale {
+            HistScale::Day => {
+                let tail = row.key.split_whitespace().last().unwrap_or(&row.key);
+                if let Ok(hr) = tail.parse::<u32>() {
+                    if self.hist_pinned_hour == Some(hr) {
+                        self.hist_pinned_hour = None;
+                        self.hist_hour_apps.clear();
+                    } else {
+                        self.hist_pinned_hour = Some(hr);
+                        self.load_hour_apps_async(self.hist_anchor, hr, cx);
+                    }
+                    self.hist_apps_scroll.reset();
+                    cx.notify();
+                }
+            }
+            HistScale::Month => {
+                if let Ok(d) = NaiveDate::parse_from_str(&row.key, "%Y-%m-%d") {
+                    self.select_history_day(d, cx);
+                }
+            }
+            HistScale::Year => {
+                if let Ok(d) = NaiveDate::parse_from_str(&format!("{}-01", row.key), "%Y-%m-%d") {
+                    self.hist_anchor = d;
+                    self.hist_scale = HistScale::Month;
+                    self.hist_pinned_hour = None;
+                    self.hist_hour_apps.clear();
+                    self.hist_apps_scroll.reset();
+                    self.reload_history_async(cx);
+                    cx.notify();
+                }
+            }
+            HistScale::All => {
+                if let Ok(yr) = row.key.trim().parse::<i32>() {
+                    if let Some(d) = NaiveDate::from_ymd_opt(yr, 1, 1) {
+                        self.hist_anchor = d;
+                        self.hist_scale = HistScale::Year;
+                        self.hist_pinned_hour = None;
+                        self.hist_hour_apps.clear();
+                        self.hist_apps_scroll.reset();
+                        self.reload_history_async(cx);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_hour_apps_async(&mut self, day: NaiveDate, hour: u32, cx: &mut Context<Self>) {
+        let exclude_lan = self.cfg.exclude_lan_from_app_history;
+        cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_spawn(async move { query_hour_apps(day, hour, exclude_lan) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hist_scale == HistScale::Day
+                    && this.hist_anchor == day
+                    && this.hist_pinned_hour == Some(hour)
+                {
+                    this.hist_hour_apps = apps;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_app_history_async(&mut self, app_key: String, app_name: String, cx: &mut Context<Self>) {
+        self.history_trend_loading = true;
+        self.hist_selected_app = Some((app_key.clone(), app_name));
+        self.hist_app_series.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let requested_key = app_key.clone();
+            let series = cx.background_spawn(async move {
+                tsdb::open_readonly(&config::db_path())
+                    .map(|db| tsdb::app_history_series(&db, &app_key, 30))
+                    .unwrap_or_default()
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .hist_selected_app
+                    .as_ref()
+                    .is_some_and(|(key, _)| key == &requested_key)
+                {
+                    this.history_trend_loading = false;
+                    this.hist_app_series = series;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    pub(crate) fn export_history_hour_csv(&mut self, out: std::path::PathBuf, cx: &mut Context<Self>) {
+        let Some(hr) = self.hist_pinned_hour.filter(|_| self.hist_scale == HistScale::Day) else {
+            self.status_is_err = true;
+            self.status_toast = Some("Select an hour bar in Day view before exporting an hourly breakdown.".into());
+            cx.notify();
+            return;
+        };
+        let mut csv = String::from("Hour,App,Key,Download Bytes,Upload Bytes,Total Bytes,WAN Download Bytes,WAN Upload Bytes,Disk Read Bytes,Disk Write Bytes\n");
+        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let hr_lbl = format::clock_hour_range(hr, self.cfg.use_24h_clock());
+        for a in &self.hist_hour_apps {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                csv,
+                "{},{},{},{},{},{},{},{},{},{}",
+                esc(&hr_lbl),
+                esc(&a.name),
+                esc(&a.key),
+                a.rx,
+                a.tx,
+                a.rx.saturating_add(a.tx),
+                a.wan_rx,
+                a.wan_tx,
+                a.disk_read,
+                a.disk_write,
+            );
+        }
+        match std::fs::write(&out, csv) {
+            Ok(()) => {
+                self.status_is_err = false;
+                self.status_toast = Some(format!(
+                    "Exported {} hour rows to {}",
+                    self.hist_hour_apps.len(),
+                    out.display()
+                ));
+            }
+            Err(e) => {
+                self.status_is_err = true;
+                self.status_toast = Some(format!("Hourly CSV export failed: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn export_history_json(
+        &mut self,
+        out: std::path::PathBuf,
+        total_rx: u64,
+        total_tx: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let pinned_hr = if self.hist_scale == HistScale::Day {
+            self.hist_pinned_hour
+        } else {
+            None
+        };
+        let payload = serde_json::json!({
+            "scale": match self.hist_scale {
+                HistScale::Day => "day",
+                HistScale::Month => "month",
+                HistScale::Year => "year",
+                HistScale::All => "all",
+            },
+            "anchor": self.hist_anchor.format("%Y-%m-%d").to_string(),
+            "pinned_hour": pinned_hr,
+            "quota_unit": if self.cfg.limits.decimal_gb { "GB" } else { "GiB" },
+            "total_rx_bytes": total_rx,
+            "total_tx_bytes": total_tx,
+            "buckets": self.hist_rows.iter().map(|r| serde_json::json!({
+                "key": r.key,
+                "rx_bytes": r.rx,
+                "tx_bytes": r.tx,
+                "wan_rx_bytes": r.wan_rx,
+                "wan_tx_bytes": r.wan_tx,
+            })).collect::<Vec<_>>(),
+            "top_apps": self.hist_apps.iter().map(|a| serde_json::json!({
+                "name": a.name,
+                "key": a.key,
+                "rx_bytes": a.rx,
+                "tx_bytes": a.tx,
+                "wan_rx_bytes": a.wan_rx,
+                "wan_tx_bytes": a.wan_tx,
+                "disk_read_bytes": a.disk_read,
+                "disk_write_bytes": a.disk_write,
+            })).collect::<Vec<_>>(),
+            "hour_apps": pinned_hr.map(|_| self.hist_hour_apps.iter().map(|a| serde_json::json!({
+                "name": a.name,
+                "key": a.key,
+                "rx_bytes": a.rx,
+                "tx_bytes": a.tx,
+                "wan_rx_bytes": a.wan_rx,
+                "wan_tx_bytes": a.wan_tx,
+                "disk_read_bytes": a.disk_read,
+                "disk_write_bytes": a.disk_write,
+            })).collect::<Vec<_>>()),
+        });
+        match serde_json::to_string_pretty(&payload)
+            .map_err(std::io::Error::other)
+            .and_then(|s| std::fs::write(&out, s))
+        {
+            Ok(()) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(out.to_string_lossy().to_string()));
+                self.status_is_err = false;
+                self.status_toast = Some(format!("Exported JSON & copied path: {}", out.display()));
+            }
+            Err(e) => {
+                self.status_is_err = true;
+                self.status_toast = Some(format!("JSON export failed: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn export_scoped_csv_async(&mut self, out: std::path::PathBuf, apps_report: bool, cx: &mut Context<Self>) {
+        let (from, to) = match self.hist_scale {
+            HistScale::Day => {
+                let k = tsdb::day_key(self.hist_anchor);
+                (k.clone(), k)
+            }
+            HistScale::Month => tsdb::month_bounds(self.hist_anchor.year(), self.hist_anchor.month()),
+            HistScale::Year => (format!("{:04}-01-01", self.hist_anchor.year()), format!("{:04}-12-31", self.hist_anchor.year())),
+            HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(async move {
+                let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
+                let count = if apps_report {
+                    tsdb::export_apps_csv(&db, &out, &from, &to)
+                } else {
+                    tsdb::export_range_csv(&db, &out, &from, &to)
+                }
+                .map_err(|e| e.to_string())?;
+                Ok::<(usize, std::path::PathBuf), String>((count, out))
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((n, p)) => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!("Exported {n} CSV rows to {}", p.display()));
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("CSV export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn quota_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.cfg.limits.any() || self.quota_usage.is_empty() {
+            return None;
+        }
+        let tightest = omnimeter_core::limits::tightest(&self.quota_usage)?;
+        let pct = (tightest.fraction() as f32 * 100.0).clamp(0.0, 100.0);
+        let accent = brand::usage_accent(pct, cx);
+        let decimal = self.cfg.limits.decimal_gb;
+        let mut sorted = self.quota_usage.clone();
+        sorted.sort_by(|a, b| b.fraction().total_cmp(&a.fraction()));
+        let others: Vec<_> = sorted.into_iter().skip(1).collect();
+        Some(
+            hairline_panel(cx)
+                .id("quota-banner")
+                .cursor_pointer()
+                .hover(|s| s.border_color(cx.theme().foreground.opacity(0.28)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let from_label = match this.page {
+                        StudioPage::History => "Usage History",
+                        StudioPage::ScreenTime => "Screen Time",
+                        StudioPage::Activity => "Apps & Processes",
+                        _ => "Live Monitor",
+                    };
+                    this.push_nav_return(from_label, cx);
+                    this.settings_section = pages::SettingsSection::Quotas;
+                    this.navigate_to_page(StudioPage::Settings, cx);
+                    cx.notify();
+                }))
+                .px_4()
+                .py_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(meta_chip(&format!("{} Quota", tightest.period.name()), Some(accent), cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_features(tabular_nums())
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(tightest.summary_with_unit(decimal)),
+                                )
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tightest.resets_text())),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .children(others.into_iter().map(|u| {
+                                    meta_chip(&format!("{}: {}%", u.period.name(), u.percent()), None, cx)
+                                }))
+                                .child(
+                                    Button::new("quota-banner-manage")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Limits")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_section = pages::SettingsSection::Quotas;
+                                            this.navigate_to_page(StudioPage::Settings, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(Progress::new("live-quota-banner-bar").xsmall().color(accent).value(pct))
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn export_history_csv(&mut self, cx: &mut Context<Self>) {
+        self.status_is_err = false;
+        self.status_toast = Some("Exporting history CSV...".into());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async {
+                    tsdb::open_readonly(&config::db_path())
+                        .map_err(|e| e.to_string())
+                        .and_then(|db| {
+                            let out = config::data_dir().join("omnimeter-export.csv");
+                            tsdb::export_days_csv(&db, &out)
+                                .map(|n| (n, out))
+                                .map_err(|e| e.to_string())
+                        })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((n, out)) => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
+                        this.toast_open_folder = Some(out);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Export error: {e}"));
+                        this.toast_open_folder = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn export_diagnostics_json(&mut self, cx: &mut Context<Self>) {
+        let ping_target = self.cfg.ping_target.clone();
+        let pid_names = self.pid_names.clone();
+        let cached_adapters = self.adapters.clone();
+        let cached_sockets = self.sockets.clone();
+        self.status_is_err = false;
+        self.status_toast = Some("Exporting diagnostics JSON...".into());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let out = config::data_dir().join("omnimeter-diagnostics-export.json");
+                    let adapters = if cached_adapters.is_empty() {
+                        network::list_adapters()
+                    } else {
+                        cached_adapters
+                    };
+                    let sockets = if cached_sockets.is_empty() {
+                        sockets::list_all_sockets()
+                    } else {
+                        cached_sockets
+                    };
+                    let payload = serde_json::json!({
+                        "exported_at": Local::now().to_rfc3339(),
+                        "ping_target": ping_target,
+                        "adapters": adapters.iter().map(|a| serde_json::json!({
+                            "name": a.name,
+                            "description": a.description,
+                            "up": a.up,
+                            "ipv4": a.ipv4,
+                            "gateways": a.gateways,
+                            "dns_servers": a.dns_servers,
+                            "link_speed_bps": a.link_speed,
+                        })).collect::<Vec<_>>(),
+                        "socket_count": sockets.len(),
+                        "sockets": sockets.iter().take(256).map(|s| serde_json::json!({
+                            "proto": format!("{:?}", s.proto),
+                            "local": format!("{}:{}", s.local_addr, s.local_port),
+                            "remote": format!("{}:{}", s.remote_addr, s.remote_port),
+                            "state": format!("{:?}", s.state),
+                            "pid": s.pid,
+                            "process": pid_names.get(&s.pid),
+                        })).collect::<Vec<_>>(),
+                    });
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| std::fs::write(&out, s).map_err(|e| e.to_string()))
+                        .map(|()| out)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(out) => {
+                        this.status_is_err = false;
+                        this.status_toast =
+                            Some(format!("Exported diagnostics to {}", out.display()));
+                        this.toast_open_folder = Some(out);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Diagnostics export failed: {e}"));
+                        this.toast_open_folder = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn jump_to_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_nav_return("Network & Ping", cx);
+        self.activity_mode = ActivityTabMode::AllProcesses;
+        self.selected_service = None;
+        self.selected_app_group = None;
+        self.activity_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
+        self.activity_table.update(cx, |t, cx| {
+            t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
+            t.delegate_mut().set_filter(pid.to_string());
+            t.refresh(cx);
+        });
+        self.navigate_to_page(StudioPage::Activity, cx);
+        self.selected_pid = Some(pid);
+        self.selected_proc_snapshot = self.proc_snapshot.iter().find(|p| p.pid == pid).cloned();
+        self.selected_proc_exited = self.selected_proc_snapshot.is_none();
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_socket_host(&mut self, ip: String, cx: &mut Context<Self>) {
+        if ip == "*" || ip == "0.0.0.0" || ip == "::" || self.rdns_cache.contains_key(&ip) || !self.rdns_pending.insert(ip.clone()) {
+            return;
+        }
+        self.rdns_busy = !self.rdns_pending.is_empty();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ip_key = ip.clone();
+            let resolved = cx
+                .background_spawn(async move { sockets::reverse_dns(&ip) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.rdns_pending.remove(&ip_key);
+                this.rdns_busy = !this.rdns_pending.is_empty();
+                if this.rdns_cache.len() >= 512 && !this.rdns_cache.contains_key(&ip_key) {
+                    this.rdns_cache.clear();
+                }
+                this.rdns_cache
+                    .insert(ip_key, resolved.unwrap_or_else(|| "No PTR record".into()));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_self_cost(&mut self, cx: &mut Context<Self>) {
+        self.self_cost_checked = Some(Instant::now());
+        if let Some(mut monitor) = self.proc_mon.take() {
+            cx.spawn(async move |this, cx| {
+                let (monitor, cost) = cx
+                    .background_spawn(async move {
+                        let procs = monitor.sample(&[]);
+                        let cost = summarize_self_cost(&procs);
+                        (monitor, cost)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.proc_mon = Some(monitor);
+                    this.self_cost = cost;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn pin_chart_index(&mut self, ix: usize) {
+        let Some(pt) = self.points.get(ix) else { return };
+        let scope = if self.cfg.exclude_lan_from_live_speeds {
+            "Internet traffic"
+        } else {
+            "Interface traffic"
+        };
+        let adapter = if self.snap.iface_name.is_empty() {
+            "Active adapter".to_string()
+        } else {
+            self.snap.iface_name.clone()
+        };
+        self.pinned_spike = Some(PinnedSpike {
+            index: ix,
+            ts_ms: pt.ts_ms,
+            label: pt.t.clone(),
+            down_bps: pt.down_mb * MB,
+            up_bps: pt.up_mb * MB,
+            scope,
+            adapter,
+        });
+    }
+
+    pub(crate) fn pin_peak_traffic(&mut self) -> bool {
+        let peak_ix = self
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.down_mb.is_finite() || p.up_mb.is_finite())
+            .max_by(|(_, a), (_, b)| {
+                let ta = a.down_mb.max(0.0) + a.up_mb.max(0.0);
+                let tb = b.down_mb.max(0.0) + b.up_mb.max(0.0);
+                ta.total_cmp(&tb)
+            })
+            .map(|(i, _)| i);
+        if let Some(ix) = peak_ix {
+            self.pin_chart_index(ix);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn open_pinned_spike_in_history(&mut self, cx: &mut Context<Self>) {
+        self.push_nav_return("Live Monitor", cx);
+        let pinned_label = self.pinned_spike.as_ref().map(|s| s.label.clone());
+        let (date, hour) = self
+            .pinned_spike
+            .as_ref()
+            .and_then(|s| Local.timestamp_millis_opt(s.ts_ms).single())
+            .map(|dt| (dt.date_naive(), Some(dt.hour())))
+            .unwrap_or_else(|| (Local::now().date_naive(), None));
+        self.hist_scale = HistScale::Day;
+        self.hist_anchor = date;
+        self.hist_pinned_hour = hour;
+        self.hist_hour_apps.clear();
+        self.hist_selected_app = None;
+        self.hist_app_series.clear();
+        self.hist_apps_scroll.reset();
+        self.navigate_to_page(StudioPage::History, cx);
+        if let (Some(hr), Some(lbl)) = (hour, pinned_label) {
+            let span = format::clock_hour_range(hr, self.cfg.use_24h_clock());
+            self.status_is_err = false;
+            self.status_toast = Some(format!(
+                "Inspecting {span} in History from pinned {lbl} spike"
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn is_ui_visible(&self) -> bool {
+        self.window_visible && !hwnd_is_hidden_or_minimized(self.studio_hwnd)
+    }
+
+    pub(crate) fn recent_ping_headline(&self) -> (String, bool) {
+        if !self.snap.is_fresh() {
+            return ("Live data unavailable".into(), false);
+        }
+        match omnimeter_ipc::shm::TelemetrySample::recent_ping_for_target(
+            &self.snap.samples,
+            &self.cfg.ping_target,
+            2,
+        ) {
+            Some((ms, 0)) => (format::latency(ms), false),
+            Some((ms, missed)) => (format!("{} · {missed} missed", format::latency(ms)), true),
+            None => {
+                let any_probe = !omnimeter_ipc::shm::probe_readings(
+                    &self.snap.samples,
+                    &self.cfg.ping_target,
+                    8,
+                )
+                .is_empty();
+                (
+                    if any_probe { "No recent reply" } else { "Waiting for probes" }.into(),
+                    false,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn capture_window_bounds(&mut self, window: &Window) -> bool {
+        if hwnd_is_hidden_or_minimized(self.studio_hwnd) || window.is_maximized() {
+            return false;
+        }
+        let Some(rect) = window_restore_rect(window) else { return false };
+        if self.cfg.studio_bounds == Some(rect) {
+            return false;
+        }
+        self.cfg.studio_bounds = Some(rect);
+        true
+    }
+
+    pub(crate) fn persist_studio_ui_prefs(&mut self) {
+        if self.saved_cfg.studio_bounds == self.cfg.studio_bounds
+            && self.saved_cfg.studio_sidebar_collapsed == self.cfg.studio_sidebar_collapsed
+        {
+            return;
+        }
+        if let Ok(merged) = config::save_changes(&self.saved_cfg, &self.cfg) {
+            self.cfg = merged;
+            self.saved_cfg = self.cfg.clone();
+            self.cfg_mtime = config_file_mtime();
+        }
+    }
+
+    pub(crate) fn apply_nav_section(&mut self, req: &StudioNavRequest) {
+        let Some(sec) = req.section.as_deref() else { return };
+        let key = sec.trim().to_ascii_lowercase();
+        match req.page {
+            StudioPage::Overview => {
+                if key == "pin_peak" {
+                    self.pending_pin_peak = true;
+                }
+            }
+            StudioPage::Settings => {
+                self.settings_section = match key.as_str() {
+                    "monitoring" | "alerts" => pages::SettingsSection::Monitoring,
+                    "wellbeing" | "screen_time" | "screentime" | "focus" => pages::SettingsSection::Wellbeing,
+                    "quotas" | "limits" | "data_limits" => pages::SettingsSection::Quotas,
+                    "maintenance" | "service" => pages::SettingsSection::Maintenance,
+                    _ => pages::SettingsSection::General,
+                };
+            }
+            StudioPage::Designer => {
+                self.pill_studio_tab = match key.as_str() {
+                    "metrics" | "chips" | "layout" => 1,
+                    "themes" | "colors" | "presets" => 2,
+                    _ => 0,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn apply_nav_request(&mut self, req: StudioNavRequest, cx: &mut Context<Self>) {
+        self.apply_nav_section(&req);
+        if let Some(pid) = req.filter_pid {
+            self.pending_filter_pid = Some(pid);
+        }
+        self.pending_navigation = Some(req.page);
+        let _ = cx;
+    }
+
+    pub(crate) fn push_nav_return(&mut self, label: &'static str, cx: &App) {
+        self.nav_return = Some(NavReturn {
+            from_page: self.page,
+            label,
+            scroll_y: self.scroll.handle.offset().y,
+            settings_section: self.settings_section,
+            hist_scale: self.hist_scale,
+            hist_anchor: self.hist_anchor,
+            hist_pinned_hour: self.hist_pinned_hour,
+            hist_apps_tab: self.hist_apps_tab,
+            hist_app_sort: self.hist_app_sort,
+            hist_category_filter: self.hist_category_filter,
+            hist_selected_app: self.hist_selected_app.clone(),
+            hist_apps_scroll_y: self.hist_apps_scroll.handle.offset().y,
+            st_scale: self.st_scale,
+            st_anchor: self.st_anchor,
+            st_pinned_hour: self.st_pinned_hour,
+            st_state_filter: self.st_state_filter,
+            st_apps_tab: self.st_apps_tab,
+            st_category_filter: self.st_category_filter,
+            st_selected_app: self.st_selected_app.clone(),
+            st_apps_scroll_y: self.st_apps_scroll.handle.offset().y,
+            activity_mode: self.activity_mode,
+            activity_filter: self.activity_search.read(cx).value().to_string(),
+            selected_pid: self.selected_pid,
+            selected_service: self.selected_service.clone(),
+            selected_app_group: self.selected_app_group.clone(),
+        });
+    }
+
+    pub(crate) fn pop_nav_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ret) = self.nav_return.take() else {
+            return;
+        };
+        self.settings_section = ret.settings_section;
+        self.hist_scale = ret.hist_scale;
+        self.hist_anchor = ret.hist_anchor;
+        self.hist_pinned_hour = ret.hist_pinned_hour;
+        self.hist_apps_tab = ret.hist_apps_tab;
+        self.hist_app_sort = ret.hist_app_sort;
+        self.hist_category_filter = ret.hist_category_filter;
+        self.hist_selected_app = ret.hist_selected_app;
+        self.hist_apps_scroll.restore_y(ret.hist_apps_scroll_y);
+        self.st_scale = ret.st_scale;
+        self.st_anchor = ret.st_anchor;
+        self.st_pinned_hour = ret.st_pinned_hour;
+        self.st_state_filter = ret.st_state_filter;
+        self.st_apps_tab = ret.st_apps_tab;
+        self.st_category_filter = ret.st_category_filter;
+        self.st_selected_app = ret.st_selected_app;
+        self.st_apps_scroll.restore_y(ret.st_apps_scroll_y);
+        self.activity_mode = ret.activity_mode;
+        self.selected_pid = ret.selected_pid;
+        self.selected_service = ret.selected_service;
+        self.selected_app_group = ret.selected_app_group;
+        let filter = ret.activity_filter;
+        self.activity_search.update(cx, |s, cx| s.set_value(filter.clone(), window, cx));
+        self.activity_table.update(cx, |t, cx| {
+            t.delegate_mut().set_mode(ret.activity_mode);
+            t.delegate_mut().set_filter(filter);
+            t.refresh(cx);
+        });
+        self.navigate_to_page(ret.from_page, cx);
+        self.scroll.restore_y(ret.scroll_y);
+        self.page_scroll.insert(ret.from_page as u8, ret.scroll_y);
+        cx.notify();
+    }
+
+    pub(crate) fn nav_return_banner(&self, content_width: f32, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let ret = self.nav_return.as_ref().filter(|r| r.from_page != self.page)?;
+        let (pad, _) = page_spacing(content_width);
+        Some(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .bg(cx.theme().background)
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .max_w(px(STUDIO_CONTENT_MAX))
+                        .mx_auto()
+                        .px(pad)
+                        .py_1p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("omni-nav-back")
+                                .xsmall()
+                                .outline()
+                                .icon(IconName::ChevronLeft)
+                                .label(format!("Back to {}", ret.label))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pop_nav_return(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("omni-nav-dismiss")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::X)
+                                .accessibility_label("Dismiss return bar")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.nav_return = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn navigate_to_page(&mut self, page: StudioPage, cx: &mut Context<Self>) {
+        if page != self.page {
+            self.page_scroll.insert(self.page as u8, self.scroll.handle.offset().y);
+            let offset = self.page_scroll.get(&(page as u8)).copied().unwrap_or(px(0.));
+            self.scroll.restore_y(offset);
+        }
+        self.page = page;
+        self.confirm_clear_history = false;
+        self.confirm_clear_context_history = false;
+        self.confirm_reset_defaults = false;
+        self.pending_kill = None;
+        if page == StudioPage::Overview && self.live_points_dirty {
+            if self.live_window_secs > 60 {
+                self.maybe_reload_recent_minutes(false);
+            }
+            self.rebuild_live_points();
+            self.live_points_dirty = false;
+        }
+        if matches!(page, StudioPage::Activity | StudioPage::History | StudioPage::Settings)
+            && self.pending_svc_check
+        {
+            self.pending_svc_check = false;
+            self.refresh_service_status_async(cx);
+        }
+        if page == StudioPage::History {
+            self.reload_history_async(cx);
+            self.refresh_quota_usage();
+        } else if page == StudioPage::ScreenTime {
+            self.reload_screentime_async(cx);
+        } else if page == StudioPage::Diagnostics {
+            self.refresh_diagnostics(cx);
+        } else if page == StudioPage::Activity {
+            self.refresh_activity_snapshot(cx);
+        } else if matches!(page, StudioPage::Overview | StudioPage::Designer)
+            || (page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas)
+        {
+            self.refresh_quota_usage();
+        }
+    }
+
+    pub(crate) fn tick_toast_auto_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.status_toast != self.toast_seen_msg {
+            self.toast_seen_msg = self.status_toast.clone();
+            self.toast_expires_at = if self.status_toast.is_some() && !self.status_is_err {
+                Some(Instant::now() + Duration::from_secs(4))
+            } else {
+                None
+            };
+        } else if self.status_is_err {
+            self.toast_expires_at = None;
+        } else if self.toast_expires_at.is_some_and(|exp| Instant::now() >= exp) {
+            self.status_toast = None;
+            self.toast_open_folder = None;
+            self.toast_seen_msg = None;
+            self.toast_expires_at = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_on_wake(&mut self, cx: &mut Context<Self>) {
+        self.poll_bus(cx);
+        if self.page == StudioPage::Overview && self.live_points_dirty {
+            if self.live_window_secs > 60 {
+                self.maybe_reload_recent_minutes(false);
+            }
+            self.rebuild_live_points();
+            self.live_points_dirty = false;
+        }
+        if matches!(self.page, StudioPage::Activity | StudioPage::History | StudioPage::Settings) {
+            self.pending_svc_check = false;
+            self.refresh_service_status_async(cx);
+        }
+        if self.page == StudioPage::Activity {
+            self.refresh_activity_snapshot(cx);
+        } else if self.page == StudioPage::Diagnostics {
+            self.refresh_diagnostics(cx);
+        }
+        cx.notify();
+    }
+
+}

@@ -1,0 +1,611 @@
+use crate::render::{OsdScene, PillScene};
+use crate::taskbar;
+use crate::widget::Widget;
+use crate::{Agent, TIMER_ANIM};
+use omnimeter_core::anim::RowState;
+use omnimeter_core::config::{
+    self, Config, MetricChip, MultiMonitorMode, OsdCorner, PillGrouping, Placement,
+};
+use omnimeter_core::format;
+use omnimeter_ipc::shm::{ScreenTimeSnapshot, TelemetrySample};
+use omnimeter_sensors::network::NetReading;
+use std::collections::VecDeque;
+use std::time::Instant;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub(crate) fn ink(dark: bool) -> [u8; 3] {
+    omnimeter_core::pill_layout::palette(dark, 0.0, false).ink
+}
+
+pub(crate) fn demo_reading(tick: u64) -> NetReading {
+    let t = (tick % 24) as f64;
+    let down_bps = if t < 14.0 {
+        4.0e3 * (80.0e6f64 / 4.0e3).powf(t / 13.0)
+    } else if t < 18.0 {
+        80.0e6 * (1.0 + 0.08 * (t * 2.7).sin())
+    } else {
+        20.0e3 * (1.0 + 0.5 * (t * 1.3).sin())
+    };
+    let up_bps = down_bps * 0.08;
+    NetReading { measured:true, down_bps, up_bps, rx: down_bps as u64, tx: up_bps as u64 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scene<'a>(
+    cfg: &'a Config,
+    chips: &'a [MetricChip],
+    sample: &TelemetrySample,
+    ping_ms: f32,
+    down: RowState,
+    up: RowState,
+    alert_active: bool,
+    limit_fraction: Option<f32>,
+    spark_down: &'a VecDeque<f32>,
+    screen: &ScreenTimeSnapshot,
+    dark: bool,
+    hover: f32,
+    floating: bool,
+    scale: f32,
+) -> PillScene<'a> {
+    let ram_used_gb = if sample.memory_valid() {
+        format::gigabytes_value(sample.ram_used_bytes, cfg.limits.decimal_gb) as f32
+    } else {
+        f32::NAN
+    };
+    let ram_total_gb = format::gigabytes_value(sample.ram_total_bytes, cfg.limits.decimal_gb) as f32;
+    let rates = sample.display_net_speeds(cfg.exclude_lan_from_live_speeds);
+    PillScene {
+        cfg,
+        chips,
+        down: displayed_rate(rates[0], down),
+        up: displayed_rate(rates[1], up),
+        ping_ms,
+        cpu_pct: sample.cpu_pct,
+        cpu_temp_c: sample.cpu_temp_c,
+        ram_used_gb,
+        ram_total_gb,
+        ram_used_bytes: sample.ram_used_bytes,
+        ram_total_bytes: sample.ram_total_bytes,
+        gpu_pct: if sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 { sample.gpu_pct } else { f32::NAN },
+        gpu_temp_c: sample.gpu_temp_c,
+        disk_bps: sample.disk_read_bps + sample.disk_write_bps,
+        battery_pct: sample.measured_battery_pct(),
+        fps: sample.fps,
+        screen_secs: screen.today_secs,
+        focus_active: screen.focus_active,
+        focus_remaining_secs: screen.focus_remaining_secs,
+        focus_total_secs: screen.focus_total_secs,
+        daily_screen_limit_secs: u64::from(cfg.wellbeing.daily_screen_limit_mins) * 60,
+        tracking_paused: screen.tracking_paused,
+        alert_active,
+        limit_fraction,
+        spark_down,
+        dark,
+        floating,
+        hover,
+        scale,
+    }
+}
+
+// An unavailable observation must replace an in-flight animation immediately.
+fn displayed_rate(measured: f32, animated: RowState) -> RowState {
+    if !measured.is_finite() || !animated.speed.is_finite() {
+        RowState { speed: measured.into(), ..animated }
+    } else {
+        animated
+    }
+}
+
+
+impl Agent {
+    fn pill_env_dark(&self, floating: bool) -> bool {
+        if floating && self.cfg.theme == config::ThemePreset::System {
+            self.apps_dark
+        } else {
+            self.dark
+        }
+    }
+
+    pub(crate) fn pill_surface_dark(&self) -> bool {
+        if self.cfg.placement == Placement::Floating {
+            let env_dark = self.pill_env_dark(true);
+            self.cfg.theme.is_dark_with(env_dark, self.cfg.custom_theme.dark)
+        } else {
+            self.dark
+        }
+    }
+
+    pub(crate) fn snap_motion(&mut self) {
+        let [down, up] = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+        let dark = self.pill_surface_dark();
+        self.down.snap(down.into(), &self.cfg.heat, dark, ink(dark));
+        self.up.snap(up.into(), &self.cfg.heat, dark, ink(dark));
+        self.hover_t = u8::from(self.hover).into();
+        for widget in &mut self.widgets {
+            widget.hover_t = u8::from(widget.hover).into();
+        }
+        if self.anim_running {
+            self.anim_running = false;
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_ANIM); }
+        }
+    }
+
+    pub(crate) fn start_anim(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            self.last_frame = Instant::now();
+            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 16, None) };
+        }
+    }
+
+    pub(crate) fn render_all(&mut self) {
+        if self.session_locked {
+            for w in &self.widgets {
+                w.set_visible(false);
+            }
+            if let Some(o) = &self.osd {
+                o.set_visible(false);
+            }
+            return;
+        }
+        let Some(mut renderer) = self.renderer.take() else { return };
+        let floating = self.cfg.placement == Placement::Floating;
+        let floating_topmost = self.cfg.floating_always_on_top && !self.menu_open;
+        let separate = self.cfg.pill_grouping == PillGrouping::Separate;
+        let float_dark = self.pill_env_dark(true);
+        let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
+        let alert_active = self.alert_active_until.is_some_and(|u| u > Instant::now());
+        let screen_snap = self.wellbeing.snapshot(&self.cfg, self.session_locked);
+        let fs_mon = active_fullscreen_monitor();
+        let tbs = self.taskbars.lock().map(|g| g.clone()).unwrap_or_default();
+        let target_tbs: Vec<_> = if floating {
+            Vec::new()
+        } else if self.cfg.multi_monitor == MultiMonitorMode::AllTaskbars {
+            tbs
+        } else {
+            tbs.into_iter().take(1).collect()
+        };
+
+        let chips_list: Vec<MetricChip> = if self.cfg.chips.is_empty() {
+            vec![MetricChip::Net]
+        } else {
+            self.cfg.chips.clone()
+        };
+
+        let mut dock_no_space = false;
+        if floating {
+            if separate {
+                let need_rebuild = self.widgets.len() != chips_list.len()
+                    || self
+                        .widgets
+                        .iter()
+                        .zip(&chips_list)
+                        .any(|(w, &c)| !w.floating || !w.alive() || w.chip != Some(c));
+                if need_rebuild {
+                    self.widgets.clear();
+                    for &c in &chips_list {
+                        if let Some(w) =
+                            Widget::create(true, false, floating_topmost, None, Some(c))
+                        {
+                            self.widgets.push(w);
+                        }
+                    }
+                }
+                let origin = self.cfg.floating_pos.unwrap_or_else(|| Widget::default_floating_origin(360, 40));
+                let mut cascade_x = origin.0;
+                let mut cascade_y = origin.1;
+                let mut row_max_h = 0i32;
+                for (w, &chip) in self.widgets.iter_mut().zip(&chips_list) {
+                    let dpi = unsafe { GetDpiForWindow(w.hwnd) }.max(96);
+                    let scale = dpi as f32 / 96.0;
+                    let slice = [chip];
+                    if let Ok((pw, ph)) = renderer.measure(&self.cfg, &slice, true, scale, None) {
+                        let gap_px = (omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * scale).round() as i32;
+                        let (target_x, target_y) = if let Some(&(fx, fy)) = self.cfg.separate_positions.get(chip.key()) {
+                            (fx, fy)
+                        } else {
+                            if let Some(work) = Widget::work_area_for(cascade_x, cascade_y, pw, ph) {
+                                if cascade_x > origin.0 && cascade_x + pw > work.right - 12 {
+                                    cascade_x = origin.0;
+                                    cascade_y += row_max_h + gap_px;
+                                    row_max_h = 0;
+                                }
+                            }
+                            (cascade_x, cascade_y)
+                        };
+                        row_max_h = row_max_h.max(ph);
+                        cascade_x += pw + gap_px;
+                        let scene = build_scene(
+                            &self.cfg,
+                            &slice,
+                            &self.last_sample,
+                            pill_ping,
+                            self.down.row,
+                            self.up.row,
+                            alert_active && chip == MetricChip::Net,
+                            if chip == MetricChip::Net { self.limit_bar } else { None },
+                            &self.spark_down,
+                            &screen_snap,
+                            float_dark,
+                            w.hover_t,
+                            true,
+                            scale,
+                        );
+                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                            let _ = w.present(dc, pw, ph);
+                        }
+                        let fs_hidden = fs_mon.is_some_and(|m| {
+                            let work = Widget::work_area_for(target_x, target_y, pw, ph);
+                            let (cx, cy) = work
+                                .map(|wk| (target_x.clamp(wk.left, (wk.right - pw).max(wk.left)), target_y.clamp(wk.top, (wk.bottom - ph).max(wk.top))))
+                                .unwrap_or((target_x, target_y));
+                            rect_on_monitor(RECT { left: cx, top: cy, right: cx + pw, bottom: cy + ph }, m)
+                        });
+                        w.place_floating(target_x, target_y, pw, ph, floating_topmost, !fs_hidden);
+                        w.set_visible(!fs_hidden);
+                        if floating_topmost && !fs_hidden {
+                            w.reassert_topmost();
+                        }
+                    }
+                }
+            } else {
+                if self.widgets.len() != 1
+                    || !self.widgets[0].floating
+                    || !self.widgets[0].alive()
+                    || self.widgets[0].chip.is_some()
+                {
+                    self.widgets.clear();
+                    if let Some(w) = Widget::create(true, false, floating_topmost, None, None) {
+                        self.widgets.push(w);
+                    }
+                }
+                if let Some(w) = self.widgets.first_mut() {
+                    let dpi = unsafe { GetDpiForWindow(w.hwnd) }.max(96);
+                    let scale = dpi as f32 / 96.0;
+                    if let Ok((pw, ph)) = renderer.measure(&self.cfg, &chips_list, true, scale, None) {
+                        let (target_x, target_y) = self
+                            .cfg
+                            .floating_pos
+                            .unwrap_or_else(|| Widget::default_floating_origin(pw, ph));
+                        let scene = build_scene(
+                            &self.cfg,
+                            &chips_list,
+                            &self.last_sample,
+                            pill_ping,
+                            self.down.row,
+                            self.up.row,
+                            alert_active,
+                            self.limit_bar,
+                            &self.spark_down,
+                            &screen_snap,
+                            float_dark,
+                            w.hover_t,
+                            true,
+                            scale,
+                        );
+                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                            let _ = w.present(dc, pw, ph);
+                        }
+                        let fs_hidden = fs_mon.is_some_and(|m| {
+                            let work = Widget::work_area_for(target_x, target_y, pw, ph);
+                            let (cx, cy) = work
+                                .map(|wk| (target_x.clamp(wk.left, (wk.right - pw).max(wk.left)), target_y.clamp(wk.top, (wk.bottom - ph).max(wk.top))))
+                                .unwrap_or((target_x, target_y));
+                            rect_on_monitor(RECT { left: cx, top: cy, right: cx + pw, bottom: cy + ph }, m)
+                        });
+                        w.place_floating(target_x, target_y, pw, ph, floating_topmost, !fs_hidden);
+                        w.set_visible(!fs_hidden);
+                        if floating_topmost && !fs_hidden {
+                            w.reassert_topmost();
+                        }
+                    }
+                }
+            }
+        } else if separate {
+            let expected: Vec<(HWND, MetricChip)> = target_tbs
+                .iter()
+                .flat_map(|tb| chips_list.iter().copied().map(move |c| (tb.hwnd, c)))
+                .collect();
+            let need_rebuild = self.widgets.len() != expected.len()
+                || self
+                    .widgets
+                    .iter()
+                    .zip(&expected)
+                    .any(|(w, (tb_hwnd, chip))| !w.alive() || w.floating || w.parent != *tb_hwnd || w.chip != Some(*chip));
+            if need_rebuild {
+                self.widgets.clear();
+                for &(tb_hwnd, chip) in &expected {
+                    if let Some(w) = Widget::create(false, false, false, Some(tb_hwnd), Some(chip))
+                    {
+                        self.widgets.push(w);
+                    }
+                }
+            }
+            let per_tb = chips_list.len().max(1);
+            for (tb_idx, tb) in target_tbs.iter().enumerate() {
+                let start = tb_idx * per_tb;
+                let end = (start + per_tb).min(self.widgets.len());
+                let Some(slice_w) = self.widgets.get_mut(start..end) else { continue };
+                if !tb.visible {
+                    for w in slice_w {
+                        w.set_visible(false);
+                    }
+                    continue;
+                }
+                let scale = tb.scale();
+                let dims: Vec<(i32, i32, MetricChip)> = chips_list
+                    .iter()
+                    .filter_map(|&c| renderer.measure(&self.cfg, &[c], false, scale, Some(tb.height())).ok().map(|(w, h)| (w, h, c)))
+                    .collect();
+                let gap_px = (omnimeter_core::pill_layout::separate_pill_gap(&self.cfg) * scale).round() as i32;
+                let width = dims.iter().map(|(w, _, _)| w).sum::<i32>()
+                    + gap_px * dims.len().saturating_sub(1) as i32;
+                let slot = tb.slot(self.cfg.placement, width, self.cfg.offset);
+                let measured = dims.len() == chips_list.len();
+                let Some(base) = slot.filter(|_| measured && slice_w.len() == dims.len()) else {
+                    dock_no_space |= (tb.primary && !tb.buttons.is_empty() || !tb.primary) && measured && slot.is_none();
+                    for w in slice_w { w.set_visible(false); }
+                    continue;
+                };
+                let mut x = base.left;
+                for (w, (pw, ph, chip)) in slice_w.iter_mut().zip(dims) {
+                    let slot = windows::Win32::Foundation::RECT {
+                        left: x,
+                        top: base.top,
+                        right: x + pw,
+                        bottom: base.bottom,
+                    };
+                    x += pw + gap_px;
+                    w.place_docked(slot);
+                    w.set_visible(true);
+                    let chip_arr = [chip];
+                    let scene = build_scene(
+                        &self.cfg,
+                        &chip_arr,
+                        &self.last_sample,
+                        pill_ping,
+                        self.down.row,
+                        self.up.row,
+                        alert_active && chip == MetricChip::Net,
+                        if chip == MetricChip::Net { self.limit_bar } else { None },
+                        &self.spark_down,
+                        &screen_snap,
+                        self.dark,
+                        w.hover_t,
+                        false,
+                        scale,
+                    );
+                    if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                        let _ = w.present(dc, pw, ph);
+                    }
+                }
+            }
+        } else {
+            if self.widgets.len() != target_tbs.len()
+                || self
+                    .widgets
+                    .iter()
+                    .zip(&target_tbs)
+                    .any(|(w, tb)| !w.alive() || w.floating || w.parent != tb.hwnd || w.chip.is_some())
+            {
+                self.widgets.clear();
+                for tb in &target_tbs {
+                    if let Some(w) = Widget::create(false, false, false, Some(tb.hwnd), None) {
+                        self.widgets.push(w);
+                    }
+                }
+            }
+            for (w, tb) in self.widgets.iter_mut().zip(&target_tbs) {
+                if !tb.visible {
+                    w.set_visible(false);
+                    continue;
+                }
+                let scale = tb.scale();
+                if let Ok((pw, ph)) = renderer.measure(&self.cfg, &chips_list, false, scale, Some(tb.height())) {
+                    let Some(slot) = tb.slot(self.cfg.placement, pw, self.cfg.offset) else {
+                        dock_no_space |= tb.primary && !tb.buttons.is_empty() || !tb.primary;
+                        w.set_visible(false);
+                        continue;
+                    };
+                    w.place_docked(slot);
+                    w.set_visible(true);
+                    let scene = build_scene(
+                        &self.cfg,
+                        &chips_list,
+                        &self.last_sample,
+                        pill_ping,
+                        self.down.row,
+                        self.up.row,
+                        alert_active,
+                        self.limit_bar,
+                        &self.spark_down,
+                        &screen_snap,
+                        self.dark,
+                        w.hover_t,
+                        false,
+                        scale,
+                    );
+                    if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                        let _ = w.present(dc, pw, ph);
+                    }
+                }
+            }
+        }
+
+        // Gaming HUD / Performance OSD v2 (click-through, foreground-monitor anchored, DPI-scaled, custom opacity + FPS)
+        if self.cfg.show_osd {
+            if self.osd.as_ref().is_none_or(|o| !o.alive()) {
+                self.osd = Widget::create(true, true, !self.menu_open, None, None);
+            }
+            if let Some(osd) = self.osd.as_mut() {
+                let target_mon = active_osd_monitor_rect(fs_mon.is_some());
+                let scale = monitor_scale_for_rect(target_mon).unwrap_or_else(|| {
+                    unsafe { GetDpiForWindow(osd.hwnd) }.max(96) as f32 / 96.0
+                });
+                let speeds = self.last_sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+                let oscene = OsdScene {
+                    cfg: &self.cfg,
+                    fps: self.last_sample.fps,
+                    frametime_ms: self.last_sample.frametime_ms,
+                    cpu_pct: self.last_sample.cpu_pct,
+                    cpu_temp_c: self.last_sample.cpu_temp_c,
+                    gpu_pct: if self.last_sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 {
+                        self.last_sample.gpu_pct
+                    } else {
+                        0.0
+                    },
+                    gpu_temp_c: self.last_sample.gpu_temp_c,
+                    gpu_power_w: self.last_sample.gpu_power_w,
+                    ram_used_bytes: self.last_sample.ram_used_bytes,
+                    ram_total_bytes: self.last_sample.ram_total_bytes,
+                    disk_bps: self.last_sample.disk_read_bps + self.last_sample.disk_write_bps,
+                    battery_pct: self.last_sample.measured_battery_pct(),
+                    down_bps: speeds[0] as f64,
+                    up_bps: speeds[1] as f64,
+                    ping_ms: pill_ping,
+                    screen_secs: screen_snap.today_secs,
+                    focus_active: screen_snap.focus_active,
+                    focus_remaining_secs: screen_snap.focus_remaining_secs,
+                    dark: true,
+                };
+                if let Ok((dc, ow, oh)) = renderer.draw_osd(&oscene, scale) {
+                    let (ox, oy) = osd_corner_coords(target_mon, self.cfg.osd_corner, ow, oh, scale);
+                    let _ = osd.present(dc, ow, oh);
+                    osd.place_floating(ox, oy, ow, oh, !self.menu_open, true);
+                    osd.set_visible(true);
+                    if fs_mon.is_some() && !self.menu_open {
+                        osd.reassert_topmost();
+                    }
+                }
+            }
+        } else {
+            self.osd = None;
+        }
+        self.dock_no_space = dock_no_space;
+        self.last_sample.pill_dock_no_space = u32::from(dock_no_space);
+        self.renderer = Some(renderer);
+    }
+
+}
+
+pub(crate) fn read_battery_saver() -> bool {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut sps) }.is_ok() {
+        (sps.SystemStatusFlag & 1) != 0
+    } else {
+        false
+    }
+}
+
+fn active_fullscreen_monitor() -> Option<RECT> {
+    let state = unsafe { SHQueryUserNotificationState() }.ok()?;
+    let d3d_or_pres = state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
+    if !d3d_or_pres && state != QUNS_BUSY {
+        return None;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || IsIconic(fg).as_bool() {
+            return None;
+        }
+        let mut cls = [0u16; 48];
+        let n = GetClassNameW(fg, &mut cls);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if matches!(
+                name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return None;
+            }
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        if d3d_or_pres {
+            return Some(mi.rcMonitor);
+        }
+        // Only treat QUNS_BUSY as fullscreen when the foreground window actually covers the
+        // full monitor bounds (ignoring normal/maximized windows or Focus Assist transitions).
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_err() {
+            return None;
+        }
+        let r = mi.rcMonitor;
+        let w = mi.rcWork;
+        let covers_monitor = fg_rect.left <= r.left
+            && fg_rect.top <= r.top
+            && fg_rect.right >= r.right
+            && fg_rect.bottom >= r.bottom;
+        let extends_over_taskbar = w.bottom < r.bottom || w.top > r.top || w.left > r.left || w.right < r.right;
+        if covers_monitor && (extends_over_taskbar || (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) == 0) {
+            Some(r)
+        } else {
+            None
+        }
+    }
+}
+
+fn rect_on_monitor(r: RECT, mon: RECT) -> bool {
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    cx >= mon.left && cx < mon.right && cy >= mon.top && cy < mon.bottom
+}
+
+fn active_osd_monitor_rect(fullscreen: bool) -> RECT {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mon = if !fg.is_invalid() {
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            if fullscreen { mi.rcMonitor } else { mi.rcWork }
+        } else {
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+        }
+    }
+}
+
+fn monitor_scale_for_rect(r: RECT) -> Option<f32> {
+    let tb = taskbar::enumerate_taskbars().into_iter().find(|&h| {
+        let mut tr = RECT::default();
+        (unsafe { GetWindowRect(h, &mut tr).is_ok() }) && rect_on_monitor(tr, r)
+    });
+    tb.map(|h| unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0)
+}
+
+fn osd_corner_coords(area: RECT, corner: OsdCorner, w: i32, h: i32, scale: f32) -> (i32, i32) {
+    let pad = (18.0 * scale).round() as i32;
+    match corner {
+        OsdCorner::TopLeft => (area.left + pad, area.top + pad),
+        OsdCorner::TopRight => ((area.right - w - pad).max(area.left), area.top + pad),
+        OsdCorner::BottomLeft => (area.left + pad, (area.bottom - h - pad).max(area.top)),
+        OsdCorner::BottomRight => (
+            (area.right - w - pad).max(area.left),
+            (area.bottom - h - pad).max(area.top),
+        ),
+    }
+}
+

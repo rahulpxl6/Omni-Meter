@@ -1,0 +1,364 @@
+use crate::models::{
+    AppFocusRow, AppFocusTrendDay, ContextFocusRow, FocusDayTotals, FocusPeriodRow,
+};
+use crate::queries::{day_key, history_app_ids, month_bounds};
+use chrono::{Local, NaiveDate, TimeZone, Timelike};
+use rusqlite::{Connection, params};
+pub fn focus_completions_between(c: &Connection, start: i64, end: i64) -> u32 {
+    c.query_row(
+        "SELECT count(*) FROM focus_completion WHERE ts>=?1 AND ts<?2",
+        params![start, end],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+pub fn focus_day_totals(c: &Connection, day: &str) -> FocusDayTotals {
+    c.query_row(
+        "SELECT active_secs, visible_secs, bg_work_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
+         FROM focus_day WHERE day=?1",
+        [day],
+        |r| {
+            Ok(FocusDayTotals {
+                active_secs: r.get::<_, i64>(0)?.max(0) as u64,
+                visible_secs: r.get::<_, i64>(1)?.max(0) as u64,
+                bg_work_secs: r.get::<_, i64>(2)?.max(0) as u64,
+                idle_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                battery_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                late_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                switches: r.get::<_, i64>(6)?.max(0) as u32,
+                longest_streak_secs: r.get::<_, i64>(7)?.max(0) as u64,
+            })
+        },
+    )
+    .unwrap_or_default()
+}
+
+pub fn focus_hours_of_day(c: &Connection, date: NaiveDate) -> Vec<FocusPeriodRow> {
+    let from = Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .map(|t| t.timestamp())
+        .unwrap_or(0);
+    let to = date
+        .succ_opt()
+        .and_then(|next| next.and_hms_opt(0, 0, 0))
+        .and_then(|next| Local.from_local_datetime(&next).earliest())
+        .map_or(from + 86_400, |t| t.timestamp());
+    let mut out: Vec<FocusPeriodRow> = (0..24)
+        .map(|h| FocusPeriodRow {
+            key: format!("{h:02}"),
+            ..Default::default()
+        })
+        .collect();
+    let Ok(mut st) = c.prepare(
+        "SELECT ts, active_secs, visible_secs, bg_work_secs, battery_secs, switches FROM focus_hour WHERE ts >= ?1 AND ts < ?2 ORDER BY ts",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = st.query_map(params![from, to], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?.max(0) as u64,
+            r.get::<_, i64>(2)?.max(0) as u64,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, i64>(4)?.max(0) as u64,
+            r.get::<_, i64>(5)?.max(0) as u32,
+        ))
+    }) {
+        for (ts, active, vis, bg_w, bat, sw) in rows.flatten() {
+            if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
+                let hr = &mut out[dt.with_timezone(&Local).hour() as usize];
+                hr.active_secs = hr.active_secs.saturating_add(active);
+                hr.visible_secs = hr.visible_secs.saturating_add(vis);
+                hr.bg_work_secs = hr.bg_work_secs.saturating_add(bg_w);
+                hr.battery_secs = hr.battery_secs.saturating_add(bat);
+                hr.switches = hr.switches.saturating_add(sw);
+            }
+        }
+    }
+    out
+}
+
+pub fn focus_days_of_month(c: &Connection, year: i32, month: u32) -> Vec<FocusPeriodRow> {
+    let (a, b) = month_bounds(year, month);
+    let Ok(mut st) = c.prepare(
+        "SELECT day, active_secs, visible_secs, bg_work_secs, idle_secs, battery_secs, late_secs, switches, longest_streak_secs
+         FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![a, b], |r| {
+        Ok(FocusPeriodRow {
+            key: r.get(0)?,
+            active_secs: r.get::<_, i64>(1)?.max(0) as u64,
+            visible_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            bg_work_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(5)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            switches: r.get::<_, i64>(7)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(8)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn focus_months_of_year(c: &Connection, year: i32) -> Vec<FocusPeriodRow> {
+    let a = format!("{year:04}-01-01");
+    let b = format!("{year:04}-12-31");
+    let Ok(mut st) = c.prepare(
+        "SELECT substr(day,1,7) m, SUM(active_secs), SUM(visible_secs), SUM(bg_work_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
+         FROM focus_day WHERE day >= ?1 AND day <= ?2 GROUP BY m ORDER BY m",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![a, b], |r| {
+        Ok(FocusPeriodRow {
+            key: r.get(0)?,
+            active_secs: r.get::<_, i64>(1)?.max(0) as u64,
+            visible_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            bg_work_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(5)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            switches: r.get::<_, i64>(7)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(8)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn focus_years_summary(c: &Connection) -> Vec<FocusPeriodRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT substr(day,1,4) y, SUM(active_secs), SUM(visible_secs), SUM(bg_work_secs), SUM(idle_secs), SUM(battery_secs), SUM(late_secs), SUM(switches), MAX(longest_streak_secs)
+         FROM focus_day GROUP BY y ORDER BY y",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([], |r| {
+        Ok(FocusPeriodRow {
+            key: r.get(0)?,
+            active_secs: r.get::<_, i64>(1)?.max(0) as u64,
+            visible_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            bg_work_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            idle_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            battery_secs: r.get::<_, i64>(5)?.max(0) as u64,
+            late_secs: r.get::<_, i64>(6)?.max(0) as u64,
+            switches: r.get::<_, i64>(7)?.max(0) as u32,
+            longest_streak_secs: r.get::<_, i64>(8)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn focus_apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppFocusRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT a.key, a.name, a.file,
+                SUM(f.active_secs), SUM(f.visible_secs), SUM(f.bg_work_secs), SUM(f.minimized_secs),
+                SUM(f.battery_secs), SUM(f.late_secs),
+                SUM(f.switches), MAX(f.longest_streak_secs),
+                COALESCE(n.rx, 0), COALESCE(n.tx, 0)
+         FROM app_focus_day f
+         JOIN app a ON a.id = f.app
+         LEFT JOIN (
+             SELECT app, SUM(rx) AS rx, SUM(tx) AS tx
+             FROM app_day WHERE day >= ?1 AND day <= ?2 GROUP BY app
+         ) n ON n.app = f.app
+         WHERE f.day >= ?1 AND f.day <= ?2
+         GROUP BY f.app",
+    ) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<AppFocusRow> = st
+        .query_map(params![from_day, to_day], |r| {
+            Ok(AppFocusRow {
+                key: r.get(0)?,
+                name: r.get(1)?,
+                file: r.get(2)?,
+                active_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                visible_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                bg_work_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                minimized_secs: r.get::<_, i64>(6)?.max(0) as u64,
+                battery_secs: r.get::<_, i64>(7)?.max(0) as u64,
+                late_secs: r.get::<_, i64>(8)?.max(0) as u64,
+                switches: r.get::<_, i64>(9)?.max(0) as u32,
+                longest_streak_secs: r.get::<_, i64>(10)?.max(0) as u64,
+                net_rx: r.get::<_, i64>(11)?.max(0) as u64,
+                net_tx: r.get::<_, i64>(12)?.max(0) as u64,
+            })
+        })
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|r| r.active_secs + r.visible_secs + r.bg_work_secs + r.minimized_secs > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| {
+        b.active_secs
+            .cmp(&a.active_secs)
+            .then_with(|| (b.bg_work_secs + b.visible_secs).cmp(&(a.bg_work_secs + a.visible_secs)))
+            .then_with(|| b.minimized_secs.cmp(&a.minimized_secs))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    rows
+}
+
+pub fn focus_apps_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64) -> Vec<AppFocusRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT a.key, a.name, a.file, SUM(h.active_secs), SUM(h.visible_secs), SUM(h.bg_work_secs), SUM(h.minimized_secs)
+         FROM app_focus_hour h JOIN app a ON a.id = h.app
+         WHERE h.ts >= ?1 AND h.ts <= ?2 GROUP BY a.id",
+    ) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<AppFocusRow> = st
+        .query_map(params![first_hour_ts, last_hour_ts], |r| {
+            Ok(AppFocusRow {
+                key: r.get(0)?,
+                name: r.get(1)?,
+                file: r.get(2)?,
+                active_secs: r.get::<_, i64>(3)?.max(0) as u64,
+                visible_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                bg_work_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                minimized_secs: r.get::<_, i64>(6)?.max(0) as u64,
+                ..Default::default()
+            })
+        })
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|r| r.active_secs + r.visible_secs + r.bg_work_secs + r.minimized_secs > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| {
+        b.active_secs
+            .cmp(&a.active_secs)
+            .then_with(|| (b.bg_work_secs + b.visible_secs).cmp(&(a.bg_work_secs + a.visible_secs)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    rows
+}
+
+fn collect_context_focus_rows(
+    c: &Connection,
+    sql: &str,
+    bind: impl rusqlite::Params,
+) -> Vec<ContextFocusRow> {
+    let Ok(mut st) = c.prepare(sql) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<ContextFocusRow> = st
+        .query_map(bind, |r| {
+            Ok(ContextFocusRow {
+                app_key: r.get(0)?,
+                app_name: r.get(1)?,
+                app_file: r.get(2)?,
+                context: r.get(3)?,
+                active_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                switches: r.get::<_, i64>(5)?.max(0) as u32,
+                visible_secs: r.get::<_, i64>(6)?.max(0) as u64,
+                bg_audio_secs: r.get::<_, i64>(7)?.max(0) as u64,
+                foreground_secs: r.get::<_, i64>(8)?.max(0) as u64,
+            })
+        })
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|r| r.active_secs > 0 || r.visible_secs > 0 || r.bg_audio_secs > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| a.context.cmp(&b.context)));
+    rows
+}
+
+pub fn focus_contexts_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<ContextFocusRow> {
+    collect_context_focus_rows(
+        c,
+        "SELECT a.key, a.name, a.file, c.context, SUM(c.active_secs), SUM(c.switches), SUM(c.visible_secs), SUM(c.bg_audio_secs), SUM(c.foreground_secs)
+         FROM context_focus_day c JOIN app a ON a.id = c.app
+         WHERE c.day >= ?1 AND c.day <= ?2
+         GROUP BY c.app, c.context",
+        params![from_day, to_day],
+    )
+}
+
+pub fn focus_contexts_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64) -> Vec<ContextFocusRow> {
+    collect_context_focus_rows(
+        c,
+        "SELECT a.key, a.name, a.file, c.context, SUM(c.active_secs), SUM(c.switches), SUM(c.visible_secs), SUM(c.bg_audio_secs), SUM(c.foreground_secs)
+         FROM context_focus_hour c JOIN app a ON a.id = c.app
+         WHERE c.ts >= ?1 AND c.ts <= ?2
+         GROUP BY c.app, c.context",
+        params![first_hour_ts, last_hour_ts],
+    )
+}
+
+pub fn focus_app_history_series(
+    c: &Connection,
+    app_key: &str,
+    days: usize,
+) -> Vec<AppFocusTrendDay> {
+    let Ok(app_ids) = history_app_ids(c, app_key) else {
+        return Vec::new();
+    };
+    let since =
+        day_key(Local::now().date_naive() - chrono::Duration::days(days.saturating_sub(1) as i64));
+    let Ok(mut st) = c.prepare(
+        "SELECT f.day, SUM(f.active_secs), SUM(f.visible_secs), SUM(f.bg_work_secs), SUM(f.minimized_secs),
+                SUM(COALESCE(d.rx, 0)), SUM(COALESCE(d.tx, 0))
+         FROM app_focus_day f
+         JOIN app a ON a.id = f.app
+         LEFT JOIN app_day d ON d.day = f.day AND d.app = f.app
+         WHERE f.app IN (SELECT value FROM json_each(?1)) AND f.day >= ?2
+         GROUP BY f.day ORDER BY f.day ASC",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![app_ids, since], |r| {
+        Ok(AppFocusTrendDay {
+            day: r.get(0)?,
+            active_secs: r.get::<_, i64>(1)?.max(0) as u64,
+            visible_secs: r.get::<_, i64>(2)?.max(0) as u64,
+            bg_work_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            minimized_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            net_rx: r.get::<_, i64>(5)?.max(0) as u64,
+            net_tx: r.get::<_, i64>(6)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn today_app_focus_map(c: &Connection, day: &str) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(mut st) = c.prepare(
+        "SELECT a.key, a.file, f.active_secs
+         FROM app_focus_day f JOIN app a ON a.id = f.app
+         WHERE f.day = ?1",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = st.query_map([day], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?.max(0) as u64,
+        ))
+    }) {
+        for (key, file, secs) in rows.flatten() {
+            if secs == 0 {
+                continue;
+            }
+            map.insert(key.to_ascii_lowercase(), secs);
+            if !file.is_empty() {
+                map.entry(file.to_ascii_lowercase()).or_insert(secs);
+            }
+        }
+    }
+    map
+}
+

@@ -1,0 +1,1007 @@
+use crate::hud::build_app_groups;
+use crate::{
+    pages, series, ActivityTabMode, HistScale, OmniStudio,
+};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
+use gpui_kit::prelude::*;
+use gpui_kit::Context;
+use omnimeter_core::config::{self};
+use omnimeter_ipc::control::{self, ControlCommand};
+use omnimeter_ipc::shm::{BusReader, StudioPage};
+use omnimeter_sensors::processes::{
+    self, ProcessEntry, ProcessMonitor,
+};
+use omnimeter_storage::{self as tsdb, AppHistoryRow};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+impl OmniStudio {
+    pub(crate) fn refresh_history_icons(&self, cx: &mut Context<Self>) {
+        cx.spawn(async |view, cx| {
+            let paths = cx.background_spawn(async {
+                ProcessMonitor::default().sample(&[]).into_iter().map(|process| process.path).collect::<Vec<_>>()
+            }).await;
+            let _ = view.update(cx, |this, cx| {
+                this.icon_cache.borrow_mut().set_running_paths(paths);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn refresh_activity_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some(mut monitor) = self.proc_mon.take() else { return; };
+        let capture_live = self.snap.is_fresh()
+            && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting
+            && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds;
+        let apps = if capture_live {
+            self.snap.apps.clone()
+        } else {
+            Vec::new()
+        };
+        let measured_pids = apps.iter().map(|a| a.pid).collect();
+        let include_services = self.activity_mode == ActivityTabMode::Services || self.palette_open || self.svc_snapshot.is_empty();
+        let refresh_today = self.today_app_bytes.is_empty()
+            || self.today_apps_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        let exclude_lan_hist = self.cfg.exclude_lan_from_app_history;
+        cx.spawn(async move |this, cx| {
+            let (monitor, procs, services, groups, today_maps) = cx.background_spawn(async move {
+                let mut procs = monitor.sample(&apps);
+                procs.sort_by(|a,b| {
+                    let active = |p: &ProcessEntry| p.down_bps + p.up_bps > 128.0;
+                    active(b).cmp(&active(a)).then_with(|| b.ram_bytes.cmp(&a.ram_bytes))
+                });
+                let groups = build_app_groups(&procs);
+                let services = include_services.then(processes::list_services);
+                let today_maps = refresh_today.then(|| (load_today_app_map(exclude_lan_hist), load_today_app_focus_map()));
+                (monitor, procs, services, groups, today_maps)
+            }).await;
+            let _ = this.update(cx, |this,cx| {
+                this.proc_mon = Some(monitor);
+                if let Some(rows) = services { this.svc_snapshot = rows; }
+                if let Some((map, focus_map)) = today_maps {
+                    this.today_app_bytes = map;
+                    this.today_app_focus = focus_map;
+                    this.today_apps_checked = Some(Instant::now());
+                }
+                this.app_groups = groups.clone();
+                let mut live_pids = HashSet::with_capacity(procs.len());
+                for p in &procs {
+                    live_pids.insert(p.pid);
+                    let entry = this
+                        .proc_sparklines
+                        .entry(p.pid)
+                        .or_insert_with(|| (VecDeque::with_capacity(24), VecDeque::with_capacity(24)));
+                    if entry.0.len() >= 24 {
+                        entry.0.pop_front();
+                    }
+                    entry.0.push_back(p.cpu_pct.max(0.0));
+                    if entry.1.len() >= 24 {
+                        entry.1.pop_front();
+                    }
+                    entry.1.push_back(f64::from((p.down_bps + p.up_bps).max(0.0)));
+                }
+                this.proc_sparklines.retain(|pid, _| live_pids.contains(pid));
+                this.proc_snapshot = procs.clone();
+                if let Some(svc) = &this.selected_service {
+                    if !this.svc_snapshot.iter().any(|s| s.name == *svc) {
+                        this.selected_service = None;
+                    }
+                }
+                if let Some(grp) = &this.selected_app_group {
+                    if !this.app_groups.iter().any(|g| g.name.eq_ignore_ascii_case(grp)) {
+                        this.selected_app_group = None;
+                    }
+                }
+                if let Some(pid) = this.selected_pid {
+                    let matched = this.proc_snapshot.iter().find(|p| {
+                        p.pid == pid
+                            && this
+                                .selected_proc_snapshot
+                                .as_ref()
+                                .is_none_or(|prev| prev.name.eq_ignore_ascii_case(&p.name))
+                    });
+                    if let Some(live_p) = matched {
+                        this.selected_proc_snapshot = Some(live_p.clone());
+                        this.selected_proc_exited = false;
+                    } else if let Some(grp) = this.selected_app_group.as_deref() {
+                        if let Some(next_sib) = this
+                            .proc_snapshot
+                            .iter()
+                            .filter(|p| p.name.eq_ignore_ascii_case(grp))
+                            .max_by_key(|p| p.ram_bytes)
+                        {
+                            this.selected_pid = Some(next_sib.pid);
+                            this.selected_proc_snapshot = Some(next_sib.clone());
+                            this.selected_proc_exited = false;
+                        } else {
+                            this.selected_proc_exited = true;
+                            this.pending_kill = None;
+                        }
+                    } else {
+                        // Preserve exited PID/name context instead of retargeting or dropping silently (P31).
+                        this.selected_proc_exited = true;
+                        this.pending_kill = None;
+                    }
+                }
+                let services = this.svc_snapshot.clone();
+                let today_bytes = this.today_app_bytes.clone();
+                let today_focus = this.today_app_focus.clone();
+                this.activity_table.update(cx, |t, cx| {
+                    let table = t.delegate_mut();
+                    table.measured_pids = measured_pids;
+                    table.capture_live = capture_live;
+                    let fmt_changed = table.unit != this.cfg.unit
+                        || table.decimals != this.cfg.decimals
+                        || table.decimal_gb != this.cfg.limits.decimal_gb;
+                    table.unit = this.cfg.unit;
+                    table.decimals = this.cfg.decimals;
+                    table.decimal_gb = this.cfg.limits.decimal_gb;
+                    table.today_app_bytes = today_bytes;
+                    table.today_app_focus = today_focus;
+                    if fmt_changed {
+                        table.auto_widths.clear();
+                    }
+                    if table.set_data(procs, groups, services) {
+                        t.refresh(cx);
+                    } else {
+                        cx.notify();
+                    }
+                    let want_row = t.delegate().selection_row(
+                        this.selected_pid,
+                        this.selected_app_group.as_deref(),
+                        this.selected_service.as_deref(),
+                    );
+                    match want_row {
+                        Some(ix) if t.selected_row() != Some(ix) => t.set_selected_row(ix, cx),
+                        None if t.selected_row().is_some() => t.clear_selection(cx),
+                        _ => {}
+                    }
+                });
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn reload_startup_items(&mut self, cx: &mut Context<Self>) {
+        if self.startup_busy {
+            return;
+        }
+        self.startup_busy = true;
+        cx.spawn(async move |this, cx| {
+            let items = cx.background_spawn(async { processes::list_startup_items() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.startup_busy = false;
+                this.startup_items = items;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_startup_item(
+        &mut self,
+        entry: processes::StartupEntry,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.startup_busy {
+            return;
+        }
+        self.startup_busy = true;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let toggle_res = processes::set_startup_enabled(&entry, enabled);
+                    let items = processes::list_startup_items();
+                    (toggle_res, items, entry.name)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.startup_busy = false;
+                this.startup_items = res.1;
+                match res.0 {
+                    Ok(()) => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!(
+                            "{} startup item {}",
+                            if enabled { "Enabled" } else { "Disabled" },
+                            res.2
+                        ));
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_history_async(&mut self, cx: &mut Context<Self>) {
+        if self.history_busy {
+            return;
+        }
+        self.history_busy = true;
+        let scale = self.hist_scale;
+        let anchor = self.hist_anchor;
+        let pinned_hour = (scale == HistScale::Day).then_some(self.hist_pinned_hour).flatten();
+        let selected_app_key = self.hist_selected_app.as_ref().map(|(k, _)| k.clone());
+        let exclude_lan = self.cfg.exclude_lan_from_app_history;
+        let selected_app_key_for_reply = selected_app_key.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let today_key_s = tsdb::day_key(Local::now().date_naive());
+                    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+                        return (None, Vec::new(), Vec::new(), 0, (today_key_s, 0, 0), None, None, HashMap::new());
+                    };
+                    let today_db = tsdb::day_totals(&db, &today_key_s);
+                    let day_total = if scale == HistScale::Day {
+                        if tsdb::day_key(anchor) == today_key_s {
+                            Some(today_db)
+                        } else {
+                            Some(tsdb::day_totals(&db, &tsdb::day_key(anchor)))
+                        }
+                    } else {
+                        None
+                    };
+                    let rows = match scale {
+                        HistScale::Day => tsdb::hours_of_day(&db, anchor),
+                        HistScale::Month => tsdb::days_of_month(&db, anchor.year(), anchor.month()),
+                        HistScale::Year => tsdb::months_of_year(&db, anchor.year()),
+                        HistScale::All => tsdb::years_summary(&db),
+                    };
+                    let (from, to) = match scale {
+                        HistScale::Day => {
+                            let k = tsdb::day_key(anchor);
+                            (k.clone(), k)
+                        }
+                        HistScale::Month => tsdb::month_bounds(anchor.year(), anchor.month()),
+                        HistScale::Year => (format!("{:04}-01-01", anchor.year()), format!("{:04}-12-31", anchor.year())),
+                        HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+                    };
+                    let mut apps = tsdb::apps_between(&db, &from, &to);
+                    if exclude_lan {
+                        for app in &mut apps {
+                            app.rx = app.wan_rx;
+                            app.tx = app.wan_tx;
+                        }
+                        apps.retain(|app| {
+                            app.total() > 0 || app.disk_read > 0 || app.disk_write > 0
+                        });
+                        apps.sort_by_key(|app| std::cmp::Reverse(app.total()));
+                    }
+                    let captured: u64 = apps.iter().map(|app| app.total()).sum();
+                    let hour_apps = pinned_hour.map(|hr| query_hour_apps_from_conn(&db, anchor, hr, exclude_lan));
+                    let app_series = selected_app_key.as_deref().map(|key| tsdb::app_history_series(&db, key, 30));
+                    let focus_map = load_today_app_focus_map();
+                    (day_total, rows, apps, captured, (today_key_s, today_db.0, today_db.1), hour_apps, app_series, focus_map)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.history_busy = false;
+                if this.hist_scale != scale || this.hist_anchor != anchor {
+                    this.reload_history_async(cx);
+                    return;
+                }
+                this.history_loaded_period = Some((scale, anchor));
+                this.history_day_total = res.0;
+                this.hist_rows = res.1;
+                this.hist_apps = res.2;
+                this.captured_period_bytes = res.3;
+                this.hist_db_today = res.4;
+                if let Some(hour_apps) = res.5.filter(|_| this.hist_pinned_hour == pinned_hour) {
+                    this.hist_hour_apps = hour_apps;
+                }
+                if let Some(app_series) = res.6 {
+                    if this.hist_selected_app.as_ref().map(|(key, _)| key)
+                        == selected_app_key_for_reply.as_ref()
+                    {
+                        this.hist_app_series = app_series;
+                    }
+                }
+                this.today_app_focus = res.7;
+                this.hist_refreshed_at = Instant::now();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_screentime_bar_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.st_rows.get(ix).cloned() else {
+            return;
+        };
+        match self.st_scale {
+            HistScale::Day => {
+                let tail = row.key.split_whitespace().last().unwrap_or(&row.key);
+                if let Ok(hr) = tail.parse::<u32>() {
+                    if self.st_pinned_hour == Some(hr) {
+                        self.st_pinned_hour = None;
+                        self.st_hour_apps.clear();
+                        self.st_hour_contexts.clear();
+                    } else {
+                        self.st_pinned_hour = Some(hr);
+                        self.st_hour_apps.clear();
+                        self.st_hour_contexts.clear();
+                        self.load_st_hour_apps_async(self.st_anchor, hr, cx);
+                    }
+                    self.st_apps_scroll.reset();
+                    cx.notify();
+                }
+            }
+            HistScale::Month => {
+                if let Ok(d) = NaiveDate::parse_from_str(&row.key, "%Y-%m-%d") {
+                    self.st_anchor = d;
+                    self.st_scale = HistScale::Day;
+                    self.st_pinned_hour = None;
+                    self.st_hour_apps.clear();
+                    self.st_hour_contexts.clear();
+                    self.st_apps_scroll.reset();
+                    self.reload_screentime_async(cx);
+                    cx.notify();
+                }
+            }
+            HistScale::Year => {
+                if let Ok(d) = NaiveDate::parse_from_str(&format!("{}-01", row.key), "%Y-%m-%d") {
+                    self.st_anchor = d;
+                    self.st_scale = HistScale::Month;
+                    self.st_pinned_hour = None;
+                    self.st_hour_apps.clear();
+                    self.st_hour_contexts.clear();
+                    self.st_apps_scroll.reset();
+                    self.reload_screentime_async(cx);
+                    cx.notify();
+                }
+            }
+            HistScale::All => {
+                if let Ok(yr) = row.key.trim().parse::<i32>() {
+                    if let Some(d) = NaiveDate::from_ymd_opt(yr, 1, 1) {
+                        self.st_anchor = d;
+                        self.st_scale = HistScale::Year;
+                        self.st_pinned_hour = None;
+                        self.st_hour_apps.clear();
+                        self.st_hour_contexts.clear();
+                        self.st_apps_scroll.reset();
+                        self.reload_screentime_async(cx);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_st_hour_apps_async(
+        &mut self,
+        day: NaiveDate,
+        hour: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((first_ts, last_ts)) = local_hour_bounds(day, hour) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let (apps, ctxs) = cx
+                .background_spawn(async move {
+                    tsdb::open_readonly(&config::db_path())
+                        .map(|db| {
+                            (
+                                tsdb::focus_apps_for_hour(&db, first_ts, last_ts),
+                                tsdb::focus_contexts_for_hour(&db, first_ts, last_ts),
+                            )
+                        })
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.st_scale == HistScale::Day
+                    && this.st_anchor == day
+                    && this.st_pinned_hour == Some(hour)
+                {
+                    this.st_hour_apps = apps;
+                    this.st_hour_contexts = ctxs;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_st_app_series_async(&mut self, app_key: String, app_name: String, cx: &mut Context<Self>) {
+        self.screen_trend_loading = true;
+        self.st_selected_app = Some((app_key.clone(), app_name));
+        self.st_app_series.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let requested_key = app_key.clone();
+            let series = cx
+                .background_spawn(async move {
+                    tsdb::open_readonly(&config::db_path())
+                        .map(|db| tsdb::focus_app_history_series(&db, &app_key, 30))
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .st_selected_app
+                    .as_ref()
+                    .is_some_and(|(key, _)| key == &requested_key)
+                {
+                    this.screen_trend_loading = false;
+                    this.st_app_series = series;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn jump_to_screentime_app(&mut self, app_key: String, app_name: String, cx: &mut Context<Self>) {
+        self.st_scale = HistScale::Day;
+        self.st_anchor = Local::now().date_naive();
+        self.st_pinned_hour = None;
+        self.st_hour_apps.clear();
+        self.st_hour_contexts.clear();
+        self.st_apps_tab = 0;
+        self.navigate_to_page(StudioPage::ScreenTime, cx);
+        self.load_st_app_series_async(app_key, app_name, cx);
+    }
+
+    pub(crate) fn send_wellbeing_control(&mut self, cmd: ControlCommand, toast: String, cx: &mut Context<Self>) {
+        match &cmd {
+            ControlCommand::StartFocus { minutes } => {
+                self.snap.screen.focus_active = true;
+                self.snap.screen.focus_total_secs = minutes.saturating_mul(60);
+                self.snap.screen.focus_remaining_secs = self.snap.screen.focus_total_secs;
+            }
+            ControlCommand::StopFocus => {
+                self.snap.screen.focus_active = false;
+                self.snap.screen.focus_remaining_secs = 0;
+            }
+            ControlCommand::ToggleScreenTracking => {
+                self.cfg.wellbeing.paused = !self.cfg.wellbeing.paused;
+                self.snap.screen.tracking_paused = self.cfg.wellbeing.paused;
+            }
+            _ => {}
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(async move { control::send_command(&cmd) }).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(reply) if reply.ok => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(toast);
+                    }
+                    Ok(reply) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(reply.message);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Agent command failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn export_screentime_async(
+        &mut self,
+        out: std::path::PathBuf,
+        mode: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let (from, to) = match self.st_scale {
+            HistScale::Day => {
+                let k = tsdb::day_key(self.st_anchor);
+                (k.clone(), k)
+            }
+            HistScale::Month => tsdb::month_bounds(self.st_anchor.year(), self.st_anchor.month()),
+            HistScale::Year => (format!("{:04}-01-01", self.st_anchor.year()), format!("{:04}-12-31", self.st_anchor.year())),
+            HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+        };
+        let scale = self.st_scale;
+        let anchor = self.st_anchor;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
+                    let db = db.unchecked_transaction().map_err(|e| e.to_string())?;
+                    let count = match mode {
+                        1 => tsdb::export_focus_apps_csv(&db, &out, &from, &to),
+                        2 => tsdb::export_focus_contexts_csv(&db, &out, &from, &to),
+                        3 => {
+                            let (scale_name, buckets) = match scale {
+                                HistScale::Day => ("day", tsdb::focus_hours_of_day(&db, anchor)),
+                                HistScale::Month => ("month", tsdb::focus_days_of_month(&db, anchor.year(), anchor.month())),
+                                HistScale::Year => ("year", tsdb::focus_months_of_year(&db, anchor.year())),
+                                HistScale::All => ("all", tsdb::focus_years_summary(&db)),
+                            };
+                            let day = (scale == HistScale::Day).then(|| tsdb::focus_day_totals(&db, &from));
+                            let payload = serde_json::json!({
+                                "scale": scale_name,
+                                "anchor": anchor.to_string(),
+                                "source": "saved_history",
+                                "total_active_secs": day.as_ref().map_or_else(
+                                    || buckets.iter().map(|r| r.active_secs).sum(), |r| r.active_secs),
+                                "total_battery_secs": day.as_ref().map_or_else(
+                                    || buckets.iter().map(|r| r.battery_secs).sum(), |r| r.battery_secs),
+                                "longest_streak_secs": day.as_ref().map_or_else(
+                                    || buckets.iter().map(|r| r.longest_streak_secs).max().unwrap_or(0), |r| r.longest_streak_secs),
+                                "buckets": buckets,
+                                "top_apps": tsdb::focus_apps_between(&db, &from, &to),
+                                "contexts": tsdb::focus_contexts_between(&db, &from, &to),
+                            });
+                            serde_json::to_vec_pretty(&payload)
+                                .map_err(std::io::Error::other)
+                                .and_then(|bytes| std::fs::write(&out, bytes))
+                                .map(|()| buckets.len())
+                        }
+                        _ => tsdb::export_focus_range_csv(&db, &out, &from, &to),
+                    }
+                    .map_err(|e| e.to_string())?;
+                    Ok::<(usize, std::path::PathBuf), String>((count, out))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((n, p)) => {
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!("Exported {n} {} rows to {}", if mode == 3 { "JSON" } else { "CSV" }, p.display()));
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Screen Time export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_screentime_async(&mut self, cx: &mut Context<Self>) {
+        if self.st_busy {
+            return;
+        }
+        self.st_busy = true;
+        let scale = self.st_scale;
+        let anchor = self.st_anchor;
+        let pinned_hour = (scale == HistScale::Day).then_some(self.st_pinned_hour).flatten();
+        let selected_app_key = self.st_selected_app.as_ref().map(|(k, _)| k.clone());
+        let selected_app_key_for_reply = selected_app_key.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let today_key_s = tsdb::day_key(Local::now().date_naive());
+                    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+                        return (
+                            tsdb::FocusDayTotals::default(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            (today_key_s, 0, 0, 0, 0),
+                            None,
+                            None,
+                        );
+                    };
+                    let today_db = tsdb::focus_day_totals(&db, &today_key_s);
+                    let day_total = if scale == HistScale::Day {
+                        if tsdb::day_key(anchor) == today_key_s {
+                            today_db.clone()
+                        } else {
+                            tsdb::focus_day_totals(&db, &tsdb::day_key(anchor))
+                        }
+                    } else {
+                        tsdb::FocusDayTotals::default()
+                    };
+                    let rows = match scale {
+                        HistScale::Day => tsdb::focus_hours_of_day(&db, anchor),
+                        HistScale::Month => tsdb::focus_days_of_month(&db, anchor.year(), anchor.month()),
+                        HistScale::Year => tsdb::focus_months_of_year(&db, anchor.year()),
+                        HistScale::All => tsdb::focus_years_summary(&db),
+                    };
+                    let (from, to) = match scale {
+                        HistScale::Day => {
+                            let k = tsdb::day_key(anchor);
+                            (k.clone(), k)
+                        }
+                        HistScale::Month => tsdb::month_bounds(anchor.year(), anchor.month()),
+                        HistScale::Year => (format!("{:04}-01-01", anchor.year()), format!("{:04}-12-31", anchor.year())),
+                        HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+                    };
+                    let apps = tsdb::focus_apps_between(&db, &from, &to);
+                    let contexts = tsdb::focus_contexts_between(&db, &from, &to);
+                    let hour_pair = pinned_hour.and_then(|hr| {
+                        let (first_ts, last_ts) = local_hour_bounds(anchor, hr)?;
+                        Some((
+                            tsdb::focus_apps_for_hour(&db, first_ts, last_ts),
+                            tsdb::focus_contexts_for_hour(&db, first_ts, last_ts),
+                        ))
+                    });
+                    let app_series = selected_app_key
+                        .as_deref()
+                        .map(|key| tsdb::focus_app_history_series(&db, key, 30));
+                    (
+                        day_total,
+                        rows,
+                        apps,
+                        contexts,
+                        (
+                            today_key_s,
+                            today_db.active_secs,
+                            today_db.battery_secs,
+                            today_db.visible_secs,
+                            today_db.bg_work_secs,
+                        ),
+                        hour_pair,
+                        app_series,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.st_busy = false;
+                if this.st_scale != scale || this.st_anchor != anchor {
+                    this.reload_screentime_async(cx);
+                    return;
+                }
+                this.screen_loaded_period = Some((scale, anchor));
+                this.st_day_total = res.0;
+                this.st_rows = res.1;
+                this.st_apps = res.2;
+                this.st_contexts = res.3;
+                this.st_db_today = res.4;
+                if let Some((hour_apps, hour_ctxs)) =
+                    res.5.filter(|_| this.st_pinned_hour == pinned_hour)
+                {
+                    this.st_hour_apps = hour_apps;
+                    this.st_hour_contexts = hour_ctxs;
+                }
+                if let Some(series) = res.6 {
+                    if this.st_selected_app.as_ref().map(|(key, _)| key)
+                        == selected_app_key_for_reply.as_ref()
+                    {
+                        this.st_app_series = series;
+                    }
+                }
+                this.st_refreshed_at = Instant::now();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_live_window(&mut self, sec: usize, cx: &mut Context<Self>) {
+        let expanding_full = self.live_window_secs <= 300 && sec > 300;
+        self.live_window_secs = sec;
+        self.live_scrub_range = None;
+        self.live_drag_anchor = None;
+        self.live_crosshair_ix = None;
+        if expanding_full {
+            self.cursor = None;
+        }
+        if sec > 60 {
+            self.maybe_reload_recent_minutes_async(false, cx);
+        }
+        self.poll_bus(cx);
+        self.rebuild_live_points();
+        cx.notify();
+    }
+
+    pub(crate) fn maybe_reload_recent_minutes_async(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.db_minute_busy || (!force && self.db_minute_last.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        self.db_minute_busy = true;
+        self.db_minute_last = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_spawn(async {
+                    tsdb::open_readonly(&config::db_path())
+                        .map(|db| tsdb::recent_minutes(&db, 65))
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.db_minute_busy = false;
+                if !rows.is_empty() {
+                    this.db_minute_cache = rows;
+                    if this.page == StudioPage::Overview && this.live_window_secs > 60 {
+                        this.rebuild_live_points();
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_history(&mut self) {
+        self.history_day_total = None;
+        self.captured_period_bytes = 0;
+        let today_key_s = tsdb::day_key(Local::now().date_naive());
+        let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+            self.hist_rows.clear();
+            self.hist_apps.clear();
+            self.hist_hour_apps.clear();
+            self.hist_db_today = (today_key_s, 0, 0);
+            self.hist_refreshed_at = Instant::now();
+            return;
+        };
+        let today_db = tsdb::day_totals(&db, &today_key_s);
+        self.hist_db_today = (today_key_s, today_db.0, today_db.1);
+        self.hist_refreshed_at = Instant::now();
+        if self.hist_scale == HistScale::Day {
+            self.history_day_total = Some(tsdb::day_totals(&db, &tsdb::day_key(self.hist_anchor)));
+        }
+        self.hist_rows = match self.hist_scale {
+            HistScale::Day => tsdb::hours_of_day(&db, self.hist_anchor),
+            HistScale::Month => tsdb::days_of_month(&db, self.hist_anchor.year(), self.hist_anchor.month()),
+            HistScale::Year => tsdb::months_of_year(&db, self.hist_anchor.year()),
+            HistScale::All => tsdb::years_summary(&db),
+        };
+        let (from, to) = match self.hist_scale {
+            HistScale::Day => {
+                let k = tsdb::day_key(self.hist_anchor);
+                (k.clone(), k)
+            }
+            HistScale::Month => tsdb::month_bounds(self.hist_anchor.year(), self.hist_anchor.month()),
+            HistScale::Year => (format!("{:04}-01-01", self.hist_anchor.year()), format!("{:04}-12-31", self.hist_anchor.year())),
+            HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+        };
+        self.hist_apps = tsdb::apps_between(&db, &from, &to);
+        if self.cfg.exclude_lan_from_app_history {
+            for app in &mut self.hist_apps {
+                app.rx = app.wan_rx;
+                app.tx = app.wan_tx;
+            }
+            self.hist_apps
+                .retain(|app| app.total() > 0 || app.disk_read > 0 || app.disk_write > 0);
+            self.hist_apps.sort_by_key(|app| std::cmp::Reverse(app.total()));
+        }
+        self.captured_period_bytes = self.hist_apps.iter().map(|app| app.total()).sum();
+        if self.hist_scale == HistScale::Day {
+            if let Some(hr) = self.hist_pinned_hour {
+                self.hist_hour_apps = query_hour_apps_from_conn(&db, self.hist_anchor, hr, self.cfg.exclude_lan_from_app_history);
+            } else {
+                self.hist_hour_apps.clear();
+            }
+        } else {
+            self.hist_hour_apps.clear();
+        }
+    }
+
+    pub(crate) fn step_history(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let today = Local::now().date_naive();
+        let d = self.hist_anchor;
+        let next = match self.hist_scale {
+            HistScale::Day => d + chrono::Duration::days(delta as i64),
+            HistScale::Month => {
+                let total_m = d.year() * 12 + (d.month() as i32 - 1) + delta;
+                let ny = total_m.div_euclid(12);
+                let nm = (total_m.rem_euclid(12) + 1) as u32;
+                let max_day = match nm {
+                    2 => if NaiveDate::from_ymd_opt(ny, 2, 29).is_some() { 29 } else { 28 },
+                    4 | 6 | 9 | 11 => 30,
+                    _ => 31,
+                };
+                NaiveDate::from_ymd_opt(ny, nm, d.day().min(max_day)).unwrap_or(d)
+            }
+            HistScale::Year => NaiveDate::from_ymd_opt(d.year() + delta, d.month(), 1).unwrap_or(d),
+            HistScale::All => d,
+        };
+        if delta > 0 {
+            let allowed = match self.hist_scale {
+                HistScale::Day => next <= today,
+                HistScale::Month => (next.year(), next.month()) <= (today.year(), today.month()),
+                HistScale::Year => next.year() <= today.year(),
+                HistScale::All => false,
+            };
+            if !allowed {
+                return;
+            }
+        }
+        self.hist_anchor = next;
+        self.reload_history_async(cx);
+    }
+
+    pub(crate) fn maybe_reload_recent_minutes(&mut self, force: bool) {
+        if !force && self.db_minute_last.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.db_minute_last = Instant::now();
+        if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
+            self.db_minute_cache = tsdb::recent_minutes(&db, 65);
+        }
+    }
+
+    pub(crate) fn rebuild_live_points(&mut self) {
+        self.points = series::live_series(
+            &self.snap.samples,
+            &self.db_minute_cache,
+            self.live_window_secs,
+            self.cfg.exclude_lan_from_live_speeds,
+            self.cfg.use_24h_clock(),
+        );
+    }
+
+    pub(crate) fn poll_bus(&mut self, cx: &mut Context<Self>) {
+        let now_local = Local::now();
+        let now_min = now_local.timestamp() / 60;
+        let now_day = now_local.date_naive();
+        if now_min != self.hist_last_minute_key || now_day != self.hist_last_date {
+            if now_day != self.hist_last_date && self.hist_anchor == self.hist_last_date {
+                self.hist_anchor = now_day;
+            }
+            self.hist_last_minute_key = now_min;
+            self.hist_last_date = now_day;
+            self.hist_pending_refresh_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        if self.hist_pending_refresh_at.is_some_and(|at| Instant::now() >= at) {
+            self.hist_pending_refresh_at = None;
+            if self.page == StudioPage::History {
+                self.reload_history_async(cx);
+                self.refresh_quota_usage();
+                cx.notify();
+            } else if self.page == StudioPage::ScreenTime {
+                self.reload_screentime_async(cx);
+                cx.notify();
+            }
+        }
+        if self.page == StudioPage::History
+            && !self.history_busy
+            && self.hist_refreshed_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.reload_history_async(cx);
+        }
+        if self.page == StudioPage::ScreenTime
+            && !self.st_busy
+            && self.st_refreshed_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.reload_screentime_async(cx);
+        }
+        if self.page == StudioPage::Overview && self.live_window_secs > 60 {
+            self.maybe_reload_recent_minutes_async(false, cx);
+        }
+        if self.icon_cache.borrow_mut().drain_loaded() {
+            cx.notify();
+        }
+        if ((self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas)
+            || (self.cfg.limits.any()
+                && matches!(self.page, StudioPage::Overview | StudioPage::History | StudioPage::Designer)))
+            && self.quota_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+        {
+            self.refresh_quota_usage();
+            cx.notify();
+        }
+        if self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Maintenance
+            && self.self_cost_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.refresh_self_cost(cx);
+        }
+        let fresh = self.snap.is_fresh();
+        if self.was_fresh != fresh {
+            self.was_fresh = fresh;
+            cx.notify();
+        }
+        if self.reader.is_none() {
+            self.reader = BusReader::open();
+        }
+        let Some(reader) = self.reader.as_ref() else { return };
+        let read_res = if self.live_window_secs <= 300 {
+            let max_tail = (self.live_window_secs + 12).min(3600);
+            reader.read_tail_if_changed(self.cursor, max_tail, &mut self.snap)
+        } else {
+            reader.read_if_changed(self.cursor, &mut self.snap)
+        };
+        if let Ok(true) = read_res {
+            self.was_fresh = self.snap.is_fresh();
+            self.cursor = Some((self.snap.generation, self.snap.head));
+            if let Some(latest) = self.snap.latest() {
+                if latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0
+                    && latest.battery_watts.is_finite()
+                    && latest.battery_watts.abs() > 0.15
+                {
+                    if let Some(&prev) = self.bat_rate_samples.back() {
+                        if prev.signum() != latest.battery_watts.signum() {
+                            self.bat_rate_samples.clear();
+                        }
+                    }
+                    if self.bat_rate_samples.len() >= 16 {
+                        self.bat_rate_samples.pop_front();
+                    }
+                    self.bat_rate_samples.push_back(latest.battery_watts);
+                }
+            }
+            if self.page == StudioPage::Overview && !self.live_paused {
+                if self.live_window_secs > 60 {
+                    self.maybe_reload_recent_minutes_async(false, cx);
+                }
+                self.rebuild_live_points();
+                self.live_points_dirty = false;
+            } else if self.page == StudioPage::Overview {
+                self.live_points_dirty = true;
+            }
+
+            cx.notify();
+        }
+    }
+
+}
+
+fn local_hour_bounds(day: NaiveDate, hour: u32) -> Option<(i64, i64)> {
+    let local = Local.from_local_datetime(&day.and_hms_opt(hour.min(23), 0, 0)?);
+    let first = local.earliest()?;
+    Some((
+        first.timestamp(),
+        local.latest().unwrap_or(first).timestamp(),
+    ))
+}
+
+fn query_hour_apps_from_conn(
+    db: &tsdb::Connection,
+    day: NaiveDate,
+    hour: u32,
+    exclude_lan: bool,
+) -> Vec<AppHistoryRow> {
+    let Some((first, last)) = local_hour_bounds(day, hour) else {
+        return Vec::new();
+    };
+    let mut rows = tsdb::apps_for_hour(db, first, last);
+    if exclude_lan {
+        for app in &mut rows {
+            app.rx = app.wan_rx;
+            app.tx = app.wan_tx;
+        }
+        rows.retain(|a| a.total() > 0 || a.disk_read > 0 || a.disk_write > 0);
+        rows.sort_by_key(|a| std::cmp::Reverse(a.total()));
+    }
+    rows
+}
+
+pub(crate) fn query_hour_apps(day: NaiveDate, hour: u32, exclude_lan: bool) -> Vec<AppHistoryRow> {
+    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+        return Vec::new();
+    };
+    query_hour_apps_from_conn(&db, day, hour, exclude_lan)
+}
+
+pub(crate) fn load_today_app_map(exclude_lan: bool) -> HashMap<String, (u64, u64)> {
+    let mut map: HashMap<String, (u64, u64)> = HashMap::new();
+    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+        return map;
+    };
+    let k = tsdb::day_key(Local::now().date_naive());
+    for app in tsdb::apps_between(&db, &k, &k) {
+        let (rx, tx) = if exclude_lan { (app.wan_rx, app.wan_tx) } else { (app.rx, app.tx) };
+        if rx + tx == 0 {
+            continue;
+        }
+        let path = crate::app_icons::dos_device_path(&app.key).unwrap_or(app.key);
+        let key = path.to_lowercase();
+        map.entry(key).and_modify(|e| { e.0 += rx; e.1 += tx; }).or_insert((rx, tx));
+    }
+    map
+}
+
+pub(crate) fn load_today_app_focus_map() -> HashMap<String, u64> {
+    let mut map: HashMap<String, u64> = HashMap::new();
+    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+        return map;
+    };
+    let k = tsdb::day_key(Local::now().date_naive());
+    for (raw_key, secs) in tsdb::today_app_focus_map(&db, &k) {
+        if secs == 0 {
+            continue;
+        }
+        let path = crate::app_icons::dos_device_path(&raw_key).unwrap_or(raw_key);
+        map.entry(path.to_lowercase()).and_modify(|e| *e += secs).or_insert(secs);
+    }
+    map
+}
+

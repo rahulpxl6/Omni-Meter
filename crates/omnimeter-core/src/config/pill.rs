@@ -1,0 +1,298 @@
+use super::{Config, ThemePreset};
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Connection {
+    /// Follow the active internet interface (IPv4 + IPv6 route probe, including VPN tunnels).
+    Auto,
+    /// Sum of all connected physical/tunnel interfaces (excluding loopback).
+    All,
+    /// Specific adapter identified by GUID.
+    Adapter { id: String, name: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    TaskbarRight,
+    TaskbarLeft,
+    Floating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiMonitorMode {
+    PrimaryOnly,
+    AllTaskbars,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeterLayout {
+    Stacked,
+    Inline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillGrouping {
+    #[default]
+    Unified,
+    Separate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillShape {
+    #[default]
+    Rounded,
+    Capsule,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillSpacing {
+    #[default]
+    Compact,
+    Balanced,
+    Spacious,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillShadow {
+    Off,
+    #[default]
+    Subtle,
+    Medium,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdCorner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillClickAction {
+    #[default]
+    HudOnSingleStudioOnDouble,
+    InstantHud,
+    InstantStudio,
+    CycleMetric,
+}
+
+impl PillShadow {
+    pub fn style(self) -> (u8, f32) {
+        match self {
+            Self::Off => (0, 0.0),
+            Self::Subtle => (4, 0.22),
+            Self::Medium => (7, 0.36),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PillAppearance {
+    pub shape: PillShape,
+    pub radius: u8,
+    pub spacing: PillSpacing,
+    pub opacity: u8,
+    pub border: bool,
+    pub shadow: PillShadow,
+}
+
+impl Default for PillAppearance {
+    fn default() -> Self {
+        Self { shape: PillShape::Rounded, radius: 9, spacing: PillSpacing::Balanced,
+            opacity: 100, border: true, shadow: PillShadow::Subtle }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteShortcut {
+    #[default]
+    CtrlAltSpace,
+    CtrlShiftSpace,
+    AltSpace,
+    Off,
+}
+
+impl PaletteShortcut {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltSpace => "Ctrl+Alt+Space",
+            Self::CtrlShiftSpace => "Ctrl+Shift+Space",
+            Self::AltSpace => "Alt+Space",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteSizeMode {
+    #[default]
+    Compact,
+    Classic,
+    Custom,
+}
+impl PaletteSizeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Classic => "Classic",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Classic,
+            Self::Classic => Self::Custom,
+            Self::Custom => Self::Compact,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdShortcut {
+    #[default]
+    CtrlAltO,
+    CtrlShiftO,
+    Off,
+}
+
+impl OsdShortcut {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltO => "Ctrl+Alt+O",
+            Self::CtrlShiftO => "Ctrl+Shift+O",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillProfilePreset {
+    MinimalNet,
+    DevWorkstation,
+    GamerHud,
+    BatterySaver,
+}
+
+impl PillProfilePreset {
+    pub const ALL: [Self; 4] = [
+        Self::MinimalNet,
+        Self::DevWorkstation,
+        Self::GamerHud,
+        Self::BatterySaver,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MinimalNet => "Minimal Net",
+            Self::DevWorkstation => "Dev Workstation",
+            Self::GamerHud => "Gamer HUD",
+            Self::BatterySaver => "Battery Saver",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::MinimalNet => "Throughput + ping inline pill with compact chrome.",
+            Self::DevWorkstation => "Network, CPU, RAM & Disk with Obsidian styling.",
+            Self::GamerHud => "High-contrast CyberHud pill with Gaming OSD active.",
+            Self::BatterySaver => "Network, Battery & CPU with reduced animations.",
+        }
+    }
+
+    pub fn apply(self, c: &mut Config) {
+        match self {
+            Self::MinimalNet => {
+                c.chips = vec![MetricChip::Net, MetricChip::Ping];
+                c.layout = MeterLayout::Inline;
+                c.pill_grouping = PillGrouping::Unified;
+                c.show_sparkline_in_taskbar = true;
+                c.show_temps_in_pill = false;
+                c.show_osd = false;
+            }
+            Self::DevWorkstation => {
+                c.chips = vec![MetricChip::Net, MetricChip::Cpu, MetricChip::Ram, MetricChip::Disk];
+                c.layout = MeterLayout::Stacked;
+                c.pill_grouping = PillGrouping::Unified;
+                c.theme = ThemePreset::ObsidianDither;
+                c.show_sparkline_in_taskbar = true;
+                c.show_temps_in_pill = true;
+            }
+            Self::GamerHud => {
+                c.chips = vec![MetricChip::Net, MetricChip::Ping, MetricChip::Gpu];
+                c.layout = MeterLayout::Stacked;
+                c.theme = ThemePreset::CyberHud;
+                c.show_osd = true;
+                c.osd_show_fps = true;
+                c.osd_chips = vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram];
+            }
+            Self::BatterySaver => {
+                c.chips = vec![MetricChip::Net, MetricChip::Battery, MetricChip::Cpu];
+                c.layout = MeterLayout::Inline;
+                c.animations = false;
+                c.show_sparkline_in_taskbar = false;
+                c.show_temps_in_pill = false;
+                c.show_osd = false;
+            }
+        }
+    }
+}
+
+/// Metric chips displayed inside the taskbar pill / desktop gadget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricChip {
+    Net,
+    Ping,
+    Cpu,
+    Ram,
+    Gpu,
+    Disk,
+    Battery,
+    Focus,
+}
+
+impl MetricChip {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Net => "net",
+            Self::Ping => "ping",
+            Self::Cpu => "cpu",
+            Self::Ram => "ram",
+            Self::Gpu => "gpu",
+            Self::Disk => "disk",
+            Self::Battery => "battery",
+            Self::Focus => "focus",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Net => "Network",
+            Self::Ping => "Latency",
+            Self::Cpu => "CPU",
+            Self::Ram => "Memory",
+            Self::Gpu => "GPU",
+            Self::Disk => "Disk I/O",
+            Self::Battery => "Battery",
+            Self::Focus => "Screen Time",
+        }
+    }
+}
+
