@@ -433,41 +433,40 @@ impl crate::OmniStudio {
         } else {
             &self.hist_apps_scroll.handle
         };
+        let get_scroll: fn(&mut Self) -> &mut crate::smooth_scroll::SmoothScroll = if screen {
+            |view| &mut view.st_apps_scroll
+        } else {
+            |view| &mut view.hist_apps_scroll
+        };
         div()
+            .id(format!("{id}-wrap"))
             .relative()
             .w_full()
+            .when(bounded, |wrap| {
+                wrap.on_scroll(cx.listener(
+                    move |this, ev: &gpui_kit::ScrollEvent, window, cx| {
+                        let animate = this.should_animate();
+                        get_scroll(this).on_wheel_locked(ev, window, cx, animate, get_scroll);
+                    },
+                ))
+            })
             .child(
                 div()
                     .id(id)
                     .w_full()
+                    .px_4()
+                    .pb_4()
                     .when(bounded, |d| {
                         d.max_h(gpui_kit::px(424.))
-                            .pr(gpui_kit::px(12.))
+                            .pr(gpui_kit::px(22.))
                             .track_scroll(handle)
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .on_scroll(cx.listener(
                                 move |this, ev: &gpui_kit::ScrollEvent, window, cx| {
-                                    if !this.should_animate() {
-                                        return;
-                                    }
-                                    let get_scroll: fn(
-                                        &mut Self,
-                                    )
-                                        -> &mut crate::smooth_scroll::SmoothScroll = if screen {
-                                        |view| &mut view.st_apps_scroll
-                                    } else {
-                                        |view| &mut view.hist_apps_scroll
-                                    };
-                                    let scroll = get_scroll(this);
-                                    let offset = f32::from(scroll.handle.offset().y);
-                                    let end = -f32::from(scroll.handle.max_offset().y).max(0.0);
-                                    let delta =
-                                        f32::from(ev.delta.pixel_delta(window.line_height()).y);
-                                    if (delta < 0.0 && offset > end + 0.5)
-                                        || (delta > 0.0 && offset < -0.5)
-                                    {
-                                        scroll.on_wheel(ev, window, cx, get_scroll);
-                                    }
+                                    let animate = this.should_animate();
+                                    get_scroll(this)
+                                        .on_wheel_locked(ev, window, cx, animate, get_scroll);
                                 },
                             ))
                     })
@@ -475,12 +474,18 @@ impl crate::OmniStudio {
             )
             .when(bounded, |d| {
                 d.child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::new(handle)
-                            .id(format!("{id}-bar"))
-                            .axis(ScrollbarAxis::Vertical)
-                            .viewport_from_layout(),
-                    ),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom(gpui_kit::px(6.))
+                        .left_0()
+                        .right(gpui_kit::px(4.))
+                        .child(
+                            Scrollbar::new(handle)
+                                .id(format!("{id}-bar"))
+                                .axis(ScrollbarAxis::Vertical)
+                                .viewport_from_layout(),
+                        ),
                 )
             })
     }

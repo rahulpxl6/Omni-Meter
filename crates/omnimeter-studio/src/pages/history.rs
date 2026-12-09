@@ -1055,11 +1055,12 @@ impl OmniStudio {
 
         let apps_section = hairline_panel(cx)
             .min_w_0()
-            .p_4()
+            .pt_4()
             .gap_3()
             .overflow_hidden()
             .child(
                 h_flex()
+                    .mx_4()
                     .flex_wrap()
                     .justify_between()
                     .items_center()
@@ -1151,7 +1152,9 @@ impl OmniStudio {
                     v_flex()
                         .flex_1()
                         .justify_center()
-                        .py_4()
+                        .px_4()
+                        .pt_2()
+                        .pb_4()
                         .gap_2p5()
                         .items_start()
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(msg))
@@ -1192,7 +1195,7 @@ impl OmniStudio {
                 )
             })
             .when(!filtered_entries.is_empty() || !cat_rows.is_empty(), |panel| {
-                panel.child(h_flex().gap_1().flex_wrap().children(sort_labels.into_iter().enumerate().map(|(i, label)| {
+                panel.child(h_flex().px_4().gap_1().flex_wrap().children(sort_labels.into_iter().enumerate().map(|(i, label)| {
                     Button::new(("hist-app-sort", i)).xsmall().label(label)
                         .when(i == sort, |b| b.primary())
                         .when(i != sort, |b| b.outline())
@@ -1243,11 +1246,8 @@ impl OmniStudio {
                             .to_string();
                         let dup_hint = (name_counts.get(&entry.display_name.to_ascii_lowercase()).copied().unwrap_or(0) > 1)
                             .then(|| {
-                                let p = std::path::Path::new(if a.file.is_empty() { &a.key } else { &a.file });
-                                p.parent()
-                                    .and_then(|par| par.file_name())
-                                    .and_then(|n| n.to_str())
-                                    .map(|folder| format!("· {folder}"))
+                                let raw_path = if a.file.is_empty() { &a.key } else { &a.file };
+                                disambiguation_hint(raw_path, &a.name)
                             })
                             .flatten();
                         let today_focus = if includes_today && !showing_hour { entry.today_focus_secs } else { 0 };
@@ -1306,9 +1306,9 @@ impl OmniStudio {
                                             .overflow_hidden()
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
                                             .child(div().flex_shrink_0().child(app_icon))
-                                            .child(div().min_w_0().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
+                                            .child(div().min_w(px(72.)).text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
                                             .when_some(dup_hint, |row, hint| {
-                                                row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
+                                                row.child(div().min_w_0().flex_shrink(1.0).max_w(px(120.)).text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
                                             })
                                             ,
                                     )
@@ -1354,15 +1354,15 @@ impl OmniStudio {
                                         .pl(px(52.))
                                         .justify_between()
                                         .items_center()
-                                        .gap_2()
+                                        .flex_wrap()
+                                        .gap_x_2()
+                                        .gap_y_1()
                                         .child(
                                             div()
-                                                .flex_1()
                                                 .min_w_0()
                                                 .text_size(px(10.5))
                                                 .font_features(tabular_nums())
                                                 .text_color(cx.theme().muted_foreground)
-                                                .truncate()
                                                 .child(sub_str),
                                         )
                                         .when(today_focus > 0, |sub| {
@@ -1395,7 +1395,9 @@ impl OmniStudio {
                     v_flex()
                         .flex_1()
                         .justify_center()
-                        .py_4()
+                        .px_4()
+                        .pt_2()
+                        .pb_4()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child("Category breakdown appears once application traffic is recorded."),
@@ -1934,6 +1936,46 @@ impl OmniStudio {
     }
 }
 
+fn is_generic_or_version_dir(name: &str) -> bool {
+    let trim = name.trim();
+    if trim.is_empty() {
+        return true;
+    }
+    let low = trim.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "app" | "application" | "bin" | "x64" | "x86" | "win64" | "release" | "debug"
+            | "program files" | "program files (x86)" | "windowsapps" | "platform" | "system32"
+    ) {
+        return true;
+    }
+    let has_digit = low.chars().any(|c| c.is_ascii_digit());
+    let has_alpha = low.chars().any(|c| c.is_ascii_alphabetic());
+    has_digit
+        && !has_alpha
+        && low
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
+}
+
+fn disambiguation_hint(path_str: &str, fallback_name: &str) -> Option<String> {
+    let p = std::path::Path::new(path_str);
+    if let Some(folder) = p.parent().and_then(|par| par.file_name()).and_then(|n| n.to_str()) {
+        if !is_generic_or_version_dir(folder) {
+            return Some(format!("· {folder}"));
+        }
+    }
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .or_else(|| {
+            let trimmed = fallback_name.trim();
+            (!trimmed.is_empty()).then_some(trimmed.strip_suffix(".exe").unwrap_or(trimmed))
+        })?;
+    let clean = stem.trim();
+    (!clean.is_empty()).then(|| format!("· {clean}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2057,5 +2099,25 @@ mod tests {
         assert_eq!(cats[0].total(), 2_400);
         assert_eq!(cats[1].category, AppCategory::AiResearch);
         assert_eq!(cats[1].total(), 1_063);
+    }
+
+    #[test]
+    fn disambiguation_hint_skips_version_folders() {
+        assert_eq!(
+            disambiguation_hint(
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26100.4-0\MsMpEng.exe",
+                "MsMpEng.exe"
+            )
+            .as_deref(),
+            Some("· MsMpEng")
+        );
+        assert_eq!(
+            disambiguation_hint(
+                r"C:\Tools\BetaChannel\Brave\brave.exe",
+                "brave.exe"
+            )
+            .as_deref(),
+            Some("· Brave")
+        );
     }
 }

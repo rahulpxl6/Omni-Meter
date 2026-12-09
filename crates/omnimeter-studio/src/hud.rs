@@ -1016,6 +1016,12 @@ fn render_inspector(
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .on_scroll(|ev, window, cx| {
+                    if f32::from(ev.delta.pixel_delta(window.line_height()).y).abs() > 0.01 {
+                        cx.stop_propagation();
+                    }
+                })
                 .p_4()
                 .gap_3p5()
                 .justify_between()
@@ -1256,6 +1262,12 @@ fn render_inspector(
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .on_scroll(|ev, window, cx| {
+                    if f32::from(ev.delta.pixel_delta(window.line_height()).y).abs() > 0.01 {
+                        cx.stop_propagation();
+                    }
+                })
                 .p_4()
                 .gap_3p5()
                 .justify_between()

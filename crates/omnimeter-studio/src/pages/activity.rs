@@ -87,7 +87,7 @@ impl OmniStudio {
         };
         let has_selection = proc_selection.is_some()
             || (self.activity_mode == ActivityTabMode::Services && self.selected_service.is_some());
-        let table_h = (vh - if has_selection { 408.0 } else { 286.0 }).max(280.0);
+        let table_h = (vh - if has_selection { 408.0 } else { 286.0 }).max(if vh < 620.0 { 175.0 } else { 260.0 });
         let selected_svc = if self.activity_mode == ActivityTabMode::Services {
             self.selected_service
                 .as_ref()
@@ -1062,6 +1062,11 @@ impl OmniStudio {
                         .w_full()
                         .h(px(table_h))
                         .overflow_hidden()
+                        .on_scroll(|ev, window, cx| {
+                            if f32::from(ev.delta.pixel_delta(window.line_height()).y).abs() > 0.01 {
+                                cx.stop_propagation();
+                            }
+                        })
                         .child(
                             DataTable::new(&self.activity_table)
                                 .bordered(false)

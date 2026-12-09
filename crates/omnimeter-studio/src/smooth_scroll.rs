@@ -73,6 +73,48 @@ impl SmoothScroll {
         cx.notify();
     }
 
+    /// Handles vertical wheel input for nested scrollable panels while always stopping
+    /// propagation to ancestor page scroll containers (including at bounds or with reduced motion).
+    pub fn on_wheel_locked<V: Render + 'static>(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        animate: bool,
+        get_scroll: impl Fn(&mut V) -> &mut SmoothScroll + Copy + 'static,
+    ) {
+        let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        if delta_y.abs() < 0.01 {
+            return;
+        }
+        cx.stop_propagation();
+        let max_down = f32::from(self.handle.max_offset().y).max(0.0);
+        if max_down <= 0.5 {
+            return;
+        }
+        let cur_y = f32::from(self.handle.offset().y);
+        if !animate {
+            let next_y = (cur_y + delta_y).clamp(-max_down, 0.0);
+            self.target_y = next_y;
+            self.animating = false;
+            self.handle.set_offset(point(px(0.), px(next_y)));
+            cx.notify();
+            return;
+        }
+        if !self.animating {
+            self.target_y = cur_y;
+        }
+        let gain = if event.delta.precise() { 1.0 } else { 1.25 };
+        self.target_y = (self.target_y + delta_y * gain).clamp(-max_down, 0.0);
+        if !self.animating {
+            self.animating = true;
+            self.last_frame = Instant::now();
+            let view = cx.entity().clone();
+            Self::schedule_frame(view, window, get_scroll);
+        }
+        cx.notify();
+    }
+
     fn schedule_frame<V: Render + 'static>(
         view: Entity<V>,
         window: &mut Window,

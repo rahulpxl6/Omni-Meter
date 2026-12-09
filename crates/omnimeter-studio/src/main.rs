@@ -5757,10 +5757,21 @@ impl Render for OmniStudio {
                         let label_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
                         let collapsed_pill_alpha = (1.0 - t * 1.35).clamp(0.0, 1.0);
                         let show_labels = t > 0.16;
-                        let compact_h = vh < 640.0;
-                        let tight_h = vh < 560.0;
-                        let nav_item_h = if tight_h { 32.0 } else if compact_h { 35.0 } else { 40.0 };
-                        let nav_hdr_h = if compact_h { 18.0 } else { 24.0 };
+                        // Size sidebar rhythm from actual remaining vertical space so collapsed mode
+                        // does not over-crush icons at 520px and tall windows never stretch an empty void.
+                        let est_footer_h = if t < 0.72 {
+                            46.0
+                        } else if self.page != StudioPage::Overview {
+                            128.0
+                        } else {
+                            96.0
+                        };
+                        let nav_budget = (vh - 42.0 - est_footer_h).max(200.0);
+                        let compact_h = nav_budget < 420.0;
+                        let tight_h = nav_budget < 365.0;
+                        let compact_footer = vh < 600.0;
+                        let nav_item_h = if tight_h { 31.0 } else if compact_h { 35.0 } else { 40.0 };
+                        let nav_hdr_h = if tight_h { 16.0 } else if compact_h { 18.0 } else { 24.0 };
                         let nav_gap = if tight_h { 2.0 } else if compact_h { 3.0 } else { 4.0 };
                         let nav_py = if tight_h { 6.0 } else if compact_h { 8.0 } else { 10.0 };
                         let nav_div_py = if tight_h { 3.0 } else if compact_h { 4.0 } else { 7.0 };
@@ -5966,9 +5977,13 @@ impl Render for OmniStudio {
                                 v_flex()
                                     .id("omni-nav-scroll")
                                     .w_full()
-                                    .flex_1()
+                                    .flex_shrink(1.0)
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .restrict_scroll_to_axis()
+                                    .on_scroll(|_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .child(render_group("Monitoring", telemetry_nav.to_vec(), cx))
                                     .child(
                                         h_flex()
@@ -5979,13 +5994,22 @@ impl Render for OmniStudio {
                                     )
                                     .child(render_group("Studio", studio_nav.to_vec(), cx)),
                             )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px(px(10.))
+                                    .pt(px(nav_div_py + 2.0))
+                                    .pb(px(nav_div_py))
+                                    .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45))),
+                            )
                             .child(if t < 0.72 {
                                 let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
                                 div()
                                     .id("rail-status-orb")
                                     .opacity(((0.72 - t) / 0.22).clamp(0.0, 1.0))
                                     .flex_shrink_0()
-                                    .mt(px(if compact_h { 6. } else { 8. }))
+                                    .mt(px(2.))
                                     .w(px(40.))
                                     .h(px(36.))
                                     .flex()
@@ -6030,9 +6054,9 @@ impl Render for OmniStudio {
                                 v_flex()
                                     .w_full()
                                     .flex_shrink_0()
-                                    .mt(px(if compact_h { 6. } else { 8. }))
-                                    .when(compact_h, |c| c.p_2().gap_1p5())
-                                    .when(!compact_h, |c| c.p_2p5().gap_2())
+                                    .mt(px(2.))
+                                    .when(compact_footer, |c| c.px_2().py_1p5().gap_1())
+                                    .when(!compact_footer, |c| c.p_2p5().gap_2())
                                     .rounded_xl()
                                     .opacity(card_alpha)
                                     .bg(cx.theme().muted)
@@ -6199,6 +6223,7 @@ impl Render for OmniStudio {
                                         .w_full().flex_1().min_h_0()
                                         .track_scroll(&self.scroll.handle)
                                         .overflow_y_scroll()
+                                        .restrict_scroll_to_axis()
                                         .child(
                                             div()
                                                 .w_full()

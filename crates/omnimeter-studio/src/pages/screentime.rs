@@ -1719,11 +1719,12 @@ impl OmniStudio {
         };
         let apps_panel = hairline_panel(cx)
             .min_w_0()
-            .p_4()
+            .pt_4()
             .gap_3()
             .overflow_hidden()
             .child(
                 h_flex()
+                    .mx_4()
                     .flex_wrap()
                     .justify_between()
                     .items_center()
@@ -1783,6 +1784,7 @@ impl OmniStudio {
                         p.child(
                             h_flex()
                                 .w_full()
+                                .px_4()
                                 .justify_between()
                                 .items_center()
                                 .flex_wrap()
@@ -1822,7 +1824,9 @@ impl OmniStudio {
                             v_flex()
                                 .flex_1()
                                 .justify_center()
-                                .py_4()
+                                .px_4()
+                                .pt_2()
+                                .pb_4()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(if showing_hour {
@@ -2035,6 +2039,7 @@ impl OmniStudio {
                     .count();
                 let ctx_toolbar = h_flex()
                     .w_full()
+                    .px_4()
                     .justify_between()
                     .items_center()
                     .flex_wrap()
@@ -2133,7 +2138,7 @@ impl OmniStudio {
                 panel
                     .when(!filtered_contexts.is_empty(), |p| {
                         p.child(
-                            div().text_xs().text_color(cx.theme().muted_foreground).child(
+                            div().px_4().text_xs().text_color(cx.theme().muted_foreground).child(
                                 if self.st_ctx_group_mode == 0 {
                                     "Shares use focused time for the sites and workspaces shown."
                                 } else {
@@ -2145,6 +2150,7 @@ impl OmniStudio {
                     .when(!self.cfg.wellbeing.track_window_context, |p| {
                         p.child(
                             inset_well(cx)
+                                .mx_4()
                                 .p_3()
                                 .gap_2()
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
@@ -2172,7 +2178,9 @@ impl OmniStudio {
                             v_flex()
                                 .flex_1()
                                 .justify_center()
-                                .py_6()
+                                .px_4()
+                                .pt_4()
+                                .pb_6()
                                 .gap_1p5()
                                 .child(
                                     div()
