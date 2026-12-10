@@ -1,209 +1,198 @@
 <div align="center">
 
-<img src="assets/app.ico" width="88" height="88" alt="OmniMeter Icon" />
+<img src="assets/logo.png" width="96" height="96" alt="OmniMeter" />
 
 # OmniMeter
 
-**The Living Windows 11 Taskbar Pill, Click-Through Gaming HUD, Screen Time Analyzer & GPU-Accelerated Telemetry Command Center — built in pure Rust.**
+**Live Windows 11 system telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Version](https://img.shields.io/badge/version-2.0.4-e11d48?style=for-the-badge)](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4)
-[![Rust](https://img.shields.io/badge/Rust-7_Crate_Workspace-ea580c?style=for-the-badge&logo=rust&logoColor=white)](crates/)
-[![Renderer](https://img.shields.io/badge/UI-Direct2D_%2B_GPUI_Kit_0.12-7c3aed?style=for-the-badge)](crates/omnimeter-studio/)
-[![Windows 11](https://img.shields.io/badge/Windows_11-x64-0284c7?style=for-the-badge&logo=windows11&logoColor=white)](#-build-from-source)
-[![License](https://img.shields.io/badge/License-MIT-16a34a?style=for-the-badge)](LICENSE)
+[![Latest Release](https://img.shields.io/badge/v2.0.4-Release-e11d48?style=flat-square)](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4)
+[![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
+[![License](https://img.shields.io/badge/License-MIT-18181b?style=flat-square)](LICENSE)
 
-[**Download v2.0.4 Installer**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4) • [The Living Pill](#-the-living-desktop-pill) • [Themes & Presets](#-themes--pill-studio) • [Command Center](#-gpu-accelerated-command-center) • [Architecture](#-architecture) • [Shortcuts & CLI](#-keyboard-shortcuts--cli)
+[**Download Installer**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4) &nbsp;·&nbsp; [The Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench & Screen Time](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Shortcuts & CLI](#shortcuts-cli--telemetry-sources) &nbsp;·&nbsp; [Build from Source](#build-from-source)
 
 <br />
 
-<img src="assets/screenshots/live-monitor.png" alt="OmniMeter Studio Live Monitor" width="960" />
+<img src="assets/screenshots/live-monitor.png" alt="OmniMeter Studio — Live Monitor" width="920" />
 
 </div>
 
+<br />
+
+<table>
+  <tr>
+    <td width="25%" valign="top">
+      <strong>Glanceable Anywhere</strong><br />
+      <sub>Docks seamlessly into open taskbar space, floats across multi-monitor setups, or splits into corner micro-pills.</sub>
+    </td>
+    <td width="25%" valign="top">
+      <strong>Hardware-Direct</strong><br />
+      <sub>Reads package power, GPU engines, VRAM, SSD thermals, SMBIOS memory speeds, and BMS battery wear natively.</sub>
+    </td>
+    <td width="25%" valign="top">
+      <strong>PC-Aware Screen Time</strong><br />
+      <sub>Distinguishes <em>Focused</em>, <em>Visible Split</em>, <em>Background Work</em>, and <em>Minimized</em> apps — plus sites and focus streaks.</sub>
+    </td>
+    <td width="25%" valign="top">
+      <strong>Instant Command HUD</strong><br />
+      <sub>Summon telemetry, trim standby RAM, switch units, or jump to any app diagnostic in keystrokes with <code>Ctrl+Alt+Space</code>.</sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
-## 🪶 The Living Desktop Pill
+## The Desktop Pill
 
-OmniMeter isn't just another heavy dashboard window you open and forget — its signature feature is a **featherweight Direct2D micro-telemetry Pill** designed to live unobtrusively wherever you work, code, stream, or game.
+OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill** built to stay visible while staying out of your way — whether you are writing code, editing media, or playing full-screen games.
 
-### Where & How You Can Use It
+### Adapt It to Every Workspace
 
-| Placement Mode | Best For | Smart Behavior |
+| Placement Mode | Best For | How It Behaves |
 | :--- | :--- | :--- |
-| **Taskbar Docked (`Left` / `Right`)** | Clean everyday desktop with zero floating clutter | Dynamically probes `Shell_TrayWnd` free intervals via Windows UIA so it never overlaps open app icons, blends with OS taskbar colors, supports **Primary** or **All Monitors**, and gracefully waits out taskbar auto-hide reveals. |
-| **Floating Anywhere** | Dual/ultrawide setups, sidebars, or custom corner layouts | Drag anywhere with pixel-exact multi-monitor position memory, adjustable **opacity**, **border**, **shadow depth** (`Off` / `Subtle` / `Medium`), **Toggle Always-on-Top**, and **fullscreen auto-hide**. |
-| **Separate Metric Pills** | Spread individual metrics across corners (`GPU` top-left, `NET` bottom-right) | Splits every enabled metric into its own independent mini-pill with saved per-metric coordinates (`Unified` ↔ `Separate`). |
-| **Click-Through Gaming OSD v2** | Borderless/fullscreen games & 3D benchmarks | Pin to any screen corner with `WS_EX_TRANSPARENT` mouse pass-through, live DXGI `Present/s` frame pacing, GPU power/temps, and instant hotkey toggle (`Ctrl+Alt+O`). |
+| **Taskbar Docked** *(Left / Right)* | Clean everyday desktops without floating widgets | Probes unused Windows taskbar space via UI Automation so open app icons are never covered, matches OS Light/Dark taskbar polarity, spans **Primary** or **All Monitors**, and respects taskbar auto-hide reveals. |
+| **Floating Overlay** | Ultrawide displays, dual-monitor setups, or window headers | Drag anywhere with per-monitor coordinate memory, adjustable opacity, hairline borders, elevation shadows (`Off` / `Subtle` / `Medium`), **Always-on-Top** toggle, and fullscreen auto-hide. |
+| **Separate Metric Pills** | Spreading readouts cleanly across corners | Switches from `Unified` to `Separate` so any enabled metric (`NET`, `RTT`, `CPU`, `RAM`, `GPU`, `DISK`, `BAT`, `FOCUS`) becomes its own movable widget. |
+| **Click-Through Gaming OSD** | Borderless & fullscreen games (`Ctrl+Alt+O`) | Pins to any screen corner with `WS_EX_TRANSPARENT` click pass-through, live DXGI `Present/s` frame rate & frame-time (`ms`), GPU thermal/load readouts, and instant hotkey toggle. |
 
-### Real Live Captures Across Layouts, Groupings & Themes
+### Layouts, Groupings & Live Captures
 
 <table>
   <tr>
     <td width="50%" align="center">
       <strong>Obsidian Dither · Stacked Unified Pill</strong><br />
-      <sub>Up/Down rates + live sparkline curve + CPU° / RAM / GPU° / Disk I/O</sub><br /><br />
-      <img src="assets/screenshots/pill-stacked.png" alt="Stacked Obsidian Dither Pill" />
+      <sub>Dual-line upload/download throughput, sparkline graph &amp; CPU° / RAM / GPU° / Disk I/O</sub><br /><br />
+      <img src="assets/screenshots/pill-stacked.png" alt="Stacked Unified Obsidian Dither Pill" />
     </td>
     <td width="50%" align="center">
-      <strong>CyberHUD · Capsule Inline Pill</strong><br />
-      <sub>Single-line taskbar bar with WAN RTT ping (<code>302ms</code>), curve &amp; CPU/RAM</sub><br /><br />
+      <strong>CyberHUD · Capsule Inline Bar</strong><br />
+      <sub>Ultra-compact single-row bar with live WAN RTT latency (<code>ms</code>), curve, CPU &amp; RAM</sub><br /><br />
       <img src="assets/screenshots/pill-capsule-inline.png" alt="Capsule Inline CyberHUD Pill" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <strong>Solar Amber · Laptop &amp; Screen Time Pill</strong><br />
-      <sub>Throughput, CPU temp, Battery charge %, and live Focus/Screen timer</sub><br /><br />
+      <strong>Solar Amber · Laptop &amp; Screen Time Mode</strong><br />
+      <sub>Tracks network throughput, CPU temperature, battery charge % &amp; active session time</sub><br /><br />
       <img src="assets/screenshots/pill-amber-focus.png" alt="Solar Amber Pill with Battery and Screen Time" />
     </td>
     <td width="50%" align="center">
-      <strong>Fluent Light · Adaptive Daylight Mode</strong><br />
-      <sub>Switches polarity automatically with Windows Light/Dark taskbar settings</sub><br /><br />
+      <strong>Fluent Light · Adaptive Daylight Polarity</strong><br />
+      <sub>Automatically shifts surface &amp; ink tokens alongside Windows 11 Light/Dark taskbar settings</sub><br /><br />
       <img src="assets/screenshots/pill-fluent-light.png" alt="Fluent Light Capsule Pill" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <strong>Aurora Teal · Separate Floating Pills</strong><br />
-      <sub>Each chip becomes an independent movable widget on your desktop</sub><br /><br />
+      <strong>Aurora Teal · Separate Micro-Pills</strong><br />
+      <sub>Detach individual metrics into standalone mini-pills positioned around any monitor</sub><br /><br />
       <img src="assets/screenshots/pill-separate.png" alt="Separate Floating Micro-Pills" />
     </td>
     <td width="50%" align="center">
       <strong>Click-Through Gaming OSD v2</strong><br />
-      <sub>Corner-anchored borderless overlay with live <code>Present/s</code> frame pacing</sub><br /><br />
+      <sub>Live DXGI <code>Present/s</code> frame pacing + CPU, GPU, RAM &amp; throughput in a zero-distraction strip</sub><br /><br />
       <img src="assets/screenshots/gaming-osd.png" alt="Click-Through Gaming OSD v2" />
     </td>
   </tr>
 </table>
 
 <details>
-<summary><strong>🎛️ Pill Customization Matrix — 8 Metrics, Actions, Curves &amp; Click Behaviors</strong></summary>
+<summary><strong>Pill Customization Matrix — Metrics, Geometry, Typography &amp; Click Actions</strong></summary>
 
-- **8 Reorderable Metric Chips:** `Network (↓/↑)` · `Latency (RTT)` · `CPU (% & °C)` · `RAM (Used)` · `GPU (% & °C)` · `Disk I/O` · `Battery (%)` · `Screen Time / Focus`
-- **3 Shapes + Custom Corner Radius:** `Rounded Rectangle` (`2–16 px` radius), `Capsule`, or `Custom`
-- **3 Rhythm Spacings:** `Compact`, `Balanced`, `Spacious` with `Inter` & `JetBrains Mono` typography (`8.5 pt` – `14 pt`)
-- **Live Curves & Heat Indicators:** Toggle mini sparkline graphs, inline temperature readouts, directional traffic arrows, upload-first ordering, and heat color ramps
-- **Configurable Click Behavior:** Single-click for Command HUD / Double-click for Studio · Instant HUD · Instant Studio · Cycle Metric inline
+- **8 Reorderable Metric Chips:** `Network (↓ / ↑)` · `Ping Latency (RTT)` · `CPU (% & °C)` · `Memory (RAM)` · `GPU (% & °C)` · `Disk I/O` · `Battery (%)` · `Focus / Screen Time`
+- **Geometry & Rhythm:** `Rounded Rectangle` (`2–16 px` radius), `Capsule`, or `Custom` corner radius · `Compact`, `Balanced`, or `Spacious` padding
+- **Typography & Curves:** `Inter` UI + `JetBrains Mono` tabular figures (`8.5 pt` – `14 pt`) · live mini sparkline graph, directional arrows, upload-first ordering, inline temperatures, and adaptive heat ramps
+- **Click & Double-Click Behaviors:** Configure single-click and double-click separately (open Command HUD, launch Studio, or cycle metrics directly on the pill)
 
 </details>
 
 ---
 
-## 🎨 Themes & Pill Studio
+## Pill Studio & Themes
 
-Design and preview every pixel in **1:1 real-time inside Pill Studio** (`Ctrl+6`) — changes propagate instantly over shared memory to the Taskbar Pill, Floating Pill, Gaming OSD, and Command HUD, and can be copied/shared as compact JSON profiles.
+Preview and tune every pixel of the Desktop Pill and Gaming OSD **live inside Pill Studio (`Ctrl+6`)**. Every change syncs immediately across your taskbar pill, floating pills, and Gaming OSD — and profiles can be exported or imported as compact JSON.
 
 <div align="center">
-<img src="assets/screenshots/pill-studio.png" alt="OmniMeter Pill Studio" width="900" />
+  <img src="assets/screenshots/pill-studio.png" alt="OmniMeter Pill Studio" width="880" />
 </div>
 
 <br />
 
-- **4 One-Click Profile Presets:** `Minimal Net` *(inline net + ping)* · `Dev Workstation` *(stacked Net/CPU/RAM/Disk in Obsidian)* · `Gamer HUD` *(CyberHud + Gaming OSD + `Present/s`)* · `Battery Saver` *(low-overhead eco polling)*
-- **12 Shipped Themes + Custom Theme Studio:** `Obsidian Dither` · `CyberHud` · `Aurora Teal` · `Cobalt Dusk` · `Fluent Dark` · `Solar Amber` · `Crimson Noir` · `Forest Moss` · `Fluent Light` · `Glacier Mist` · `System (Auto OS Sync)` · `Custom Theme Studio` *(with automatic WCAG contrast luminance clamping)*
+- **Curated Presets:** `Minimal Net` *(inline net + ping)* · `Dev Workstation` *(stacked Network, CPU, RAM & Disk)* · `Gamer HUD` *(high-contrast CyberHud + Gaming OSD + `Present/s`)* · `Battery Saver` *(low-overhead eco telemetry)*
+- **12 Built-In Themes + Custom Theme Studio:** `Obsidian Dither` · `CyberHud` · `Aurora Teal` · `Cobalt Dusk` · `Fluent Dark` · `Solar Amber` · `Crimson Noir` · `Forest Moss` · `Fluent Light` · `Glacier Mist` · `System (Auto OS Sync)` · `Custom Theme Studio` *(automatic WCAG AA legibility guardrails)*
 
 ---
 
-## 🖥️ GPU-Accelerated Command Center
+## Command HUD & Telemetry Workbench
 
-Press `Ctrl+K` inside Studio or `Ctrl+Alt+Space` globally from **any Windows app** for a Raycast-style keyboard Command HUD — or open the full 8-page GPUI workbench:
+Hit `Ctrl+Alt+Space` globally from **any full-screen app or editor** for a Raycast-style Command HUD, or explore the complete Studio workbench:
 
 <table>
   <tr>
-    <td width="50%">
-      <strong>⏱️ Screen Time &amp; Digital Wellbeing (<code>Ctrl+8</code>)</strong><br />
-      <sub>Tracks PC-aware <b>Focused</b>, <b>Visible Split</b>, <b>Background Work</b> &amp; <b>Minimized</b> states, Focus timer (<code>15m/25m/50m</code>), 20-20-20 breaks, Sites &amp; Workspaces, and category budgets.</sub><br /><br />
+    <td width="50%" valign="top">
+      <strong>Command Palette HUD (<code>Ctrl+Alt+Space</code> / <code>Ctrl+K</code>)</strong><br />
+      <sub>Instant telemetry strip, fuzzy jump to any page, quick toggles, Standby RAM trimming, process actions, and speed/unit switching.</sub><br /><br />
+      <img src="assets/screenshots/command-hud.png" alt="OmniMeter Command Palette HUD" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Screen Time &amp; Digital Wellbeing (<code>Ctrl+8</code>)</strong><br />
+      <sub>PC-aware <em>Focused</em>, <em>Visible Split</em>, <em>Background Work</em> &amp; <em>Minimized</em> state breakdown, sites &amp; workspaces, Focus timer (<code>15m / 25m / 50m</code>), 20-20-20 breaks, and category budgets.</sub><br /><br />
       <img src="assets/screenshots/screen-time.png" alt="Screen Time & Digital Wellbeing" />
     </td>
-    <td width="50%">
-      <strong>⚡ Command Palette HUD (<code>Ctrl+Alt+Space</code> / <code>Ctrl+K</code>)</strong><br />
-      <sub>Instant global telemetry strip + fuzzy search across pages, quick toggles, standby RAM trimming, live process kill/inspect, and unit switching.</sub><br /><br />
-      <img src="assets/screenshots/command-hud.png" alt="Command Palette HUD" />
-    </td>
   </tr>
   <tr>
-    <td width="50%">
-      <strong>📊 Usage History &amp; 30-Day Trends (<code>Ctrl+4</code>)</strong><br />
-      <sub>16-table crash-safe SQLite TSDB with DST-safe hourly drill-downs, Compute/Temp/Peak-Speed modes, Top Apps &amp; Categories, calendar heatmap, and CSV/JSON/SQLite backups.</sub><br /><br />
+    <td width="50%" valign="top">
+      <strong>Usage History &amp; 30-Day Calendar (<code>Ctrl+4</code>)</strong><br />
+      <sub>DST-safe hourly drill-downs across network volume, peak speeds, compute utilization &amp; thermals, top apps, categories, and CSV/JSON/SQLite backups.</sub><br /><br />
       <img src="assets/screenshots/usage-history.png" alt="Usage History & 30-Day Trends" />
     </td>
-    <td width="50%">
-      <strong>🩺 System &amp; Hardware Health (<code>Ctrl+3</code>)</strong><br />
-      <sub>Native Windows Energy Meter RAPL watts, CPU/GPU/SoC/ACPI/NVMe thermals, VRAM &amp; GPU engines, Standby RAM counters, and Battery Longevity + OEM 80% cap checks.</sub><br /><br />
-      <img src="assets/screenshots/system-health.png" alt="System & Health" />
+    <td width="50%" valign="top">
+      <strong>System &amp; Hardware Health (<code>Ctrl+3</code>)</strong><br />
+      <sub>Live CPU package watts, multi-zone thermals (CPU, SoC, GPU, ACPI, SSD), VRAM &amp; GPU engines, Standby cache bounds, and BMS Battery Longevity with OEM 80% cap checks.</sub><br /><br />
+      <img src="assets/screenshots/system-health.png" alt="System & Hardware Health" />
     </td>
   </tr>
   <tr>
-    <td width="50%">
-      <strong>⚙️ Apps, Services &amp; Startup (<code>Ctrl+2</code>)</strong><br />
-      <sub>Kernel ETW per-PID network &amp; disk attribution across all processes, grouped By App rollups, Windows Services control, and HKCU/HKLM Startup manager.</sub><br /><br />
-      <img src="assets/screenshots/apps-processes.png" alt="Apps & Processes" />
+    <td width="50%" valign="top">
+      <strong>Apps, Processes &amp; Services (<code>Ctrl+2</code>)</strong><br />
+      <sub>Per-process ETW network &amp; disk attribution, grouped <strong>By App</strong> rollups across store/versioned apps, live Services control, and HKCU/HKLM Startup manager.</sub><br /><br />
+      <img src="assets/screenshots/apps-processes.png" alt="Apps, Processes & Services" />
     </td>
-    <td width="50%">
-      <strong>🌐 Network &amp; Ping Diagnostics (<code>Ctrl+5</code>)</strong><br />
-      <sub>Dual WAN + Gateway RTT jitter telemetry, Wi-Fi PHY/channel/RSSI, interactive Path Traceroute &amp; timed DNS lookup, plus live IPv4/IPv6/UDP socket inspector.</sub><br /><br />
-      <img src="assets/screenshots/network-ping.png" alt="Network & Ping" />
+    <td width="50%" valign="top">
+      <strong>Network &amp; Ping Diagnostics (<code>Ctrl+5</code>)</strong><br />
+      <sub>Dual IPv4/IPv6 monitoring, WAN vs LAN isolation, Gateway + WAN ICMP jitter, Wi-Fi PHY/RSSI/channel, interactive Traceroute &amp; timed DNS lookup, and active TCP/UDP sockets.</sub><br /><br />
+      <img src="assets/screenshots/network-ping.png" alt="Network & Ping Diagnostics" />
     </td>
   </tr>
 </table>
 
 ---
 
-## 🏗️ Architecture
+## Install
 
-OmniMeter splits privileged kernel collection, always-running native Direct2D overlays, transactional storage, and GPU-accelerated Studio UI across **7 specialized Rust crates** communicating over lock-free `#[repr(C)]` shared-memory rings and named pipes:
+Download **`OmniMeter-Setup-2.0.4.exe`** from [**Latest Releases**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4) (`Windows 11 x64`).
 
-```mermaid
-flowchart LR
-    ETW["Windows Kernel ETW (TcpIp · DiskIo · DXGI)"] --> SVC["omnimeter-service (LocalService ETW)"]
-    SVC -->|"Shared Memory · Service.v1"| AGT["omnimeter-agent (1 Hz Sampler · Direct2D Pill & OSD)"]
-    HW["WDDM · NVML · ADL2 · RAPL · PDH · Wi-Fi · BMS"] --> AGT
-    AGT -->|"Transactional WAL + .pending"| DB[("SQLite TSDB v2 (16 Tables)")]
-    AGT -->|"Shared Memory · Bus.v1 (3,600s Ring)"| STU["omnimeter-studio (GPUI Kit 0.12 · 8 Views + --hud)"]
-    STU <-->|"Control Named Pipe"| AGT
-```
+- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated UI (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`) for kernel-level per-app network, disk I/O, and DXGI `Present/s` capture.
+- Automatic update checks compare releases directly against GitHub Releases (with built-in unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI).
+
+---
+
+## Shortcuts, CLI & Telemetry Sources
 
 <details>
-<summary><strong>📦 Workspace Crates &amp; Responsibilities (7 Crates)</strong></summary>
-
-| Crate | Purpose | Key Highlights |
-| :--- | :--- | :--- |
-| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Cross-process transport | `Local\OmniMeter.Bus.v1` ring, `Global\OmniMeter.Service.v1`, named-pipe commands & single-instance navigation |
-| [`omnimeter-core`](crates/omnimeter-core/) | Domain logic & config | Atomic `config.json`, 12-category app/site taxonomy, `GB`/`GiB` & `12h`/`24h` formatters, Windows `TextScaleFactor`, WinHTTP GitHub updater |
-| [`omnimeter-sensors`](crates/omnimeter-sensors/) | Zero-dependency Windows probes | Direct WDDM/DXGI/RAPL Energy Meter, ACPI/NVMe thermals, BMS battery wear/cap advisor, ICMP/DNS/Wi-Fi, UIA occlusion |
-| [`omnimeter-storage`](crates/omnimeter-storage/) | Transactional history & backups | 16-table SQLite TSDB, `.pending/` receipt replay, scheduled rotating backups & CSV/JSON exports |
-| [`omnimeter-service`](crates/omnimeter-service/) | Least-privilege telemetry service | `LocalService` (`OmniMeterTelemetry`) kernel ETW session tracking per-PID traffic, disk I/O & DXGI `Present` timing |
-| [`omnimeter-agent`](crates/omnimeter-agent/) | Always-running desktop engine | Multi-monitor `Shell_TrayWnd` auto-docked pill, floating unified/separate pills, Gaming OSD v2, WinRT toast cards & global hotkeys |
-| [`omnimeter-studio`](crates/omnimeter-studio/) | Interactive command center | GPUI Kit (`0.12.0`) workbench across 8 routes + standalone `--hud`, scrubbable charts, adaptive scaling (`100%–225%`) & themes |
-
-</details>
-
-<details>
-<summary><strong>🩺 Hardware &amp; Sensor Provider Matrix</strong></summary>
-
-| Reading | Primary &amp; Fallback Providers |
-| :--- | :--- |
-| **Graphics** | DXGI enumeration + WDDM (`D3DKMTQueryAdapterInfo`) for 3D/Copy/Encode/Decode engines, VRAM, temps & clocks; NVIDIA NVML & AMD ADL2 when identified |
-| **CPU Temp &amp; Power** | Native Windows Energy Meter RAPL package/core counters; AMD driver telemetry; optional LibreHardwareMonitor/OpenHardwareMonitor WMI fallback; ACPI zones isolated separately |
-| **Memory &amp; Storage** | Physical RAM, Commit, PDH Standby Cache counters, SMBIOS MT/s/slots; NVMe/SATA SSD temperature, bus type, active %, latency & wear % |
-| **Battery &amp; Power** | Windows BMS capacity/wear/cycle tracking, voltage, charge/discharge wattage, time-to-empty/80%, and OEM charge-cap recognition (e.g. MyASUS / Vantage) |
-| **Network &amp; Wi-Fi** | Dual IPv4/IPv6 primary route follow or multi-adapter aggregation, WAN vs LAN filtering, Gateway + WAN ICMP RTT & jitter, Traceroute, DNS timing, Wi-Fi PHY & TCPv4/v6/UDP sockets |
-
-</details>
-
-<details>
-<summary><strong>⌨️ Keyboard Shortcuts, CLI Flags &amp; Folder Structure</strong></summary>
+<summary><strong>Keyboard Shortcuts &amp; CLI Flags</strong></summary>
 
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
-| `Ctrl + K` | Studio | Toggle in-window Command Palette |
-| `Ctrl + Alt + Space` | Global *(configurable)* | Toggle floating Command HUD (`--hud`) |
-| `Ctrl + Alt + O` | Global *(configurable)* | Toggle Gaming OSD overlay |
-| `Ctrl + 1` … `Ctrl + 8` | Studio | `Live Monitor` (`1`), `Apps` (`2`), `System & Health` (`3`), `Usage History` (`4`), `Network & Ping` (`5`), `Pill Studio` (`6`), `Preferences` (`7`), `Screen Time` (`8`) |
-| `←` / `→` / `Enter` / `Esc` | Studio Charts | Focus/scrub chart buckets, drill into an hour/day, or clear selection |
+| `Ctrl + Alt + Space` | Global *(configurable)* | Toggle standalone floating **Command HUD** (`--hud`) |
+| `Ctrl + Alt + O` | Global *(configurable)* | Toggle click-through **Gaming OSD v2** |
+| `Ctrl + K` | Studio | Toggle in-window **Command Palette** |
+| `Ctrl + 1` … `Ctrl + 8` | Studio | Switch directly between `Live Monitor` (`1`), `Apps` (`2`), `System & Health` (`3`), `Usage History` (`4`), `Network & Ping` (`5`), `Pill Studio` (`6`), `Preferences` (`7`), and `Screen Time` (`8`) |
+| `←` / `→` / `Enter` / `Esc` | Studio Charts | Scrub chart buckets, drill into an hour/day, or clear pinned selection |
 
 ```powershell
-# Launch Studio straight to a page or section
+# Launch Studio directly to a view or settings section
 omnimeter-studio.exe --page screentime
 omnimeter-studio.exe --page designer
 omnimeter-studio.exe --page settings --section maintenance
@@ -211,17 +200,57 @@ omnimeter-studio.exe --page settings --section maintenance
 # Launch the standalone global Command HUD
 omnimeter-studio.exe --hud
 
-# Run a completely isolated profile (keeps live telemetry DB untouched)
+# Run an isolated sandbox profile (leaves your live database untouched)
 $env:OMNIMETER_DATA_DIR = "$env:TEMP\omnimeter-sandbox"
 omnimeter.exe --background
 omnimeter-studio.exe
 ```
 
+</details>
+
+<details>
+<summary><strong>Hardware Telemetry Providers (Zero Kernel Driver Required)</strong></summary>
+
+| Domain | Telemetry Sources |
+| :--- | :--- |
+| **Graphics** | Native DXGI enumeration + WDDM (`D3DKMTQueryAdapterInfo`) for 3D/Copy/Encode/Decode engines, VRAM, temps & clocks; vendor extensions via NVIDIA NVML and AMD ADL2 |
+| **CPU Power & Thermals** | Native Windows Energy Meter RAPL package/core counters; AMD driver telemetry; optional LibreHardwareMonitor / OpenHardwareMonitor WMI fallback; ACPI zones isolated separately |
+| **Memory & Storage** | Physical RAM, Commit, PDH Standby Cache counters, SMBIOS speed/slots (`MT/s`); NVMe/SATA SSD temperature, bus type, active %, latency & wear health |
+| **Battery & BMS** | Windows BMS capacity, wear %, cycle count, live wattage, voltage, time-to-empty / 80%, and OEM charge-cap recognition *(e.g. MyASUS / Lenovo Vantage)* |
+| **Network & Wi-Fi** | Primary route-following IPv4/IPv6 or multi-adapter aggregation, WAN vs LAN subnet separation, Gateway + WAN ICMP RTT jitter, Wi-Fi PHY/RSSI, Traceroute, DNS timing & TCP/UDP sockets |
+
+</details>
+
+<details>
+<summary><strong>Architecture &amp; Workspace Layout</strong></summary>
+
+OmniMeter isolates privileged kernel ETW trace collection, native Direct2D overlays, transactional SQLite persistence, and GPU-accelerated UI across 7 modular Rust crates communicating over `#[repr(C)]` shared memory and named pipes:
+
+```mermaid
+flowchart LR
+    ETW["Kernel ETW (TcpIp · DiskIo · DXGI)"] --> SVC["omnimeter-service (LocalService ETW)"]
+    SVC -->|"Shared Memory · Service.v1"| AGT["omnimeter-agent (1 Hz Sampler · Direct2D Overlays)"]
+    HW["WDDM · NVML · ADL2 · RAPL · PDH · Wi-Fi · BMS"] --> AGT
+    AGT -->|"WAL + .pending Journal"| DB[("SQLite TSDB v2 (16 Tables)")]
+    AGT -->|"Shared Memory · Bus.v1"| STU["omnimeter-studio (GPUI Desktop UI + --hud)"]
+    STU <-->|"Named Pipe Commands"| AGT
+```
+
+| Crate | Responsibility |
+| :--- | :--- |
+| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Lock-free shared-memory snapshots/rings (`Local\OmniMeter.Bus.v1`, `Global\OmniMeter.Service.v1`), named-pipe control & single-instance navigation |
+| [`omnimeter-core`](crates/omnimeter-core/) | Atomic `config.json` management, 12-category app/site taxonomy, unit/clock formatters, OS DPI text-scale sync, and WinHTTP GitHub updater |
+| [`omnimeter-sensors`](crates/omnimeter-sensors/) | Direct Windows WDDM/DXGI/RAPL Energy Meter, NVMe/ACPI thermals, BMS battery advisor, ICMP/DNS/Wi-Fi probes & UIA window occlusion |
+| [`omnimeter-storage`](crates/omnimeter-storage/) | Crash-safe 16-table SQLite TSDB, `.pending/` journal replay, scheduled rotating backups & CSV/JSON exports |
+| [`omnimeter-service`](crates/omnimeter-service/) | Least-privilege `LocalService` (`OmniMeterTelemetry`) kernel ETW session for per-PID traffic, disk I/O & DXGI `Present` timing |
+| [`omnimeter-agent`](crates/omnimeter-agent/) | Always-running 1 Hz collector, multi-monitor `Shell_TrayWnd` taskbar pill, floating pills, Gaming OSD v2, WinRT toast cards & global hotkeys |
+| [`omnimeter-studio`](crates/omnimeter-studio/) | Interactive desktop workbench across 8 routes + standalone `--hud`, scrubbable timelines, adaptive scaling (`100%–225%`) & theme engine |
+
 ```text
 Omni-Meter/
-├── assets/          # App icon, Win32 manifest/resources & showcase screenshots
-├── crates/          # 7 modular Rust crates (ipc, core, sensors, storage, service, agent, studio)
-├── installer/       # Release build + Authenticode signing script & Inno Setup spec
+├── assets/          # Brand mark, multi-res app.ico, manifests & showcase captures
+├── crates/          # 7-crate Rust workspace (ipc, core, sensors, storage, service, agent, studio)
+├── installer/       # Release build script, optional Authenticode hooks & Inno Setup spec
 ├── Cargo.toml
 ├── Cargo.lock
 ├── LICENSE
@@ -232,28 +261,27 @@ Omni-Meter/
 
 ---
 
-## 🛠️ Build from Source
+## Build from Source
 
-> **Prerequisites (Windows 11 x64):** Rust `1.80+` (GNU or MSVC toolchain), Windows shader compiler (`fxc.exe` via Windows SDK or `GPUI_FXC_PATH`), and optionally **Inno Setup 6** for building [`OmniMeter-Setup-2.0.4.exe`](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4).
+> **Requirements (Windows 11 x64):** Rust `1.80+`, Windows SDK `fxc.exe` (via `PATH` or `$env:GPUI_FXC_PATH`), and **Inno Setup 6** *(optional, for installer packaging)*.
 
 ```powershell
-# 1. Verify strict Clippy lints and run the workspace test suite
+# 1. Verify Clippy lints and run workspace unit tests
 cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 cargo test --locked --workspace
 
-# 2. Optional: run live hardware-backed sensor checks (GPU, Windows Energy Meter RAPL, network counters)
+# 2. Optional: run live hardware sensor integration checks (RAPL, DXGI/WDDM, network)
 cargo test --locked -p omnimeter-sensors -- --ignored
 
-# 3. Build optimized release binaries & Inno Setup installer
+# 3. Build optimized release binaries and Inno Setup installer
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1
 
-# 4. Optional: package with Authenticode code signing
+# 4. Optional: build & sign with Authenticode
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -SignThumbprint "<CERT_SHA1>"
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -PfxPath "path\to\cert.pfx" -PfxPassword "<PASS>"
 ```
 
----
-
 <div align="center">
-<sub>Crafted in Rust for Windows 11 • <a href="LICENSE">MIT License</a> • <a href="https://github.com/rahulpxl6/Omni-Meter/releases">Releases</a></sub>
+  <br />
+  <sub>MIT License · Crafted in Rust for Windows 11 · <a href="https://github.com/rahulpxl6/Omni-Meter/releases">All Releases</a></sub>
 </div>

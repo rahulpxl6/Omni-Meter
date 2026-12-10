@@ -18,15 +18,16 @@ pub fn tabular_nums() -> FontFeatures {
         .clone()
 }
 
-/// Uses the same icon as Windows, the installer and the tray.
+/// Uses the same icon artwork as Windows, the installer, toasts, and the tray.
 pub fn brand_mark(size_px: f32) -> impl IntoElement {
     static ICON: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
     let icon = ICON.get_or_init(|| {
         let source = image::load_from_memory_with_format(
-            include_bytes!("../../../assets/app.ico"),
-            image::ImageFormat::Ico,
+            include_bytes!("../../../assets/logo.png"),
+            image::ImageFormat::Png,
         ).ok()?;
-        let mut pixels = source.resize_exact(64, 64, image::imageops::FilterType::Lanczos3).into_rgba8();
+        let target = ((size_px.max(32.0) * 2.0).ceil() as u32).clamp(64, 128);
+        let mut pixels = source.resize_exact(target, target, image::imageops::FilterType::Lanczos3).into_rgba8();
         for pixel in pixels.pixels_mut() {
             let [r, g, b, a] = pixel.0;
             let premultiply = |channel| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;

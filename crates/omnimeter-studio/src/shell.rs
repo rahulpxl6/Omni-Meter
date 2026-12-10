@@ -1261,12 +1261,18 @@ impl Render for OmniStudio {
                             .items_center()
                             .h_full()
                             .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
+                                h_flex()
                                     .flex_shrink_0()
-                                    .child("OmniMeter"),
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(crate::brand::brand_mark(18.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child("OmniMeter"),
+                                    ),
                             )
                             .when(vw >= 480.0, |bar| {
                                 bar.child(

@@ -2,7 +2,7 @@
 
 use super::{WM_APP_ALERT_CLICK, WM_APP_TRAY};
 use omnimeter_core::config::data_dir;
-use omnimeter_core::pill_layout::{BRAND_BG_RGB, BRAND_BORDER_RGB, BRAND_CORAL_RGB};
+use omnimeter_core::pill_layout::{BRAND_BG_RGB, BRAND_BORDER_RGB};
 use omnimeter_core::sys::APP_USER_MODEL_ID;
 use omnimeter_ipc::{set_wide, shm::StudioPage};
 use std::path::PathBuf;
@@ -280,10 +280,10 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
 }
 
 fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
-    let (file_name, accent) = match style {
-        ToastStyle::Warning => ("toast-warn-v3.png", [245u8, 168, 54]),
-        ToastStyle::Wellbeing => ("toast-wellbeing-v3.png", [96u8, 196, 168]),
-        ToastStyle::Telemetry => ("toast-badge-v3.png", BRAND_CORAL_RGB),
+    let (file_name, start_rgb, mid_rgb, accent) = match style {
+        ToastStyle::Warning => ("toast-warn-v4.png", [251u8, 191, 36], [245u8, 158, 11], [249u8, 115, 22]),
+        ToastStyle::Wellbeing => ("toast-wellbeing-v4.png", [56u8, 189, 248], [45u8, 212, 191], [52u8, 211, 153]),
+        ToastStyle::Telemetry => ("toast-badge-v4.png", [56u8, 189, 248], [139u8, 92, 246], [255u8, 71, 105]),
     };
     let path: PathBuf = data_dir().join(file_name);
     if !path.exists() {
@@ -291,16 +291,17 @@ fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
         let mut buf = vec![0u8; (sz * sz * 4) as usize];
         let c = sz as f32 * 0.5;
         let outer_r = c - 3.0;
-        let rim_inner = outer_r - 3.5;
-        let ring_r = 34.0f32;
-        let ring_half_w = 5.0f32;
-        // Screen-space (+y down): 270 deg gauge sweep from bottom-left (+135 deg = 3*FRAC_PI_4)
-        // clockwise through top (-90 deg) to bottom-right (+45 deg = FRAC_PI_4).
-        let start_ang = 3.0 * std::f32::consts::FRAC_PI_4;
-        let end_ang = std::f32::consts::FRAC_PI_4;
-        let active_end_ang = -0.35_f32; // ~75% clockwise progress
-        let needle_ang = -0.58_f32;
-        let track_rgb = [54u8, 56, 70];
+        let rim_inner = outer_r - 2.5;
+        let ring_r = 35.0f32;
+        let ring_half_w = 5.8f32;
+        let start_ang = 140.0_f32.to_radians();
+        let end_ang = 40.0_f32.to_radians();
+        let active_end_ang = (-16.0_f32).to_radians();
+        let needle_ang = (-30.0_f32).to_radians();
+        let track_rgb = [38u8, 46, 68];
+        let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
+            ((a as f32) + ((b as f32) - (a as f32)) * t.clamp(0.0, 1.0)).round() as u8
+        };
         let rim_rgb = [
             ((u16::from(BRAND_BORDER_RGB[0]) * 3 + u16::from(accent[0])) / 4) as u8,
             ((u16::from(BRAND_BORDER_RGB[1]) * 3 + u16::from(accent[1])) / 4) as u8,
@@ -309,7 +310,8 @@ fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
         let start_cap = (ring_r * start_ang.cos(), ring_r * start_ang.sin());
         let end_cap = (ring_r * end_ang.cos(), ring_r * end_ang.sin());
         let active_cap = (ring_r * active_end_ang.cos(), ring_r * active_end_ang.sin());
-        let needle_tip = (24.0 * needle_ang.cos(), 24.0 * needle_ang.sin());
+        let needle_tip = (27.5 * needle_ang.cos(), 27.5 * needle_ang.sin());
+        let span_rad = (344.0_f32 - 140.0_f32).to_radians();
 
         for y in 0..sz {
             for x in 0..sz {
@@ -317,7 +319,6 @@ fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
                 let mut g_acc = 0.0f32;
                 let mut b_acc = 0.0f32;
                 let mut a_acc = 0.0f32;
-                // 2x2 subpixel supersampling for crisp anti-aliased curves & needle.
                 for sy in 0..2 {
                     for sx in 0..2 {
                         let px = x as f32 + 0.25 + 0.5 * sx as f32;
@@ -329,11 +330,11 @@ fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
                             continue;
                         }
                         let alpha = ((outer_r + 0.5 - dist).clamp(0.0, 1.0)) * 255.0;
-                        let radial_t = (1.0 - (dist / outer_r)).clamp(0.0, 1.0);
+                        let top_t = ((c - py) / (outer_r * 2.0) + 0.5).clamp(0.0, 1.0);
                         let mut rgb = [
-                            (BRAND_BG_RGB[0] as f32 + radial_t * 10.0) as u8,
-                            (BRAND_BG_RGB[1] as f32 + radial_t * 10.0) as u8,
-                            (BRAND_BG_RGB[2] as f32 + radial_t * 14.0) as u8,
+                            (BRAND_BG_RGB[0] as f32 + top_t * 10.0) as u8,
+                            (BRAND_BG_RGB[1] as f32 + top_t * 13.0) as u8,
+                            (BRAND_BG_RGB[2] as f32 + top_t * 20.0) as u8,
                         ];
                         if dist >= rim_inner {
                             rgb = rim_rgb;
@@ -358,15 +359,27 @@ fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
                             rgb = track_rgb;
                         }
                         if in_active {
-                            rgb = accent;
+                            let rel = if ang >= start_ang {
+                                ang - start_ang
+                            } else {
+                                (std::f32::consts::TAU - start_ang) + ang
+                            };
+                            let frac = (rel / span_rad).clamp(0.0, 1.0);
+                            rgb = if frac < 0.5 {
+                                let k = frac * 2.0;
+                                [lerp_u8(start_rgb[0], mid_rgb[0], k), lerp_u8(start_rgb[1], mid_rgb[1], k), lerp_u8(start_rgb[2], mid_rgb[2], k)]
+                            } else {
+                                let k = (frac - 0.5) * 2.0;
+                                [lerp_u8(mid_rgb[0], accent[0], k), lerp_u8(mid_rgb[1], accent[1], k), lerp_u8(mid_rgb[2], accent[2], k)]
+                            };
                         }
-                        if needle_d <= 3.6 {
-                            rgb = [248, 248, 252];
+                        if needle_d <= 3.0 {
+                            rgb = [250, 252, 255];
                         }
-                        if (5.5..=8.5).contains(&hub_d) {
+                        if (5.2..=8.4).contains(&hub_d) {
                             rgb = BRAND_BG_RGB;
                         }
-                        if hub_d < 5.5 {
+                        if hub_d < 5.2 {
                             rgb = accent;
                         }
 
