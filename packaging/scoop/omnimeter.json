@@ -1,0 +1,29 @@
+{
+    "version": "2.3.0",
+    "description": "Precision Windows 11 telemetry monitor, native Direct2D taskbar pill, click-through Gaming OSD, ETW per-app network/disk capture, and PC-aware Screen Time in Rust + GPUI.",
+    "homepage": "https://omni-meter.vercel.app",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.3.0/OmniMeter-Setup-2.3.0.exe",
+            "hash": "643a9666a646af005d85b6012ac69f532d204b2308150184688e7b49b93e55f9",
+            "innosetup": true
+        }
+    },
+    "shortcuts": [
+        [
+            "omnimeter-studio.exe",
+            "OmniMeter Studio"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/rahulpxl6/Omni-Meter"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v$version/OmniMeter-Setup-$version.exe"
+            }
+        }
+    }
+}

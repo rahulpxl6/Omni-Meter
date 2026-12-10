@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: RahulPatel.OmniMeter
+PackageVersion: 2.3.0
+Platform:
+- Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.3.0/OmniMeter-Setup-2.3.0.exe
+  InstallerSha256: 643A9666A646AF005D85B6012AC69F532D204B2308150184688E7B49B93E55F9
+  ProductCode: '{B9F31A7E-8C24-4B5D-9E11-4A7C2D5F08A3}_is1'
+ManifestType: installer
+ManifestVersion: 1.9.0

@@ -306,15 +306,19 @@ flowchart LR
 
 ```text
 Omni-Meter/
-├── .github/         # GitHub Actions CI (Rust Windows + Next.js web) & issue templates
-├── assets/          # Brand mark, multi-res app.ico, manifests & showcase captures
+├── .github/         # GitHub Actions CI, issue templates & PR checklist
+├── assets/          # Brand mark, multi-res app.ico, social preview & showcase captures
 ├── crates/          # 7-crate Rust workspace (ipc, core, sensors, storage, service, agent, studio)
 ├── installer/       # Release build script, optional Authenticode hooks & Inno Setup spec
-├── web/             # Next.js 16 website, interactive Pill Sandbox, /docs, /changelog & release API
+├── packaging/       # Winget & Scoop package manifests
+├── web/             # Next.js 16 website, interactive Pill Sandbox, /docs, /changelog & OpenGraph banner
+├── CODE_OF_CONDUCT.md
+├── CONTRIBUTING.md
 ├── Cargo.toml
 ├── Cargo.lock
 ├── LICENSE
-└── README.md
+├── README.md
+└── SECURITY.md
 ```
 
 </details>
@@ -343,5 +347,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -PfxPath
 
 <div align="center">
   <br />
-  <sub>MIT License · Crafted in Rust for Windows 11 · <a href="https://omni-meter.vercel.app">Website</a> · <a href="https://omni-meter.vercel.app/docs">Visual Docs</a> · <a href="https://omni-meter.vercel.app/changelog">Changelog</a> · <a href="https://github.com/rahulpxl6/Omni-Meter/releases">GitHub Releases</a></sub>
+  <sub>MIT License · Crafted in Rust for Windows 11 · <a href="https://omni-meter.vercel.app">Website</a> · <a href="https://omni-meter.vercel.app/docs">Visual Docs</a> · <a href="https://omni-meter.vercel.app/changelog">Changelog</a> · <a href="https://github.com/rahulpxl6/Omni-Meter/releases">GitHub Releases</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a></sub>
 </div>
