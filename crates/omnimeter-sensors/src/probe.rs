@@ -77,6 +77,28 @@ pub fn spawn_probe_with_gateway(
     let _ = std::thread::Builder::new()
         .name("omnimeter-net-probe".into())
         .spawn(move || {
+            type DnsLookupState = Arc<Mutex<(String, Option<IpAddr>, Option<Instant>, bool)>>;
+            let dns_host = Arc::new(Mutex::new(String::new()));
+            let dns_out: DnsLookupState =
+                Arc::new(Mutex::new((String::new(), None, None, false)));
+            let (dns_wake_tx, dns_wake_rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let dns_out_worker = Arc::clone(&dns_out);
+            let _ = std::thread::Builder::new()
+                .name("omnimeter-dns".into())
+                .spawn(move || {
+                    while let Ok(host) = dns_wake_rx.recv() {
+                        let resolved = (!host.trim().is_empty()).then(|| resolve_host(&host)).flatten();
+                        if let Ok(mut st) = dns_out_worker.lock() {
+                            if st.0 == host || st.0.is_empty() {
+                                st.0 = host;
+                                st.1 = resolved;
+                                st.2 = resolved.map(|_| Instant::now());
+                                st.3 = false;
+                            }
+                        }
+                    }
+                });
+            let _ = dns_host;
             let mut rtts: VecDeque<f32> = VecDeque::with_capacity(20);
             let mut tick = 0u64;
             let mut last_target = String::new();
@@ -94,18 +116,33 @@ pub fn spawn_probe_with_gateway(
                 if host != last_target {
                     rtts.clear();
                     last_target.clone_from(&host);
-                    cached_ip = None;
-                    resolved_at = None;
+                    cached_ip = host.parse::<IpAddr>().ok();
+                    resolved_at = cached_ip.map(|_| Instant::now());
                     consecutive_miss = 0;
-                }
-                let stale_dns = resolved_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
-                if cached_ip.is_none() || stale_dns || consecutive_miss >= 3 {
-                    if let Some(ip) = resolve_host(&host) {
-                        cached_ip = Some(ip);
-                        resolved_at = Some(Instant::now());
-                    } else if consecutive_miss >= 3 {
-                        cached_ip = None;
+                    if let Ok(mut st) = dns_out.lock() {
+                        *st = (host.clone(), cached_ip, resolved_at, false);
                     }
+                }
+                if let Ok(mut st) = dns_out.lock() {
+                    if st.0 == host && st.1.is_some() {
+                        cached_ip = st.1;
+                        resolved_at = st.2;
+                    }
+                    let stale_dns = resolved_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+                    if cached_ip.is_none() && (consecutive_miss >= 3 || resolved_at.is_none()) || stale_dns {
+                        if let Ok(ip) = host.parse::<IpAddr>() {
+                            cached_ip = Some(ip);
+                            resolved_at = Some(Instant::now());
+                            *st = (host.clone(), cached_ip, resolved_at, false);
+                        } else if !st.3 {
+                            st.0 = host.clone();
+                            st.3 = true;
+                            let _ = dns_wake_tx.try_send(host.clone());
+                        }
+                    }
+                }
+                if consecutive_miss >= 3 && host.parse::<IpAddr>().is_err() {
+                    cached_ip = None;
                 }
                 if icmp4.is_none() {
                     icmp4 = unsafe { IcmpCreateFile().ok() };

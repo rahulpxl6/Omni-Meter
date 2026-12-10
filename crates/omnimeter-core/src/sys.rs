@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use windows::core::{w, HSTRING, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, MAX_PATH};
+use windows::Win32::Foundation::{BOOL, CloseHandle, FreeLibrary, HWND, LPARAM, MAX_PATH};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY,
@@ -229,6 +229,7 @@ pub fn set_menu_theme(dark: bool) {
             let flush_menu_themes: extern "system" fn() = std::mem::transmute(f);
             flush_menu_themes();
         }
+        let _ = FreeLibrary(lib);
     }
 }
 
@@ -338,13 +339,33 @@ pub fn windows_animations_enabled() -> bool {
 
 pub fn log(msg: &str) {
     use std::io::Write;
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = crate::config::log_path();
     if std::fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
-        let _ = std::fs::remove_file(&path);
+        let rotated = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&rotated);
+        if std::fs::rename(&path, &rotated).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{}] {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
     }
+}
+
+fn collect_dos_drives() -> Vec<(String, String)> {
+    use windows::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|index| mask & (1 << index) != 0)
+        .filter_map(|index| {
+            let drive = format!("{}:", char::from(b'A' + index as u8));
+            let mut target = [0u16; 1024];
+            let size = unsafe { QueryDosDeviceW(&HSTRING::from(&drive), Some(&mut target)) };
+            (size > 0).then(|| (from_wide(&target), drive))
+        })
+        .collect()
 }
 
 /// Translates an NT kernel device path (e.g. `\Device\HarddiskVolume3\Windows\...`) to a Win32 drive path (`C:\Windows\...`).
@@ -352,21 +373,27 @@ pub fn dos_device_path(path: &str) -> Option<String> {
     if !path.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\")) {
         return None;
     }
-    static DRIVES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-    let drives = DRIVES.get_or_init(|| {
-        use windows::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
-        let mask = unsafe { GetLogicalDrives() };
-        (0..26)
-            .filter(|index| mask & (1 << index) != 0)
-            .filter_map(|index| {
-                let drive = format!("{}:", char::from(b'A' + index as u8));
-                let mut target = [0u16; 1024];
-                let size = unsafe { QueryDosDeviceW(&HSTRING::from(&drive), Some(&mut target)) };
-                (size > 0).then(|| (from_wide(&target), drive))
-            })
-            .collect()
+    struct DriveCache {
+        drives: Vec<(String, String)>,
+        refreshed_at: std::time::Instant,
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<DriveCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(DriveCache {
+            drives: collect_dos_drives(),
+            refreshed_at: std::time::Instant::now(),
+        })
     });
-    translate_device_path(path, drives)
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = translate_device_path(path, &guard.drives) {
+        return Some(hit);
+    }
+    if guard.refreshed_at.elapsed() >= std::time::Duration::from_secs(5) {
+        guard.drives = collect_dos_drives();
+        guard.refreshed_at = std::time::Instant::now();
+        return translate_device_path(path, &guard.drives);
+    }
+    None
 }
 
 /// Pure device-prefix matcher used by `dos_device_path`.

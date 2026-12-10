@@ -61,7 +61,7 @@ impl TaskbarInfo {
         let gap = px(10);
         let left = self.rect.left + gap;
         let right = self.tray_left.or(self.tray.map(|r| r.left))
-            .unwrap_or(self.rect.right - px(if self.primary { 260 } else { 120 }))
+            .unwrap_or(self.rect.right - px(if self.primary { 260 } else { 190 }))
             .min(self.rect.right) - gap;
         if width <= 0 || width > right - left || (self.primary && self.buttons.is_empty()) {
             return None;
@@ -143,10 +143,6 @@ fn taskbar_intersection_visible(rect: RECT, mon: RECT, auto_hide: bool) -> bool 
     visible && (!auto_hide || (inter_h >= 24 && inter_w >= 24))
 }
 
-pub fn enumerate_taskbars() -> Vec<HWND> {
-    enumerate_taskbar_entries().into_iter().map(|(h, _)| h).collect()
-}
-
 pub fn enumerate_taskbar_entries() -> Vec<(HWND, bool)> {
     struct List(Vec<(HWND, bool)>);
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
@@ -201,7 +197,7 @@ fn query_taskbar(
 
     if !visible || !run_uia {
         if let Some(t) = tray {
-            info.tray_left = Some(info.tray_left.map_or(t.left, |l| l.min(t.left)));
+            info.tray_left = Some(t.left);
         }
         return info;
     }
@@ -238,6 +234,8 @@ fn query_taskbar(
                             let is_tray_el = class.starts_with("SystemTray.")
                                 || class == "TrayNotifyWnd"
                                 || id.contains("SystemTray")
+                                || id.contains("Clock")
+                                || id.contains("DateTime")
                                 || id.contains("ShowHiddenIcons")
                                 || id.contains("OverflowChevron")
                                 || id.contains("TrayChevron");
@@ -516,7 +514,9 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                     let refreshed = collect(&prev_list, true);
                     publish(&mut prev_list, refreshed);
                 }
-                let wait_ms = if auto_hide { 60 }
+                let any_tb_visible = prev_list.iter().any(|tb| tb.visible);
+                let wait_ms = if auto_hide && (any_tb_visible || pending_dirty_at.is_some()) { 60 }
+                    else if auto_hide { 350 }
                     else if pending_dirty_at.is_some() || settle_rescan_at.is_some() { 150 }
                     else { 1200 };
                 wait_for_taskbar_events(wait_ms);

@@ -3,7 +3,7 @@
 
 use omnimeter_core::{config, sys};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    ShowWindow, GWL_EXSTYLE, SW_MINIMIZE, WS_EX_TOOLWINDOW,
+    IsZoomed, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_MINIMIZE, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -597,6 +597,10 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
         if IsIconic(hwnd).as_bool() {
             return false;
         }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if IsZoomed(hwnd).as_bool() && (style & WS_CAPTION.0) != 0 {
+            return false;
+        }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return false;
@@ -662,7 +666,25 @@ fn mostly_occluded(target: RECT, above: &[RECT]) -> bool {
             return true;
         }
     }
-    false
+    if above.len() < 2 {
+        return false;
+    }
+    let w = target.right - target.left;
+    let h = target.bottom - target.top;
+    if w <= 0 || h <= 0 {
+        return true;
+    }
+    let mut covered = 0u32;
+    for gx in 0..8 {
+        let px = target.left + (w * (2 * gx + 1)) / 16;
+        for gy in 0..8 {
+            let py = target.top + (h * (2 * gy + 1)) / 16;
+            if above.iter().any(|r| px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
+                covered += 1;
+            }
+        }
+    }
+    covered >= 55
 }
 
 pub fn sample_foreground(track_window_context: bool, check_media: bool) -> ForegroundSample {
@@ -840,21 +862,22 @@ pub fn sample_desktop_snapshot(
         };
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut enum_ctx as *mut EnumCtx as isize));
 
-        // Browser audio can belong to a helper PID. Only assign it to a particular
-        // window when there is a single candidate for that app.
+        // Browser audio often runs inside a helper utility PID rather than the visible browser window PID.
+        // Assign it directly when there is one window, or to the foreground / first visible window of that app if none matched by PID.
         let mut windows = enum_ctx.windows;
-        let mut app_window_count = HashMap::new();
-        for window in &windows {
-            *app_window_count
-                .entry(window.app_key.clone())
-                .or_insert(0usize) += 1;
+        let mut has_direct_audio_app: HashSet<String> = HashSet::new();
+        for w in &windows {
+            if w.has_active_audio {
+                has_direct_audio_app.insert(w.app_key.clone());
+            }
         }
         for w in &mut windows {
             if !w.has_active_audio
-                && app_window_count[&w.app_key] == 1
+                && !has_direct_audio_app.contains(&w.app_key)
                 && audio_app_keys.contains(&w.app_key)
             {
                 w.has_active_audio = true;
+                has_direct_audio_app.insert(w.app_key.clone());
             }
         }
         DesktopActivitySnapshot { foreground, windows }

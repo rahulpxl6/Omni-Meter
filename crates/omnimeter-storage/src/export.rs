@@ -8,6 +8,18 @@ use omnimeter_core::config::ExportFormat;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+fn write_atomic_text(path: &Path, text: &str) -> std::io::Result<()> {
+    omnimeter_core::config::write_atomic(path, text)
+}
+
+fn clean_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn clean_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn csv_escape(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -42,19 +54,19 @@ pub fn export_range_csv(
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
-                r.get::<_, f64>(5)?,
-                r.get::<_, f64>(6)?,
-                r.get::<_, f32>(7)?,
-                r.get::<_, f32>(8)?,
-                r.get::<_, f32>(9)?,
+                clean_f64(r.get::<_, f64>(5)?),
+                clean_f64(r.get::<_, f64>(6)?),
+                clean_f32(r.get::<_, f32>(7)?),
+                clean_f32(r.get::<_, f32>(8)?),
+                clean_f32(r.get::<_, f32>(9)?),
             ))
         })
         .map_err(std::io::Error::other)?;
-    for line in rows.flatten() {
-        csv.push_str(&line);
+    for line in rows {
+        csv.push_str(&line.map_err(std::io::Error::other)?);
         count += 1;
     }
-    std::fs::write(out_path, csv)?;
+    write_atomic_text(out_path, &csv)?;
     Ok(count)
 }
 
@@ -81,7 +93,7 @@ pub fn export_apps_csv(
             a.disk_write,
         ));
     }
-    std::fs::write(out_path, csv)?;
+    write_atomic_text(out_path, &csv)?;
     Ok(apps.len())
 }
 
@@ -114,11 +126,11 @@ pub fn export_focus_range_csv(
             ))
         })
         .map_err(std::io::Error::other)?;
-    for line in rows.flatten() {
-        csv.push_str(&line);
+    for line in rows {
+        csv.push_str(&line.map_err(std::io::Error::other)?);
         count += 1;
     }
-    std::fs::write(out_path, csv)?;
+    write_atomic_text(out_path, &csv)?;
     Ok(count)
 }
 
@@ -149,7 +161,7 @@ pub fn export_focus_apps_csv(
             a.net_tx,
         ));
     }
-    std::fs::write(out_path, csv)?;
+    write_atomic_text(out_path, &csv)?;
     Ok(apps.len())
 }
 
@@ -174,7 +186,7 @@ pub fn export_focus_contexts_csv(
             r.switches,
         ));
     }
-    std::fs::write(out_path, csv)?;
+    write_atomic_text(out_path, &csv)?;
     Ok(rows.len())
 }
 
@@ -198,34 +210,41 @@ pub fn export_summary_json(
     to_day: &str,
 ) -> std::io::Result<usize> {
     let mut days = Vec::new();
-    if let Ok(mut st) = c.prepare(
-        "SELECT day,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_peak,gpu_peak,max_temp_c
-         FROM day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
-    ) {
-        if let Ok(rows) = st.query_map(params![from_day, to_day], |r| {
+    let mut st = c
+        .prepare(
+            "SELECT day,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_peak,gpu_peak,max_temp_c
+             FROM day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+        )
+        .map_err(std::io::Error::other)?;
+    let rows = st
+        .query_map(params![from_day, to_day], |r| {
             Ok(PeriodRow {
                 key: r.get(0)?,
                 rx: r.get::<_, i64>(1)?.max(0) as u64,
                 tx: r.get::<_, i64>(2)?.max(0) as u64,
                 wan_rx: r.get::<_, i64>(3)?.max(0) as u64,
                 wan_tx: r.get::<_, i64>(4)?.max(0) as u64,
-                peak_rx: r.get(5)?,
-                peak_tx: r.get(6)?,
-                cpu_peak: r.get(7)?,
-                gpu_peak: r.get(8)?,
-                max_temp_c: r.get(9)?,
+                peak_rx: clean_f64(r.get(5)?),
+                peak_tx: clean_f64(r.get(6)?),
+                cpu_peak: clean_f32(r.get(7)?),
+                gpu_peak: clean_f32(r.get(8)?),
+                max_temp_c: clean_f32(r.get(9)?),
             })
-        }) {
-            days.extend(rows.flatten());
-        }
+        })
+        .map_err(std::io::Error::other)?;
+    for row in rows {
+        days.push(row.map_err(std::io::Error::other)?);
     }
 
     let mut focus_days = Vec::new();
-    if let Ok(mut st) = c.prepare(
-        "SELECT day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs
-         FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
-    ) {
-        if let Ok(rows) = st.query_map(params![from_day, to_day], |r| {
+    let mut st = c
+        .prepare(
+            "SELECT day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs
+             FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
+        )
+        .map_err(std::io::Error::other)?;
+    let rows = st
+        .query_map(params![from_day, to_day], |r| {
             Ok(FocusPeriodRow {
                 key: r.get(0)?,
                 active_secs: r.get::<_, i64>(1)?.max(0) as u64,
@@ -237,9 +256,10 @@ pub fn export_summary_json(
                 switches: r.get::<_, i64>(7)?.max(0) as u32,
                 longest_streak_secs: r.get::<_, i64>(8)?.max(0) as u64,
             })
-        }) {
-            focus_days.extend(rows.flatten());
-        }
+        })
+        .map_err(std::io::Error::other)?;
+    for row in rows {
+        focus_days.push(row.map_err(std::io::Error::other)?);
     }
 
     let apps = apps_between(c, from_day, to_day);
@@ -260,7 +280,7 @@ pub fn export_summary_json(
         alert_events,
     };
     let json = serde_json::to_string_pretty(&bundle).map_err(std::io::Error::other)?;
-    std::fs::write(out_path, json)?;
+    write_atomic_text(out_path, &json)?;
     Ok(total_records)
 }
 

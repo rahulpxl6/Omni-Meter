@@ -1,5 +1,4 @@
 use crate::render::{OsdScene, PillScene};
-use crate::taskbar;
 use crate::widget::Widget;
 use crate::{Agent, TIMER_ANIM};
 use omnimeter_core::anim::RowState;
@@ -16,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
@@ -190,7 +189,7 @@ impl Agent {
                         .iter()
                         .zip(&chips_list)
                         .any(|(w, &c)| !w.floating || !w.alive() || w.chip != Some(c));
-                if need_rebuild {
+                if need_rebuild && !self.widgets.iter().any(Widget::is_dragging) {
                     self.widgets.clear();
                     for &c in &chips_list {
                         if let Some(w) =
@@ -224,25 +223,6 @@ impl Agent {
                         };
                         row_max_h = row_max_h.max(ph);
                         cascade_x += pw + gap_px;
-                        let scene = build_scene(
-                            &self.cfg,
-                            &slice,
-                            &self.last_sample,
-                            pill_ping,
-                            self.down.row,
-                            self.up.row,
-                            alert_active && chip == MetricChip::Net,
-                            if chip == MetricChip::Net { self.limit_bar } else { None },
-                            &self.spark_down,
-                            &screen_snap,
-                            float_dark,
-                            w.hover_t,
-                            true,
-                            scale,
-                        );
-                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
-                            let _ = w.present(dc, pw, ph);
-                        }
                         let fs_hidden = fs_mon.is_some_and(|m| {
                             let work = Widget::work_area_for(target_x, target_y, pw, ph);
                             let (cx, cy) = work
@@ -250,18 +230,40 @@ impl Agent {
                                 .unwrap_or((target_x, target_y));
                             rect_on_monitor(RECT { left: cx, top: cy, right: cx + pw, bottom: cy + ph }, m)
                         });
+                        if !fs_hidden {
+                            let scene = build_scene(
+                                &self.cfg,
+                                &slice,
+                                &self.last_sample,
+                                pill_ping,
+                                self.down.row,
+                                self.up.row,
+                                alert_active && chip == MetricChip::Net,
+                                if chip == MetricChip::Net { self.limit_bar } else { None },
+                                &self.spark_down,
+                                &screen_snap,
+                                float_dark,
+                                w.hover_t,
+                                true,
+                                scale,
+                            );
+                            if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                                let _ = w.present(dc, pw, ph);
+                            }
+                        }
                         w.place_floating(target_x, target_y, pw, ph, floating_topmost, !fs_hidden);
                         w.set_visible(!fs_hidden);
-                        if floating_topmost && !fs_hidden {
+                        if floating_topmost && !fs_hidden && fs_mon.is_some() {
                             w.reassert_topmost();
                         }
                     }
                 }
             } else {
-                if self.widgets.len() != 1
-                    || !self.widgets[0].floating
-                    || !self.widgets[0].alive()
-                    || self.widgets[0].chip.is_some()
+                if !self.widgets.iter().any(Widget::is_dragging)
+                    && (self.widgets.len() != 1
+                        || !self.widgets[0].floating
+                        || !self.widgets[0].alive()
+                        || self.widgets[0].chip.is_some())
                 {
                     self.widgets.clear();
                     if let Some(w) = Widget::create(true, false, floating_topmost, None, None) {
@@ -276,25 +278,6 @@ impl Agent {
                             .cfg
                             .floating_pos
                             .unwrap_or_else(|| Widget::default_floating_origin(pw, ph));
-                        let scene = build_scene(
-                            &self.cfg,
-                            &chips_list,
-                            &self.last_sample,
-                            pill_ping,
-                            self.down.row,
-                            self.up.row,
-                            alert_active,
-                            self.limit_bar,
-                            &self.spark_down,
-                            &screen_snap,
-                            float_dark,
-                            w.hover_t,
-                            true,
-                            scale,
-                        );
-                        if let Ok(dc) = renderer.draw(&scene, pw, ph) {
-                            let _ = w.present(dc, pw, ph);
-                        }
                         let fs_hidden = fs_mon.is_some_and(|m| {
                             let work = Widget::work_area_for(target_x, target_y, pw, ph);
                             let (cx, cy) = work
@@ -302,9 +285,30 @@ impl Agent {
                                 .unwrap_or((target_x, target_y));
                             rect_on_monitor(RECT { left: cx, top: cy, right: cx + pw, bottom: cy + ph }, m)
                         });
+                        if !fs_hidden {
+                            let scene = build_scene(
+                                &self.cfg,
+                                &chips_list,
+                                &self.last_sample,
+                                pill_ping,
+                                self.down.row,
+                                self.up.row,
+                                alert_active,
+                                self.limit_bar,
+                                &self.spark_down,
+                                &screen_snap,
+                                float_dark,
+                                w.hover_t,
+                                true,
+                                scale,
+                            );
+                            if let Ok(dc) = renderer.draw(&scene, pw, ph) {
+                                let _ = w.present(dc, pw, ph);
+                            }
+                        }
                         w.place_floating(target_x, target_y, pw, ph, floating_topmost, !fs_hidden);
                         w.set_visible(!fs_hidden);
-                        if floating_topmost && !fs_hidden {
+                        if floating_topmost && !fs_hidden && fs_mon.is_some() {
                             w.reassert_topmost();
                         }
                     }
@@ -365,8 +369,6 @@ impl Agent {
                         bottom: base.bottom,
                     };
                     x += pw + gap_px;
-                    w.place_docked(slot);
-                    w.set_visible(true);
                     let chip_arr = [chip];
                     let scene = build_scene(
                         &self.cfg,
@@ -386,6 +388,10 @@ impl Agent {
                     );
                     if let Ok(dc) = renderer.draw(&scene, pw, ph) {
                         let _ = w.present(dc, pw, ph);
+                        w.place_docked(slot);
+                        w.set_visible(true);
+                    } else {
+                        w.set_visible(false);
                     }
                 }
             }
@@ -416,8 +422,6 @@ impl Agent {
                         w.set_visible(false);
                         continue;
                     };
-                    w.place_docked(slot);
-                    w.set_visible(true);
                     let scene = build_scene(
                         &self.cfg,
                         &chips_list,
@@ -436,6 +440,10 @@ impl Agent {
                     );
                     if let Ok(dc) = renderer.draw(&scene, pw, ph) {
                         let _ = w.present(dc, pw, ph);
+                        w.place_docked(slot);
+                        w.set_visible(true);
+                    } else {
+                        w.set_visible(false);
                     }
                 }
             }
@@ -461,7 +469,7 @@ impl Agent {
                     gpu_pct: if self.last_sample.valid_mask & omnimeter_ipc::shm::VALID_GPU != 0 {
                         self.last_sample.gpu_pct
                     } else {
-                        0.0
+                        f32::NAN
                     },
                     gpu_temp_c: self.last_sample.gpu_temp_c,
                     gpu_power_w: self.last_sample.gpu_power_w,
@@ -480,7 +488,7 @@ impl Agent {
                 if let Ok((dc, ow, oh)) = renderer.draw_osd(&oscene, scale) {
                     let (ox, oy) = osd_corner_coords(target_mon, self.cfg.osd_corner, ow, oh, scale);
                     let _ = osd.present(dc, ow, oh);
-                    osd.place_floating(ox, oy, ow, oh, !self.menu_open, true);
+                    osd.place_floating_in(target_mon, [ox, oy, ow, oh], !self.menu_open, true);
                     osd.set_visible(true);
                     if fs_mon.is_some() && !self.menu_open {
                         osd.reassert_topmost();
@@ -552,7 +560,11 @@ fn active_fullscreen_monitor() -> Option<RECT> {
             && fg_rect.right >= r.right
             && fg_rect.bottom >= r.bottom;
         let extends_over_taskbar = w.bottom < r.bottom || w.top > r.top || w.left > r.left || w.right < r.right;
-        if covers_monitor && (extends_over_taskbar || (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) == 0) {
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        if IsZoomed(fg).as_bool() && (style & WS_CAPTION.0) != 0 {
+            return None;
+        }
+        if covers_monitor && (extends_over_taskbar || (style & WS_CAPTION.0) == 0) {
             Some(r)
         } else {
             None
@@ -589,11 +601,20 @@ fn active_osd_monitor_rect(fullscreen: bool) -> RECT {
 }
 
 fn monitor_scale_for_rect(r: RECT) -> Option<f32> {
-    let tb = taskbar::enumerate_taskbars().into_iter().find(|&h| {
-        let mut tr = RECT::default();
-        (unsafe { GetWindowRect(h, &mut tr).is_ok() }) && rect_on_monitor(tr, r)
-    });
-    tb.map(|h| unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0)
+    unsafe {
+        let pt = POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() {
+            Some(dpi_x.max(96) as f32 / 96.0)
+        } else {
+            None
+        }
+    }
 }
 
 fn osd_corner_coords(area: RECT, corner: OsdCorner, w: i32, h: i32, scale: f32) -> (i32, i32) {

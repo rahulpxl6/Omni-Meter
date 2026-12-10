@@ -14,7 +14,7 @@ impl Bucket {
     fn add(&mut self, values: [f64; 4]) {
         for (i, value) in values.into_iter().enumerate() {
             if value.is_finite() {
-                self.sum[i] += value;
+                self.sum[i] += value.max(0.0);
                 self.count[i] += 1;
             }
         }
@@ -233,5 +233,24 @@ mod tests {
         let points_24 = live_series(&[a, b], &[], 3, false, true);
         assert!(!points_24[0].t.contains("AM") && !points_24[0].t.contains("PM"));
         assert_eq!(points_24[0].t.len(), 8); // HH:MM:SS
+    }
+
+    #[test]
+    fn bucket_clamps_negative_values_and_preserves_gaps() {
+        let s = TelemetrySample {
+            timestamp_ms: 1000,
+            valid_mask: VALID_CPU | VALID_GPU,
+            net_down_bps: -5000.0,
+            net_up_bps: 1_048_576.0,
+            cpu_pct: -5.0,
+            gpu_pct: f32::NAN,
+            ..Default::default()
+        };
+        let points = live_series(&[s], &[], 2, false, true);
+        assert!(points[0].down_mb.is_nan());
+        assert_eq!(points[1].down_mb, 0.0);
+        assert_eq!(points[1].up_mb, 1.0);
+        assert_eq!(points[1].cpu_pct, 0.0);
+        assert!(points[1].gpu_pct.is_nan());
     }
 }

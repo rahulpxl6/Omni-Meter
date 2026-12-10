@@ -157,9 +157,18 @@ fn restore_archive(
         )?;
     }
     let occupied: std::collections::HashSet<String> = tx.prepare(
-        "SELECT day FROM day UNION SELECT day FROM app_day UNION SELECT COALESCE(q.day,date(m.ts,'unixepoch','localtime')) FROM minute m LEFT JOIN minute_samples q USING(ts) UNION SELECT day FROM minute_samples UNION SELECT day FROM focus_day UNION
-         SELECT date(ts,'unixepoch','localtime') FROM alert_events UNION
-         SELECT date(ts,'unixepoch','localtime') FROM focus_completion"
+        "SELECT day FROM day
+         UNION SELECT day FROM app_day
+         UNION SELECT date(ts,'unixepoch','localtime') FROM app_hour
+         UNION SELECT COALESCE(q.day,date(m.ts,'unixepoch','localtime')) FROM minute m LEFT JOIN minute_samples q USING(ts)
+         UNION SELECT day FROM minute_samples
+         UNION SELECT day FROM focus_day
+         UNION SELECT day FROM focus_hour
+         UNION SELECT date(ts,'unixepoch','localtime') FROM app_focus_hour
+         UNION SELECT day FROM context_focus_day
+         UNION SELECT date(ts,'unixepoch','localtime') FROM context_focus_hour
+         UNION SELECT date(ts,'unixepoch','localtime') FROM alert_events
+         UNION SELECT date(ts,'unixepoch','localtime') FROM focus_completion"
     )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut id_map = std::collections::HashMap::new();
     let mut apps_imported = 0;
@@ -268,8 +277,8 @@ fn restore_archive(
         if app_table && !has_apps && !v2 {
             continue;
         }
-        let columns = if v2 && (table.contains("focus_")) {
-            // Earlier OmniMeter backups predate some activity counters.
+        let columns = if v2 {
+            // Earlier OmniMeter backups may predate newer optional columns.
             let available = extra
                 .split(',')
                 .filter(|col| !col.is_empty() && table_has_column(&src, table, col))
@@ -280,7 +289,7 @@ fn restore_archive(
                 format!("{basic},{}", available.join(","))
             }
         } else {
-            format!("{basic}{}", if v2 { extra } else { "" })
+            basic.to_owned()
         };
         let date = if table == "minute_samples" {
             "day"
@@ -301,7 +310,11 @@ fn restore_archive(
         let mut read = src.prepare(&format!("SELECT {date},{projection} FROM {table}"))?;
         let count = read.column_count() - 1;
         let placeholders = vec!["?"; count].join(",");
-        let verb = if table == "focus_completion" { "INSERT OR IGNORE" } else { "INSERT" };
+        let verb = if table == "focus_completion" || !replace_existing {
+            "INSERT OR IGNORE"
+        } else {
+            "INSERT"
+        };
         let mut write = tx.prepare(&format!(
             "{verb} INTO {table}({columns}) VALUES({placeholders})"
         ))?;

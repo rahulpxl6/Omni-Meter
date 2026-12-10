@@ -174,11 +174,17 @@ pub fn decode_rapl_watts_delta(prev_raw: u32, cur_raw: u32, unit_j: f64, dt_secs
     if !(0.2..=30.0).contains(&dt_secs) || !unit_j.is_finite() || unit_j <= 0.0 {
         return None;
     }
+    // After sleep/resume MSR energy counters can reset to zero while Instant didn't advance past 30s;
+    // avoid turning a wraparound-looking drop into a bogus hundreds-of-watts spike.
+    let wrapped = cur_raw < prev_raw;
     let delta = cur_raw.wrapping_sub(prev_raw);
     if delta == 0 {
         return None;
     }
     let watts = (f64::from(delta) * unit_j) / dt_secs;
+    if wrapped && watts > 250.0 {
+        return None;
+    }
     (watts.is_finite() && (0.05..=1000.0).contains(&watts)).then_some(watts as f32)
 }
 
@@ -449,6 +455,16 @@ impl PawnIoHandle {
     fn sample(&mut self) -> (Option<f32>, u32, Option<f32>, u32) {
         match self.vendor {
             CpuVendor::Intel => {
+                if self.intel_tjmax.is_none() {
+                    if let Some(target) = self.exec1(s!("ioctl_read_msr"), MSR_IA32_TEMPERATURE_TARGET) {
+                        self.intel_tjmax = Some(decode_intel_tjmax(target));
+                    }
+                }
+                if self.rapl_unit_j.is_none() {
+                    if let Some(unit_msr) = self.exec1(s!("ioctl_read_msr"), MSR_INTEL_RAPL_POWER_UNIT) {
+                        self.rapl_unit_j = decode_rapl_energy_unit_j(unit_msr);
+                    }
+                }
                 let tjmax = self.intel_tjmax.unwrap_or(100.0);
                 let temp = self
                     .exec1(s!("ioctl_read_msr"), MSR_IA32_PACKAGE_THERM_STATUS)
@@ -709,6 +725,8 @@ impl CpuTelemetryReader {
                     diag_code: if temp_c.is_some() { DIAG_NONE } else { DIAG_PAWNIO_MODULES_MISSING },
                 };
             }
+            // Drop dead/stale PawnIO handle if both temperature & power vanish (e.g. sleep/wake) so probe retries cleanly.
+            self.pawnio = None;
         }
 
         if let Some(ipg) = self.ipg.as_mut() {

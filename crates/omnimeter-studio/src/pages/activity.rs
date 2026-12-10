@@ -556,9 +556,14 @@ impl OmniStudio {
                                                 Button::new("sel-kill-confirm")
                                                     .danger()
                                                     .small()
+                                                    .disabled(self.kill_busy)
                                                     .icon(IconName::Zap)
                                                     .label("Confirm End")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if this.kill_busy {
+                                                            return;
+                                                        }
+                                                        this.kill_busy = true;
                                                         this.pending_kill = None;
                                                         let target = target_kill.clone();
                                                         cx.spawn(async move |view, cx| {
@@ -569,11 +574,15 @@ impl OmniStudio {
                                                                 }
                                                             }).await;
                                                             let _ = view.update(cx, |this, cx| {
+                                                                this.kill_busy = false;
                                                                 match res {
                                                                     Ok(msg) => {
                                                                         this.status_toast = Some(msg);
                                                                         this.status_is_err = false;
                                                                         this.selected_pid = None;
+                                                                        this.selected_proc_snapshot = None;
+                                                                        this.selected_app_group = None;
+                                                                        this.selected_proc_exited = false;
                                                                         this.refresh_activity_snapshot(cx);
                                                                     }
                                                                     Err(e) => {
@@ -791,9 +800,14 @@ impl OmniStudio {
                                         Button::new("sel-svc-confirm")
                                             .danger()
                                             .small()
+                                            .disabled(self.svc_ctrl_busy)
                                             .icon(IconName::Zap)
                                             .label(format!("Confirm {act_word}"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.svc_ctrl_busy {
+                                                    return;
+                                                }
+                                                this.svc_ctrl_busy = true;
                                                 this.pending_service_action = None;
                                                 let svc = svc_exec.clone();
                                                 cx.spawn(async move |view, cx| {
@@ -801,6 +815,7 @@ impl OmniStudio {
                                                         processes::control_service(&svc, svc_act)
                                                     }).await;
                                                     let _ = view.update(cx, |this, cx| {
+                                                        this.svc_ctrl_busy = false;
                                                         match res {
                                                             Ok(msg) => {
                                                                 this.status_is_err = false;
@@ -842,9 +857,14 @@ impl OmniStudio {
                                         Button::new("sel-svc-start")
                                             .primary()
                                             .small()
+                                            .disabled(self.svc_ctrl_busy)
                                             .icon(IconName::Play)
                                             .label("Start")
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.svc_ctrl_busy {
+                                                    return;
+                                                }
+                                                this.svc_ctrl_busy = true;
                                                 let svc = s_start.clone();
                                                 this.pending_service_action = None;
                                                 cx.spawn(async move |view, cx| {
@@ -852,6 +872,7 @@ impl OmniStudio {
                                                         processes::control_service(&svc, ServiceAction::Start)
                                                     }).await;
                                                     let _ = view.update(cx, |this, cx| {
+                                                        this.svc_ctrl_busy = false;
                                                         match res {
                                                             Ok(msg) => {
                                                                 this.status_is_err = false;

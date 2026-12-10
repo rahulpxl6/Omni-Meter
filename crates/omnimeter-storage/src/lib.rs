@@ -30,7 +30,7 @@ pub use models::{
 pub use queries::{
     app_history_series, apps_between, apps_for_hour, day_key, day_totals, days_of_month,
     hours_of_day, month_bounds, month_totals, months_of_year, recent_alert_events,
-    recent_minutes, sum_days, years_summary,
+    recent_minutes, sum_days, try_day_totals, try_month_totals, try_sum_days, years_summary,
 };
 pub use rusqlite::Connection;
 pub use schema::{get_meta, merge_duplicate_apps_with, open_readonly, open_writer, set_meta};
@@ -852,5 +852,64 @@ mod tests {
         .unwrap();
         assert!(!e1.exists());
         assert!(e2.exists() && e3.join("omnimeter-report.json").exists() && e3.join("traffic-days.csv").exists());
+    }
+
+    #[test]
+    fn zero_sample_and_disk_only_rows_preserve_cpu_avg_and_app_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_writer(&dir.path().join("reg.db")).unwrap();
+        let rec1 = MinuteRecord {
+            ts: 600,
+            day: "2026-12-10".into(),
+            rx: 1000,
+            tx: 200,
+            cpu_avg: 42.5,
+            cpu_sample_count: 1,
+            sample_count: 1,
+            ..Default::default()
+        };
+        write_minute(&mut db, &rec1).unwrap();
+
+        let rec0 = MinuteRecord {
+            ts: 600,
+            day: "2026-12-10".into(),
+            rx: 500,
+            tx: 0,
+            peak_rx: f64::NAN,
+            cpu_avg: 0.0,
+            cpu_sample_count: 0,
+            sample_count: 0,
+            ..Default::default()
+        };
+        write_minute(&mut db, &rec0).unwrap();
+
+        let loaded_cpu_avg: f64 = db
+            .query_row("SELECT cpu_avg FROM minute WHERE ts=600", [], |r| r.get(0))
+            .unwrap();
+        assert!((loaded_cpu_avg - 42.5).abs() < 0.01);
+        assert_eq!(day_totals(&db, "2026-12-10").0, 1500);
+
+        write_bucket(
+            &mut db,
+            &rec0,
+            &AppMinute {
+                hour: 0,
+                day: "2026-12-10".into(),
+                rows: vec![AppDelta {
+                    key: r"c:\tools\diskonly.exe".into(),
+                    name: "diskonly.exe".into(),
+                    file: r"C:\Tools\diskonly.exe".into(),
+                    disk_read: 8192,
+                    disk_write: 4096,
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+
+        let day_apps = apps_between(&db, "2026-12-10", "2026-12-10");
+        assert!(day_apps.iter().any(|a| a.name == "diskonly.exe" && a.disk_total() == 12288));
+        let hour_apps = apps_for_hour(&db, 0, 3600);
+        assert!(hour_apps.iter().any(|a| a.name == "diskonly.exe" && a.disk_total() == 12288));
     }
 }

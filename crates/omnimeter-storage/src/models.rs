@@ -79,7 +79,11 @@ pub struct AppHistoryRow {
 
 impl AppHistoryRow {
     pub fn total(&self) -> u64 {
-        self.rx + self.tx
+        self.rx.saturating_add(self.tx)
+    }
+
+    pub fn disk_total(&self) -> u64 {
+        self.disk_read.saturating_add(self.disk_write)
     }
 }
 

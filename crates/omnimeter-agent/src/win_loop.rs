@@ -5,10 +5,10 @@ use crate::widget;
 use crate::{
     with, HOTKEY_HUD_ID, HOTKEY_OSD_ID, NIN_BALLOONUSERCLICK, NIN_KEYSELECT, NIN_SELECT,
     PBT_APMSUSPEND_U, TASKBAR_CREATED, TIMER_ANIM, TIMER_TICK, WM_APP_ALERT_CLICK,
-    WM_APP_CLEAR_HISTORY, WM_APP_HISTORY_IMPORTED, WM_APP_QUIT, WM_APP_RELOAD, WM_APP_SAMPLE,
-    WM_APP_START_FOCUS, WM_APP_STOP_FOCUS, WM_APP_TASKBAR_LAYOUT, WM_APP_TEST_ALERT,
-    WM_APP_TOGGLE_OSD, WM_APP_TOGGLE_TRACKING, WM_APP_TRAY, WM_APP_WIDGET, WM_WTSSESSION_CHANGE_U,
-    WTS_SESSION_LOCK_U, WTS_SESSION_UNLOCK_U,
+    WM_APP_CLEAR_DONE, WM_APP_FLUSH_NOW, WM_APP_HISTORY_IMPORTED, WM_APP_QUIT, WM_APP_RELOAD,
+    WM_APP_SAMPLE, WM_APP_START_FOCUS, WM_APP_STOP_FOCUS, WM_APP_TASKBAR_LAYOUT,
+    WM_APP_TEST_ALERT, WM_APP_TOGGLE_OSD, WM_APP_TOGGLE_TRACKING, WM_APP_TRAY, WM_APP_WIDGET,
+    WM_WTSSESSION_CHANGE_U, WTS_SESSION_LOCK_U, WTS_SESSION_UNLOCK_U,
 };
 use chrono::Local;
 use omnimeter_core::config::{
@@ -18,9 +18,8 @@ use omnimeter_core::config::{
 use omnimeter_core::format;
 use omnimeter_core::{i18n, sys};
 use omnimeter_ipc::shm::StudioPage;
-use omnimeter_storage::WriteMsg;
+use omnimeter_storage::MinuteRecord;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -33,39 +32,36 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             with(|a| a.load_totals());
             LRESULT(0)
         }
-        WM_APP_CLEAR_HISTORY => {
-            let titles_only = wp.0 != 0;
-            let cleared = with(|a| {
-                // Commit pending records before deleting so a subsequent replay cannot
-                // bring them back, and leave data intact if storage cannot complete.
+        WM_APP_FLUSH_NOW => {
+            with(|a| {
+                a.drain_pending_writes();
                 a.flush_bucket();
-                let (tx, rx) = mpsc::channel();
-                let cleared = a
-                    .writer
-                    .send(WriteMsg::ClearHistory {
-                        titles_only,
-                        ack: tx,
-                    })
-                    .is_ok()
-                    && rx
-                        .recv_timeout(Duration::from_secs(6))
-                        .is_ok_and(|result| result.is_ok());
-                if cleared {
-                    a.wellbeing.current_context.clear();
-                    a.wellbeing.live_windows.clear();
-                    if !titles_only {
-                        let focus_until = a.wellbeing.focus_until;
-                        let focus_total_secs = a.wellbeing.focus_total_secs;
-                        a.wellbeing = WellbeingRuntime::new(Local::now());
-                        a.wellbeing.focus_until = focus_until;
-                        a.wellbeing.focus_total_secs = focus_total_secs;
-                        a.load_totals();
-                    }
+                a.drain_pending_writes();
+            });
+            LRESULT(0)
+        }
+        WM_APP_CLEAR_DONE => {
+            let titles_only = wp.0 != 0;
+            with(|a| {
+                a.wellbeing.current_context.clear();
+                a.wellbeing.live_windows.clear();
+                a.wellbeing.pending_contexts.clear();
+                if !titles_only {
+                    let focus_until = a.wellbeing.focus_until;
+                    let focus_total_secs = a.wellbeing.focus_total_secs;
+                    a.wellbeing = WellbeingRuntime::new(Local::now());
+                    a.wellbeing.focus_until = focus_until;
+                    a.wellbeing.focus_total_secs = focus_total_secs;
+                    a.bucket = MinuteRecord::default();
+                    a.minute_apps.clear();
+                    a.pending_writes.clear();
+                    a.ping_samples.clear();
+                    a.cpu_sum = 0.0;
+                    a.cpu_samples = 0;
+                    a.load_totals();
                 }
-                cleared
-            })
-            .unwrap_or(false);
-            LRESULT(cleared as isize)
+            });
+            LRESULT(0)
         }
         WM_APP_TASKBAR_LAYOUT => {
             with(|a| a.render_all());
@@ -362,6 +358,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                     a.session_locked = true;
                 } else if wp.0 == WTS_SESSION_UNLOCK_U {
                     a.session_locked = false;
+                    a.wellbeing.last_tick_at = Instant::now();
                     a.sampler.refresh = true;
                 }
                 a.update_throttle();
@@ -380,6 +377,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             with(|a| {
                 a.spark_down.clear();
                 a.last_frame = Instant::now();
+                a.wellbeing.last_tick_at = Instant::now();
                 a.sampler.refresh = true;
                 a.battery_saver = read_battery_saver();
                 a.update_throttle();

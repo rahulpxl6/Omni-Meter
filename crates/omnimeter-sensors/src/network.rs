@@ -37,6 +37,7 @@ pub struct Adapter {
     pub id: String,
     pub luid: u64,
     pub if_index: u32,
+    pub ipv6_if_index: u32,
     pub name: String,
     pub description: String,
     pub kind: AdapterKind,
@@ -119,6 +120,7 @@ pub fn list_adapters() -> Vec<Adapter> {
                 id,
                 luid: unsafe { a.Luid.Value },
                 if_index: unsafe { a.Anonymous1.Anonymous.IfIndex },
+                ipv6_if_index: a.Ipv6IfIndex,
                 name,
                 description,
                 kind,
@@ -292,15 +294,21 @@ impl NetSampler {
         self.refreshed = None;
     }
 
+    pub fn reset_baselines(&mut self) {
+        self.prev.clear();
+        self.refreshed = None;
+    }
+
     fn refresh(&mut self, sel: &Connection) {
         self.adapters = list_adapters();
         self.refreshed = Some(Instant::now());
         self.selection = Some(sel.clone());
         self.active = match sel {
             Connection::All => {
+                // Exclude Virtual & VpnTunnel adapters so encrypted tunnel traffic isn't double-counted with the underlying NIC.
                 self.adapters
                     .iter()
-                    .filter(|a| a.up && a.kind != AdapterKind::Virtual)
+                    .filter(|a| a.up && !matches!(a.kind, AdapterKind::Virtual | AdapterKind::VpnTunnel))
                     .map(|a| a.luid)
                     .collect()
             },
@@ -315,8 +323,17 @@ impl NetSampler {
     }
 
     fn auto_pick(&self) -> Option<u64> {
-        for idx in best_ipv4_interface().into_iter().chain(best_ipv6_interface()) {
-            if let Some(a) = self.adapters.iter().find(|a| a.if_index == idx && a.up) {
+        if let Some(idx) = best_ipv4_interface() {
+            if let Some(a) = self.adapters.iter().find(|a| a.up && a.if_index == idx) {
+                return Some(a.luid);
+            }
+        }
+        if let Some(idx6) = best_ipv6_interface() {
+            if let Some(a) = self
+                .adapters
+                .iter()
+                .find(|a| a.up && (a.ipv6_if_index == idx6 || a.if_index == idx6))
+            {
                 return Some(a.luid);
             }
         }
@@ -345,6 +362,9 @@ impl NetSampler {
             let Some((r, t)) = counters(luid) else { self.prev.remove(&luid); continue };
             if let Some(&(pr, pt, prev_at)) = self.prev.get(&luid) {
                 let adapter_dt = now.duration_since(prev_at).as_secs_f64();
+                if adapter_dt < 0.05 {
+                    continue;
+                }
                 if r < pr || t < pt {
                     // A reset invalidates this interval; the new counters are the next baseline.
                     self.prev.insert(luid, (r, t, now));
@@ -352,13 +372,11 @@ impl NetSampler {
                 }
                 let dr = r - pr;
                 let dt_ = t - pt;
-                if adapter_dt > 0.0 {
-                    observed += 1;
-                    reading.down_bps += dr as f64 / adapter_dt;
-                    reading.rx += dr;
-                    reading.up_bps += dt_ as f64 / adapter_dt;
-                    reading.tx += dt_;
-                }
+                observed += 1;
+                reading.down_bps += dr as f64 / adapter_dt;
+                reading.rx += dr;
+                reading.up_bps += dt_ as f64 / adapter_dt;
+                reading.tx += dt_;
             }
             self.prev.insert(luid, (r, t, now));
         }

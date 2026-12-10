@@ -867,10 +867,11 @@ impl OmniStudio {
                             })
                             .into_any_element()
                     } else {
+                        *self.hist_bar_keys.borrow_mut() = chart_rows.iter().map(|r| r.key.clone()).collect();
                         let pinned_hour_ix = if self.hist_scale == HistScale::Day {
                             self.hist_pinned_hour.and_then(|hr| {
                                 let needle = format!("{hr:02}");
-                                self.hist_rows.iter().position(|r| r.key == needle || r.key.ends_with(&format!(" {needle}")))
+                                chart_rows.iter().position(|r| r.key == needle || r.key.ends_with(&format!(" {needle}")))
                             })
                         } else {
                             None
@@ -938,13 +939,7 @@ impl OmniStudio {
                                             cx.notify();
                                         } else if matches!(key, "enter" | "space") {
                                             if let Some(ix) = cur {
-                                                if this.hist_scale == HistScale::Month {
-                                                    if let Some(day) = this.hist_anchor.with_day(ix as u32 + 1) {
-                                                        this.select_history_day(day, cx);
-                                                    }
-                                                } else {
-                                                    this.on_history_bar_click(ix, cx);
-                                                }
+                                                this.on_history_bar_click(ix, cx);
                                                 cx.stop_propagation();
                                             }
                                         }
@@ -952,13 +947,7 @@ impl OmniStudio {
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                                         let hit_ix = this.hist_bar_hit.borrow().as_ref().and_then(|h| h.index_at(ev.position));
                                         if let Some(ix) = hit_ix {
-                                            if this.hist_scale == HistScale::Month {
-                                                if let Some(day) = this.hist_anchor.with_day(ix as u32 + 1) {
-                                                    this.select_history_day(day, cx);
-                                                }
-                                            } else {
-                                                this.on_history_bar_click(ix, cx);
-                                            }
+                                            this.on_history_bar_click(ix, cx);
                                         }
                                     }))
                                     .child({

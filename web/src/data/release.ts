@@ -21,26 +21,44 @@ export const SITE_META = {
 };
 
 export const LATEST_RELEASE: ReleaseArtifact = {
-  version: "2.0.5",
-  tag: "v2.0.5",
-  name: "OmniMeter v2.0.5 — Web Connected & Visual Guide",
-  publishedAt: "2026-12-10T10:00:00Z",
-  installerName: "OmniMeter-Setup-2.0.5.exe",
-  sizeBytes: 17006054,
-  sha256: "7118BBC56B378A8E54EC213F0269FC6771E47F9979041DAE1B88B0B3EF46D51A",
+  version: "2.2.0",
+  tag: "v2.2.0",
+  name: "OmniMeter v2.2.0 — Core Stability, Accuracy & Lifecycle Release",
+  publishedAt: "2026-12-10T12:41:00Z",
+  installerName: "OmniMeter-Setup-2.2.0.exe",
+  sizeBytes: 17052905,
+  sha256: "5FAB31566C6A7039F1F052C518DA8208009BEAFA5532395CCD415CC00DF2ECFF",
   githubRepo: SITE_META.githubRepo,
-  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.5",
+  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.2.0",
   highlights: [
-    "Cleaner top titlebar typography without redundant header chrome icon",
-    "Dual-source update checker querying omni-meter.vercel.app release feed alongside GitHub Releases",
-    "Built-in F1 / Ctrl+9 Visual Guide & Docs plus replayable 9-step Interactive Tour",
-    "Keyboard tour navigation fixes & preserved tour completion across config resets",
-    "Quiet-by-default background notifications, unified Month Calendar heatmaps & Windows 11 Setup",
+    "Hardened updater SemVer pre-release ordering, HTTPS host allowlist & sanitized AlertRules bounds",
+    "Monotonic sensor freshness, PDH u32 counter checks, separate storage read/write wrap deltas & zero-sample DB fidelity",
+    "Non-blocking agent SQLite write queue, midnight Screen Time rollover cleanup & sleep/wake timer reset",
+    "Aligned Usage History & Screen Time bar drill-downs, IPC rollback without dirtying config & async Studio action guards",
+    "Graceful upgrade & uninstall shutdown before taskkill fallback, plus automated SHA-256 verification and exact release matching",
   ],
 };
 
 export const RELEASE_HISTORY: ReleaseArtifact[] = [
   LATEST_RELEASE,
+  {
+    version: "2.0.5",
+    tag: "v2.0.5",
+    name: "OmniMeter v2.0.5 — Web Connected & Visual Guide",
+    publishedAt: "2026-12-10T10:00:00Z",
+    installerName: "OmniMeter-Setup-2.0.5.exe",
+    sizeBytes: 17006054,
+    sha256: "7118BBC56B378A8E54EC213F0269FC6771E47F9979041DAE1B88B0B3EF46D51A",
+    githubRepo: SITE_META.githubRepo,
+    githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.5",
+    highlights: [
+      "Cleaner top titlebar typography without redundant header chrome icon",
+      "Dual-source update checker querying omni-meter.vercel.app release feed alongside GitHub Releases",
+      "Built-in F1 / Ctrl+9 Visual Guide & Docs plus replayable 9-step Interactive Tour",
+      "Keyboard tour navigation fixes & preserved tour completion across config resets",
+      "Quiet-by-default background notifications, unified Month Calendar heatmaps & Windows 11 Setup",
+    ],
+  },
   {
     version: "2.0.4",
     tag: "v2.0.4",
@@ -82,7 +100,7 @@ export const STUDIO_SCREENS: StudioScreen[] = [
     bullets: [
       "Switch cleanly between 1m, 5m, 15m, and 1h time horizons backed by memory ring + SQLite.",
       "Click or drag-scrub any speed spike (or press Left/Right + Enter) to inspect app bandwidth.",
-      "Trim Standby RAM directly from the header without disturbing open workspaces.",
+      "Run Trim Standby RAM from the Ctrl+K Command Palette or inspect per-core CPU and standby cache live.",
     ],
   },
   {

@@ -138,26 +138,36 @@ fn read_counter_array(counter: isize) -> HashMap<String, f64> {
         let mut buf_sz = 0u32;
         let mut count = 0u32;
         let _ = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut count, None);
-        if buf_sz == 0 || count == 0 {
+        if buf_sz == 0 {
             return out;
         }
         let mut raw = vec![0u8; buf_sz as usize];
-        let ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut count, Some(ptr)) != 0 {
-            return out;
-        }
-        for item in std::slice::from_raw_parts(ptr, count as usize) {
-            if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+        for _ in 0..3 {
+            let mut sz = raw.len() as u32;
+            count = 0;
+            let ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            let status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut sz, &mut count, Some(ptr));
+            if status == 0 {
+                for item in std::slice::from_raw_parts(ptr, count as usize) {
+                    if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+                        continue;
+                    }
+                    let val = item.FmtValue.Anonymous.doubleValue;
+                    if !val.is_finite() {
+                        continue;
+                    }
+                    let inst = item.szName.to_string().unwrap_or_default().trim().to_ascii_lowercase();
+                    if !inst.is_empty() {
+                        out.insert(inst, val);
+                    }
+                }
+                break;
+            }
+            if status == 0x8000_07D2 || sz > raw.len() as u32 {
+                raw.resize((sz as usize).max(raw.len() * 2), 0);
                 continue;
             }
-            let val = item.FmtValue.Anonymous.doubleValue;
-            if !val.is_finite() {
-                continue;
-            }
-            let inst = item.szName.to_string().unwrap_or_default().trim().to_ascii_lowercase();
-            if !inst.is_empty() {
-                out.insert(inst, val);
-            }
+            break;
         }
     }
     out

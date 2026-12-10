@@ -243,7 +243,7 @@ pub fn analyze_battery_health(
         ChargeCapStatus::NormalCycling
     };
 
-    let mut score: f32 = if has_health {
+    let mut score: f32 = if has_health && health_pct.is_finite() {
         health_pct.clamp(25.0, 100.0)
     } else {
         90.0
@@ -555,6 +555,11 @@ fn find_pkg_subkey(root: HKEY, subkey: &str, prefix: &str) -> Option<String> {
                 None,
                 None,
             );
+            if err.0 == 234 {
+                // ERROR_MORE_DATA: skip keys longer than 255 chars and keep enumerating.
+                idx += 1;
+                continue;
+            }
             if err.0 != 0 || len == 0 {
                 break;
             }

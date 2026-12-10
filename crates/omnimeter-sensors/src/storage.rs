@@ -25,7 +25,8 @@ struct PrevPerf {
     write: u64,
     idle_100ns: i64,
     rw_100ns: i64,
-    rw_ops: u32,
+    read_ops: u32,
+    write_ops: u32,
     at: Instant,
 }
 
@@ -76,7 +77,7 @@ impl DiskSampler {
         self.tick += 1;
 
         for disk in &mut self.cached {
-            if let Some((read_bytes, write_bytes, idle_100ns, rw_100ns, rw_ops)) =
+            if let Some((read_bytes, write_bytes, idle_100ns, rw_100ns, read_ops, write_ops)) =
                 volume_io_counters(&disk.mount)
             {
                 if let Some(prev) = self.prev.get_mut(&disk.mount) {
@@ -92,7 +93,8 @@ impl DiskSampler {
                             let d_idle = (idle_100ns - prev.idle_100ns).max(0) as f64 / 10_000_000.0;
                             let busy = ((dt - d_idle) / dt * 100.0).clamp(0.0, 100.0);
                             disk.active_pct = busy as f32;
-                            let d_ops = rw_ops.saturating_sub(prev.rw_ops);
+                            let d_ops = u64::from(read_ops.wrapping_sub(prev.read_ops))
+                                + u64::from(write_ops.wrapping_sub(prev.write_ops));
                             let d_rw = (rw_100ns - prev.rw_100ns).max(0) as f64 / 10_000.0;
                             disk.latency_ms = if d_ops > 0 {
                                 (d_rw / d_ops as f64).clamp(0.0, 999.9) as f32
@@ -107,7 +109,8 @@ impl DiskSampler {
                         prev.write = write_bytes;
                         prev.idle_100ns = idle_100ns;
                         prev.rw_100ns = rw_100ns;
-                        prev.rw_ops = rw_ops;
+                        prev.read_ops = read_ops;
+                        prev.write_ops = write_ops;
                         prev.at = now;
                     }
                 } else {
@@ -120,7 +123,8 @@ impl DiskSampler {
                             write: write_bytes,
                             idle_100ns,
                             rw_100ns,
-                            rw_ops,
+                            read_ops,
+                            write_ops,
                             at: now,
                         },
                     );
@@ -335,7 +339,7 @@ fn physical_drive_model_and_bus(index: u32) -> Option<(String, String)> {
     Some((format!("{bus}{name}"), bus_short.to_string()))
 }
 
-fn volume_io_counters(mount: &str) -> Option<(u64, u64, i64, i64, u32)> {
+fn volume_io_counters(mount: &str) -> Option<(u64, u64, i64, i64, u32, u32)> {
     let dev = format!(r"\\.\{}", mount.trim_end_matches('\\'));
     let path = HSTRING::from(dev);
     let h = unsafe {
@@ -377,7 +381,8 @@ fn volume_io_counters(mount: &str) -> Option<(u64, u64, i64, i64, u32)> {
             u64::try_from(perf.BytesWritten).ok()?,
             perf.IdleTime,
             perf.ReadTime.saturating_add(perf.WriteTime),
-            perf.ReadCount.saturating_add(perf.WriteCount),
+            perf.ReadCount,
+            perf.WriteCount,
         ))
     } else {
         None

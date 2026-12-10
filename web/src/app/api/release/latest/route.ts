@@ -5,9 +5,9 @@ import { LATEST_RELEASE, SITE_META } from "@/data/release";
 async function findBlobDownloadUrl(): Promise<string | null> {
   if (!process.env.BLOB_READ_WRITE_TOKEN) return null;
   try {
-    const res = await list({ prefix: "OmniMeter-Setup-", limit: 10 });
+    const res = await list({ prefix: "OmniMeter-Setup-", limit: 25 });
     const match = res.blobs.find(
-      (b) => b.pathname === LATEST_RELEASE.installerName || b.pathname.endsWith(".exe")
+      (b) => b.pathname === LATEST_RELEASE.installerName
     );
     return match?.downloadUrl ?? match?.url ?? null;
   } catch {
@@ -19,7 +19,9 @@ export async function GET(request: Request) {
   await connection();
   const origin = new URL(request.url).origin || SITE_META.defaultWebsiteUrl;
   const blobUrl = await findBlobDownloadUrl();
-  const downloadUrl = blobUrl ?? `${origin}/changelog#download`;
+  const downloadUrl =
+    blobUrl ??
+    `${SITE_META.githubUrl}/releases/download/${LATEST_RELEASE.tag}/${LATEST_RELEASE.installerName}`;
 
   return NextResponse.json(
     {

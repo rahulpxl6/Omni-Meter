@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
+fn finite_non_neg_f64(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+}
+
+fn finite_non_neg_f32(v: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+}
+
 pub fn write_minute(c: &mut Connection, r: &MinuteRecord) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     write_minute_rows(&tx, r)?;
@@ -14,6 +22,14 @@ pub fn write_minute(c: &mut Connection, r: &MinuteRecord) -> rusqlite::Result<()
 }
 
 pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::Result<()> {
+    let peak_rx = finite_non_neg_f64(r.peak_rx);
+    let peak_tx = finite_non_neg_f64(r.peak_tx);
+    let cpu_avg = finite_non_neg_f32(r.cpu_avg);
+    let cpu_peak = finite_non_neg_f32(r.cpu_peak);
+    let gpu_peak = finite_non_neg_f32(r.gpu_peak);
+    let max_temp_c = finite_non_neg_f32(r.max_temp_c);
+    let ping_avg_ms = finite_non_neg_f32(r.ping_avg_ms);
+    let ping_p95_ms = finite_non_neg_f32(r.ping_p95_ms);
     {
         let mut st_m = tx.prepare_cached(
             "INSERT INTO minute(ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms)
@@ -22,10 +38,10 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
                rx=rx+excluded.rx, tx=tx+excluded.tx,
                wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
                peak_rx=max(peak_rx,excluded.peak_rx), peak_tx=max(peak_tx,excluded.peak_tx),
-               cpu_avg=excluded.cpu_avg, cpu_peak=max(cpu_peak,excluded.cpu_peak),
+               cpu_peak=max(cpu_peak,excluded.cpu_peak),
                ram_peak_bytes=max(ram_peak_bytes,excluded.ram_peak_bytes),
                gpu_peak=max(gpu_peak,excluded.gpu_peak), max_temp_c=max(max_temp_c,excluded.max_temp_c),
-               ping_avg_ms=excluded.ping_avg_ms, ping_p95_ms=max(ping_p95_ms,excluded.ping_p95_ms)",
+               ping_p95_ms=max(ping_p95_ms,excluded.ping_p95_ms)",
         )?;
         st_m.execute(params![
             r.ts,
@@ -33,15 +49,15 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
             r.tx as i64,
             r.wan_rx as i64,
             r.wan_tx as i64,
-            r.peak_rx,
-            r.peak_tx,
-            r.cpu_avg,
-            r.cpu_peak,
+            peak_rx,
+            peak_tx,
+            cpu_avg,
+            cpu_peak,
             r.ram_peak_bytes as i64,
-            r.gpu_peak,
-            r.max_temp_c,
-            r.ping_avg_ms,
-            r.ping_p95_ms,
+            gpu_peak,
+            max_temp_c,
+            ping_avg_ms,
+            ping_p95_ms,
         ])?;
 
         if r.sample_count > 0 {
@@ -70,7 +86,7 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
                     r.day,
                     r.sample_count,
                     r.wan_samples,
-                    r.cpu_avg as f64 * r.cpu_sample_count as f64,
+                    f64::from(cpu_avg) * f64::from(r.cpu_sample_count),
                     replies,
                     r.cpu_sample_count
                 ],
@@ -90,8 +106,11 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
                     values[(values.len() * 95).div_ceil(100) - 1],
                 )
             };
-            tx.execute("UPDATE minute SET cpu_avg=(SELECT CASE WHEN cpu_samples>0 THEN cpu_sum/cpu_samples ELSE 0 END FROM minute_samples WHERE ts=?1),
-                ping_avg_ms=?2,ping_p95_ms=?3 WHERE ts=?1", params![r.ts,mean,p95])?;
+            tx.execute(
+                "UPDATE minute SET cpu_avg=(SELECT CASE WHEN cpu_samples>0 THEN cpu_sum/cpu_samples ELSE 0 END FROM minute_samples WHERE ts=?1),
+                 ping_avg_ms=?2,ping_p95_ms=?3 WHERE ts=?1",
+                params![r.ts, finite_non_neg_f32(mean), finite_non_neg_f32(p95)],
+            )?;
         }
 
         let mut st_d = tx.prepare_cached(
@@ -110,11 +129,11 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
             r.tx as i64,
             r.wan_rx as i64,
             r.wan_tx as i64,
-            r.peak_rx,
-            r.peak_tx,
-            r.cpu_peak,
-            r.gpu_peak,
-            r.max_temp_c,
+            peak_rx,
+            peak_tx,
+            cpu_peak,
+            gpu_peak,
+            max_temp_c,
         ])?;
     }
     Ok(())
@@ -386,47 +405,60 @@ pub(crate) fn write_bucket(
     tx.commit()
 }
 
+fn prune_context_history_in(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
+    let first_day =
+        Local::now().date_naive() - chrono::Duration::days(i64::from(keep_days.saturating_sub(1)));
+    let cutoff = day_key(first_day);
+    let daily = c.execute("DELETE FROM context_focus_day WHERE day < ?1", [&cutoff])?;
+    let hourly = c.execute(
+        "DELETE FROM context_focus_hour WHERE date(ts,'unixepoch','localtime') < ?1",
+        [&cutoff],
+    )?;
+    Ok(daily + hourly)
+}
+
 pub fn prune(c: &Connection, keep_days: u32, context_days: Option<u32>) -> rusqlite::Result<usize> {
     let cutoff = Local::now().timestamp() - keep_days as i64 * 86_400;
     let day_keep = keep_days.max(365).saturating_mul(3);
     let cutoff_day = day_key(
         Local::now().date_naive() - chrono::Duration::days(day_keep as i64),
     );
-    let mut removed = c.execute(
+    let tx = c.unchecked_transaction()?;
+    let mut removed = tx.execute(
         "DELETE FROM committed_bucket WHERE ts < ?1",
         params![cutoff],
     )?;
-    removed += c.execute("DELETE FROM app_hour WHERE ts < ?1", params![cutoff])?;
-    removed += c.execute("DELETE FROM alert_events WHERE ts < ?1", params![cutoff])?;
-    removed += c.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])?;
-    removed += c.execute("DELETE FROM day WHERE day < ?1", params![cutoff_day])?;
-    removed += c.execute("DELETE FROM app_day WHERE day < ?1", params![cutoff_day])?;
-    removed += c.execute("DELETE FROM focus_hour WHERE ts < ?1", params![cutoff])?;
-    removed += c.execute("DELETE FROM app_focus_hour WHERE ts < ?1", params![cutoff])?;
-    removed += c.execute("DELETE FROM focus_day WHERE day < ?1", params![cutoff_day])?;
-    removed += c.execute(
+    removed += tx.execute("DELETE FROM app_hour WHERE ts < ?1", params![cutoff])?;
+    removed += tx.execute("DELETE FROM alert_events WHERE ts < ?1", params![cutoff])?;
+    removed += tx.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])?;
+    removed += tx.execute("DELETE FROM day WHERE day < ?1", params![cutoff_day])?;
+    removed += tx.execute("DELETE FROM app_day WHERE day < ?1", params![cutoff_day])?;
+    removed += tx.execute("DELETE FROM focus_hour WHERE ts < ?1", params![cutoff])?;
+    removed += tx.execute("DELETE FROM app_focus_hour WHERE ts < ?1", params![cutoff])?;
+    removed += tx.execute("DELETE FROM focus_day WHERE day < ?1", params![cutoff_day])?;
+    removed += tx.execute(
         "DELETE FROM focus_completion WHERE date(ts,'unixepoch','localtime') < ?1",
         params![cutoff_day],
     )?;
-    removed += c.execute(
+    removed += tx.execute(
         "DELETE FROM app_focus_day WHERE day < ?1",
         params![cutoff_day],
     )?;
     if let Some(context_days) = context_days {
-        removed += prune_context_history(c, context_days)?;
+        removed += prune_context_history_in(&tx, context_days)?;
     } else {
         // Existing profiles keep the retention policy they already had until a separate
         // title-history duration is selected.
-        removed += c.execute(
+        removed += tx.execute(
             "DELETE FROM context_focus_day WHERE day < ?1",
             params![cutoff_day],
         )?;
-        removed += c.execute(
+        removed += tx.execute(
             "DELETE FROM context_focus_hour WHERE ts < ?1",
             params![cutoff],
         )?;
     }
-    let _ = c.execute(
+    tx.execute(
         "DELETE FROM app WHERE id NOT IN (
             SELECT DISTINCT app FROM app_day
             UNION
@@ -441,22 +473,17 @@ pub fn prune(c: &Connection, keep_days: u32, context_days: Option<u32>) -> rusql
             SELECT DISTINCT app FROM context_focus_hour
         )",
         [],
-    );
+    )?;
+    tx.commit()?;
+    let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     Ok(removed)
 }
 
 pub fn prune_context_history(c: &Connection, keep_days: u32) -> rusqlite::Result<usize> {
-    let first_day =
-        Local::now().date_naive() - chrono::Duration::days(i64::from(keep_days.saturating_sub(1)));
-    let cutoff = day_key(first_day);
     let tx = c.unchecked_transaction()?;
-    let daily = tx.execute("DELETE FROM context_focus_day WHERE day < ?1", [&cutoff])?;
-    let hourly = tx.execute(
-        "DELETE FROM context_focus_hour WHERE date(ts,'unixepoch','localtime') < ?1",
-        [&cutoff],
-    )?;
+    let removed = prune_context_history_in(&tx, keep_days)?;
     tx.commit()?;
-    Ok(daily + hourly)
+    Ok(removed)
 }
 
 pub fn clear_context_history(c: &Connection) -> rusqlite::Result<()> {
@@ -515,6 +542,9 @@ impl HistoryWriter {
     pub fn try_send(&self, msg: WriteMsg) {
         let _ = self.sender.try_send(msg);
     }
+    pub fn try_send_msg(&self, msg: WriteMsg) -> std::result::Result<(), Box<mpsc::TrySendError<WriteMsg>>> {
+        self.sender.try_send(msg).map_err(Box::new)
+    }
     pub fn status(&self) -> u32 {
         self.status.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -553,7 +583,16 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
     for entry in std::fs::read_dir(directory).map_err(io_error)? {
         let path = entry.map_err(io_error)?.path();
         if path.extension().is_some_and(|e| e == "invalid") {
-            damaged += 1;
+            let expired = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(14 * 86_400));
+            if expired {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                damaged += 1;
+            }
             continue;
         }
         if path.extension().is_none_or(|e| e != "json") {
@@ -632,6 +671,8 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             let mut retention = None;
             let mut acknowledgements = Vec::new();
             let mut history_clears = Vec::new();
+            let mut last_checkpoint = std::time::Instant::now();
+            let mut disconnected = false;
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(WriteMsg::Bucket(minute, apps)) => unsaved.push_back((minute, apps)),
@@ -646,7 +687,9 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         history_clears.push((titles_only, ack))
                     }
                     Ok(WriteMsg::Flush(ack)) => acknowledgements.push(ack),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        disconnected = true;
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 while let Ok(extra) = rx.try_recv() {
@@ -700,6 +743,7 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         if let Some((days, context_days)) = retention {
                             prune(db, days, context_days)?;
                             retention = None;
+                            last_checkpoint = std::time::Instant::now();
                         }
                         for (titles_only, ack) in history_clears.drain(..) {
                             let result = if titles_only {
@@ -708,6 +752,15 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                                 clear_history(db)
                             };
                             let _ = ack.send(result.map_err(|error| error.to_string()));
+                        }
+                        if disconnected || last_checkpoint.elapsed() >= Duration::from_secs(300) {
+                            let mode = if disconnected {
+                                "PRAGMA wal_checkpoint(TRUNCATE);"
+                            } else {
+                                "PRAGMA wal_checkpoint(PASSIVE);"
+                            };
+                            let _ = db.execute_batch(mode);
+                            last_checkpoint = std::time::Instant::now();
                         }
                         Ok(damaged)
                     })();
@@ -734,12 +787,15 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                             conn = None;
                         }
                     }
-                    if unsaved.len() + pending_focus.len() < 120 {
+                    if disconnected || unsaved.len() + pending_focus.len() < 120 {
                         break;
                     }
                     // Filesystem unavailable. Apply backpressure instead of dropping minutes or
                     // allowing the in-memory backlog to grow without a bound.
                     std::thread::sleep(Duration::from_secs(2));
+                }
+                if disconnected {
+                    break;
                 }
             }
         })

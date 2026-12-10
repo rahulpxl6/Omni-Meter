@@ -143,6 +143,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_DPICHANGED => {
+            if lp.0 != 0 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 {
+                let suggested = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    (suggested.right - suggested.left).max(1),
+                    (suggested.bottom - suggested.top).max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             post(hwnd, EV_DPI_CHANGED);
             return LRESULT(0);
         }
@@ -194,7 +206,6 @@ pub struct Widget {
     pub hover_t: f32,
     rect: Option<RECT>,
     topmost: bool,
-    screen_coords: bool,
 }
 
 impl Widget {
@@ -214,16 +225,17 @@ impl Widget {
             if floating && topmost {
                 ex |= WS_EX_TOPMOST;
             }
+            let style = if floating { WS_POPUP } else { WS_CHILD };
             let hwnd = CreateWindowExW(
                 ex,
                 CLASS,
                 w!("OmniMeter Pill"),
-                WS_POPUP,
+                style,
                 0,
                 0,
                 1,
                 1,
-                None,
+                if floating { HWND::default() } else { taskbar.unwrap_or_default() },
                 None,
                 hinst,
                 None,
@@ -233,7 +245,7 @@ impl Widget {
             if floating {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
             } else if let Some(tb) = taskbar {
-                if SetParent(hwnd, tb).is_err() {
+                if GetAncestor(hwnd, GA_PARENT) != tb && SetParent(hwnd, tb).is_err() {
                     let _ = DestroyWindow(hwnd);
                     return None;
                 }
@@ -248,7 +260,6 @@ impl Widget {
                 hover_t: 0.0,
                 rect: None,
                 topmost: floating && topmost,
-                screen_coords: false,
             })
         }
     }
@@ -284,31 +295,47 @@ impl Widget {
             return;
         }
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        for _ in 0..2 {
-            let (x, y) = if self.screen_coords {
-                (r.left, r.top)
-            } else {
-                let mut p = [POINT { x: r.left, y: r.top }];
-                unsafe { MapWindowPoints(None, self.parent, &mut p) };
-                (p[0].x, p[0].y)
-            };
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-            let got = self.screen_rect();
-            if got.left == r.left && got.top == r.top {
-                break;
-            }
-            self.screen_coords = !self.screen_coords;
+        let mut p = [POINT { x: r.left, y: r.top }];
+        unsafe { MapWindowPoints(None, self.parent, &mut p) };
+        if unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                p[0].x,
+                p[0].y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
         }
-        self.rect = Some(r);
+        .is_ok()
+        {
+            self.rect = Some(r);
+        }
     }
 
     pub fn place_floating(&mut self, x: i32, y: i32, w: i32, h: i32, topmost: bool, show: bool) {
+        self.place_floating_with_bounds(None, [x, y, w, h], topmost, show);
+    }
+
+    pub fn place_floating_in(&mut self, area: RECT, rect: [i32; 4], topmost: bool, show: bool) {
+        self.place_floating_with_bounds(Some(area), rect, topmost, show);
+    }
+
+    fn place_floating_with_bounds(
+        &mut self,
+        explicit_area: Option<RECT>,
+        [x, y, w, h]: [i32; 4],
+        topmost: bool,
+        show: bool,
+    ) {
         if self.is_dragging() {
             return;
         }
-        let (x, y) = Self::clamp_to_work_area(x, y, w, h);
+        let (x, y) = match explicit_area {
+            Some(area) => Self::clamp_rect_to_work(x, y, w, h, area),
+            None => Self::clamp_to_work_area(x, y, w, h),
+        };
         let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
         let vis_now = unsafe { IsWindowVisible(self.hwnd).as_bool() };
         // Explorer and other window managers can change the native stacking state.

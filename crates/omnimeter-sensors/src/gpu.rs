@@ -10,6 +10,8 @@
 use omnimeter_ipc::shm::LiveGpu;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
     DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
@@ -63,7 +65,19 @@ type NvmlGetPowerFn = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int;
 type NvmlGetClockFn = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int;
 type NvmlGetMemFn = unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> c_int;
 
+struct LibGuard(Option<HMODULE>);
+impl Drop for LibGuard {
+    fn drop(&mut self) {
+        if let Some(lib) = self.0.take() {
+            unsafe {
+                let _ = FreeLibrary(lib);
+            }
+        }
+    }
+}
+
 struct NvmlApi {
+    _lib: LibGuard,
     count: NvmlCountFn,
     handle: NvmlHandleByIndexFn,
     name: NvmlGetNameFn,
@@ -77,12 +91,13 @@ struct NvmlApi {
 impl NvmlApi {
     unsafe fn load() -> Option<Self> {
         let lib = LoadLibraryW(w!("nvml.dll")).ok()?;
+        let mut guard = LibGuard(Some(lib));
         let init: NvmlInitFn =
             std::mem::transmute(GetProcAddress(lib, windows::core::s!("nvmlInit_v2"))?);
         if init() != 0 {
             return None;
         }
-        Some(Self {
+        let api = Self {
             count: std::mem::transmute(GetProcAddress(
                 lib,
                 windows::core::s!("nvmlDeviceGetCount_v2"),
@@ -106,7 +121,9 @@ impl NvmlApi {
                 .map(|p| std::mem::transmute(p)),
             mem: GetProcAddress(lib, windows::core::s!("nvmlDeviceGetMemoryInfo"))
                 .map(|p| std::mem::transmute(p)),
-        })
+            _lib: LibGuard(guard.0.take()),
+        };
+        Some(api)
     }
 
     fn query_all(&self) -> Vec<LiveGpu> {
@@ -197,7 +214,7 @@ type Adl2PmLogFn = unsafe extern "C" fn(*mut c_void, c_int, *mut AdlPmLogDataOut
 type Adl2OdnTempFn = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_int) -> c_int;
 
 unsafe extern "C" fn adl_malloc(size: c_int) -> *mut c_void {
-    let layout = std::alloc::Layout::from_size_align((size as usize).max(1), 8)
+    let layout = std::alloc::Layout::from_size_align(size.max(1) as usize, 8)
         .unwrap_or_else(|_| std::alloc::Layout::new::<u64>());
     std::alloc::alloc_zeroed(layout) as *mut c_void
 }
@@ -225,6 +242,7 @@ type AdlCountFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
 type AdlInfoFn = unsafe extern "C" fn(*mut c_void, *mut AdlAdapterInfo, i32) -> i32;
 
 struct AdlApi {
+    _lib: LibGuard,
     ctx: *mut c_void,
     destroy: Adl2DestroyFn,
     pmlog: Option<Adl2PmLogFn>,
@@ -236,6 +254,7 @@ struct AdlApi {
 impl AdlApi {
     unsafe fn load() -> Option<Self> {
         let lib = LoadLibraryW(w!("atiadlxx.dll")).ok()?;
+        let mut guard = LibGuard(Some(lib));
         let create: Adl2CreateFn = std::mem::transmute(GetProcAddress(
             lib,
             windows::core::s!("ADL2_Main_Control_Create"),
@@ -248,21 +267,36 @@ impl AdlApi {
         if create(adl_malloc, 1, &mut ctx) != 0 || ctx.is_null() {
             return None;
         }
+        let count: AdlCountFn = match GetProcAddress(
+            lib,
+            windows::core::s!("ADL2_Adapter_NumberOfAdapters_Get"),
+        ) {
+            Some(sym) => std::mem::transmute(sym),
+            None => {
+                let _ = destroy(ctx);
+                return None;
+            }
+        };
+        let info: AdlInfoFn = match GetProcAddress(
+            lib,
+            windows::core::s!("ADL2_Adapter_AdapterInfo_Get"),
+        ) {
+            Some(sym) => std::mem::transmute(sym),
+            None => {
+                let _ = destroy(ctx);
+                return None;
+            }
+        };
         Some(Self {
             ctx,
             destroy,
-            count: std::mem::transmute(GetProcAddress(
-                lib,
-                windows::core::s!("ADL2_Adapter_NumberOfAdapters_Get"),
-            )?),
-            info: std::mem::transmute(GetProcAddress(
-                lib,
-                windows::core::s!("ADL2_Adapter_AdapterInfo_Get"),
-            )?),
+            count,
+            info,
             pmlog: GetProcAddress(lib, windows::core::s!("ADL2_New_QueryPMLogData_Get"))
                 .map(|p| std::mem::transmute(p)),
             odn_temp: GetProcAddress(lib, windows::core::s!("ADL2_OverdriveN_Temperature_Get"))
                 .map(|p| std::mem::transmute(p)),
+            _lib: LibGuard(guard.0.take()),
         })
     }
 
@@ -422,12 +456,64 @@ impl Drop for AdlApi {
 struct PdhGpuUtil {
     query: isize,
     counter: isize,
+    ded_mem_counter: isize,
+    shared_mem_counter: isize,
+}
+
+unsafe fn pdh_read_counter_array(counter: isize) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    if counter == 0 {
+        return out;
+    }
+    let mut buf_sz = 0u32;
+    let mut item_count = 0u32;
+    let _ = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut item_count, None);
+    if buf_sz == 0 {
+        return out;
+    }
+    let mut raw = vec![0u8; buf_sz as usize];
+    for _ in 0..3 {
+        let mut sz = raw.len() as u32;
+        item_count = 0;
+        let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+        let status = PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut sz,
+            &mut item_count,
+            Some(items_ptr),
+        );
+        if status == 0 {
+            for item in std::slice::from_raw_parts(items_ptr, item_count as usize) {
+                if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+                    continue;
+                }
+                let val = item.FmtValue.Anonymous.doubleValue;
+                if !val.is_finite() || val < 0.0 {
+                    continue;
+                }
+                let name = item.szName.to_string().unwrap_or_default();
+                if !name.is_empty() {
+                    out.push((name, val));
+                }
+            }
+            return out;
+        }
+        if status == 0x8000_07D2 || sz > raw.len() as u32 {
+            raw.resize((sz as usize).max(raw.len() * 2), 0);
+            continue;
+        }
+        break;
+    }
+    out
 }
 
 impl PdhGpuUtil {
     fn open() -> Option<Self> {
         let mut query = 0isize;
         let mut counter = 0isize;
+        let mut ded_mem_counter = 0isize;
+        let mut shared_mem_counter = 0isize;
         unsafe {
             if PdhOpenQueryW(None, 0, &mut query) != 0 {
                 return None;
@@ -442,59 +528,43 @@ impl PdhGpuUtil {
                 let _ = PdhCloseQuery(query);
                 return None;
             }
+            let _ = PdhAddEnglishCounterW(
+                query,
+                w!(r"\GPU Adapter Memory(*)\Dedicated Usage"),
+                0,
+                &mut ded_mem_counter,
+            );
+            let _ = PdhAddEnglishCounterW(
+                query,
+                w!(r"\GPU Adapter Memory(*)\Shared Usage"),
+                0,
+                &mut shared_mem_counter,
+            );
             let _ = PdhCollectQueryData(query);
         }
-        Some(Self { query, counter })
+        Some(Self {
+            query,
+            counter,
+            ded_mem_counter,
+            shared_mem_counter,
+        })
     }
 
-    /// Returns total utilization grouped by adapter LUID string (e.g. `0x0000c556`) and overall peak.
+    /// Returns total utilization & system-wide GPU memory grouped by adapter LUID string.
     fn sample_by_luid(&self) -> HashMap<String, PdhGpuBreakdown> {
         let mut map: HashMap<String, PdhGpuBreakdown> = HashMap::new();
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
                 return map;
             }
-            let mut buf_sz = 0u32;
-            let mut item_count = 0u32;
-            let _ = PdhGetFormattedCounterArrayW(
-                self.counter,
-                PDH_FMT_DOUBLE,
-                &mut buf_sz,
-                &mut item_count,
-                None,
-            );
-            if buf_sz == 0 || item_count == 0 {
-                return map;
-            }
-            let mut raw = vec![0u8; buf_sz as usize];
-            let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            if PdhGetFormattedCounterArrayW(
-                self.counter,
-                PDH_FMT_DOUBLE,
-                &mut buf_sz,
-                &mut item_count,
-                Some(items_ptr),
-            ) != 0
-            {
-                return map;
-            }
-            let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
             // Sum per (luid, engine) first, then collect max 3D/overall + Copy/Encode/Decode per LUID.
             let mut eng_sums: HashMap<(String, String), f32> = HashMap::new();
-            for item in items {
-                if item.FmtValue.CStatus > 1 || item.szName.is_null() {
-                    continue;
-                }
-                let val = item.FmtValue.Anonymous.doubleValue as f32;
-                if !val.is_finite() || val < 0.0 {
-                    continue;
-                }
-                let name = item.szName.to_string().unwrap_or_default();
+            for (name, val) in pdh_read_counter_array(self.counter) {
                 let Some(luid) = extract_between(&name, "luid_", "_phys_") else { continue };
                 let Some((_, eng)) = name.split_once("_phys_") else { continue };
                 let luid = luid.to_ascii_lowercase();
                 let eng = eng.to_string();
-                *eng_sums.entry((luid, eng)).or_insert(0.0) += val;
+                *eng_sums.entry((luid, eng)).or_insert(0.0) += val as f32;
             }
             for ((luid, eng), sum) in eng_sums {
                 let capped = sum.clamp(0.0, 100.0);
@@ -509,6 +579,18 @@ impl PdhGpuUtil {
                     cur.decode = cur.decode.max(capped);
                 }
             }
+            for (name, val) in pdh_read_counter_array(self.ded_mem_counter) {
+                let Some(luid) = extract_between(&name, "luid_", "_phys_") else { continue };
+                let bytes = val.max(0.0) as u64;
+                let cur = map.entry(luid.to_ascii_lowercase()).or_default();
+                cur.dedicated_used_bytes = Some(cur.dedicated_used_bytes.unwrap_or(0).max(bytes));
+            }
+            for (name, val) in pdh_read_counter_array(self.shared_mem_counter) {
+                let Some(luid) = extract_between(&name, "luid_", "_phys_") else { continue };
+                let bytes = val.max(0.0) as u64;
+                let cur = map.entry(luid.to_ascii_lowercase()).or_default();
+                cur.shared_used_bytes = Some(cur.shared_used_bytes.unwrap_or(0).max(bytes));
+            }
         }
         map
     }
@@ -520,6 +602,8 @@ struct PdhGpuBreakdown {
     copy: f32,
     encode: f32,
     decode: f32,
+    dedicated_used_bytes: Option<u64>,
+    shared_used_bytes: Option<u64>,
 }
 
 impl Drop for PdhGpuUtil {
@@ -540,8 +624,10 @@ fn extract_between(haystack: &str, start: &str, end: &str) -> Option<String> {
 }
 
 pub struct GpuSampler {
-    nvml: std::sync::OnceLock<Option<NvmlApi>>,
-    adl: std::sync::OnceLock<Option<AdlApi>>,
+    nvml: Option<NvmlApi>,
+    nvml_checked_at: Option<Instant>,
+    adl: Option<AdlApi>,
+    adl_checked_at: Option<Instant>,
     pdh: Option<PdhGpuUtil>,
     last_aux: AdlAuxSensors,
 }
@@ -555,8 +641,10 @@ impl Default for GpuSampler {
 impl GpuSampler {
     pub fn new() -> Self {
         Self {
-            nvml: Default::default(),
-            adl: Default::default(),
+            nvml: None,
+            nvml_checked_at: None,
+            adl: None,
+            adl_checked_at: None,
             pdh: PdhGpuUtil::open(),
             last_aux: AdlAuxSensors::default(),
         }
@@ -570,21 +658,62 @@ impl GpuSampler {
         let (mut gpus_with_luid, vendors) = dxgi_adapters();
         let pdh_map = self.pdh.as_ref().map(|p| p.sample_by_luid());
 
+        // Apply system-wide PDH adapter memory before vendor API overrides (never use process-local DXGI alone when PDH is available).
+        if let Some(ref map) = pdh_map {
+            for (g, luid) in &mut gpus_with_luid {
+                if let Some(u) = map.get(luid) {
+                    if let Some(ded) = u.dedicated_used_bytes {
+                        g.vram_used_bytes = if g.vram_total_bytes > 0 {
+                            ded.min(g.vram_total_bytes)
+                        } else {
+                            ded
+                        };
+                    }
+                    if let Some(shared) = u.shared_used_bytes {
+                        g.shared_used_bytes = shared;
+                    }
+                }
+            }
+        }
+
         let no_dxgi_inventory = gpus_with_luid.is_empty();
-        let nvml = (vendors.contains(&0x10de) || no_dxgi_inventory)
-            .then(|| self.nvml.get_or_init(|| unsafe { NvmlApi::load() }).as_ref()).flatten();
-        if let Some(nvml) = nvml {
+        if (vendors.contains(&0x10de) || no_dxgi_inventory)
+            && self.nvml.is_none()
+            && self.nvml_checked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.nvml_checked_at = Some(Instant::now());
+            self.nvml = unsafe { NvmlApi::load() };
+        }
+        if let Some(nvml) = (vendors.contains(&0x10de) || no_dxgi_inventory)
+            .then_some(self.nvml.as_ref())
+            .flatten()
+        {
             let vendor_gpus = nvml.query_all();
+            let nvidia_dxgi_count = vendors.iter().filter(|&&v| v == 0x10de).count();
             for n in &vendor_gpus {
                 let exact = gpus_with_luid
                     .iter()
                     .filter(|(g, _)| g.name.eq_ignore_ascii_case(&n.name))
                     .count();
                 let unique_vendor_name = vendor_gpus.iter().filter(|g| g.name.eq_ignore_ascii_case(&n.name)).count() == 1;
+                let single_nv_fallback = exact == 0 && vendor_gpus.len() == 1 && nvidia_dxgi_count == 1;
                 if exact > 1 || !unique_vendor_name {
                     continue;
                 }
-                if let Some((existing, _)) = gpus_with_luid.iter_mut().find(|(g, _)| g.name.eq_ignore_ascii_case(&n.name)) {
+                let matched = if exact == 1 {
+                    gpus_with_luid
+                        .iter_mut()
+                        .find(|(g, _)| g.name.eq_ignore_ascii_case(&n.name))
+                } else if single_nv_fallback {
+                    gpus_with_luid
+                        .iter_mut()
+                        .zip(vendors.iter())
+                        .find(|(_, &v)| v == 0x10de)
+                        .map(|(pair, _)| pair)
+                } else {
+                    None
+                };
+                if let Some((existing, _)) = matched {
                     existing.util_3d_pct = n.util_3d_pct;
                     if n.temp_c > 0.0 { existing.temp_c = n.temp_c; }
                     existing.power_w = n.power_w;
@@ -593,8 +722,6 @@ impl GpuSampler {
                     if n.mem_mhz > 0 { existing.mem_mhz = n.mem_mhz; }
                     if n.vram_total_bytes > 0 {
                         existing.vram_used_bytes = n.vram_used_bytes;
-                    }
-                    if n.vram_total_bytes > 0 {
                         existing.vram_total_bytes = n.vram_total_bytes;
                     }
                 } else if no_dxgi_inventory {
@@ -604,9 +731,14 @@ impl GpuSampler {
         }
 
         self.last_aux = AdlAuxSensors::default();
-        let adl = vendors.contains(&0x1002)
-            .then(|| self.adl.get_or_init(|| unsafe { AdlApi::load() }).as_ref()).flatten();
-        if let Some(adl) = adl {
+        if vendors.contains(&0x1002)
+            && self.adl.is_none()
+            && self.adl_checked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.adl_checked_at = Some(Instant::now());
+            self.adl = unsafe { AdlApi::load() };
+        }
+        if let Some(adl) = vendors.contains(&0x1002).then_some(self.adl.as_ref()).flatten() {
             let (amd_gpu, aux) = adl.query(&gpus_with_luid);
             self.last_aux = aux;
             for a in amd_gpu {

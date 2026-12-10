@@ -178,15 +178,19 @@ pub fn trim_working_sets() -> u64 {
         let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
         let mut count = 0u32;
         if WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count).is_ok() {
-            for p in std::slice::from_raw_parts(info, count as usize) {
-                if p.ProcessId > 4 {
-                    if let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, p.ProcessId) {
-                        let _ = EmptyWorkingSet(h);
-                        let _ = CloseHandle(h);
+            if !info.is_null() && count > 0 {
+                for p in std::slice::from_raw_parts(info, count as usize) {
+                    if p.ProcessId > 4 {
+                        if let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, p.ProcessId) {
+                            let _ = EmptyWorkingSet(h);
+                            let _ = CloseHandle(h);
+                        }
                     }
                 }
             }
-            WTSFreeMemory(info as *mut _);
+            if !info.is_null() {
+                WTSFreeMemory(info as *mut _);
+            }
         }
     }
     let after = sample(Some(0)).avail_bytes;

@@ -15,7 +15,7 @@ use omnimeter_core::pill_layout::{
 use omnimeter_core::sys::wide;
 use std::collections::VecDeque;
 use windows::core::{w, Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{BOOL, RECT};
+use windows::Win32::Foundation::{BOOL, E_FAIL, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
@@ -222,22 +222,30 @@ fn build_bundled_collection(
         let dw5: IDWriteFactory5 = dw.cast().ok()?;
         let loader: IDWriteInMemoryFontFileLoader = dw5.CreateInMemoryFontFileLoader().ok()?;
         let base_loader: IDWriteFontFileLoader = loader.cast().ok()?;
-        dw.RegisterFontFileLoader(&base_loader).ok()?;
-        let builder = dw5.CreateFontSetBuilder().ok()?;
-        for bytes in fonts::bundled_fonts() {
-            if let Ok(file) = loader.CreateInMemoryFontFileReference(
-                dw,
-                bytes.as_ptr() as *const core::ffi::c_void,
-                bytes.len() as u32,
-                None,
-            ) {
-                let _ = builder.AddFontFile(&file);
-            }
+        if dw.RegisterFontFileLoader(&base_loader).is_err() {
+            return None;
         }
-        let set = builder.CreateFontSet().ok()?;
-        let col1 = dw5.CreateFontCollectionFromFontSet(&set).ok()?;
-        let col: IDWriteFontCollection = col1.cast().ok()?;
-        Some((loader, col))
+        let result = (|| -> Option<(IDWriteInMemoryFontFileLoader, IDWriteFontCollection)> {
+            let builder = dw5.CreateFontSetBuilder().ok()?;
+            for bytes in fonts::bundled_fonts() {
+                if let Ok(file) = loader.CreateInMemoryFontFileReference(
+                    dw,
+                    bytes.as_ptr() as *const core::ffi::c_void,
+                    bytes.len() as u32,
+                    None,
+                ) {
+                    let _ = builder.AddFontFile(&file);
+                }
+            }
+            let set = builder.CreateFontSet().ok()?;
+            let col1 = dw5.CreateFontCollectionFromFontSet(&set).ok()?;
+            let col: IDWriteFontCollection = col1.cast().ok()?;
+            Some((loader.clone(), col))
+        })();
+        if result.is_none() {
+            let _ = dw.UnregisterFontFileLoader(&base_loader);
+        }
+        result
     }
 }
 
@@ -397,7 +405,13 @@ impl PillRenderer {
     ) -> Result<(i32, i32)> {
         self.ensure_fonts(cfg)?;
         let m = PillMetrics::compute(cfg, chips, floating, height.map(|h| h as f32 / scale));
-        Ok((((m.width * scale).ceil() as i32).max(40), ((m.height * scale).ceil() as i32).max(22)))
+        let pw = ((m.width * scale).ceil() as i32).max(40);
+        let ph_raw = ((m.height * scale).ceil() as i32).max(22);
+        let ph = match (floating, height) {
+            (false, Some(tb_h)) => ph_raw.min(tb_h.max(22)),
+            _ => ph_raw,
+        };
+        Ok((pw, ph))
     }
 
     fn ensure_surface(&mut self, w: i32, h: i32) -> Result<HDC> {
@@ -420,6 +434,9 @@ impl PillRenderer {
         }
         unsafe {
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -433,7 +450,13 @@ impl PillRenderer {
                 ..Default::default()
             };
             let mut bits = std::ptr::null_mut();
-            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let bmp = match CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
             let old = SelectObject(dc, bmp);
             self.surface = Some(Surface { dc, bmp, old, w, h, bits: bits as *mut u8 });
             Ok(dc)
@@ -469,19 +492,28 @@ impl PillRenderer {
     pub fn draw(&mut self, scene: &PillScene, w: i32, h: i32) -> Result<HDC> {
         self.ensure_fonts(scene.cfg)?;
         let dc = self.ensure_surface(w, h)?;
-        let rt = self.ensure_target()?;
-        let res = unsafe {
-            rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
-            rt.SetDpi(96.0 * scene.scale, 96.0 * scene.scale);
-            rt.BeginDraw();
-            self.paint(&rt, scene, w as f32 / scene.scale, h as f32 / scene.scale);
-            rt.EndDraw(None, None)
-        };
-        if let Err(e) = res {
-            self.rt = None;
-            return Err(e);
+        let mut last_err = None;
+        for _ in 0..2 {
+            let rt = self.ensure_target()?;
+            let res = unsafe {
+                if let Err(e) = rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }) {
+                    Err(e)
+                } else {
+                    rt.SetDpi(96.0 * scene.scale, 96.0 * scene.scale);
+                    rt.BeginDraw();
+                    self.paint(&rt, scene, w as f32 / scene.scale, h as f32 / scene.scale);
+                    rt.EndDraw(None, None)
+                }
+            };
+            match res {
+                Ok(()) => return Ok(dc),
+                Err(e) => {
+                    self.rt = None;
+                    last_err = Some(e);
+                }
+            }
         }
-        Ok(dc)
+        Err(last_err.unwrap_or_else(|| windows::core::Error::from(E_FAIL)))
     }
 
     fn paint(&self, rt: &ID2D1DCRenderTarget, s: &PillScene, w: f32, h: f32) {
@@ -986,7 +1018,9 @@ impl PillRenderer {
         for chip in &s.cfg.osd_chips {
             match chip {
                 MetricChip::Cpu => {
-                    let val = if s.cpu_temp_c > 0.0 {
+                    let val = if !s.cpu_pct.is_finite() {
+                        "—".into()
+                    } else if s.cpu_temp_c > 0.0 && s.cpu_temp_c.is_finite() {
                         format!("{:.0}% {:.0}°", s.cpu_pct.max(0.0), s.cpu_temp_c)
                     } else {
                         format!("{:.0}%", s.cpu_pct.max(0.0))
@@ -994,11 +1028,15 @@ impl PillRenderer {
                     segs.push(("CPU", val, [238, 240, 246]));
                 }
                 MetricChip::Gpu => {
-                    let mut val = format!("{:.0}%", s.gpu_pct.max(0.0));
-                    if s.gpu_temp_c > 0.0 {
+                    let mut val = if s.gpu_pct.is_finite() {
+                        format!("{:.0}%", s.gpu_pct.max(0.0))
+                    } else {
+                        "—".into()
+                    };
+                    if s.gpu_temp_c > 0.0 && s.gpu_temp_c.is_finite() {
                         val.push_str(&format!(" {:.0}°", s.gpu_temp_c));
                     }
-                    if s.gpu_power_w > 0.5 {
+                    if s.gpu_power_w > 0.5 && s.gpu_power_w.is_finite() {
                         val.push_str(&format!(" {:.0}W", s.gpu_power_w));
                     }
                     segs.push(("GPU", val, [202, 166, 255]));
@@ -1069,44 +1107,68 @@ impl PillRenderer {
         let w = (measured_dip_w * scale).ceil() as i32;
         let h = (30.0 * scale).ceil() as i32;
         let dc = self.ensure_surface(w, h)?;
-        let rt = self.ensure_target()?;
-        let Some(fmts) = self.fmts.as_ref() else {
+        if self.fmts.is_none() {
             return Ok((dc, w, h));
-        };
+        }
         let pal = palette_for_config(s.cfg, s.dark, 0.0, true);
         let dip_w = w as f32 / scale;
         let dip_h = h as f32 / scale;
         let alpha = (f32::from(s.cfg.osd_opacity.clamp(25, 100)) / 100.0).clamp(0.25, 1.0);
-        let res = unsafe {
-            rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
-            rt.SetDpi(96.0 * scale, 96.0 * scale);
-            rt.BeginDraw();
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) {
-                let card = rrect(1.0, 1.0, dip_w - 1.0, dip_h - 1.0, 8.0);
-                brush.SetColor(&rgba([14, 16, 22], alpha * 0.92));
-                rt.FillRoundedRectangle(&card, &brush);
-                brush.SetColor(&rgba([255, 255, 255], 0.14 * alpha));
-                rt.DrawRoundedRectangle(&card, &brush, 0.9, None);
+        let mut last_err = None;
+        for _ in 0..2 {
+            let rt = self.ensure_target()?;
+            let Some(fmts) = self.fmts.as_ref() else {
+                return Ok((dc, w, h));
+            };
+            let res = unsafe {
+                if let Err(e) = rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }) {
+                    Err(e)
+                } else {
+                    rt.SetDpi(96.0 * scale, 96.0 * scale);
+                    rt.BeginDraw();
+                    rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                    if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) {
+                        let card = rrect(1.0, 1.0, dip_w - 1.0, dip_h - 1.0, 8.0);
+                        brush.SetColor(&rgba([14, 16, 22], alpha * 0.92));
+                        rt.FillRoundedRectangle(&card, &brush);
+                        brush.SetColor(&rgba([255, 255, 255], 0.14 * alpha));
+                        rt.DrawRoundedRectangle(&card, &brush, 0.9, None);
 
-                let gap = 10.0f32;
-                let avail = (dip_w - 22.0 - gap * segs.len().saturating_sub(1) as f32).max(60.0);
-                let sum_w: f32 = seg_ws.iter().sum::<f32>().max(1.0);
-                let fit_scale = if sum_w > avail { avail / sum_w } else { 1.0 };
-                let mut x = 11.0;
-                for ((tag, val, col), cw_raw) in segs.iter().zip(seg_ws.iter()) {
-                    let cw = (cw_raw * fit_scale).max(40.0);
-                    self.paint_inline_tag(&rt, &brush, fmts, x, 4.0, cw, dip_h - 8.0, tag, val, &pal, *col, None);
-                    x += cw + gap;
+                        let gap = 10.0f32;
+                        let avail = (dip_w - 22.0 - gap * segs.len().saturating_sub(1) as f32).max(60.0);
+                        let sum_w: f32 = seg_ws.iter().sum::<f32>().max(1.0);
+                        let fit_scale = if sum_w > avail { avail / sum_w } else { 1.0 };
+                        let mut x = 11.0;
+                        for ((tag, val, col), cw_raw) in segs.iter().zip(seg_ws.iter()) {
+                            let cw = (cw_raw * fit_scale).max(40.0);
+                            self.paint_inline_tag(&rt, &brush, fmts, x, 4.0, cw, dip_h - 8.0, tag, val, &pal, *col, None);
+                            x += cw + gap;
+                        }
+                    }
+                    rt.EndDraw(None, None)
+                }
+            };
+            match res {
+                Ok(()) => return Ok((dc, w, h)),
+                Err(e) => {
+                    self.rt = None;
+                    last_err = Some(e);
                 }
             }
-            rt.EndDraw(None, None)
-        };
-        if let Err(e) = res {
-            self.rt = None;
-            return Err(e);
         }
-        Ok((dc, w, h))
+        Err(last_err.unwrap_or_else(|| windows::core::Error::from(E_FAIL)))
+    }
+}
+
+impl Drop for PillRenderer {
+    fn drop(&mut self) {
+        if let Some(loader) = self._mem_loader.take() {
+            if let Ok(base) = loader.cast::<IDWriteFontFileLoader>() {
+                unsafe {
+                    let _ = self.dw.UnregisterFontFileLoader(&base);
+                }
+            }
+        }
     }
 }
 

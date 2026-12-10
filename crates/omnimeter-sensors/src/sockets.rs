@@ -45,7 +45,7 @@ fn tcp_state_name(s: u32) -> &'static str {
 pub fn list_tcp_v4() -> Vec<TcpSocketRow> {
     let mut size = 16 * 1024u32;
     for _ in 0..4 {
-        let mut buf = vec![0u8; size as usize];
+        let mut buf: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
         let ret = unsafe {
             GetExtendedTcpTable(
                 Some(buf.as_mut_ptr() as *mut _),
@@ -63,7 +63,11 @@ pub fn list_tcp_v4() -> Vec<TcpSocketRow> {
             return Vec::new();
         }
         let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-        let count = table.dwNumEntries as usize;
+        let byte_len = buf.len() * 8;
+        let max_rows = byte_len
+            .saturating_sub(std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))
+            / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        let count = (table.dwNumEntries as usize).min(max_rows);
         let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
         return rows
             .iter()
@@ -90,7 +94,7 @@ pub fn list_tcp_v4() -> Vec<TcpSocketRow> {
 pub fn list_tcp_v6() -> Vec<TcpSocketRow> {
     let mut size = 16 * 1024u32;
     for _ in 0..4 {
-        let mut buf = vec![0u8; size as usize];
+        let mut buf: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
         let ret = unsafe {
             GetExtendedTcpTable(
                 Some(buf.as_mut_ptr() as *mut _),
@@ -108,7 +112,11 @@ pub fn list_tcp_v6() -> Vec<TcpSocketRow> {
             return Vec::new();
         }
         let table = unsafe { &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID) };
-        let count = table.dwNumEntries as usize;
+        let byte_len = buf.len() * 8;
+        let max_rows = byte_len
+            .saturating_sub(std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table))
+            / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+        let count = (table.dwNumEntries as usize).min(max_rows);
         let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
         return rows
             .iter()
@@ -129,7 +137,7 @@ pub fn list_tcp_v6() -> Vec<TcpSocketRow> {
 pub fn list_udp_v4() -> Vec<TcpSocketRow> {
     let mut size = 16 * 1024u32;
     for _ in 0..4 {
-        let mut buf = vec![0u8; size as usize];
+        let mut buf: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
         let ret = unsafe {
             GetExtendedUdpTable(
                 Some(buf.as_mut_ptr() as *mut _),
@@ -147,7 +155,11 @@ pub fn list_udp_v4() -> Vec<TcpSocketRow> {
             return Vec::new();
         }
         let table = unsafe { &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
-        let count = table.dwNumEntries as usize;
+        let byte_len = buf.len() * 8;
+        let max_rows = byte_len
+            .saturating_sub(std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table))
+            / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+        let count = (table.dwNumEntries as usize).min(max_rows);
         let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
         return rows
             .iter()
@@ -168,7 +180,7 @@ pub fn list_udp_v4() -> Vec<TcpSocketRow> {
 pub fn list_udp_v6() -> Vec<TcpSocketRow> {
     let mut size = 16 * 1024u32;
     for _ in 0..4 {
-        let mut buf = vec![0u8; size as usize];
+        let mut buf: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
         let ret = unsafe {
             GetExtendedUdpTable(
                 Some(buf.as_mut_ptr() as *mut _),
@@ -187,8 +199,7 @@ pub fn list_udp_v6() -> Vec<TcpSocketRow> {
         }
         let table = unsafe { &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID) };
         let count = table.dwNumEntries as usize;
-        let max_rows = buf
-            .len()
+        let max_rows = (buf.len() * 8)
             .saturating_sub(std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table))
             / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
         let count = count.min(max_rows);

@@ -11,17 +11,24 @@ pub fn month_bounds(year: i32, month: u32) -> (String, String) {
     (start, end)
 }
 
-pub fn day_totals(c: &Connection, day: &str) -> (u64, u64) {
-    c.query_row("SELECT rx, tx FROM day WHERE day=?1", params![day], |r| {
+pub fn try_day_totals(c: &Connection, day: &str) -> rusqlite::Result<(u64, u64)> {
+    match c.query_row("SELECT rx, tx FROM day WHERE day=?1", params![day], |r| {
         Ok((
             r.get::<_, i64>(0)?.max(0) as u64,
             r.get::<_, i64>(1)?.max(0) as u64,
         ))
-    })
-    .unwrap_or((0, 0))
+    }) {
+        Ok(totals) => Ok(totals),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok((0, 0)),
+        Err(e) => Err(e),
+    }
 }
 
-pub fn month_totals(c: &Connection, year: i32, month: u32) -> (u64, u64) {
+pub fn day_totals(c: &Connection, day: &str) -> (u64, u64) {
+    try_day_totals(c, day).unwrap_or((0, 0))
+}
+
+pub fn try_month_totals(c: &Connection, year: i32, month: u32) -> rusqlite::Result<(u64, u64)> {
     let (a, b) = month_bounds(year, month);
     c.query_row(
         "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day WHERE day >= ?1 AND day <= ?2",
@@ -33,10 +40,13 @@ pub fn month_totals(c: &Connection, year: i32, month: u32) -> (u64, u64) {
             ))
         },
     )
-    .unwrap_or((0, 0))
 }
 
-pub fn sum_days(c: &Connection, from: &str, to: &str) -> (u64, u64) {
+pub fn month_totals(c: &Connection, year: i32, month: u32) -> (u64, u64) {
+    try_month_totals(c, year, month).unwrap_or((0, 0))
+}
+
+pub fn try_sum_days(c: &Connection, from: &str, to: &str) -> rusqlite::Result<(u64, u64)> {
     c.query_row(
         "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0) FROM day WHERE day >= ?1 AND day < ?2",
         params![from, to],
@@ -47,7 +57,10 @@ pub fn sum_days(c: &Connection, from: &str, to: &str) -> (u64, u64) {
             ))
         },
     )
-    .unwrap_or((0, 0))
+}
+
+pub fn sum_days(c: &Connection, from: &str, to: &str) -> (u64, u64) {
+    try_sum_days(c, from, to).unwrap_or((0, 0))
 }
 
 /// Returns up to `limit` most recent 1-minute buckets from `minute` in chronological order.
@@ -246,9 +259,18 @@ pub fn apps_for_hour(c: &Connection, first_hour_ts: i64, last_hour_ts: i64) -> V
                 disk_write: r.get::<_, i64>(8)?.max(0) as u64,
             })
         })
-        .map(|it| it.filter_map(Result::ok).filter(|r| r.total() > 0).collect())
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|r| r.total() > 0 || r.disk_total() > 0)
+                .collect()
+        })
         .unwrap_or_default();
-    rows.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.name.cmp(&b.name)));
+    rows.sort_by(|a, b| {
+        b.total()
+            .cmp(&a.total())
+            .then_with(|| b.disk_total().cmp(&a.disk_total()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     rows
 }
 
@@ -358,11 +380,16 @@ pub fn apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppHist
         })
         .map(|it| {
             it.filter_map(Result::ok)
-                .filter(|r| r.total() > 0)
+                .filter(|r| r.total() > 0 || r.disk_total() > 0)
                 .collect()
         })
         .unwrap_or_default();
-    rows.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.name.cmp(&b.name)));
+    rows.sort_by(|a, b| {
+        b.total()
+            .cmp(&a.total())
+            .then_with(|| b.disk_total().cmp(&a.disk_total()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     rows
 }
 

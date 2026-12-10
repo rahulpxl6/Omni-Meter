@@ -11,13 +11,21 @@ pub(crate) fn table_has_column(c: &Connection, table: &str, column: &str) -> boo
         .map(|rows| rows.flatten().any(|col| col == column))
         .unwrap_or(false)
 }
+const CURRENT_SCHEMA_VERSION: i32 = 2;
+
 pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     let mut c = Connection::open(path)?;
     c.busy_timeout(Duration::from_secs(5))?;
     c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+    c.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    let user_ver: i32 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if user_ver >= CURRENT_SCHEMA_VERSION {
+        return Ok(c);
+    }
     c.execute_batch(
-        "PRAGMA synchronous=NORMAL;
-         CREATE TABLE IF NOT EXISTS minute(
+        "CREATE TABLE IF NOT EXISTS minute(
             ts INTEGER PRIMARY KEY,
             rx INTEGER NOT NULL DEFAULT 0,
             tx INTEGER NOT NULL DEFAULT 0,
@@ -186,6 +194,7 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             [],
         );
     }
+    let _ = c.execute_batch(&format!("PRAGMA user_version={CURRENT_SCHEMA_VERSION};"));
     Ok(c)
 }
 
@@ -328,7 +337,11 @@ pub fn merge_duplicate_apps_with(
         if canon.is_empty() || canon == low {
             continue;
         }
-        if let Ok(dst_id) = tx.query_row("SELECT id FROM app WHERE key=?1", [&canon], |r| r.get::<_, i64>(0)) {
+        if let Ok(dst_id) = tx.query_row(
+            "SELECT id FROM app WHERE lower(key)=lower(?1) AND id != ?2 LIMIT 1",
+            params![canon, id],
+            |r| r.get::<_, i64>(0),
+        ) {
             merge_app_ids(&tx, *id, dst_id)?;
             merged += 1;
         } else {

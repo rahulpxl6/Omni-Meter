@@ -71,7 +71,11 @@ impl SharedLock {
     }
 
     pub fn acquire(&self) -> Option<SharedGuard<'_>> {
-        let result = unsafe { WaitForSingleObject(self.0, 100) };
+        self.acquire_for(250)
+    }
+
+    pub fn acquire_for(&self, timeout_ms: u32) -> Option<SharedGuard<'_>> {
+        let result = unsafe { WaitForSingleObject(self.0, timeout_ms) };
         (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED).then_some(SharedGuard(self))
     }
 }

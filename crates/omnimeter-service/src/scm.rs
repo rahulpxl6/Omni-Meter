@@ -2,7 +2,7 @@
 
 use omnimeter_ipc::service_table::{SERVICE_EXE, SERVICE_NAME};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, NO_ERROR};
@@ -10,12 +10,20 @@ use windows::Win32::System::Services::*;
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
 static STATUS: AtomicIsize = AtomicIsize::new(0);
+static CHECKPOINT: AtomicU32 = AtomicU32::new(1);
 
 const DISPLAY: PCWSTR = w!("OmniMeter Telemetry Service");
 const DESCRIPTION: &str = "Collects per-process network, disk, and frame timing telemetry for OmniMeter. \
 Runs as Local Service with minimal privileges and exposes read-only byte counters.";
 
 fn report(state: SERVICE_STATUS_CURRENT_STATE, exit: u32) {
+    let pending = matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING);
+    let checkpoint = if pending {
+        CHECKPOINT.fetch_add(1, Ordering::Relaxed)
+    } else {
+        CHECKPOINT.store(1, Ordering::Relaxed);
+        0
+    };
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
@@ -25,7 +33,8 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE, exit: u32) {
             0
         },
         dwWin32ExitCode: exit,
-        dwWaitHint: 5000,
+        dwCheckPoint: checkpoint,
+        dwWaitHint: if pending { 5000 } else { 0 },
         ..Default::default()
     };
     let h = SERVICE_STATUS_HANDLE(STATUS.load(Ordering::Acquire) as *mut _);
@@ -51,12 +60,16 @@ unsafe extern "system" fn handler(
     }
 }
 
+fn mark_running() {
+    report(SERVICE_RUNNING, 0);
+}
+
 unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     let Ok(h) = RegisterServiceCtrlHandlerExW(SERVICE_NAME, Some(handler), None) else { return };
     STATUS.store(h.0 as isize, Ordering::Release);
-    report(SERVICE_RUNNING, 0);
-    crate::run(&STOP, None);
-    report(SERVICE_STOPPED, 0);
+    report(SERVICE_START_PENDING, 0);
+    let exit = crate::run(&STOP, None, Some(mark_running));
+    report(SERVICE_STOPPED, exit);
 }
 
 pub fn dispatch() -> bool {
@@ -114,17 +127,29 @@ pub fn install() -> u32 {
 
 pub fn start() -> u32 {
     unsafe {
-        let Ok(scm) = Handle::open_connect() else {
-            return install();
+        let scm = match Handle::open_connect() {
+            Ok(s) => s,
+            Err(code) => return code,
         };
         match OpenServiceW(scm.0, SERVICE_NAME, SERVICE_START | SERVICE_QUERY_STATUS) {
             Ok(h) => {
                 let svc = Handle(h);
                 let mut st = SERVICE_STATUS::default();
-                if QueryServiceStatus(svc.0, &mut st).is_ok()
-                    && st.dwCurrentState == SERVICE_RUNNING
-                {
-                    return 0;
+                if QueryServiceStatus(svc.0, &mut st).is_ok() {
+                    if st.dwCurrentState == SERVICE_RUNNING {
+                        return 0;
+                    }
+                    if st.dwCurrentState == SERVICE_STOP_PENDING {
+                        let until = Instant::now() + Duration::from_secs(10);
+                        while Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(150));
+                            if QueryServiceStatus(svc.0, &mut st).is_err()
+                                || st.dwCurrentState == SERVICE_STOPPED
+                            {
+                                break;
+                            }
+                        }
+                    }
                 }
                 match StartServiceW(svc.0, None) {
                     Ok(()) => 0,
@@ -216,6 +241,29 @@ fn try_install() -> Result<(), u32> {
         let mut privs: Vec<u16> = "SeCreateGlobalPrivilege\0SeChangeNotifyPrivilege\0\0".encode_utf16().collect();
         let pinfo = SERVICE_REQUIRED_PRIVILEGES_INFOW { pmszRequiredPrivileges: PWSTR(privs.as_mut_ptr()) };
         let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, Some(&pinfo as *const _ as *const _));
+
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 3_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 10_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 30_000,
+            },
+        ];
+        let fail_cfg = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some(&fail_cfg as *const _ as *const _));
 
         StartServiceW(svc.0, None).map_err(|e| err_code(&e))?;
         Ok(())

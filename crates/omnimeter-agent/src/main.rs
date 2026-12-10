@@ -65,7 +65,8 @@ pub const WM_APP_TOGGLE_OSD: u32 = WM_APP + 5;
 pub const WM_APP_TEST_ALERT: u32 = WM_APP + 6;
 pub const WM_APP_ALERT_CLICK: u32 = WM_APP + 14;
 pub(crate) const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
-pub(crate) const WM_APP_CLEAR_HISTORY: u32 = WM_APP + 24;
+pub(crate) const WM_APP_FLUSH_NOW: u32 = WM_APP + 24;
+pub(crate) const WM_APP_CLEAR_DONE: u32 = WM_APP + 25;
 pub(crate) const WM_APP_SAMPLE: u32 = WM_APP + 7;
 pub(crate) const WM_APP_START_FOCUS: u32 = WM_APP + 8;
 pub(crate) const WM_APP_STOP_FOCUS: u32 = WM_APP + 9;
@@ -110,7 +111,9 @@ pub(crate) struct Agent {
     pub(crate) sampler: sampling::Sampler,
     pub(crate) probe_target: Arc<Mutex<String>>,
     pub(crate) throttled: Arc<AtomicBool>,
+    pub(crate) session_locked_atomic: Arc<AtomicBool>,
     pub(crate) writer: tsdb::HistoryWriter,
+    pub(crate) pending_writes: VecDeque<WriteMsg>,
     pub(crate) bus: Option<BusWriter>,
     pub(crate) renderer: Option<PillRenderer>,
     pub(crate) taskbars: SharedTaskbars,
@@ -166,13 +169,13 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
-    fn new(hwnd: HWND, mut cfg: Config) -> Self {
+    fn new(hwnd: HWND, mut cfg: Config, writer: tsdb::HistoryWriter) -> Self {
         i18n::configure(&mut cfg.language);
         let probe_target = Arc::new(Mutex::new(cfg.ping_target.clone()));
         let gateway_ip = Arc::new(Mutex::new(String::new()));
         let throttled = Arc::new(AtomicBool::new(false));
+        let session_locked_atomic = Arc::new(AtomicBool::new(false));
         let probe_state = probe::spawn_probe_with_gateway(probe_target.clone(), gateway_ip.clone());
-        let writer = tsdb::spawn_writer(config::db_path());
         let _ = writer.send(WriteMsg::Prune {
             keep_days: cfg.keep_minutes_days,
             context_days: cfg.wellbeing.context_retention_days,
@@ -183,10 +186,19 @@ impl Agent {
         widget::set_wait_double_click(cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble);
         let mut agent = Self {
             hwnd,
-            sampler: sampling::Sampler::new(hwnd, probe_state, gateway_ip, throttled.clone(), demo),
+            sampler: sampling::Sampler::new(
+                hwnd,
+                probe_state,
+                gateway_ip,
+                throttled.clone(),
+                session_locked_atomic.clone(),
+                demo,
+            ),
             probe_target,
             throttled,
+            session_locked_atomic,
             writer,
+            pending_writes: VecDeque::new(),
             bus: BusWriter::create(),
             renderer: PillRenderer::new().ok(),
             taskbars: taskbar::spawn_layout_watcher(Arc::clone(&docked_active), hwnd),
@@ -279,6 +291,8 @@ impl Agent {
     }
 
     pub(crate) fn update_throttle(&self) {
+        self.session_locked_atomic
+            .store(self.session_locked, Ordering::Release);
         self.throttled.store(
             self.session_locked || self.battery_saver,
             Ordering::Release,
@@ -517,6 +531,10 @@ impl Agent {
         if disk_mtime.is_some() && disk_mtime != self.cfg_mtime {
             self.reload_cfg_from_disk(false);
         }
+        self.drain_pending_writes();
+        if self.sampler.pending {
+            self.receive_sample();
+        }
         self.maybe_run_scheduled_maintenance();
         self.sampler.request(&self.cfg);
     }
@@ -581,6 +599,11 @@ impl Agent {
     pub(crate) fn shutdown(&mut self) {
         self.receive_sample();
         self.flush_bucket();
+        while let Some(msg) = self.pending_writes.pop_front() {
+            if self.writer.send(msg).is_err() {
+                break;
+            }
+        }
         let (tx, rx) = mpsc::channel();
         if self.writer.send(WriteMsg::Flush(tx)).is_ok()
             && rx.recv_timeout(Duration::from_secs(10)).is_err()
@@ -664,19 +687,36 @@ fn main() {
             let _ = config::save(&cfg);
         }
         sys::set_autostart(cfg.start_with_windows);
-        STATE.with(|s| *s.borrow_mut() = Some(Agent::new(hwnd, cfg)));
+        let writer = tsdb::spawn_writer(config::db_path());
+        STATE.with(|s| *s.borrow_mut() = Some(Agent::new(hwnd, cfg, writer.clone())));
 
         let hwnd_raw = hwnd.0 as isize;
         control::spawn_server(move |cmd| match cmd {
             ControlCommand::Ping => ControlReply::ok("pong"),
             ControlCommand::ClearHistory { titles_only } => {
-                let result = SendMessageW(
+                let _ = SendMessageW(
                     HWND(hwnd_raw as *mut _),
-                    WM_APP_CLEAR_HISTORY,
-                    WPARAM(titles_only as usize),
+                    WM_APP_FLUSH_NOW,
+                    WPARAM(0),
                     LPARAM(0),
                 );
-                if result.0 != 0 {
+                let (tx, rx) = mpsc::channel();
+                let cleared = writer
+                    .send(WriteMsg::ClearHistory {
+                        titles_only,
+                        ack: tx,
+                    })
+                    .is_ok()
+                    && rx
+                        .recv_timeout(Duration::from_secs(8))
+                        .is_ok_and(|result| result.is_ok());
+                if cleared {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_APP_CLEAR_DONE,
+                        WPARAM(titles_only as usize),
+                        LPARAM(0),
+                    );
                     ControlReply::ok("Cleared requested history")
                 } else {
                     ControlReply::err("Could not confirm that history was cleared")

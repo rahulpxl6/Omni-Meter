@@ -171,13 +171,8 @@ impl OmniStudio {
         });
         let sub_ping = cx.subscribe_in(&ping_input, window, |this, inp, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
-                let target = inp.read(cx).value().trim().to_string();
-                if !target.is_empty() {
-                    this.cfg.ping_target = target;
-                    this.save_and_apply(window, cx);
-                    this.status_is_err = false;
-                    this.status_toast = Some(format!("Ping probe set to {}", this.cfg.ping_target));
-                }
+                let target = inp.read(cx).value().to_string();
+                this.apply_ping_target(&target, window, cx);
             }
         });
         let sub_trace = cx.subscribe_in(&trace_input, window, |this, inp, ev: &InputEvent, _, cx| {
@@ -473,6 +468,8 @@ impl OmniStudio {
             cfg,
             cfg_mtime,
             pending_ping_sync: false,
+            pending_repo_sync: false,
+            pending_trace_sync: false,
             sidebar_collapsed: initial_collapsed,
             sidebar_t: if initial_collapsed { 0.0 } else { 1.0 },
             sidebar_animating: false,
@@ -535,6 +532,7 @@ impl OmniStudio {
             hist_selected_app: None,
             hist_app_series: Vec::new(),
             hist_bar_hit: Rc::new(RefCell::new(None)),
+            hist_bar_keys: RefCell::new(Vec::new()),
             hist_focus_bar: None,
             hist_last_minute_key: Local::now().timestamp() / 60,
             hist_last_date: Local::now().date_naive(),
@@ -564,10 +562,13 @@ impl OmniStudio {
             st_selected_context: None,
             st_app_series: Vec::new(),
             st_bar_hit: Rc::new(RefCell::new(None)),
+            st_bar_keys: RefCell::new(Vec::new()),
             st_focus_bar: None,
             st_rows: Vec::new(),
             st_apps: Vec::new(),
             st_contexts: Vec::new(),
+            st_today_apps: Vec::new(),
+            st_today_contexts: Vec::new(),
             st_day_total: tsdb::FocusDayTotals::default(),
             st_db_today: (String::new(), 0, 0, 0, 0),
             st_refreshed_at: Instant::now() - Duration::from_secs(60),
@@ -598,6 +599,8 @@ impl OmniStudio {
             service_busy: false,
             svc_check_busy: false,
             history_busy: false,
+            history_reload_pending: false,
+            st_reload_pending: false,
             db_minute_busy: false,
             display_cpu: 0.0,
             display_ram: 0.0,
@@ -622,6 +625,12 @@ impl OmniStudio {
             self_cost_checked: None,
             last_render_ms: 0.0,
             proc_mon: Some(ProcessMonitor::default()),
+            proc_cost_mon: Some(ProcessMonitor::default()),
+            proc_refresh_pending: false,
+            kill_busy: false,
+            svc_ctrl_busy: false,
+            bat_fix_busy: false,
+            quota_busy: false,
             diagnostics_busy: false,
             proc_snapshot: Vec::new(),
             proc_sparklines: HashMap::new(),
@@ -646,6 +655,7 @@ impl OmniStudio {
             alert_events_loaded: false,
             update_check_busy: false,
             update_check_status: None,
+            update_is_available: false,
             designer_preview_hover: false,
             designer_preview_dark,
             last_system_dark,
@@ -678,6 +688,7 @@ impl OmniStudio {
             guide_section: pages::GuideSection::Setup,
             tour_open: false,
             tour_step: 0,
+            tour_focus: cx.focus_handle(),
             quota_usage: Vec::new(),
             quota_checked: None,
             confirm_clear_history: false,
@@ -693,6 +704,7 @@ impl OmniStudio {
             prev_narrow: is_narrow_init,
             status_toast: None,
             toast_open_folder: None,
+            toast_folder_msg: None,
             visible_toast: None,
             toast_reveal: 0.0,
             motion_at: Instant::now(),
@@ -815,7 +827,7 @@ impl OmniStudio {
                         && this.cfg.limits.any()
                         && this.quota_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                     {
-                        this.refresh_quota_usage();
+                        this.refresh_quota_usage(cx);
                     }
                     if ticks.is_multiple_of(6) && this.page == StudioPage::Diagnostics {
                         this.refresh_diagnostics(cx);
@@ -887,6 +899,16 @@ impl Render for OmniStudio {
             let next_t = self.cfg.ping_target.clone();
             self.ping_input.update(cx, |s, cx| s.set_value(next_t, window, cx));
         }
+        if self.pending_repo_sync {
+            self.pending_repo_sync = false;
+            let next_r = self.cfg.maintenance.update_repo.clone();
+            self.update_repo_input.update(cx, |s, cx| s.set_value(next_r, window, cx));
+        }
+        if self.pending_trace_sync {
+            self.pending_trace_sync = false;
+            let next_tr = self.cfg.ping_target.clone();
+            self.trace_input.update(cx, |s, cx| s.set_value(next_tr, window, cx));
+        }
         if std::mem::take(&mut self.capture_palette_origin) && self.palette_open {
             self.palette_origin = window.focused(cx).map(|handle| (self.page, handle));
         }
@@ -904,12 +926,16 @@ impl Render for OmniStudio {
         }
         if self.pending_root_focus {
             self.pending_root_focus = false;
-            let origin = if self.palette_open { None } else { self.palette_origin.take() };
-            let target = origin.as_ref()
-                .filter(|(page, handle)| *page == self.page && handle.is_rendered(window))
-                .map(|(_, handle)| handle)
-                .unwrap_or(&self.root_focus);
-            window.focus(target, cx);
+            if self.tour_open && !self.palette_open {
+                window.focus(&self.tour_focus, cx);
+            } else {
+                let origin = if self.palette_open { None } else { self.palette_origin.take() };
+                let target = origin.as_ref()
+                    .filter(|(page, handle)| *page == self.page && handle.is_rendered(window))
+                    .map(|(_, handle)| handle)
+                    .unwrap_or(&self.root_focus);
+                window.focus(target, cx);
+            }
         }
         if let Some(target) = self.pending_search_focus.take() {
             match target {
@@ -1140,6 +1166,10 @@ impl Render for OmniStudio {
                             cx.stop_propagation();
                             return;
                         }
+                        "tab" => {
+                            cx.stop_propagation();
+                            return;
+                        }
                         _ => {}
                     }
                 }
@@ -1276,22 +1306,39 @@ impl Render for OmniStudio {
                     this.confirm_clear_context_history = false;
                     this.confirm_reset_defaults = false;
                     cx.notify();
-                } else if this.selected_pid.is_some()
-                    || this.selected_service.is_some()
-                    || this.selected_app_group.is_some()
-                    || this.selected_socket.is_some()
-                    || this.pinned_spike.is_some()
-                    || this.hist_pinned_hour.is_some()
-                    || this.st_pinned_hour.is_some()
+                } else if this.page == StudioPage::Activity
+                    && (this.selected_pid.is_some()
+                        || this.selected_service.is_some()
+                        || this.selected_app_group.is_some()
+                        || this.pending_kill.is_some()
+                        || this.pending_service_action.is_some())
                 {
                     this.selected_pid = None;
+                    this.selected_proc_snapshot = None;
+                    this.selected_proc_exited = false;
                     this.selected_service = None;
                     this.selected_app_group = None;
-                    this.selected_socket = None;
-                    this.pinned_spike = None;
-                    this.hist_pinned_hour = None;
-                    this.st_pinned_hour = None;
+                    this.pending_kill = None;
+                    this.pending_service_action = None;
                     this.activity_table.update(cx, |t, cx| t.clear_selection(cx));
+                    cx.notify();
+                } else if this.page == StudioPage::Diagnostics && this.selected_socket.is_some() {
+                    this.selected_socket = None;
+                    cx.notify();
+                } else if this.page == StudioPage::Overview
+                    && (this.pinned_spike.is_some() || this.live_scrub_range.is_some())
+                {
+                    this.pinned_spike = None;
+                    this.live_scrub_range = None;
+                    cx.notify();
+                } else if this.page == StudioPage::History && this.hist_pinned_hour.is_some() {
+                    this.hist_pinned_hour = None;
+                    this.hist_hour_apps.clear();
+                    cx.notify();
+                } else if this.page == StudioPage::ScreenTime && this.st_pinned_hour.is_some() {
+                    this.st_pinned_hour = None;
+                    this.st_hour_apps.clear();
+                    this.st_hour_contexts.clear();
                     cx.notify();
                 } else if this.page == StudioPage::Activity && !this.activity_search.read(cx).value().is_empty() {
                     this.activity_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -2293,7 +2340,11 @@ impl Render for OmniStudio {
                                 .gap_1p5()
                                 .items_center()
                                 .flex_shrink_0()
-                                .when(!is_error && self.toast_open_folder.is_some(), |row| {
+                                .when(
+                                    !is_error
+                                        && self.toast_open_folder.is_some()
+                                        && self.toast_folder_msg.as_ref() == self.status_toast.as_ref(),
+                                    |row| {
                                     let folder_path = self.toast_open_folder.clone().unwrap();
                                     row.child(
                                         Button::new("toast-open-folder")
@@ -2313,6 +2364,7 @@ impl Render for OmniStudio {
                                     this.status_toast = None;
                                     this.status_is_err = false;
                                     this.toast_open_folder = None;
+                                    this.toast_folder_msg = None;
                                     this.toast_seen_msg = None;
                                     this.toast_expires_at = None;
                                     cx.notify();

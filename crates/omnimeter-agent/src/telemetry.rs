@@ -23,18 +23,61 @@ pub(crate) struct Totals {
 
 
 impl Agent {
+    pub(crate) fn drain_pending_writes(&mut self) {
+        while let Some(msg) = self.pending_writes.pop_front() {
+            if let Err(err) = self.writer.try_send_msg(msg) {
+                if let std::sync::mpsc::TrySendError::Full(back) = *err {
+                    self.pending_writes.push_front(back);
+                }
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_write(&mut self, msg: WriteMsg) {
+        self.drain_pending_writes();
+        if self.pending_writes.is_empty() {
+            match self.writer.try_send_msg(msg) {
+                Ok(()) => return,
+                Err(err) => {
+                    if let std::sync::mpsc::TrySendError::Full(back) = *err {
+                        self.pending_writes.push_back(back);
+                    }
+                    return;
+                }
+            }
+        }
+        if self.pending_writes.len() >= 64 {
+            self.pending_writes.pop_front();
+        }
+        self.pending_writes.push_back(msg);
+    }
+
     pub(crate) fn load_totals(&mut self) {
         let now = Local::now();
         let date = now.date_naive();
         let day = now.format("%Y-%m-%d").to_string();
-        let (mut today, mut this_month, mut week_before, mut period_before) = ((0, 0), (0, 0), (0, 0), (0, 0));
+        let same_day = self.totals.day == day;
+        let same_month = self.totals.month == now.format("%Y-%m").to_string();
+        let mut today = if same_day { self.totals.today } else { (self.bucket.rx, self.bucket.tx) };
+        let mut this_month = if same_month { self.totals.this_month } else { (self.bucket.rx, self.bucket.tx) };
+        let mut week_before = if same_day { self.totals.week_before } else { (0, 0) };
+        let mut period_before = if same_day { self.totals.period_before } else { (0, 0) };
         if let Ok(c) = tsdb::open_readonly(&config::db_path()) {
-            today = tsdb::day_totals(&c, &day);
-            this_month = tsdb::month_totals(&c, chrono::Datelike::year(&date), chrono::Datelike::month(&date));
+            if let Ok(t) = tsdb::try_day_totals(&c, &day) {
+                today = (t.0 + self.bucket.rx, t.1 + self.bucket.tx);
+            }
+            if let Ok(m) = tsdb::try_month_totals(&c, chrono::Datelike::year(&date), chrono::Datelike::month(&date)) {
+                this_month = (m.0 + self.bucket.rx, m.1 + self.bucket.tx);
+            }
             let week = tsdb::day_key(limits::week_start(date));
             let period = tsdb::day_key(limits::month_start(date, self.cfg.limits.month_starts));
-            week_before = tsdb::sum_days(&c, &week, &day);
-            period_before = tsdb::sum_days(&c, &period, &day);
+            if let Ok(w) = tsdb::try_sum_days(&c, &week, &day) {
+                week_before = w;
+            }
+            if let Ok(p) = tsdb::try_sum_days(&c, &period, &day) {
+                period_before = p;
+            }
             let focus_today = tsdb::focus_day_totals(&c, &day);
             let focus_apps = tsdb::today_app_focus_map(&c, &day);
             self.wellbeing.day = day.clone();
@@ -68,8 +111,8 @@ impl Agent {
         self.totals = Totals {
             day,
             month: now.format("%Y-%m").to_string(),
-            today: (today.0 + self.bucket.rx, today.1 + self.bucket.tx),
-            this_month: (this_month.0 + self.bucket.rx, this_month.1 + self.bucket.tx),
+            today,
+            this_month,
             week_before,
             period_before,
         };
@@ -77,8 +120,9 @@ impl Agent {
 
     pub(crate) fn refresh_category_today_totals(&mut self, c: &tsdb::Connection, day: &str) {
         let mut totals: HashMap<config::AppCategory, u64> = HashMap::new();
+        let smart_ctx = self.cfg.wellbeing.smart_context_categories && self.cfg.wellbeing.track_window_context;
         let db_apps = tsdb::focus_apps_between(c, day, day);
-        let db_ctxs = if self.cfg.wellbeing.smart_context_categories && self.cfg.wellbeing.track_window_context {
+        let db_ctxs = if smart_ctx {
             tsdb::focus_contexts_between(c, day, day)
         } else {
             Vec::new()
@@ -94,45 +138,58 @@ impl Agent {
                 .or_default()
                 .push((cat, row.foreground_secs));
         }
-        for app in &db_apps {
-            if app.active_secs == 0 {
-                continue;
+        let add_app = |totals: &mut HashMap<config::AppCategory, u64>, key: &str, name: &str, active_secs: u64, ctxs: Option<&Vec<(config::AppCategory, u64)>>| {
+            if active_secs == 0 {
+                return;
             }
-            let low_key = app.key.to_ascii_lowercase();
-            let base = self.cfg.wellbeing.category_for(&app.key, &app.name);
-            if self.cfg.wellbeing.smart_context_categories
-                && self.cfg.wellbeing.track_window_context
-                && !self.cfg.wellbeing.has_category_override(&app.key)
+            let base = self.cfg.wellbeing.category_for(key, name);
+            if smart_ctx
+                && !self.cfg.wellbeing.has_category_override(key)
                 && matches!(base, config::AppCategory::Browsers | config::AppCategory::Other)
             {
-                if let Some(entries) = ctx_by_app.get(&low_key) {
+                if let Some(entries) = ctxs {
                     let sum: u64 = entries.iter().map(|(_, s)| *s).sum();
                     if sum > 0 {
                         let mut used = 0u64;
                         for &(cat, secs) in entries {
-                            let scaled = if sum > app.active_secs {
-                                (u128::from(secs) * u128::from(app.active_secs) / u128::from(sum)) as u64
+                            let scaled = if sum > active_secs {
+                                (u128::from(secs) * u128::from(active_secs) / u128::from(sum)) as u64
                             } else {
                                 secs
                             };
                             *totals.entry(cat).or_insert(0) += scaled;
                             used = used.saturating_add(scaled);
                         }
-                        let rem = app.active_secs.saturating_sub(used);
+                        let rem = active_secs.saturating_sub(used);
                         if rem > 0 {
                             *totals.entry(base).or_insert(0) += rem;
                         }
-                        continue;
+                        return;
                     }
                 }
             }
-            *totals.entry(base).or_insert(0) += app.active_secs;
+            *totals.entry(base).or_insert(0) += active_secs;
+        };
+        for app in &db_apps {
+            let low_key = app.key.to_ascii_lowercase();
+            add_app(&mut totals, &app.key, &app.name, app.active_secs, ctx_by_app.get(&low_key));
+        }
+        let mut pending_ctx_by_app: HashMap<String, Vec<(config::AppCategory, u64)>> = HashMap::new();
+        if smart_ctx {
+            for row in self.wellbeing.pending_contexts.values() {
+                if row.active_secs == 0 {
+                    continue;
+                }
+                let cat = self.cfg.wellbeing.category_for_context(&row.context, &row.app_key, &row.app_name);
+                pending_ctx_by_app
+                    .entry(row.app_key.to_ascii_lowercase())
+                    .or_default()
+                    .push((cat, row.active_secs));
+            }
         }
         for app in self.wellbeing.pending_apps.values() {
-            if app.active_secs > 0 {
-                let cat = self.cfg.wellbeing.category_for(&app.key, &app.name);
-                *totals.entry(cat).or_insert(0) += app.active_secs;
-            }
+            let low_key = app.key.to_ascii_lowercase();
+            add_app(&mut totals, &app.key, &app.name, app.active_secs, pending_ctx_by_app.get(&low_key));
         }
         self.wellbeing.category_today_secs = totals;
     }
@@ -203,8 +260,7 @@ impl Agent {
     }
 
     pub(crate) fn receive_sample(&mut self) {
-        let Ok(frame) = self.sampler.frames.try_recv() else { return; };
-        self.sampler.pending = false;
+        let Some(frame) = self.sampler.drain_latest() else { return; };
         let mut sample = frame.sample;
         sample.storage_status = self.writer.status();
         sample.pill_dock_no_space = u32::from(self.dock_no_space);
@@ -315,16 +371,19 @@ impl Agent {
         } else {
             String::new()
         };
+        let cpu_val = if sample.cpu_pct.is_finite() {
+            format!("{:.0}%", sample.cpu_pct.max(0.0))
+        } else {
+            "—".into()
+        };
         let tip = if sample.cpu_temp_c > 0.0 && sample.cpu_temp_c.is_finite() {
             format!(
-                "OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}% ({:.0}°C){focus_suffix}",
-                sample.cpu_pct.max(0.0),
+                "OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {cpu_val} ({:.0}°C){focus_suffix}",
                 sample.cpu_temp_c
             )
         } else {
             format!(
-                "OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {:.0}%{focus_suffix}",
-                sample.cpu_pct.max(0.0)
+                "OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {cpu_val}{focus_suffix}"
             )
         };
         self.tray.update_tooltip(&tip);
@@ -584,7 +643,7 @@ impl Agent {
             hour: chrono::DateTime::from_timestamp(self.bucket.ts, 0).map(|t| local_hour_start(t.with_timezone(&Local))).unwrap_or(self.bucket.ts), day: self.bucket.day.clone(),
             rows: self.minute_apps.drain().map(|(_, row)| row).collect(),
         };
-        let _ = self.writer.send(WriteMsg::Bucket(self.bucket.clone(), apps));
+        self.enqueue_write(WriteMsg::Bucket(self.bucket.clone(), apps));
         // Reset incremental accumulators so multiple commits within the same minute add cleanly without double-counting.
         self.bucket = MinuteRecord {
             ts: self.bucket.ts,

@@ -60,7 +60,13 @@ pub fn text_color(bytes_per_sec: f64, h: &Heat, dark: bool) -> Option<Rgb> {
 }
 
 pub fn intensity(bytes_per_sec: f64, h: &Heat) -> f32 {
-    if bytes_per_sec <= h.busy {
+    if !bytes_per_sec.is_finite()
+        || !h.busy.is_finite()
+        || !h.extreme.is_finite()
+        || h.busy <= 0.0
+        || h.extreme <= h.busy
+        || bytes_per_sec <= h.busy
+    {
         return 0.0;
     }
     ((bytes_per_sec / h.busy).ln() / (h.extreme / h.busy).ln()).clamp(0.0, 1.0) as f32

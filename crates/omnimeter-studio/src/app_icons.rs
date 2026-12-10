@@ -99,6 +99,7 @@ impl AppIconCache {
 
     pub fn set_running_paths(&mut self, paths: impl IntoIterator<Item = String>) {
         self.running_paths.clear();
+        self.entries.retain(|k, v| v.is_some() || k.contains('\\') || k.contains('/'));
         for path in paths {
             if !Path::new(&path).is_absolute() { continue; }
             let Some(name) = Path::new(&path).file_name().and_then(|name| name.to_str()) else { continue };
@@ -233,8 +234,8 @@ fn extract_exe_icon(path: &str) -> Option<Arc<RenderImage>> {
             let got = GetDIBits(hdc, ii.hbmColor, 0, h as u32, Some(bgra.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
             let _ = DeleteDC(hdc);
             if got > 0 {
-                // gpui-fast's RenderImage stores premultiplied/raw BGRA8 frames in `ImageBuffer<Rgba<u8>>`.
-                // Keeping Windows DIB `[b, g, r, a]` order avoids swapping red and blue channels.
+                // gpui-fast's RenderImage expects premultiplied BGRA8 frames in `ImageBuffer<Rgba<u8>>`.
+                // Premultiply RGB by alpha and keep Windows DIB `[b, g, r, a]` order cleanly.
                 let any_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
                 let img = ImageBuffer::from_fn(w as u32, h as u32, |x, y| {
                     let i = ((y as usize) * w + (x as usize)) * 4;
@@ -242,7 +243,11 @@ fn extract_exe_icon(path: &str) -> Option<Arc<RenderImage>> {
                     let g = bgra[i + 1];
                     let r = bgra[i + 2];
                     let a = if any_alpha { bgra[i + 3] } else if r > 0 || g > 0 || b > 0 { 255 } else { 0 };
-                    Rgba([b, g, r, a])
+                    let a16 = u16::from(a);
+                    let pb = ((u16::from(b) * a16 + 127) / 255) as u8;
+                    let pg = ((u16::from(g) * a16 + 127) / 255) as u8;
+                    let pr = ((u16::from(r) * a16 + 127) / 255) as u8;
+                    Rgba([pb, pg, pr, a])
                 });
                 Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
             } else {

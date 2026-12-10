@@ -221,6 +221,9 @@ impl OmniStudio {
     }
 
     pub(crate) fn handle_palette_confirm(&mut self, act: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(&act, PaletteAction::KillAllByName(_)) {
+            self.pending_kill = None;
+        }
         match act {
             PaletteAction::Error(m) => {
                 self.status_toast=Some(m);
@@ -405,7 +408,12 @@ impl OmniStudio {
                     config::PillGrouping::Separate => config::PillGrouping::Unified,
                 };
                 self.close_palette(cx);
-                self.status_toast = Some(format!("Pill grouping set to {:?}", self.cfg.pill_grouping));
+                let label = if self.cfg.pill_grouping == config::PillGrouping::Separate {
+                    "Separate"
+                } else {
+                    "Unified"
+                };
+                self.status_toast = Some(format!("Pill grouping set to {label}"));
                 self.status_is_err = false;
                 self.save_and_apply(window, cx);
             }
@@ -476,6 +484,10 @@ impl OmniStudio {
     }
 
     pub(crate) fn confirm_pending_kill(&mut self, target: PendingKill, cx: &mut Context<Self>) {
+        if self.kill_busy {
+            return;
+        }
+        self.kill_busy = true;
         self.pending_kill = None;
         let pid_hint = match &target {
             PendingKill::Process { pid, .. } => Some(*pid),
@@ -494,6 +506,7 @@ impl OmniStudio {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.kill_busy = false;
                 match res {
                     Ok(msg) => {
                         this.status_toast = Some(msg);
@@ -501,6 +514,9 @@ impl OmniStudio {
                         this.palette_inspect = None;
                         if pid_hint.is_none() || this.selected_pid == pid_hint {
                             this.selected_pid = None;
+                            this.selected_proc_snapshot = None;
+                            this.selected_app_group = None;
+                            this.selected_proc_exited = false;
                         }
                         this.refresh_activity_snapshot(cx);
                         this.pending_palette_focus = true;
@@ -561,6 +577,11 @@ impl OmniStudio {
                 self.selected_pid = Some(pid);
             }
             PaletteInspectCmd::ControlService { name, action } => {
+                if self.svc_ctrl_busy {
+                    return;
+                }
+                self.svc_ctrl_busy = true;
+                self.pending_kill = None;
                 self.status_is_err = false;
                 self.status_toast = Some(format!("Updating service {name}..."));
                 let expect = name.clone();
@@ -572,6 +593,7 @@ impl OmniStudio {
                         (res, svcs, bin)
                     }).await;
                     let _ = this.update(cx, |this, cx| {
+                        this.svc_ctrl_busy = false;
                         this.svc_snapshot = svcs;
                         match res {
                             Ok(msg) => {

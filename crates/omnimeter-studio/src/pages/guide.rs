@@ -12,8 +12,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, img, px, rems, AnyElement, App, Context, Div, Hsla, IntoElement, KeyDownEvent,
-    ParentElement, RenderImage, Role, Styled,
+    div, img, px, rems, AnyElement, App, Context, Div, Hsla, IntoElement, ParentElement,
+    RenderImage, Role, Styled,
 };
 use omnimeter_core::config::{OsdShortcut, PaletteShortcut, Placement};
 use omnimeter_ipc::shm::{
@@ -337,6 +337,7 @@ impl OmniStudio {
         self.tour_open = true;
         self.tour_step = 0;
         self.navigate_to_page(TOUR_STEPS[0].page, cx);
+        self.pending_root_focus = true;
         cx.notify();
     }
 
@@ -353,6 +354,7 @@ impl OmniStudio {
 
     pub(crate) fn finish_tour(&mut self, open_guide: bool, cx: &mut Context<Self>) {
         self.tour_open = false;
+        self.pending_root_focus = true;
         if !self.cfg.tour_completed {
             self.cfg.tour_completed = true;
             self.persist_studio_ui_prefs();
@@ -380,6 +382,8 @@ impl OmniStudio {
 
         div()
             .id("tour-overlay-backdrop")
+            .track_focus(&self.tour_focus)
+            .focusable()
             .occlude()
             .absolute()
             .inset_0()
@@ -392,29 +396,6 @@ impl OmniStudio {
                     .id("tour-card-box")
                     .occlude()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                        match ev.keystroke.key.as_str() {
-                            "escape" => {
-                                this.finish_tour(false, cx);
-                                cx.stop_propagation();
-                            }
-                            "right" | "enter" => {
-                                if step_ix + 1 >= total {
-                                    this.finish_tour(false, cx);
-                                } else {
-                                    this.go_tour_step(step_ix + 1, cx);
-                                }
-                                cx.stop_propagation();
-                            }
-                            "left" => {
-                                if step_ix > 0 {
-                                    this.go_tour_step(step_ix - 1, cx);
-                                }
-                                cx.stop_propagation();
-                            }
-                            _ => {}
-                        }
-                    }))
                     .absolute()
                     .when(compact, |el| {
                         el.bottom(px(12.)).right(px(12.)).left(px(12.))
@@ -1220,7 +1201,7 @@ impl OmniStudio {
                 points: &[
                     "Dual synchronized AreaCharts with 1m / 5m / 15m / 1h resolution switching.",
                     "Click or drag-scrub throughput spikes to inspect which apps generated them.",
-                    "Per-core CPU grid + instant Trim Standby RAM button right in the header.",
+                    "Per-core CPU grid + Pause/Resume and 1m–1h timeframe switcher in the header.",
                 ],
             },
             AtlasSpec {
@@ -1588,7 +1569,7 @@ impl OmniStudio {
                 steps: &[
                     "Check System & Health (Ctrl+3) -> Memory Composition to see Active Working Set vs. Standby Cache.",
                     "Open Apps & Processes (Ctrl+2) sorted by Memory or Process I/O to inspect heavy apps.",
-                    "Click 'Trim Standby RAM' in the Live Monitor header (or via Ctrl+K) to release idle OS standby lists.",
+                    "Press Ctrl+K (Command Palette / HUD) and run 'Trim Standby RAM' to release idle OS standby lists.",
                 ],
                 target_page: StudioPage::Hardware,
                 target_sec: None,

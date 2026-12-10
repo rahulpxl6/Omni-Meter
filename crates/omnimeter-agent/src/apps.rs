@@ -167,14 +167,12 @@ impl AppTracker {
         let mut wan_rx = 0u64;
         let mut wan_tx = 0u64;
         for a in &self.snap.adapters {
-            let prior = self
-                .prev_adapters
-                .insert(a.luid, a.internet)
-                .unwrap_or_default();
-            if archive && (luids.contains(&a.luid) || (a.luid == 0 && include_unresolved)) {
-                let d = a.internet.since(prior);
-                wan_rx += d.rx;
-                wan_tx += d.tx;
+            if let Some(prior) = self.prev_adapters.insert(a.luid, a.internet) {
+                if archive && (luids.contains(&a.luid) || (a.luid == 0 && include_unresolved)) {
+                    let d = a.internet.since(prior);
+                    wan_rx += d.rx;
+                    wan_tx += d.tx;
+                }
             }
         }
         let wan_speeds = (counting && !luids.is_empty())
@@ -206,18 +204,30 @@ impl AppTracker {
                     seen: now,
                 },
             );
+            // If an existing process's flow appears mid-generation (e.g. after 600s pruning or on a newly activated adapter),
+            // only count from zero if the process itself started near/after `previous_ms`; otherwise seed baseline silently.
+            let newly_started_process = match (previous_ms, f.created) {
+                (_, 0) | (None, _) => true,
+                (Some(prev_ms), created_ft) => {
+                    let created_unix_ms = (created_ft / 10_000).saturating_sub(11_644_473_600_000) as i64;
+                    created_unix_ms.saturating_add(3_000) >= prev_ms
+                }
+            };
             let d_tot = if archive {
-                f.total
-                    .since(prior.as_ref().map_or(ByteCounters::default(), |p| p.total))
+                match prior.as_ref() {
+                    Some(p) => f.total.since(p.total),
+                    None if newly_started_process => f.total,
+                    None => ByteCounters::default(),
+                }
             } else {
                 ByteCounters::default()
             };
             let d_net = if archive {
-                f.internet.since(
-                    prior
-                        .as_ref()
-                        .map_or(ByteCounters::default(), |p| p.internet),
-                )
+                match prior.as_ref() {
+                    Some(p) => f.internet.since(p.internet),
+                    None if newly_started_process => f.internet,
+                    None => ByteCounters::default(),
+                }
             } else {
                 ByteCounters::default()
             };
@@ -305,22 +315,29 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
             app.disk_read_bps = d.read_bps;
             app.disk_write_bps = d.write_bps;
             app.disk_bps = d.read_bps + d.write_bps;
+            if d.cpu_pct.is_finite() {
+                app.cpu_pct = d.cpu_pct;
+            }
             if d.ram_bytes > 0 {
                 app.ram_bytes = d.ram_bytes;
             }
         }
     }
 
-    // Append active disk-heavy processes when live slots still remain.
+    // Append active disk/CPU-heavy processes when live slots still remain.
     if traffic.live.len() < omnimeter_ipc::shm::LIVE_APPS_CAP {
         let mut extras: Vec<&ProcessIoDelta> = by_pid.into_values().collect();
-        extras.sort_by(|a, b| (b.read_bps + b.write_bps).total_cmp(&(a.read_bps + a.write_bps)));
+        extras.sort_by(|a, b| {
+            (b.read_bps + b.write_bps)
+                .total_cmp(&(a.read_bps + a.write_bps))
+                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+        });
         for d in extras {
             if traffic.live.len() >= omnimeter_ipc::shm::LIVE_APPS_CAP {
                 break;
             }
             let key = if !d.path.is_empty() {
-                d.path.to_lowercase()
+                omnimeter_core::sys::canonical_app_key(&d.path)
             } else {
                 d.name.to_lowercase()
             };
@@ -328,6 +345,7 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
                 key,
                 pid: d.pid,
                 ram_bytes: d.ram_bytes,
+                cpu_pct: d.cpu_pct,
                 disk_bps: d.read_bps + d.write_bps,
                 disk_read_bps: d.read_bps,
                 disk_write_bps: d.write_bps,
@@ -500,6 +518,7 @@ mod tests {
                 write_bytes: 1024,
                 read_bps: 2048.0,
                 write_bps: 1024.0,
+                ..Default::default()
             },
             ProcessIoDelta {
                 pid: 202,
@@ -510,6 +529,7 @@ mod tests {
                 write_bytes: 4096,
                 read_bps: 0.0,
                 write_bps: 4096.0,
+                ..Default::default()
             },
         ];
         merge_disk_io(&mut traffic, &deltas);
@@ -518,5 +538,39 @@ mod tests {
         assert_eq!(traffic.live[1].pid, 202);
         assert_eq!(traffic.history[0].disk_read, 2048);
         assert_eq!(traffic.history[1].disk_write, 4096);
+    }
+
+    #[test]
+    fn pruned_flow_of_long_running_process_seeds_baseline_without_spike() {
+        let to_filetime = |unix_ms: i64| -> u64 { ((unix_ms + 11_644_473_600_000) as u64) * 10_000 };
+        let make_flow = |pid, created, rx, path| {
+            let mut image = [0u16; 260];
+            omnimeter_ipc::set_wide(&mut image, path);
+            FlowEntry {
+                pid,
+                created,
+                luid: 7,
+                total: ByteCounters { rx, tx: 0 },
+                internet: ByteCounters { rx, tx: 0 },
+                image,
+                ..Default::default()
+            }
+        };
+        let mut tracker = AppTracker::new();
+        tracker.snap.generation = 1;
+        tracker.snap.updated_ms = 10_000;
+        let scope = Connection::Auto;
+        assert!(tracker.consume_snapshot(&scope, &[7], true).live.is_empty());
+
+        tracker.snap.updated_ms = 11_000;
+        tracker.snap.flows = vec![
+            // Started well before previous_ms (10_000) -> pruned flow, seed baseline only.
+            make_flow(301, to_filetime(1_000), 5_000_000_000, r"C:\App\oldproc.exe"),
+            // Newly started since previous_ms -> count bytes.
+            make_flow(302, to_filetime(10_500), 2048, r"C:\App\newproc.exe"),
+        ];
+        let out = tracker.consume_snapshot(&scope, &[7], false);
+        assert!(out.history.iter().all(|h| !h.key.contains("oldproc") || h.rx == 0));
+        assert!(out.history.iter().any(|h| h.key.contains("newproc") && h.rx == 2048));
     }
 }

@@ -2,7 +2,7 @@
 ; Keep AppId stable so new packages seamlessly upgrade existing installations.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.5"
+  #define AppVersion "2.2.0"
 #endif
 
 #ifndef BinaryDir
@@ -71,7 +71,6 @@ Filename: "{app}\omnimeter.exe"; Description: "Launch OmniMeter"; Flags: nowait 
 Filename: "{app}\omnimeter.exe"; Parameters: "{param:launch|--background}"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
-Filename: "{app}\omnimeter.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitOmniMeter"
 Filename: "{app}\omnimeter-service.exe"; Parameters: "--uninstall"; Verb: "runas"; Flags: shellexec waituntilterminated runhidden; RunOnceId: "RemoveOmniMeterService"; Check: TelemetryInstalled
 
 [Registry]
@@ -110,6 +109,46 @@ begin
     WizardSelectTasks('telemetry');
 end;
 
+function RunPossiblyElevated(const FileName, Params: String; SilentMode: Boolean; var ResultCode: Integer): Boolean;
+begin
+  if IsAdmin or SilentMode then
+    Result := Exec(FileName, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Result := ShellExec('runas', FileName, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function AnyOmniMeterWindowOpen: Boolean;
+begin
+  Result := (FindWindowByClassName('OmniMeter.Agent') <> 0) or
+            (FindWindowByWindowName('OmniMeter') <> 0) or
+            (FindWindowByWindowName('OmniMeter Command HUD') <> 0);
+end;
+
+procedure StopRunningOmniMeter(StopService, SilentMode: Boolean);
+var
+  ResultCode, ElapsedMs: Integer;
+  Exe: String;
+begin
+  Exe := ExpandConstant('{app}\omnimeter.exe');
+  if FileExists(Exe) then begin
+    Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    ElapsedMs := 0;
+    while AnyOmniMeterWindowOpen and (ElapsedMs < 3000) do begin
+      Sleep(200);
+      ElapsedMs := ElapsedMs + 200;
+    end;
+  end;
+  if StopService and TelemetryInstalled then begin
+    RunPossiblyElevated(ExpandConstant('{sys}\sc.exe'), 'stop OmniMeterTelemetry', SilentMode, ResultCode);
+    Sleep(350);
+  end;
+  if AnyOmniMeterWindowOpen then begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM omnimeter-studio.exe /IM omnimeter.exe', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(250);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ServiceResult: Integer;
@@ -121,11 +160,7 @@ begin
       DeleteFile(LegacyLink);
 
     if WizardIsTaskSelected('telemetry') then begin
-      if WizardSilent then
-        Exec(ExpandConstant('{app}\omnimeter-service.exe'), '--install', '',
-          SW_HIDE, ewWaitUntilTerminated, ServiceResult)
-      else if not ShellExec('runas', ExpandConstant('{app}\omnimeter-service.exe'), '--install', '',
-        SW_HIDE, ewWaitUntilTerminated, ServiceResult) then
+      if not RunPossiblyElevated(ExpandConstant('{app}\omnimeter-service.exe'), '--install', WizardSilent, ServiceResult) then
         SuppressibleMsgBox('OmniMeter was installed, but the telemetry service upgrade could not start. Windows error: ' +
           IntToStr(ServiceResult) + '.', mbInformation, MB_OK, IDOK)
       else if ServiceResult <> 0 then
@@ -139,23 +174,15 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  ResultCode: Integer;
-  Exe: String;
 begin
-  Exe := ExpandConstant('{app}\omnimeter.exe');
-  if FileExists(Exe) then begin
-    Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(500);
-  end;
-  if TelemetryInstalled then begin
-    Exec(ExpandConstant('{sys}\sc.exe'), 'stop OmniMeterTelemetry', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(350);
-  end;
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM omnimeter-studio.exe /IM omnimeter.exe', '',
-    SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
+  StopRunningOmniMeter(True, WizardSilent);
   Result := '';
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  StopRunningOmniMeter(False, UninstallSilent);
+  Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

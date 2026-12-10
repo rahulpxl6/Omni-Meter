@@ -118,6 +118,7 @@ pub struct ProcessIoDelta {
     pub name: String,
     pub path: String,
     pub ram_bytes: u64,
+    pub cpu_pct: f32,
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub read_bps: f32,
@@ -277,12 +278,20 @@ impl ProcessMonitor {
                         .entry(identity)
                         .or_insert_with(|| a.key.clone());
                     cached.clone()
-                } else if let Some(cached) = self.path_cache.get(&identity) {
+                } else if let Some(cached) = self.path_cache.get(&identity).filter(|s| !s.is_empty()) {
                     cached.clone()
                 } else {
                     let p = query_exe_path(pid).unwrap_or_default();
-                    self.path_cache.insert(identity, p.clone());
+                    if !p.is_empty() {
+                        self.path_cache.insert(identity, p.clone());
+                    }
                     p
+                };
+
+                let ram_bytes = if entry.working_set_private_size > 0 {
+                    entry.working_set_private_size as u64
+                } else {
+                    entry.working_set_size as u64
                 };
 
                 out.push(ProcessEntry {
@@ -291,7 +300,7 @@ impl ProcessMonitor {
                     name: raw_name,
                     path,
                     threads: entry.number_of_threads,
-                    ram_bytes: entry.working_set_size as u64,
+                    ram_bytes,
                     private_bytes: (entry.private_page_count as u64).saturating_mul(4096),
                     cpu_pct,
                     down_bps: etw.map_or(0.0, |a| a.down_bps),
@@ -319,6 +328,7 @@ impl ProcessMonitor {
 pub struct ProcessIoSampler {
     buf: Vec<u8>,
     prev_io: HashMap<(u32, i64), (u64, u64)>,
+    prev_ticks: HashMap<(u32, i64), i64>,
     prev_at: Option<Instant>,
     path_cache: HashMap<(u32, i64), String>,
 }
@@ -328,6 +338,7 @@ impl Default for ProcessIoSampler {
         Self {
             buf: vec![0u8; 256 * 1024],
             prev_io: HashMap::with_capacity(256),
+            prev_ticks: HashMap::with_capacity(256),
             prev_at: None,
             path_cache: HashMap::with_capacity(256),
         }
@@ -344,8 +355,10 @@ impl ProcessIoSampler {
             .prev_at
             .map(|t| now.saturating_duration_since(t).as_secs_f64())
             .filter(|v| *v > 0.05);
+        let cores = logical_cpu_count();
         let mut alive = HashSet::with_capacity(256);
         let mut next_io = HashMap::with_capacity(256);
+        let mut next_ticks = HashMap::with_capacity(256);
         let mut out = Vec::new();
         let mut offset = 0usize;
 
@@ -358,12 +371,26 @@ impl ProcessIoSampler {
                 alive.insert(identity);
                 let read_tot = entry.read_transfer_count.max(0) as u64;
                 let write_tot = entry.write_transfer_count.max(0) as u64;
+                let ticks = entry.user_time.saturating_add(entry.kernel_time);
                 next_io.insert(identity, (read_tot, write_tot));
+                next_ticks.insert(identity, ticks);
 
-                if let (Some(secs), Some(&(prev_r, prev_w))) = (wall_secs, self.prev_io.get(&identity)) {
-                    let dr = read_tot.saturating_sub(prev_r);
-                    let dw = write_tot.saturating_sub(prev_w);
-                    if dr > 0 || dw > 0 {
+                if let Some(secs) = wall_secs {
+                    let (dr, dw) = self
+                        .prev_io
+                        .get(&identity)
+                        .map_or((0, 0), |&(prev_r, prev_w)| {
+                            (read_tot.saturating_sub(prev_r), write_tot.saturating_sub(prev_w))
+                        });
+                    let cpu_pct = self
+                        .prev_ticks
+                        .get(&identity)
+                        .map_or(0.0, |&prev_t| {
+                            let d_ticks = (ticks - prev_t).max(0) as f64;
+                            ((d_ticks / 10_000_000.0) / (secs * cores) * 100.0).clamp(0.0, 100.0)
+                                as f32
+                        });
+                    if dr > 0 || dw > 0 || cpu_pct >= 0.5 {
                         let name = if pid == 4 {
                             "System".to_string()
                         } else if entry.image_name.length > 0 && !entry.image_name.buffer.is_null() {
@@ -377,16 +404,26 @@ impl ProcessIoSampler {
                         } else {
                             format!("pid-{pid}")
                         };
-                        let path = self
-                            .path_cache
-                            .entry(identity)
-                            .or_insert_with(|| query_exe_path(pid).unwrap_or_default())
-                            .clone();
+                        let path = if let Some(cached) = self.path_cache.get(&identity).filter(|s| !s.is_empty()) {
+                            cached.clone()
+                        } else {
+                            let p = query_exe_path(pid).unwrap_or_default();
+                            if !p.is_empty() {
+                                self.path_cache.insert(identity, p.clone());
+                            }
+                            p
+                        };
+                        let ram_bytes = if entry.working_set_private_size > 0 {
+                            entry.working_set_private_size as u64
+                        } else {
+                            entry.working_set_size as u64
+                        };
                         out.push(ProcessIoDelta {
                             pid,
                             name,
                             path,
-                            ram_bytes: entry.working_set_size as u64,
+                            ram_bytes,
+                            cpu_pct,
                             read_bytes: dr,
                             write_bytes: dw,
                             read_bps: (dr as f64 / secs) as f32,
@@ -403,6 +440,7 @@ impl ProcessIoSampler {
 
         self.path_cache.retain(|pid, _| alive.contains(pid));
         self.prev_io = next_io;
+        self.prev_ticks = next_ticks;
         self.prev_at = Some(now);
         out
     }
@@ -414,7 +452,7 @@ fn query_exe_path(pid: u32) -> Option<String> {
     }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 260];
+        let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
         let ok =
             QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
@@ -886,6 +924,9 @@ fn read_run_registry_scope(
             index += 1;
             if err.is_err() {
                 break;
+            }
+            if !matches!(val_type, 1 | 2) {
+                continue;
             }
             let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             let wide_len = (data_len as usize) / 2;

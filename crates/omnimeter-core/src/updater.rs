@@ -89,6 +89,22 @@ pub fn normalize_github_repo(raw: &str) -> Result<String, &'static str> {
     Ok(format!("{owner}/{repo}"))
 }
 
+fn is_allowed_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com" | "www.github.com" | "omni-meter.vercel.app"
+    )
+}
+
+fn fallback_release_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases/latest")
+}
+
 pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
     let s = raw.trim().trim_start_matches(['v', 'V']);
     let core = s.split(['-', '+']).next().unwrap_or("");
@@ -102,11 +118,87 @@ pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreReleaseId {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreReleaseId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alpha(_)) => std::cmp::Ordering::Less,
+            (Self::Alpha(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreReleaseId>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let no_build = s.split('+').next().unwrap_or("");
+    let (core, pre_raw) = match no_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (no_build, None),
+    };
+    let (major, minor, patch) = parse_semver_triple(core)?;
+    let mut pre = Vec::new();
+    if let Some(p) = pre_raw {
+        for part in p.split('.').filter(|seg| !seg.is_empty()) {
+            if let Ok(num) = part.parse::<u64>() {
+                pre.push(PreReleaseId::Numeric(num));
+            } else {
+                pre.push(PreReleaseId::Alpha(part.to_ascii_lowercase()));
+            }
+        }
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
 pub fn is_newer_version(current: &str, remote_tag: &str) -> bool {
-    let Some(cur) = parse_semver_triple(current) else {
+    let Some(cur) = parse_semver(current) else {
         return false;
     };
-    let Some(rem) = parse_semver_triple(remote_tag) else {
+    let Some(rem) = parse_semver(remote_tag) else {
         return false;
     };
     rem > cur
@@ -148,13 +240,25 @@ pub fn parse_github_release_json(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_string();
-    let update_available = is_newer_version(current_version, &parsed.tag_name);
+    let current_is_prerelease = parse_semver(current_version).is_some_and(|v| !v.pre.is_empty());
+    let remote_is_prerelease =
+        parsed.prerelease || parse_semver(&parsed.tag_name).is_some_and(|v| !v.pre.is_empty());
+    let update_available = if remote_is_prerelease && !current_is_prerelease {
+        false
+    } else {
+        is_newer_version(current_version, &parsed.tag_name)
+    };
+    let html_url = if is_allowed_release_url(&parsed.html_url) {
+        parsed.html_url.trim().to_string()
+    } else {
+        fallback_release_url(repo)
+    };
     let info = ReleaseInfo {
         repo: repo.to_string(),
         tag_name: parsed.tag_name,
         version: clean_ver,
         name: parsed.name,
-        html_url: parsed.html_url,
+        html_url,
         published_at: parsed.published_at,
         prerelease: parsed.prerelease,
         update_available,
@@ -191,21 +295,26 @@ pub fn check_for_updates(repo_input: &str, current_version: &str) -> UpdateCheck
         Err(msg) => return UpdateCheckOutcome::Error(msg.to_string()),
     };
 
+    let mut primary_up_to_date: Option<UpdateCheckOutcome> = None;
     if repo.eq_ignore_ascii_case(DEFAULT_GITHUB_REPO) {
         if let Ok((200, body)) =
             winhttp_https_get(OFFICIAL_RELEASE_HOST, OFFICIAL_RELEASE_PATH, current_version)
         {
             let outcome = parse_github_release_json(&repo, current_version, &body);
-            if !matches!(
-                outcome,
-                UpdateCheckOutcome::Error(_) | UpdateCheckOutcome::NoReleasePublished { .. }
-            ) {
-                return outcome;
+            match outcome {
+                UpdateCheckOutcome::UpdateAvailable(_) => return outcome,
+                UpdateCheckOutcome::UpToDate(_) => primary_up_to_date = Some(outcome),
+                UpdateCheckOutcome::Error(_) | UpdateCheckOutcome::NoReleasePublished { .. } => {}
             }
         }
     }
 
-    check_github_release(&repo, current_version)
+    let gh_outcome = check_github_release(&repo, current_version);
+    match (&gh_outcome, primary_up_to_date) {
+        (UpdateCheckOutcome::UpdateAvailable(_), _) => gh_outcome,
+        (UpdateCheckOutcome::Error(_) | UpdateCheckOutcome::NoReleasePublished { .. }, Some(web)) => web,
+        _ => gh_outcome,
+    }
 }
 
 pub fn check_github_release(repo_input: &str, current_version: &str) -> UpdateCheckOutcome {
@@ -350,7 +459,7 @@ fn winhttp_https_get(
     let mut status_code: u32 = 0;
     let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
     let mut hdr_index: u32 = 0;
-    let _ = unsafe {
+    if !unsafe {
         fn_query_hdr(
             req_guard.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -359,7 +468,12 @@ fn winhttp_https_get(
             &mut status_len,
             &mut hdr_index,
         )
-    };
+    }
+    .as_bool()
+        || status_code == 0
+    {
+        return Err(format!("Unable to read HTTP status from {host}"));
+    }
 
     let mut body = Vec::new();
     loop {
@@ -367,10 +481,10 @@ fn winhttp_https_get(
         if !unsafe { fn_query_avail(req_guard.0, &mut avail) }.as_bool() || avail == 0 {
             break;
         }
-        let to_read = (avail as usize).min(16 * 1024).min(MAX_BODY_BYTES.saturating_sub(body.len()));
-        if to_read == 0 {
-            break;
+        if body.len() >= MAX_BODY_BYTES {
+            return Err(format!("Response from {host} exceeded maximum size"));
         }
+        let to_read = (avail as usize).min(16 * 1024).min(MAX_BODY_BYTES - body.len());
         let mut chunk = vec![0u8; to_read];
         let mut read = 0u32;
         if !unsafe { fn_read(req_guard.0, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) }.as_bool()
@@ -379,9 +493,6 @@ fn winhttp_https_get(
             break;
         }
         body.extend_from_slice(&chunk[..read as usize]);
-        if body.len() >= MAX_BODY_BYTES {
-            break;
-        }
     }
     Ok((status_code, String::from_utf8_lossy(&body).into_owned()))
 }
@@ -444,6 +555,21 @@ mod tests {
         assert_eq!(
             web_manifest.release_url(),
             Some("https://omni-meter.vercel.app/changelog")
+        );
+
+        assert!(is_newer_version("2.1.0-rc.1", "2.1.0"));
+        assert!(is_newer_version("2.0.6-rc.1", "v2.0.6-rc.2"));
+        assert!(!is_newer_version("2.1.0", "2.1.0-rc.1"));
+
+        let prerelease_for_stable = parse_github_release_json(
+            DEFAULT_GITHUB_REPO,
+            "2.0.5",
+            r#"{"tag_name":"v2.0.6-rc.1","html_url":"https://evil.example/payload","prerelease":true}"#,
+        );
+        assert!(matches!(prerelease_for_stable, UpdateCheckOutcome::UpToDate(_)));
+        assert_eq!(
+            prerelease_for_stable.release_url(),
+            Some("https://github.com/rahulpxl6/Omni-Meter/releases/latest")
         );
     }
 }

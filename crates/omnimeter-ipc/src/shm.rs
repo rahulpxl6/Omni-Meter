@@ -1002,10 +1002,10 @@ impl BusWriter {
             fence(Ordering::Release);
             bus.magic = BUS_MAGIC;
             bus.version = BUS_VERSION;
-            bus.generation.store(
-                chrono::Utc::now().timestamp_millis() as u64,
-                Ordering::Release,
-            );
+            let prev_gen = bus.generation.load(Ordering::Acquire);
+            let now_gen = chrono::Utc::now().timestamp_millis() as u64;
+            bus.generation
+                .store(prev_gen.saturating_add(1).max(now_gen).max(1), Ordering::Release);
             bus.head.store(0, Ordering::Release);
             bus.today_rx = 0;
             bus.today_tx = 0;

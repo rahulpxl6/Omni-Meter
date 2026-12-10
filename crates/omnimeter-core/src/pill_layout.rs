@@ -476,7 +476,11 @@ pub fn separate_pill_gap(cfg: &Config) -> f32 {
 impl PillMetrics {
     /// Computes complete 1:1 DIP geometry for any chip slice (`Unified` or `Separate` micro-pill).
     pub fn compute(cfg: &Config, chips: &[MetricChip], floating: bool, explicit_h_dip: Option<f32>) -> Self {
-        let fs = cfg.font_size.clamp(8.5, 16.0);
+        let fs = if cfg.font_size.is_finite() {
+            cfg.font_size.clamp(8.5, 16.0)
+        } else {
+            10.5
+        };
         let inline = cfg.layout == MeterLayout::Inline;
         let effective_chips: &[MetricChip] = if chips.is_empty() { &[MetricChip::Net] } else { chips };
         let n = effective_chips.len();

@@ -58,6 +58,7 @@ pub struct RaycastHud {
     inspect: Option<PaletteInspect>,
     pending_kill: Option<PendingKill>,
     pending_focus: bool,
+    kill_busy: bool,
     elevated_action_active: bool,
     icon_cache: Rc<RefCell<AppIconCache>>,
     status_msg: Option<String>,
@@ -98,6 +99,7 @@ impl RaycastHud {
             inspect: None,
             pending_kill: None,
             pending_focus: false,
+            kill_busy: false,
             elevated_action_active: false,
             icon_cache: Rc::new(RefCell::new(AppIconCache::default())),
             status_msg: None,
@@ -148,6 +150,15 @@ impl RaycastHud {
                 if let Some(svcs) = svcs {
                     this.svcs = svcs;
                 }
+                if let Some(pk) = &this.pending_kill {
+                    let alive = match pk {
+                        PendingKill::Process { pid, .. } => this.procs.iter().any(|p| p.pid == *pid),
+                        PendingKill::AllByName(name) => this.procs.iter().any(|p| p.name.eq_ignore_ascii_case(name)),
+                    };
+                    if !alive {
+                        this.pending_kill = None;
+                    }
+                }
                 cx.notify();
             });
         }).detach();
@@ -183,6 +194,7 @@ impl RaycastHud {
         if self.closing {
             return;
         }
+        self.pending_kill = None;
         self.closing = true;
         if !self.cfg.animations { window.remove_window(); return; }
         self.kick_anim(window, cx);
@@ -257,6 +269,9 @@ impl RaycastHud {
     }
 
     fn execute(&mut self, act: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(&act, PaletteAction::KillAllByName(_)) {
+            self.pending_kill = None;
+        }
         match act {
             PaletteAction::Error(m) => {
                 self.status_msg=Some(m);
@@ -457,6 +472,9 @@ impl RaycastHud {
                 }
             }
             PaletteAction::ToggleEtwService => {
+                if self.elevated_action_active {
+                    return;
+                }
                 self.elevated_action_active = true;
                 cx.spawn(async move |view, cx| {
                     let res = cx.background_spawn(async move {
@@ -479,6 +497,7 @@ impl RaycastHud {
                             Ok(m) => {
                                 this.status_msg = Some(m.into());
                                 this.status_is_err = false;
+                                this.refresh_lists_async(true, cx);
                             }
                             Err(e) => {
                                 this.status_msg = Some(e);
@@ -505,7 +524,8 @@ impl RaycastHud {
                 };
                 self.cfg = cfg.clone();
                 theme_engine::apply_theme(cfg.theme, cfg.custom_theme, Some(window), cx);
-                self.status_msg = Some(format!("Theme switched to {:?}", cfg.theme));
+                let theme_name = theme_engine::theme_swatch_for(cfg.theme, cfg.custom_theme).name;
+                self.status_msg = Some(format!("Theme switched to {theme_name}"));
                 self.status_is_err = false;
                 self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
             }
@@ -600,7 +620,12 @@ impl RaycastHud {
                     }
                 };
                 self.cfg = cfg.clone();
-                self.status_msg = Some(format!("Pill grouping set to {:?}", cfg.pill_grouping));
+                let label = if cfg.pill_grouping == omnimeter_core::config::PillGrouping::Separate {
+                    "Separate"
+                } else {
+                    "Unified"
+                };
+                self.status_msg = Some(format!("Pill grouping set to {label}"));
                 self.status_is_err = false;
                 self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
             }
@@ -668,6 +693,10 @@ impl RaycastHud {
     }
 
     fn confirm_pending_kill(&mut self, target: PendingKill, cx: &mut Context<Self>) {
+        if self.kill_busy {
+            return;
+        }
+        self.kill_busy = true;
         self.pending_kill = None;
         self.status_is_err = false;
         cx.spawn(async move |view, cx| {
@@ -680,6 +709,7 @@ impl RaycastHud {
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
+                this.kill_busy = false;
                 match res {
                     Ok(msg) => {
                         this.status_msg = Some(msg);
@@ -880,6 +910,12 @@ impl Render for RaycastHud {
             }))
             .on_action(cx.listener(|this, _: &crate::SwitchTab8, window, cx| {
                 this.execute(PaletteAction::Navigate(StudioPage::ScreenTime), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchTab9, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Guide), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenGuide, window, cx| {
+                this.execute(PaletteAction::Navigate(StudioPage::Guide), window, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::FocusSearch, window, cx| {
                 this.execute(PaletteAction::Navigate(StudioPage::Activity), window, cx);

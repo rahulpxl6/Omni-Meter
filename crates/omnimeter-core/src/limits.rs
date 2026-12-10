@@ -40,6 +40,7 @@ fn with_day(year: i32, month: u32, day: u32) -> NaiveDate {
 }
 
 pub fn month_start(d: NaiveDate, start_day: u32) -> NaiveDate {
+    let start_day = start_day.clamp(1, 28);
     if d.day() >= start_day {
         with_day(d.year(), d.month(), start_day)
     } else if d.month() == 1 {
@@ -50,6 +51,7 @@ pub fn month_start(d: NaiveDate, start_day: u32) -> NaiveDate {
 }
 
 pub fn next_start(period: Period, d: NaiveDate, start_day: u32) -> NaiveDate {
+    let start_day = start_day.clamp(1, 28);
     match period {
         Period::Day => d + Duration::days(1),
         Period::Week => week_start(d) + Duration::days(7),
@@ -95,7 +97,7 @@ pub fn limit_text_with_unit(bytes: u64, decimal_gb: bool) -> String {
 }
 
 pub fn counted(cfg: &Limits, (rx, tx): (u64, u64)) -> u64 {
-    if cfg.download_only { rx } else { rx + tx }
+    if cfg.download_only { rx } else { rx.saturating_add(tx) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

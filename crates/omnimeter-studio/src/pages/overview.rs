@@ -628,6 +628,11 @@ impl OmniStudio {
                         }
                         cx.notify();
                     }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if this.live_drag_anchor.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         TelemetryAreaChart::new("ov-net-chart", view_data.clone(), |d: &ChartPoint| d.t.clone().into())
                             .interactive(!self.palette_open && self.palette_t <= 0.01)
@@ -765,6 +770,13 @@ impl OmniStudio {
                         if anchor.abs_diff(abs_ix) >= 3 {
                             this.live_scrub_range = Some((anchor.min(abs_ix), anchor.max(abs_ix)));
                             this.live_crosshair_ix = None;
+                        } else {
+                            this.pin_chart_index(abs_ix);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if this.live_drag_anchor.take().is_some() {
                             cx.notify();
                         }
                     }))

@@ -23,6 +23,7 @@ use omnimeter_core::config::AppCategory;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
@@ -404,7 +405,8 @@ fn pick_save_path(
         }];
         let _ = base.SetFileTypes(&filters);
         let _ = base.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT);
-        if base.Show(None).is_err() {
+        let owner = GetActiveWindow();
+        if base.Show(owner).is_err() {
             return None;
         }
         let item = base.GetResult().ok()?;
@@ -463,7 +465,8 @@ pub(super) fn pick_open_restore_path() -> Option<PathBuf> {
         ];
         let _ = base.SetFileTypes(&filters);
         let _ = base.SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
-        if base.Show(None).is_err() {
+        let owner = GetActiveWindow();
+        if base.Show(owner).is_err() {
             return None;
         }
         let item = base.GetResult().ok()?;

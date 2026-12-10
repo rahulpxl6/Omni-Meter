@@ -83,19 +83,50 @@ fn next_monthly_reset_label(month_starts: u32) -> String {
 }
 
 impl OmniStudio {
-    pub(crate) fn refresh_quota_usage(&mut self) {
+    pub(crate) fn refresh_quota_usage(&mut self, cx: &mut Context<Self>) {
         self.quota_checked = Some(std::time::Instant::now());
-        self.quota_usage.clear();
-        let limits = &self.cfg.limits;
-        if !(limits.daily.on || limits.weekly.on || limits.monthly.on) { return; }
-        if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
-            let d = Local::now().date_naive();
-            let day_k = tsdb::day_key(d);
-            let today = tsdb::day_totals(&db, &day_k);
-            let week = tsdb::sum_days(&db, &tsdb::day_key(limits::week_start(d)), &day_k);
-            let month = tsdb::sum_days(&db, &tsdb::day_key(limits::month_start(d, self.cfg.limits.month_starts)), &day_k);
-            self.quota_usage = limits::usages(&self.cfg.limits, d, today, (week.0 + today.0, week.1 + today.1), (month.0 + today.0, month.1 + today.1));
+        if !(self.cfg.limits.daily.on || self.cfg.limits.weekly.on || self.cfg.limits.monthly.on) {
+            self.quota_usage.clear();
+            return;
         }
+        if self.quota_busy {
+            return;
+        }
+        self.quota_busy = true;
+        let limits_cfg = self.cfg.limits.clone();
+        cx.spawn(async move |view, cx| {
+            let usage = cx
+                .background_spawn(async move {
+                    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+                        return None;
+                    };
+                    let d = Local::now().date_naive();
+                    let day_k = tsdb::day_key(d);
+                    let today = tsdb::day_totals(&db, &day_k);
+                    let week = tsdb::sum_days(&db, &tsdb::day_key(limits::week_start(d)), &day_k);
+                    let month = tsdb::sum_days(
+                        &db,
+                        &tsdb::day_key(limits::month_start(d, limits_cfg.month_starts)),
+                        &day_k,
+                    );
+                    Some(limits::usages(
+                        &limits_cfg,
+                        d,
+                        today,
+                        (week.0 + today.0, week.1 + today.1),
+                        (month.0 + today.0, month.1 + today.1),
+                    ))
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.quota_busy = false;
+                if let Some(usage) = usage {
+                    this.quota_usage = usage;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn render_settings(&self, vw: f32, cx: &Context<Self>) -> impl IntoElement {
@@ -148,7 +179,7 @@ impl OmniStudio {
                                 this.confirm_clear_history = false;
                                 this.confirm_reset_defaults = false;
                                 if section == SettingsSection::Quotas {
-                                    this.refresh_quota_usage();
+                                    this.refresh_quota_usage(cx);
                                 }
                                 if section == SettingsSection::Monitoring && !this.alert_events_loaded {
                                     this.load_alert_events_async(cx);
@@ -682,12 +713,33 @@ impl OmniStudio {
                                             .icon(IconName::Bell)
                                             .label("Test Alert")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let reply = control::send_command(&ControlCommand::TestAlert);
-                                                this.status_is_err = reply.is_err();
-                                                this.status_toast = Some(match reply {
-                                                    Ok(_) => "Dispatched Windows test toast alert".into(),
-                                                    Err(e) => e,
-                                                });
+                                                this.status_is_err = false;
+                                                this.status_toast = Some("Dispatching Windows test toast alert…".into());
+                                                cx.spawn(async move |view, cx| {
+                                                    let res = cx
+                                                        .background_spawn(async {
+                                                            control::send_command(&ControlCommand::TestAlert)
+                                                        })
+                                                        .await;
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        match res {
+                                                            Ok(reply) if reply.ok => {
+                                                                this.status_is_err = false;
+                                                                this.status_toast = Some("Dispatched Windows test toast alert".into());
+                                                            }
+                                                            Ok(reply) => {
+                                                                this.status_is_err = true;
+                                                                this.status_toast = Some(reply.message);
+                                                            }
+                                                            Err(e) => {
+                                                                this.status_is_err = true;
+                                                                this.status_toast = Some(e);
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
                                                 cx.notify();
                                             })),
                                     )
@@ -1252,7 +1304,8 @@ impl OmniStudio {
                                     .when_some(self.update_release_url.clone(), |row, url| {
                                         row.child(
                                             Button::new("open-release-btn")
-                                                .primary()
+                                                .when(self.update_is_available, |b| b.primary())
+                                                .when(!self.update_is_available, |b| b.outline())
                                                 .small()
                                                 .icon(IconName::ArrowUpRight)
                                                 .label("Open Release")
@@ -1613,6 +1666,8 @@ impl OmniStudio {
                                                     this.ping_error = None;
                                                     this.save_and_apply(window, cx);
                                                     this.pending_ping_sync = true;
+                                                    this.pending_repo_sync = true;
+                                                    this.pending_trace_sync = true;
                                                     this.status_is_err = false;
                                                     this.status_toast = Some("Preferences reset to defaults (History database preserved)".into());
                                                     cx.notify();
@@ -1634,6 +1689,7 @@ impl OmniStudio {
                                             Button::new("clear-hist-ask")
                                                 .outline()
                                                 .small()
+                                                .disabled(self.maintenance_busy)
                                                 .icon(IconName::Trash)
                                                 .label("Clear History")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1648,9 +1704,14 @@ impl OmniStudio {
                                             Button::new("clear-hist-confirm")
                                                 .danger()
                                                 .small()
+                                                .disabled(self.maintenance_busy)
                                                 .label("Confirm Delete All History")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.maintenance_busy {
+                                                        return;
+                                                    }
                                                     this.confirm_clear_history = false;
+                                                    this.maintenance_busy = true;
                                                     this.status_is_err = false;
                                                     this.status_toast = Some("Clearing traffic and Screen Time history...".into());
                                                     cx.spawn(async move |view, cx| {
@@ -1658,8 +1719,31 @@ impl OmniStudio {
                                                             .background_spawn(async { clear_saved_history(false) })
                                                             .await;
                                                         let _ = view.update(cx, |this, cx| {
+                                                            this.maintenance_busy = false;
                                                             match res {
                                                                 Ok(()) => {
+                                                                    this.hist_rows.clear();
+                                                                    this.hist_apps.clear();
+                                                                    this.hist_hour_apps.clear();
+                                                                    this.hist_pinned_hour = None;
+                                                                    this.hist_selected_app = None;
+                                                                    this.hist_app_series.clear();
+                                                                    this.history_day_total = None;
+                                                                    this.history_loaded_period = None;
+                                                                    this.captured_period_bytes = 0;
+                                                                    this.st_rows.clear();
+                                                                    this.st_apps.clear();
+                                                                    this.st_contexts.clear();
+                                                                    this.st_today_apps.clear();
+                                                                    this.st_today_contexts.clear();
+                                                                    this.st_hour_apps.clear();
+                                                                    this.st_hour_contexts.clear();
+                                                                    this.st_pinned_hour = None;
+                                                                    this.st_selected_app = None;
+                                                                    this.st_selected_context = None;
+                                                                    this.st_app_series.clear();
+                                                                    this.st_day_total = tsdb::FocusDayTotals::default();
+                                                                    this.screen_loaded_period = None;
                                                                     this.reload_history_async(cx);
                                                                     this.reload_screentime_async(cx);
                                                                     this.status_is_err = false;

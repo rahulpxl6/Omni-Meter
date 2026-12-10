@@ -206,14 +206,17 @@ impl Agent {
         );
         batch.apps = self.wellbeing.pending_apps.drain().map(|(_, v)| v).collect();
         batch.contexts = self.wellbeing.pending_contexts.drain().map(|(_, v)| v).collect();
-        let _ = self.writer.send(WriteMsg::Focus(batch));
+        self.enqueue_write(WriteMsg::Focus(batch));
     }
 
     pub(crate) fn account_wellbeing_demo(&mut self, desktop: &omnimeter_sensors::wellbeing::DesktopActivitySnapshot) {
         let fg = &desktop.foreground;
         let now_inst = Instant::now();
-        let dt = now_inst.saturating_duration_since(self.wellbeing.last_tick_at).as_secs().clamp(1, 5);
-        self.wellbeing.last_tick_at = now_inst;
+        let elapsed_secs = now_inst.saturating_duration_since(self.wellbeing.last_tick_at).as_secs();
+        let dt = elapsed_secs.min(5);
+        if elapsed_secs > 0 {
+            self.wellbeing.last_tick_at = now_inst;
+        }
         if self.cfg.wellbeing.enabled && !self.cfg.wellbeing.paused && !fg.app_key.is_empty() {
             self.wellbeing.today_active_secs = self.wellbeing.today_active_secs.saturating_add(dt);
             self.wellbeing.today_visible_secs = self.wellbeing.today_visible_secs.saturating_add(dt);
@@ -488,8 +491,11 @@ impl Agent {
         let hour = local_hour_start(now_dt);
         let day = now_dt.format("%Y-%m-%d").to_string();
         let now_inst = Instant::now();
-        let dt = now_inst.saturating_duration_since(self.wellbeing.last_tick_at).as_secs().clamp(1, 5);
-        self.wellbeing.last_tick_at = now_inst;
+        let elapsed_secs = now_inst.saturating_duration_since(self.wellbeing.last_tick_at).as_secs();
+        let dt = elapsed_secs.min(5);
+        if elapsed_secs > 0 {
+            self.wellbeing.last_tick_at = now_inst;
+        }
 
         if self.wellbeing.day != day || self.wellbeing.pending_focus.hour != hour {
             self.flush_wellbeing();
@@ -505,6 +511,9 @@ impl Agent {
             self.wellbeing.today_switches = 0;
             self.wellbeing.longest_streak_secs = 0;
             self.wellbeing.app_today_secs.clear();
+            self.wellbeing.current_app_key.clear();
+            self.wellbeing.current_app_name.clear();
+            self.wellbeing.current_context.clear();
             self.wellbeing.current_session_secs = 0;
             self.wellbeing.live_windows.clear();
             self.wellbeing.window_state_since.clear();

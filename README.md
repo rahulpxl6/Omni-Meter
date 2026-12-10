@@ -6,7 +6,7 @@
 
 **Live Windows 11 system telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.0.5-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.2.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
@@ -182,10 +182,10 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download **`OmniMeter-Setup-2.0.5.exe`** (`17,006,054 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.0.5`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.5) (`Windows 11 x64`).
+Download **`OmniMeter-Setup-2.2.0.exe`** (`17,052,905 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.2.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.2.0) (`Windows 11 x64`).
 
 ```text
-SHA-256: 7118BBC56B378A8E54EC213F0269FC6771E47F9979041DAE1B88B0B3EF46D51A
+SHA-256: 5FAB31566C6A7039F1F052C518DA8208009BEAFA5532395CCD415CC00DF2ECFF
 ```
 
 - Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`) for kernel-level per-app network, disk I/O, and DXGI `Present/s` capture.

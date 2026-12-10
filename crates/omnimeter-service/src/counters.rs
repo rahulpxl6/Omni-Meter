@@ -289,12 +289,7 @@ impl Counters {
                     self.learn_names(pid);
                 }
                 let created = self.procs.get(&pid).map_or(0, |p| p.created);
-                let luid = self
-                    .flows
-                    .keys()
-                    .find(|&&(fp, fc, _)| fp == pid && fc == created)
-                    .map_or(0, |&(_, _, luid)| luid);
-                let f = self.flows.entry((pid, created, luid)).or_default();
+                let f = self.flows.entry((pid, created, 0)).or_default();
                 f.present_count = f.present_count.saturating_add(1);
                 if f.last_present_ts_us > 0 && timestamp_us > f.last_present_ts_us {
                     let delta = (timestamp_us - f.last_present_ts_us).min(2_000_000) as u32;
@@ -336,13 +331,8 @@ impl Counters {
     }
 
     fn learn_names(&mut self, pid: u32) {
+        let _ = pid;
         if self.names_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-            self.procs.entry(pid).or_insert(Proc {
-                created: 0,
-                session: u32::MAX,
-                image: String::new(),
-                ended: None,
-            });
             return;
         }
         self.names_checked = Some(Instant::now());
@@ -350,15 +340,19 @@ impl Counters {
             let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
             let mut count = 0u32;
             if WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count).is_ok() {
-                for p in std::slice::from_raw_parts(info, count as usize) {
-                    self.procs.entry(p.ProcessId).or_insert_with(|| Proc {
-                        created: 0,
-                        session: p.SessionId,
-                        image: p.pProcessName.to_string().unwrap_or_default(),
-                        ended: None,
-                    });
+                if !info.is_null() && count > 0 {
+                    for p in std::slice::from_raw_parts(info, count as usize) {
+                        self.procs.entry(p.ProcessId).or_insert_with(|| Proc {
+                            created: 0,
+                            session: p.SessionId,
+                            image: p.pProcessName.to_string().unwrap_or_default(),
+                            ended: None,
+                        });
+                    }
                 }
-                WTSFreeMemory(info as *mut _);
+                if !info.is_null() {
+                    WTSFreeMemory(info as *mut _);
+                }
             }
         }
     }
@@ -412,8 +406,14 @@ impl Counters {
                 None => {}
             }
         }
-        let ac = self.adapter_internet.len().min(ADAPTER_CAPACITY);
-        for (slot, (&luid, &internet)) in table.adapters[..ac].iter_mut().zip(&self.adapter_internet) {
+        let mut adapter_list: Vec<(u64, ByteCounters)> =
+            self.adapter_internet.iter().map(|(&l, &c)| (l, c)).collect();
+        if adapter_list.len() > ADAPTER_CAPACITY {
+            adapter_list.sort_by_key(|&(_, c)| std::cmp::Reverse(c.rx.saturating_add(c.tx)));
+            adapter_list.truncate(ADAPTER_CAPACITY);
+        }
+        let ac = adapter_list.len();
+        for (slot, (luid, internet)) in table.adapters[..ac].iter_mut().zip(adapter_list) {
             *slot = AdapterCounters { luid, internet };
         }
         table.header.error = u32::from(!health.active.load(Ordering::Acquire));
@@ -455,11 +455,7 @@ impl Publisher {
             let handle = handle.map_err(|e| format!("shared table failed: {e}"))?;
             let mapping = ServiceMapping::map(handle, FILE_MAP_ALL_ACCESS, size)
                 .ok_or_else(|| "mapping view failed".to_owned())?;
-            drop(guard);
-            let p = Self { mapping, lock };
-            let lock = &p.lock;
-            let _guard = lock.acquire().ok_or("Telemetry lock timed out")?;
-            let t = &mut *p.mapping.ptr::<ServiceTable>();
+            let t = &mut *mapping.ptr::<ServiceTable>();
             let h = &mut t.header;
             let writing = h.seq.fetch_or(1, Ordering::AcqRel) | 1;
             fence(Ordering::Release);
@@ -474,8 +470,8 @@ impl Publisher {
             h.error_text[0] = 0;
             h.magic = SERVICE_MAGIC;
             h.seq.store(writing.wrapping_add(1), Ordering::Release);
-            drop(_guard);
-            Ok(p)
+            drop(guard);
+            Ok(Self { mapping, lock })
         }
     }
 }

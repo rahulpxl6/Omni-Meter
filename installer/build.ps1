@@ -10,6 +10,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+$origLocation = Get-Location
+$origPath = $env:PATH
+$origFxc = $env:GPUI_FXC_PATH
+$origBuildDir = $env:CARGO_BUILD_BUILD_DIR
+
+try {
 Set-Location $root
 $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $binaryDir = Join-Path $targetPath "release"
@@ -24,7 +30,12 @@ if ((Test-Path "$sdkBin\fxc.exe") -and ($env:PATH -notlike "*$sdkBin*")) {
     $env:GPUI_FXC_PATH = "$sdkBin\fxc.exe"
 }
 
-$version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$cargoRaw = Get-Content -Raw -Path (Join-Path $root "Cargo.toml")
+$pkgMatch = [regex]::Match($cargoRaw, '\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::Multiline)
+if (-not $pkgMatch.Success) {
+    throw "Could not parse [workspace.package] version from Cargo.toml"
+}
+$version = $pkgMatch.Groups[1].Value
 Write-Host "Building OmniMeter $version"
 
 $shouldSign = (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) -or (-not [string]::IsNullOrWhiteSpace($PfxPath))
@@ -133,7 +144,17 @@ if ($iscc) {
     } else {
         Write-Host "Setup built without Authenticode signing."
     }
+    $hash = (Get-FileHash -Path $setupOut -Algorithm SHA256).Hash
+    $shaPath = "$setupOut.sha256"
+    "$hash *OmniMeter-Setup-$version.exe" | Set-Content -Encoding ascii -Path $shaPath
+    Write-Host "SHA256: $hash"
     Write-Host "Done: installer\Output\OmniMeter-Setup-$version.exe"
 } else {
     Write-Host "Inno Setup 6 not found; release binaries built in $binaryDir\"
+}
+} finally {
+    Set-Location $origLocation
+    $env:PATH = $origPath
+    $env:GPUI_FXC_PATH = $origFxc
+    $env:CARGO_BUILD_BUILD_DIR = $origBuildDir
 }

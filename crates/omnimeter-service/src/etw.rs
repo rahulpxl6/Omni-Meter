@@ -28,8 +28,10 @@ struct NetLayout {
     remote: (usize, usize),
 }
 
+type NetLayoutMap = HashMap<(u16, u8, u8, u8), Option<NetLayout>>;
+
 thread_local! {
-    static NET_LAYOUTS: RefCell<HashMap<(u16, u8), Option<NetLayout>>> = RefCell::new(HashMap::new());
+    static NET_LAYOUTS: RefCell<NetLayoutMap> = RefCell::new(HashMap::new());
 }
 
 pub struct Shared {
@@ -244,10 +246,15 @@ fn read_u32(data: &[u8], at: usize) -> Option<u32> {
 
 unsafe fn network_event(shared: &Shared, rec: &EVENT_RECORD) {
     let d = &rec.EventHeader.EventDescriptor;
+    let pointer = if rec.EventHeader.Flags as u32 & EVENT_HEADER_FLAG_64_BIT_HEADER != 0 {
+        8u8
+    } else {
+        4u8
+    };
     let layout = NET_LAYOUTS.with(|cell| {
         let mut layouts = cell.borrow_mut();
         *layouts
-            .entry((d.Id, d.Version))
+            .entry((d.Id, d.Version, d.Opcode, pointer))
             .or_insert_with(|| network_layout(rec))
     });
     let Some(l) = layout else { return };
@@ -286,11 +293,20 @@ fn direction(opcode: u8) -> Option<bool> {
 
 unsafe fn network_layout(rec: &EVENT_RECORD) -> Option<NetLayout> {
     let info = event_info(rec)?;
+    let byte_len = info.len() * std::mem::size_of::<u64>();
+    if byte_len < std::mem::size_of::<TRACE_EVENT_INFO>() {
+        return None;
+    }
     let base = info.as_ptr() as *const u8;
     let ti = &*(base as *const TRACE_EVENT_INFO);
     let received = direction(rec.EventHeader.EventDescriptor.Opcode)?;
     let pointer = if rec.EventHeader.Flags as u32 & EVENT_HEADER_FLAG_64_BIT_HEADER != 0 { 8 } else { 4 };
-    let props = std::slice::from_raw_parts(ti.EventPropertyInfoArray.as_ptr(), ti.TopLevelPropertyCount as usize);
+    let array_off = ti.EventPropertyInfoArray.as_ptr() as usize - base as usize;
+    let max_props = byte_len
+        .saturating_sub(array_off)
+        / std::mem::size_of::<EVENT_PROPERTY_INFO>();
+    let prop_count = (ti.TopLevelPropertyCount as usize).min(max_props);
+    let props = std::slice::from_raw_parts(ti.EventPropertyInfoArray.as_ptr(), prop_count);
     let (mut pid, mut size, mut saddr, mut daddr) = (None, None, None, None);
     let mut at = 0usize;
     for p in props {
@@ -313,7 +329,7 @@ unsafe fn network_layout(rec: &EVENT_RECORD) -> Option<NetLayout> {
         } else {
             1
         };
-        match wide_at(base, p.NameOffset).as_str() {
+        match wide_at(base, byte_len, p.NameOffset).as_str() {
             "PID" => pid = Some(at),
             "size" => size = Some(at),
             "saddr" => saddr = Some((at, len)),
@@ -341,13 +357,16 @@ unsafe fn event_info(rec: &EVENT_RECORD) -> Option<Vec<u64>> {
         .then_some(buf)
 }
 
-unsafe fn wide_at(base: *const u8, offset: u32) -> String {
-    if offset == 0 {
+unsafe fn wide_at(base: *const u8, byte_len: usize, offset: u32) -> String {
+    let off = offset as usize;
+    if off == 0 || off + 2 > byte_len {
         return String::new();
     }
-    let p = base.add(offset as usize) as *const u16;
+    let max_u16 = (byte_len - off) / 2;
+    let p = base.add(off) as *const u16;
     let mut n = 0;
-    while *p.add(n) != 0 && n < 512 {
+    let limit = max_u16.min(512);
+    while n < limit && *p.add(n) != 0 {
         n += 1;
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(p, n))

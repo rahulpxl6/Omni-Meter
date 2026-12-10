@@ -24,12 +24,18 @@ impl OmniStudio {
             let _ = view.update(cx, |this, cx| {
                 this.icon_cache.borrow_mut().set_running_paths(paths);
                 cx.notify();
+                if std::mem::take(&mut this.proc_refresh_pending) {
+                    this.refresh_activity_snapshot(cx);
+                }
             });
         }).detach();
     }
 
     pub(crate) fn refresh_activity_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some(mut monitor) = self.proc_mon.take() else { return; };
+        let Some(mut monitor) = self.proc_mon.take() else {
+            self.proc_refresh_pending = true;
+            return;
+        };
         let capture_live = self.snap.is_fresh()
             && self.snap.apps_state == omnimeter_ipc::shm::AppsServiceState::Counting
             && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds;
@@ -158,6 +164,9 @@ impl OmniStudio {
                     }
                 });
                 cx.notify();
+                if std::mem::take(&mut this.proc_refresh_pending) {
+                    this.refresh_activity_snapshot(cx);
+                }
             });
         }).detach();
     }
@@ -221,9 +230,11 @@ impl OmniStudio {
 
     pub(crate) fn reload_history_async(&mut self, cx: &mut Context<Self>) {
         if self.history_busy {
+            self.history_reload_pending = true;
             return;
         }
         self.history_busy = true;
+        self.history_reload_pending = false;
         let scale = self.hist_scale;
         let anchor = self.hist_anchor;
         let pinned_hour = (scale == HistScale::Day).then_some(self.hist_pinned_hour).flatten();
@@ -235,7 +246,7 @@ impl OmniStudio {
                 .background_spawn(async move {
                     let today_key_s = tsdb::day_key(Local::now().date_naive());
                     let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-                        return (None, Vec::new(), Vec::new(), 0, (today_key_s, 0, 0), None, None, HashMap::new());
+                        return None;
                     };
                     let today_db = tsdb::day_totals(&db, &today_key_s);
                     let day_total = if scale == HistScale::Day {
@@ -277,15 +288,23 @@ impl OmniStudio {
                     let hour_apps = pinned_hour.map(|hr| query_hour_apps_from_conn(&db, anchor, hr, exclude_lan));
                     let app_series = selected_app_key.as_deref().map(|key| tsdb::app_history_series(&db, key, 30));
                     let focus_map = load_today_app_focus_map();
-                    (day_total, rows, apps, captured, (today_key_s, today_db.0, today_db.1), hour_apps, app_series, focus_map)
+                    Some((day_total, rows, apps, captured, (today_key_s, today_db.0, today_db.1), hour_apps, app_series, focus_map))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.history_busy = false;
-                if this.hist_scale != scale || this.hist_anchor != anchor {
+                if this.hist_scale != scale || this.hist_anchor != anchor || std::mem::take(&mut this.history_reload_pending) {
                     this.reload_history_async(cx);
                     return;
                 }
+                let Some(res) = res else {
+                    if this.history_loaded_period.is_none() {
+                        this.status_is_err = true;
+                        this.status_toast = Some("History database is temporarily locked or unavailable".into());
+                    }
+                    cx.notify();
+                    return;
+                };
                 this.history_loaded_period = Some((scale, anchor));
                 this.history_day_total = res.0;
                 this.hist_rows = res.1;
@@ -311,12 +330,18 @@ impl OmniStudio {
     }
 
     pub(crate) fn on_screentime_bar_click(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.st_rows.get(ix).cloned() else {
+        let Some(key) = self
+            .st_bar_keys
+            .borrow()
+            .get(ix)
+            .cloned()
+            .or_else(|| self.st_rows.get(ix).map(|r| r.key.clone()))
+        else {
             return;
         };
         match self.st_scale {
             HistScale::Day => {
-                let tail = row.key.split_whitespace().last().unwrap_or(&row.key);
+                let tail = key.split_whitespace().last().unwrap_or(&key);
                 if let Ok(hr) = tail.parse::<u32>() {
                     if self.st_pinned_hour == Some(hr) {
                         self.st_pinned_hour = None;
@@ -333,7 +358,7 @@ impl OmniStudio {
                 }
             }
             HistScale::Month => {
-                if let Ok(d) = NaiveDate::parse_from_str(&row.key, "%Y-%m-%d") {
+                if let Ok(d) = NaiveDate::parse_from_str(&key, "%Y-%m-%d") {
                     self.st_anchor = d;
                     self.st_scale = HistScale::Day;
                     self.st_pinned_hour = None;
@@ -345,7 +370,7 @@ impl OmniStudio {
                 }
             }
             HistScale::Year => {
-                if let Ok(d) = NaiveDate::parse_from_str(&format!("{}-01", row.key), "%Y-%m-%d") {
+                if let Ok(d) = NaiveDate::parse_from_str(&format!("{key}-01"), "%Y-%m-%d") {
                     self.st_anchor = d;
                     self.st_scale = HistScale::Month;
                     self.st_pinned_hour = None;
@@ -357,7 +382,7 @@ impl OmniStudio {
                 }
             }
             HistScale::All => {
-                if let Ok(yr) = row.key.trim().parse::<i32>() {
+                if let Ok(yr) = key.trim().parse::<i32>() {
                     if let Some(d) = NaiveDate::from_ymd_opt(yr, 1, 1) {
                         self.st_anchor = d;
                         self.st_scale = HistScale::Year;
@@ -450,6 +475,12 @@ impl OmniStudio {
     }
 
     pub(crate) fn send_wellbeing_control(&mut self, cmd: ControlCommand, toast: String, cx: &mut Context<Self>) {
+        let prev_focus = (
+            self.snap.screen.focus_active,
+            self.snap.screen.focus_total_secs,
+            self.snap.screen.focus_remaining_secs,
+        );
+        let prev_paused = (self.cfg.wellbeing.paused, self.snap.screen.tracking_paused);
         match &cmd {
             ControlCommand::StartFocus { minutes } => {
                 self.snap.screen.focus_active = true;
@@ -467,19 +498,41 @@ impl OmniStudio {
             _ => {}
         }
         cx.notify();
+        let cmd_kind = match &cmd {
+            ControlCommand::StartFocus { .. } | ControlCommand::StopFocus => 1u8,
+            ControlCommand::ToggleScreenTracking => 2u8,
+            _ => 0u8,
+        };
         cx.spawn(async move |this, cx| {
             let res = cx.background_spawn(async move { control::send_command(&cmd) }).await;
             let _ = this.update(cx, |this, cx| {
+                let rollback = |this: &mut Self| match cmd_kind {
+                    1 => {
+                        this.snap.screen.focus_active = prev_focus.0;
+                        this.snap.screen.focus_total_secs = prev_focus.1;
+                        this.snap.screen.focus_remaining_secs = prev_focus.2;
+                    }
+                    2 => {
+                        this.cfg.wellbeing.paused = prev_paused.0;
+                        this.snap.screen.tracking_paused = prev_paused.1;
+                    }
+                    _ => {}
+                };
                 match res {
                     Ok(reply) if reply.ok => {
+                        if cmd_kind == 2 {
+                            this.saved_cfg.wellbeing.paused = this.cfg.wellbeing.paused;
+                        }
                         this.status_is_err = false;
                         this.status_toast = Some(toast);
                     }
                     Ok(reply) => {
+                        rollback(this);
                         this.status_is_err = true;
                         this.status_toast = Some(reply.message);
                     }
                     Err(e) => {
+                        rollback(this);
                         this.status_is_err = true;
                         this.status_toast = Some(format!("Agent command failed: {e}"));
                     }
@@ -567,9 +620,11 @@ impl OmniStudio {
 
     pub(crate) fn reload_screentime_async(&mut self, cx: &mut Context<Self>) {
         if self.st_busy {
+            self.st_reload_pending = true;
             return;
         }
         self.st_busy = true;
+        self.st_reload_pending = false;
         let scale = self.st_scale;
         let anchor = self.st_anchor;
         let pinned_hour = (scale == HistScale::Day).then_some(self.st_pinned_hour).flatten();
@@ -580,15 +635,7 @@ impl OmniStudio {
                 .background_spawn(async move {
                     let today_key_s = tsdb::day_key(Local::now().date_naive());
                     let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-                        return (
-                            tsdb::FocusDayTotals::default(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            (today_key_s, 0, 0, 0, 0),
-                            None,
-                            None,
-                        );
+                        return None;
                     };
                     let today_db = tsdb::focus_day_totals(&db, &today_key_s);
                     let day_total = if scale == HistScale::Day {
@@ -617,6 +664,16 @@ impl OmniStudio {
                     };
                     let apps = tsdb::focus_apps_between(&db, &from, &to);
                     let contexts = tsdb::focus_contexts_between(&db, &from, &to);
+                    let today_apps = if scale == HistScale::Day && from == today_key_s {
+                        apps.clone()
+                    } else {
+                        tsdb::focus_apps_between(&db, &today_key_s, &today_key_s)
+                    };
+                    let today_contexts = if scale == HistScale::Day && from == today_key_s {
+                        contexts.clone()
+                    } else {
+                        tsdb::focus_contexts_between(&db, &today_key_s, &today_key_s)
+                    };
                     let hour_pair = pinned_hour.and_then(|hr| {
                         let (first_ts, last_ts) = local_hour_bounds(anchor, hr)?;
                         Some((
@@ -627,11 +684,13 @@ impl OmniStudio {
                     let app_series = selected_app_key
                         .as_deref()
                         .map(|key| tsdb::focus_app_history_series(&db, key, 30));
-                    (
+                    Some((
                         day_total,
                         rows,
                         apps,
                         contexts,
+                        today_apps,
+                        today_contexts,
                         (
                             today_key_s,
                             today_db.active_secs,
@@ -641,28 +700,38 @@ impl OmniStudio {
                         ),
                         hour_pair,
                         app_series,
-                    )
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.st_busy = false;
-                if this.st_scale != scale || this.st_anchor != anchor {
+                if this.st_scale != scale || this.st_anchor != anchor || std::mem::take(&mut this.st_reload_pending) {
                     this.reload_screentime_async(cx);
                     return;
                 }
+                let Some(res) = res else {
+                    if this.screen_loaded_period.is_none() {
+                        this.status_is_err = true;
+                        this.status_toast = Some("Screen Time database is temporarily locked or unavailable".into());
+                    }
+                    cx.notify();
+                    return;
+                };
                 this.screen_loaded_period = Some((scale, anchor));
                 this.st_day_total = res.0;
                 this.st_rows = res.1;
                 this.st_apps = res.2;
                 this.st_contexts = res.3;
-                this.st_db_today = res.4;
+                this.st_today_apps = res.4;
+                this.st_today_contexts = res.5;
+                this.st_db_today = res.6;
                 if let Some((hour_apps, hour_ctxs)) =
-                    res.5.filter(|_| this.st_pinned_hour == pinned_hour)
+                    res.7.filter(|_| this.st_pinned_hour == pinned_hour)
                 {
                     this.st_hour_apps = hour_apps;
                     this.st_hour_contexts = hour_ctxs;
                 }
-                if let Some(series) = res.6 {
+                if let Some(series) = res.8 {
                     if this.st_selected_app.as_ref().map(|(key, _)| key)
                         == selected_app_key_for_reply.as_ref()
                     {
@@ -846,7 +915,7 @@ impl OmniStudio {
             self.hist_pending_refresh_at = None;
             if self.page == StudioPage::History {
                 self.reload_history_async(cx);
-                self.refresh_quota_usage();
+                self.refresh_quota_usage(cx);
                 cx.notify();
             } else if self.page == StudioPage::ScreenTime {
                 self.reload_screentime_async(cx);
@@ -876,7 +945,7 @@ impl OmniStudio {
                 && matches!(self.page, StudioPage::Overview | StudioPage::History | StudioPage::Designer)))
             && self.quota_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
         {
-            self.refresh_quota_usage();
+            self.refresh_quota_usage(cx);
             cx.notify();
         }
         if self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Maintenance

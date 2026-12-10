@@ -194,46 +194,53 @@ impl ServiceReader {
         let Some(_guard) = self.lock.acquire() else {
             return false;
         };
-        let mut candidate = ServiceSnapshot::default();
-        let table = self.mapping.ptr::<ServiceTable>();
-        for _ in 0..64 {
-            unsafe {
-                let h = &(*table).header;
-                let s1 = h.seq.load(Ordering::Acquire);
-                if s1 % 2 == 1 {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                fence(Ordering::Acquire);
-                let fc = (std::ptr::read_volatile(&h.flow_count) as usize).min(SERVICE_CAPACITY);
-                let ac = (std::ptr::read_volatile(&h.adapter_count) as usize).min(ADAPTER_CAPACITY);
-                candidate.flows.clear();
-                for i in 0..fc {
-                    candidate
-                        .flows
-                        .push(std::ptr::read_volatile(&(*table).flows[i]));
-                }
-                candidate.adapters.clear();
-                for i in 0..ac {
-                    candidate
-                        .adapters
-                        .push(std::ptr::read_volatile(&(*table).adapters[i]));
-                }
-                candidate.version = std::ptr::read_volatile(&h.version);
-                candidate.generation = std::ptr::read_volatile(&h.generation);
-                candidate.updated_ms = std::ptr::read_volatile(&h.updated_ms);
-                candidate.events_lost = std::ptr::read_volatile(&h.events_lost);
-                candidate.error = std::ptr::read_volatile(&h.error);
-                candidate.counted = std::ptr::read_volatile(&h.counted);
-                candidate.error_text = get_wide(&std::ptr::read_volatile(&h.error_text));
-                fence(Ordering::Acquire);
-                if h.seq.load(Ordering::Acquire) == s1 {
-                    *out = candidate;
-                    return true;
+        std::thread_local! {
+            static SCRATCH: std::cell::RefCell<ServiceSnapshot> =
+                std::cell::RefCell::new(ServiceSnapshot::default());
+        }
+        SCRATCH.with(|cell| {
+            let mut candidate = cell.borrow_mut();
+            let table = self.mapping.ptr::<ServiceTable>();
+            for _ in 0..64 {
+                unsafe {
+                    let h = &(*table).header;
+                    let s1 = h.seq.load(Ordering::Acquire);
+                    if s1 % 2 == 1 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    fence(Ordering::Acquire);
+                    let fc = (std::ptr::read_volatile(&h.flow_count) as usize).min(SERVICE_CAPACITY);
+                    let ac =
+                        (std::ptr::read_volatile(&h.adapter_count) as usize).min(ADAPTER_CAPACITY);
+                    candidate.flows.clear();
+                    for i in 0..fc {
+                        candidate
+                            .flows
+                            .push(std::ptr::read_volatile(&(*table).flows[i]));
+                    }
+                    candidate.adapters.clear();
+                    for i in 0..ac {
+                        candidate
+                            .adapters
+                            .push(std::ptr::read_volatile(&(*table).adapters[i]));
+                    }
+                    candidate.version = std::ptr::read_volatile(&h.version);
+                    candidate.generation = std::ptr::read_volatile(&h.generation);
+                    candidate.updated_ms = std::ptr::read_volatile(&h.updated_ms);
+                    candidate.events_lost = std::ptr::read_volatile(&h.events_lost);
+                    candidate.error = std::ptr::read_volatile(&h.error);
+                    candidate.counted = std::ptr::read_volatile(&h.counted);
+                    candidate.error_text = get_wide(&std::ptr::read_volatile(&h.error_text));
+                    fence(Ordering::Acquire);
+                    if h.seq.load(Ordering::Acquire) == s1 {
+                        std::mem::swap(out, &mut *candidate);
+                        return true;
+                    }
                 }
             }
-        }
-        false
+            false
+        })
     }
 }
 

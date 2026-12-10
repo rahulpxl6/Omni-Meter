@@ -103,10 +103,10 @@ impl OmniStudio {
         let rtt_for_col = recent_rtt.map(|(ms, _)| ms).unwrap_or(latest.ping_ms);
         let ping_line_col = if !reply {
             cx.theme().muted_foreground
-        } else if ping_missed || rtt_for_col >= 50.0 && rtt_for_col < self.cfg.alerts.high_ping_ms {
-            cx.theme().yellow
         } else if rtt_for_col >= self.cfg.alerts.high_ping_ms {
             cx.theme().red
+        } else if ping_missed || rtt_for_col >= 50.0 {
+            cx.theme().yellow
         } else {
             cx.theme().green
         };

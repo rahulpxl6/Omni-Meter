@@ -24,7 +24,7 @@ use std::sync::{
     Arc, Mutex, mpsc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, PostMessageW},
@@ -55,6 +55,10 @@ struct HwSnapshot {
     thermal: omnimeter_sensors::thermal::ThermalReading,
     specs: SystemSpecs,
     oem_charge_limit_pct: u32,
+    gpu_at: Option<Instant>,
+    disk_at: Option<Instant>,
+    disk_temp_at: Option<Instant>,
+    package_at: Option<Instant>,
     gpu_timestamp_ms: i64,
     disk_timestamp_ms: i64,
     disk_temp_timestamp_ms: i64,
@@ -85,15 +89,26 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
             let package_reader = CpuPackageReader::new();
             let mut sys_specs = specs::collect_static_specs(&power.sample());
             let mut tick = 0u64;
+            let mut last_disk_temp_ts = 0i64;
+            let mut last_disk_temp_at: Option<Instant> = None;
 
             loop {
                 tick += 1;
                 let gpus = gpu.sample();
+                let gpu_at = Instant::now();
                 let gpu_ts = chrono::Utc::now().timestamp_millis();
                 let disks = disk.sample();
+                let disk_at = Some(Instant::now());
                 let disk_ts = chrono::Utc::now().timestamp_millis();
+                if disk.temperature_timestamp_ms > 0 && disk.temperature_timestamp_ms != last_disk_temp_ts {
+                    last_disk_temp_ts = disk.temperature_timestamp_ms;
+                    last_disk_temp_at = Some(Instant::now());
+                } else if last_disk_temp_at.is_none() && disks.iter().any(|d| d.temp_c > 0.0) {
+                    last_disk_temp_at = Some(Instant::now());
+                }
                 let pwr = power.sample();
                 let mut therm = thermal.sample(&gpu.aux_sensors(), &disks);
+                let thermal_at = Instant::now();
                 let thermal_ts = chrono::Utc::now().timestamp_millis();
 
                 let mut pkg_ts = if therm.cpu_temp_source == 1 || therm.cpu_power_source == 2 {
@@ -101,12 +116,22 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                 } else {
                     thermal_ts
                 };
+                let mut pkg_at = if therm.cpu_temp_source != 0 || therm.cpu_power_source != 0 {
+                    Some(if therm.cpu_temp_source == 1 || therm.cpu_power_source == 2 {
+                        gpu_at
+                    } else {
+                        thermal_at
+                    })
+                } else {
+                    None
+                };
                 let mut pkg_src = therm.cpu_temp_source;
                 let mut pkg_diag = therm.cpu_temp_diag;
                 if pkg_src == 0 {
                     if let Some((temp, observed, src)) = package_reader.latest_with_source() {
                         therm.cpu_temp_c = temp;
                         pkg_ts = observed;
+                        pkg_at = Some(Instant::now());
                         pkg_src = src;
                         pkg_diag = 0;
                     }
@@ -118,6 +143,7 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                         pwr_src = src;
                         if pkg_src == 0 {
                             pkg_ts = observed;
+                            pkg_at = Some(Instant::now());
                         }
                     }
                 }
@@ -136,6 +162,10 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                         thermal: therm,
                         specs: sys_specs.clone(),
                         oem_charge_limit_pct: oem_cap,
+                        gpu_at: Some(gpu_at),
+                        disk_at,
+                        disk_temp_at: last_disk_temp_at,
+                        package_at: pkg_at,
                         gpu_timestamp_ms: gpu_ts,
                         disk_timestamp_ms: disk_ts,
                         disk_temp_timestamp_ms: disk.temperature_timestamp_ms,
@@ -162,6 +192,7 @@ impl Sampler {
         probe_state: Arc<Mutex<probe::ProbeStatus>>,
         gateway_state: Arc<Mutex<String>>,
         throttled: Arc<AtomicBool>,
+        session_locked: Arc<AtomicBool>,
         demo: bool,
     ) -> Self {
         let window = hwnd.0 as isize;
@@ -181,6 +212,7 @@ impl Sampler {
                 while let Ok((cfg, refresh)) = queue.recv() {
                     tick += 1;
                     if refresh {
+                        net.reset_baselines();
                         net.force_refresh();
                         let _ = wake_hw.try_send(());
                     }
@@ -207,8 +239,10 @@ impl Sampler {
                         }
                     }
                     let mut cpu_r = cpu.sample();
+                    let cpu_at = Instant::now();
                     let cpu_timestamp_ms = chrono::Utc::now().timestamp_millis();
                     let mut mem_r = memory::sample(Some(ram_speed));
+                    let memory_at = Instant::now();
                     let memory_timestamp_ms = chrono::Utc::now().timestamp_millis();
 
                     let probe = probe_state.lock().map(|g| g.clone()).unwrap_or_default();
@@ -228,15 +262,15 @@ impl Sampler {
 
                     let mut hw = hw_shared.lock().map(|g| g.clone()).unwrap_or_default();
                     let now = chrono::Utc::now().timestamp_millis();
-                    if now - cpu_timestamp_ms > 4500 {
+                    if cpu_at.elapsed() > Duration::from_millis(4500) {
                         cpu_r.total_pct = f32::NAN;
                         cpu_r.per_core_pct.clear();
                     }
-                    if now - memory_timestamp_ms > 4500 {
+                    if memory_at.elapsed() > Duration::from_millis(4500) {
                         mem_r.used_bytes = 0;
                         mem_r.total_bytes = 0;
                     }
-                    if hw.gpu_timestamp_ms > 0 && now - hw.gpu_timestamp_ms > 12_000 {
+                    if hw.gpu_at.is_some_and(|at| at.elapsed() > Duration::from_secs(12)) {
                         for g in &mut hw.gpus {
                             g.util_3d_pct = -1.0;
                             g.temp_c = 0.0;
@@ -254,19 +288,19 @@ impl Sampler {
                             hw.package_power_source = 0;
                         }
                     }
-                    if hw.package_timestamp_ms > 0 && now - hw.package_timestamp_ms > 12_000 {
+                    if hw.package_at.is_some_and(|at| at.elapsed() > Duration::from_secs(12)) {
                         hw.thermal.cpu_temp_c = 0.0;
                         hw.thermal.cpu_power_w = 0.0;
                         hw.package_source = 0;
                         hw.package_power_source = 0;
                     }
-                    if hw.disk_temp_timestamp_ms > 0 && now - hw.disk_temp_timestamp_ms > 20_000 {
+                    if hw.disk_temp_at.is_some_and(|at| at.elapsed() > Duration::from_secs(20)) {
                         for d in &mut hw.disks {
                             d.temp_c = 0.0;
                         }
                         hw.thermal.nvme_max_temp_c = 0.0;
                     }
-                    if hw.disk_timestamp_ms > 0 && now - hw.disk_timestamp_ms > 12_000 {
+                    if hw.disk_at.is_some_and(|at| at.elapsed() > Duration::from_secs(12)) {
                         for d in &mut hw.disks {
                             d.read_bps = f32::NAN;
                             d.write_bps = f32::NAN;
@@ -476,7 +510,7 @@ impl Sampler {
                             ],
                             foreground: fg,
                         }
-                    } else if cfg.wellbeing.enabled && !cfg.wellbeing.paused && !throttled.load(Ordering::Acquire) {
+                    } else if cfg.wellbeing.enabled && !cfg.wellbeing.paused && !session_locked.load(Ordering::Acquire) {
                         wellbeing::sample_desktop_snapshot(
                             cfg.wellbeing.track_window_context,
                             cfg.wellbeing.count_media_while_idle,
@@ -521,6 +555,17 @@ impl Sampler {
             pending: false,
             refresh: false,
         }
+    }
+
+    pub fn drain_latest(&mut self) -> Option<Frame> {
+        let mut latest = None;
+        while let Ok(frame) = self.frames.try_recv() {
+            latest = Some(frame);
+        }
+        if latest.is_some() {
+            self.pending = false;
+        }
+        latest
     }
 
     pub fn request(&mut self, cfg: &Config) {

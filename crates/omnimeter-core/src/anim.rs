@@ -62,6 +62,14 @@ impl Track {
         if !self.target.is_finite() {
             return false;
         }
+        if !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        let dt = dt.clamp(0.001, 0.05);
+        if !self.row.scale.is_finite() || !self.velocity.is_finite() {
+            self.row.scale = 1.0;
+            self.velocity = 0.0;
+        }
         let x = self.row.speed.max(0.0).ln_1p();
         let goal_x = self.target.max(0.0).ln_1p();
         let next = x + (goal_x - x) * (1.0 - (-(dt as f64) / 0.22).exp());

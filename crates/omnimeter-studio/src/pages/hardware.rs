@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
 use omnimeter_core::config;
@@ -1181,24 +1181,41 @@ impl OmniStudio {
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
+                                     .child(
                                         Button::new("bat-report-btn")
                                             .outline()
                                             .xsmall()
+                                            .disabled(self.bat_fix_busy)
                                             .icon(IconName::FileText)
                                             .label("Battery Report")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let dir = config::data_dir();
-                                                match execute_battery_fix(&BatteryFixAction::GenerateBatteryReport, &dir) {
-                                                    Ok(msg) => {
-                                                        this.status_toast = Some(msg);
-                                                        this.status_is_err = false;
-                                                    }
-                                                    Err(err) => {
-                                                        this.status_toast = Some(err);
-                                                        this.status_is_err = true;
-                                                    }
+                                                if this.bat_fix_busy {
+                                                    return;
                                                 }
+                                                this.bat_fix_busy = true;
+                                                let dir = config::data_dir();
+                                                cx.spawn(async move |view, cx| {
+                                                    let res = cx
+                                                        .background_spawn(async move {
+                                                            execute_battery_fix(&BatteryFixAction::GenerateBatteryReport, &dir)
+                                                        })
+                                                        .await;
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        this.bat_fix_busy = false;
+                                                        match res {
+                                                            Ok(msg) => {
+                                                                this.status_toast = Some(msg);
+                                                                this.status_is_err = false;
+                                                            }
+                                                            Err(err) => {
+                                                                this.status_toast = Some(err);
+                                                                this.status_is_err = true;
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
                                                 cx.notify();
                                             })),
                                     )
@@ -1206,13 +1223,37 @@ impl OmniStudio {
                                         Button::new("bat-win-settings-btn")
                                             .outline()
                                             .xsmall()
+                                            .disabled(self.bat_fix_busy)
                                             .icon(IconName::ExternalLink)
                                             .label("Power Settings")
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.bat_fix_busy {
+                                                    return;
+                                                }
+                                                this.bat_fix_busy = true;
                                                 let dir = config::data_dir();
-                                                let _ = execute_battery_fix(&BatteryFixAction::OpenWindowsBatterySettings, &dir);
-                                                this.status_toast = Some("Opened Windows Power & Battery Settings".into());
-                                                this.status_is_err = false;
+                                                cx.spawn(async move |view, cx| {
+                                                    let res = cx
+                                                        .background_spawn(async move {
+                                                            execute_battery_fix(&BatteryFixAction::OpenWindowsBatterySettings, &dir)
+                                                        })
+                                                        .await;
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        this.bat_fix_busy = false;
+                                                        match res {
+                                                            Ok(msg) => {
+                                                                this.status_toast = Some(msg);
+                                                                this.status_is_err = false;
+                                                            }
+                                                            Err(err) => {
+                                                                this.status_toast = Some(err);
+                                                                this.status_is_err = true;
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
                                                 cx.notify();
                                             })),
                                     ),
@@ -1284,20 +1325,36 @@ impl OmniStudio {
                             Button::new(format!("bat-fix-{i}"))
                                 .primary()
                                 .xsmall()
+                                .disabled(self.bat_fix_busy)
                                 .label(lbl)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let dir = config::data_dir();
-                                    match execute_battery_fix(&act, &dir) {
-                                        Ok(msg) => {
-                                            this.status_toast = Some(msg);
-                                            this.status_is_err = false;
-                                            this.scan_battery_env();
-                                        }
-                                        Err(err) => {
-                                            this.status_toast = Some(err);
-                                            this.status_is_err = true;
-                                        }
+                                    if this.bat_fix_busy {
+                                        return;
                                     }
+                                    this.bat_fix_busy = true;
+                                    let act = act.clone();
+                                    let dir = config::data_dir();
+                                    cx.spawn(async move |view, cx| {
+                                        let res = cx
+                                            .background_spawn(async move { execute_battery_fix(&act, &dir) })
+                                            .await;
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.bat_fix_busy = false;
+                                            match res {
+                                                Ok(msg) => {
+                                                    this.status_toast = Some(msg);
+                                                    this.status_is_err = false;
+                                                    this.scan_battery_env_async(cx);
+                                                }
+                                                Err(err) => {
+                                                    this.status_toast = Some(err);
+                                                    this.status_is_err = true;
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
                                     cx.notify();
                                 })),
                         )

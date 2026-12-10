@@ -118,6 +118,7 @@ impl OmniStudio {
         let theme_changed =
             next.theme != self.cfg.theme || next.custom_theme != self.cfg.custom_theme;
         let ping_changed = next.ping_target != self.cfg.ping_target;
+        let repo_changed = next.maintenance.update_repo != self.cfg.maintenance.update_repo;
         let previous=self.cfg.clone();
         self.saved_cfg = next.clone();
         self.cfg = next;
@@ -133,6 +134,9 @@ impl OmniStudio {
         }
         if ping_changed {
             self.pending_ping_sync = true;
+        }
+        if repo_changed {
+            self.pending_repo_sync = true;
         }
         cx.notify();
     }
@@ -177,7 +181,7 @@ impl OmniStudio {
     pub(crate) fn refresh_config_dependents(&mut self, previous: &Config, cx: &mut Context<Self>) {
         if previous.limits != self.cfg.limits {
             self.quota_checked = None;
-            if self.settings_section == pages::SettingsSection::Quotas { self.refresh_quota_usage(); }
+            if self.settings_section == pages::SettingsSection::Quotas { self.refresh_quota_usage(cx); }
         }
         let scope_changed = previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
         if scope_changed || previous.clock_format != self.cfg.clock_format {
@@ -372,6 +376,7 @@ impl OmniStudio {
                     outcome,
                     omnimeter_core::updater::UpdateCheckOutcome::UpdateAvailable(_)
                 );
+                this.update_is_available = is_update;
                 let is_err = matches!(
                     outcome,
                     omnimeter_core::updater::UpdateCheckOutcome::Error(_)
@@ -457,10 +462,8 @@ impl OmniStudio {
                 this.maintenance_busy = false;
                 this.alert_events_loaded = false;
                 match res {
-                    Ok((out, folder)) => {
-                        this.status_is_err = false;
-                        this.toast_open_folder = Some(folder);
-                        this.status_toast = Some(format!("Automatic backup saved to {}", out.display()));
+                    Ok((out, _folder)) => {
+                        this.set_toast_folder(format!("Automatic backup saved to {}", out.display()), out);
                         this.refresh_maintenance_meta_async(cx);
                     }
                     Err(e) => {
@@ -519,9 +522,10 @@ impl OmniStudio {
                 this.alert_events_loaded = false;
                 match res {
                     Ok(out) => {
-                        this.status_is_err = false;
-                        this.toast_open_folder = Some(out.clone());
-                        this.status_toast = Some(format!("Exported {} snapshot to {}", format.label(), out.display()));
+                        this.set_toast_folder(
+                            format!("Exported {} snapshot to {}", format.label(), out.display()),
+                            out,
+                        );
                         this.refresh_maintenance_meta_async(cx);
                     }
                     Err(e) => {
@@ -850,12 +854,18 @@ impl OmniStudio {
     }
 
     pub(crate) fn on_history_bar_click(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.hist_rows.get(ix).cloned() else {
+        let Some(key) = self
+            .hist_bar_keys
+            .borrow()
+            .get(ix)
+            .cloned()
+            .or_else(|| self.hist_rows.get(ix).map(|r| r.key.clone()))
+        else {
             return;
         };
         match self.hist_scale {
             HistScale::Day => {
-                let tail = row.key.split_whitespace().last().unwrap_or(&row.key);
+                let tail = key.split_whitespace().last().unwrap_or(&key);
                 if let Ok(hr) = tail.parse::<u32>() {
                     if self.hist_pinned_hour == Some(hr) {
                         self.hist_pinned_hour = None;
@@ -869,12 +879,12 @@ impl OmniStudio {
                 }
             }
             HistScale::Month => {
-                if let Ok(d) = NaiveDate::parse_from_str(&row.key, "%Y-%m-%d") {
+                if let Ok(d) = NaiveDate::parse_from_str(&key, "%Y-%m-%d") {
                     self.select_history_day(d, cx);
                 }
             }
             HistScale::Year => {
-                if let Ok(d) = NaiveDate::parse_from_str(&format!("{}-01", row.key), "%Y-%m-%d") {
+                if let Ok(d) = NaiveDate::parse_from_str(&format!("{key}-01"), "%Y-%m-%d") {
                     self.hist_anchor = d;
                     self.hist_scale = HistScale::Month;
                     self.hist_pinned_hour = None;
@@ -885,7 +895,7 @@ impl OmniStudio {
                 }
             }
             HistScale::All => {
-                if let Ok(yr) = row.key.trim().parse::<i32>() {
+                if let Ok(yr) = key.trim().parse::<i32>() {
                     if let Some(d) = NaiveDate::from_ymd_opt(yr, 1, 1) {
                         self.hist_anchor = d;
                         self.hist_scale = HistScale::Year;
@@ -1193,9 +1203,7 @@ impl OmniStudio {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok((n, out)) => {
-                        this.status_is_err = false;
-                        this.status_toast = Some(format!("Exported {n} rows to {}", out.display()));
-                        this.toast_open_folder = Some(out);
+                        this.set_toast_folder(format!("Exported {n} rows to {}", out.display()), out);
                     }
                     Err(e) => {
                         this.status_is_err = true;
@@ -1261,10 +1269,7 @@ impl OmniStudio {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(out) => {
-                        this.status_is_err = false;
-                        this.status_toast =
-                            Some(format!("Exported diagnostics to {}", out.display()));
-                        this.toast_open_folder = Some(out);
+                        this.set_toast_folder(format!("Exported diagnostics to {}", out.display()), out);
                     }
                     Err(e) => {
                         this.status_is_err = true;
@@ -1323,7 +1328,7 @@ impl OmniStudio {
 
     pub(crate) fn refresh_self_cost(&mut self, cx: &mut Context<Self>) {
         self.self_cost_checked = Some(Instant::now());
-        if let Some(mut monitor) = self.proc_mon.take() {
+        if let Some(mut monitor) = self.proc_cost_mon.take() {
             cx.spawn(async move |this, cx| {
                 let (monitor, cost) = cx
                     .background_spawn(async move {
@@ -1333,7 +1338,7 @@ impl OmniStudio {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.proc_mon = Some(monitor);
+                    this.proc_cost_mon = Some(monitor);
                     this.self_cost = cost;
                     cx.notify();
                 });
@@ -1671,7 +1676,7 @@ impl OmniStudio {
         }
         if page == StudioPage::History {
             self.reload_history_async(cx);
-            self.refresh_quota_usage();
+            self.refresh_quota_usage(cx);
         } else if page == StudioPage::ScreenTime {
             self.reload_screentime_async(cx);
         } else if page == StudioPage::Diagnostics {
@@ -1681,13 +1686,24 @@ impl OmniStudio {
         } else if matches!(page, StudioPage::Overview | StudioPage::Designer)
             || (page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas)
         {
-            self.refresh_quota_usage();
+            self.refresh_quota_usage(cx);
         }
+    }
+
+    pub(crate) fn set_toast_folder(&mut self, msg: String, path: std::path::PathBuf) {
+        self.status_is_err = false;
+        self.toast_open_folder = Some(path);
+        self.toast_folder_msg = Some(msg.clone());
+        self.status_toast = Some(msg);
     }
 
     pub(crate) fn tick_toast_auto_dismiss(&mut self, cx: &mut Context<Self>) {
         if self.status_toast != self.toast_seen_msg {
             self.toast_seen_msg = self.status_toast.clone();
+            if self.status_toast.as_ref() != self.toast_folder_msg.as_ref() {
+                self.toast_open_folder = None;
+                self.toast_folder_msg = None;
+            }
             self.toast_expires_at = if self.status_toast.is_some() && !self.status_is_err {
                 Some(Instant::now() + Duration::from_secs(4))
             } else {
@@ -1698,6 +1714,7 @@ impl OmniStudio {
         } else if self.toast_expires_at.is_some_and(|exp| Instant::now() >= exp) {
             self.status_toast = None;
             self.toast_open_folder = None;
+            self.toast_folder_msg = None;
             self.toast_seen_msg = None;
             self.toast_expires_at = None;
             cx.notify();

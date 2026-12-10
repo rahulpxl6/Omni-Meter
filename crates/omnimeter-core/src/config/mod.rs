@@ -421,11 +421,22 @@ pub fn is_isolated_instance() -> bool {
 }
 
 pub fn load() -> Config {
-    std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .map(sanitize)
-        .unwrap_or_default()
+    let path = config_path();
+    let lock = configuration_lock(&path).ok();
+    let _guard = lock.as_ref().and_then(|lock| lock.acquire());
+    for attempt in 0..4 {
+        match std::fs::read_to_string(&path) {
+            Ok(s) => {
+                return serde_json::from_str(s.trim_start_matches('\u{feff}'))
+                    .map(sanitize)
+                    .unwrap_or_default();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(_) if attempt < 3 => std::thread::sleep(Duration::from_millis(12)),
+            Err(_) => return Config::default(),
+        }
+    }
+    Config::default()
 }
 
 fn dedup_chips(chips: &mut Vec<MetricChip>, fallback: &[MetricChip]) {
@@ -447,7 +458,11 @@ fn sanitize(mut c: Config) -> Config {
     c.custom_theme = c.custom_theme.sanitized();
     c.pill_appearance.radius = c.pill_appearance.radius.min(25);
     c.pill_appearance.opacity = c.pill_appearance.opacity.clamp(25, 100);
-    c.font_size = c.font_size.clamp(8.5, 16.0);
+    c.font_size = if c.font_size.is_finite() {
+        c.font_size.clamp(8.5, 16.0)
+    } else {
+        10.5
+    };
     c.offset = c.offset.clamp(-2000, 2000);
     c.keep_minutes_days = c.keep_minutes_days.clamp(1, 3650);
     c.wellbeing.context_retention_days = c
@@ -484,9 +499,30 @@ fn sanitize(mut c: Config) -> Config {
         c.ping_target = "1.1.1.1".into();
     }
     let h = &mut c.heat;
-    h.busy = h.busy.max(1024.0);
-    h.heavy = h.heavy.max(h.busy * 1.01);
-    h.extreme = h.extreme.max(h.heavy * 1.01);
+    let sanitize_rate = |v: f64, fallback: f64| {
+        if v.is_finite() {
+            v.clamp(1024.0, 1_000_000_000_000.0)
+        } else {
+            fallback
+        }
+    };
+    h.busy = sanitize_rate(h.busy, DECIMAL_MB);
+    h.heavy = sanitize_rate(h.heavy, 10.0 * DECIMAL_MB).max(h.busy * 1.01);
+    h.extreme = sanitize_rate(h.extreme, 40.0 * DECIMAL_MB).max(h.heavy * 1.01);
+    let sanitize_f32 = |v: &mut f32, lo: f32, hi: f32, fallback: f32| {
+        *v = if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+    };
+    sanitize_f32(&mut c.alerts.cpu_temp_c, 40.0, 125.0, 90.0);
+    sanitize_f32(&mut c.alerts.gpu_temp_c, 40.0, 125.0, 85.0);
+    sanitize_f32(&mut c.alerts.nvme_temp_c, 30.0, 110.0, 70.0);
+    sanitize_f32(&mut c.alerts.high_ping_ms, 10.0, 5000.0, 150.0);
+    sanitize_f32(&mut c.alerts.cpu_sustained_pct, 10.0, 100.0, 95.0);
+    c.alerts.sustained_secs = c.alerts.sustained_secs.clamp(5, 3600);
+    c.alerts.app_hourly_gb_limit = if c.alerts.app_hourly_gb_limit.is_finite() {
+        c.alerts.app_hourly_gb_limit.clamp(0.0, 10_000.0)
+    } else {
+        0.0
+    };
     c.wellbeing.idle_threshold_secs = c.wellbeing.idle_threshold_secs.clamp(30, 1800);
     c.wellbeing.focus_minutes = c.wellbeing.focus_minutes.clamp(1, 180);
     c.wellbeing.eye_rest_interval_mins = c.wellbeing.eye_rest_interval_mins.min(240);
@@ -539,10 +575,19 @@ fn sanitize(mut c: Config) -> Config {
 
 /// Atomic file write with brief retry on Windows AV/reader sharing locks.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
-    std::fs::write(&tmp, text)?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        let _ = f.sync_all();
+    }
     for attempt in 0..5 {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
@@ -607,11 +652,19 @@ fn save_changes_at(
 ) -> std::io::Result<Config> {
     let lock = configuration_lock(path)?;
     let _guard = lock
-        .acquire()
+        .acquire_for(800)
         .ok_or_else(|| std::io::Error::other("Configuration is busy; try again"))?;
     let mut current = match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(std::io::Error::other)?,
+        Ok(text) => match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::sys::log(&format!(
+                    "Recovering malformed config {}: {e}",
+                    path.display()
+                ));
+                serde_json::to_value(base).map_err(std::io::Error::other)?
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             serde_json::to_value(base).map_err(std::io::Error::other)?
         }
@@ -639,7 +692,7 @@ pub fn save(c: &Config) -> std::io::Result<()> {
     let path = config_path();
     let lock = configuration_lock(&path)?;
     let _guard = lock
-        .acquire()
+        .acquire_for(800)
         .ok_or_else(|| std::io::Error::other("Configuration is busy; try again"))?;
     let text = serde_json::to_string_pretty(&sanitize(c.clone())).map_err(std::io::Error::other)?;
     write_atomic(&path, &text)

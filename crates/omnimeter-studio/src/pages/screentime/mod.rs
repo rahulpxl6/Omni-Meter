@@ -460,20 +460,23 @@ impl OmniStudio {
             cx,
         );
 
+        let filter_focus_apps = |apps: &[tsdb::AppFocusRow]| -> Vec<tsdb::AppFocusRow> {
+            apps.iter()
+                .filter(|a| {
+                    (!self.cfg.wellbeing.ignore_os_shell_overlays
+                        || !config::is_system_overlay_exe(&a.key))
+                        && (!self.cfg.wellbeing.exclude_self_app || !config::is_self_app_exe(&a.key))
+                })
+                .cloned()
+                .collect()
+        };
         let showing_hour = self.st_scale == HistScale::Day && self.st_pinned_hour.is_some();
         let raw_apps: &[tsdb::AppFocusRow] = if showing_hour {
             &self.st_hour_apps
         } else {
             &self.st_apps
         };
-        let clean_apps: Vec<tsdb::AppFocusRow> = raw_apps
-            .iter()
-            .filter(|a| {
-                (!self.cfg.wellbeing.ignore_os_shell_overlays || !config::is_system_overlay_exe(&a.key))
-                    && (!self.cfg.wellbeing.exclude_self_app || !config::is_self_app_exe(&a.key))
-            })
-            .cloned()
-            .collect();
+        let clean_apps = filter_focus_apps(raw_apps);
         let active_apps: &[tsdb::AppFocusRow] = &clean_apps;
         let active_contexts: Vec<tsdb::ContextFocusRow> = if showing_hour {
             normalize_and_merge_contexts(&self.st_hour_contexts, &self.cfg.wellbeing)
@@ -483,22 +486,21 @@ impl OmniStudio {
         let cats = aggregate_smart_categories(active_apps, &active_contexts, &self.cfg.wellbeing);
         let cats_total: u64 = cats.iter().map(|(_, s, _)| *s).sum::<u64>().max(1);
         let period_breakdown = if showing_hour {
-            let period_apps = self
-                .st_apps
-                .iter()
-                .filter(|a| {
-                    (!self.cfg.wellbeing.ignore_os_shell_overlays
-                        || !config::is_system_overlay_exe(&a.key))
-                        && (!self.cfg.wellbeing.exclude_self_app
-                            || !config::is_self_app_exe(&a.key))
-                })
-                .cloned()
-                .collect::<Vec<_>>();
+            let period_apps = filter_focus_apps(&self.st_apps);
             let period_contexts =
                 normalize_and_merge_contexts(&self.st_contexts, &self.cfg.wellbeing);
             aggregate_smart_categories(&period_apps, &period_contexts, &self.cfg.wellbeing)
         } else {
             cats.clone()
+        };
+        let is_today = self.st_scale == HistScale::Day && self.st_anchor == today;
+        let rules_today_cats = if is_today && !showing_hour {
+            period_breakdown.clone()
+        } else {
+            let today_apps = filter_focus_apps(&self.st_today_apps);
+            let today_contexts =
+                normalize_and_merge_contexts(&self.st_today_contexts, &self.cfg.wellbeing);
+            aggregate_smart_categories(&today_apps, &today_contexts, &self.cfg.wellbeing)
         };
         let focus_breakdown = compute_focus_score(&period_breakdown);
         let hour_breakdown = compute_focus_score(&cats);
@@ -532,7 +534,6 @@ impl OmniStudio {
             .filter(|b| b.focused_secs.max(b.visible_secs).max(b.bg_work_secs) > 0)
             .max_by_key(|b| b.focused_secs);
 
-        let is_today = self.st_scale == HistScale::Day && self.st_anchor == today;
         let foc_val = format::duration_secs(longest_streak);
         let foc_sub = focus_score_pct.map_or_else(
             || "Focus score unavailable".to_owned(),
@@ -1526,6 +1527,7 @@ impl OmniStudio {
                                     .label(if self.cfg.wellbeing.paused { "Resume Tracking" } else { "Pause Tracking" })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.wellbeing.paused = !this.cfg.wellbeing.paused;
+                                        this.snap.screen.tracking_paused = this.cfg.wellbeing.paused;
                                         this.save_and_apply(window, cx);
                                     })),
                             )
@@ -1670,7 +1672,7 @@ impl OmniStudio {
                 page.child(self.render_st_rules_panel(
                     vw.min(STUDIO_CONTENT_MAX),
                     is_dark,
-                    &cats,
+                    &rules_today_cats,
                     cx,
                 ))
             })
@@ -1912,10 +1914,11 @@ impl OmniStudio {
                             .child("No active screen time recorded for this period yet. Use apps or switch windows to begin logging.")
                             .into_any_element()
                     } else {
+                        *self.st_bar_keys.borrow_mut() = live_rows.iter().map(|r| r.key.clone()).collect();
                         let pinned_hour_ix = if self.st_scale == HistScale::Day {
                             self.st_pinned_hour.and_then(|hr| {
                                 let needle = format!("{hr:02}");
-                                self.st_rows.iter().position(|r| r.key == needle || r.key.ends_with(&format!(" {needle}")))
+                                live_rows.iter().position(|r| r.key == needle || r.key.ends_with(&format!(" {needle}")))
                             })
                         } else {
                             None

@@ -155,15 +155,20 @@ impl CpuSampler {
         let mut sum_total = 0i64;
         if self.prev.len() == cur.len() {
             for (p, c) in self.prev.iter().zip(&cur) {
-                let d_idle = (c.idle_time - p.idle_time).max(0);
-                // kernel_time includes idle_time on Windows.
-                let d_kernel = (c.kernel_time - p.kernel_time).max(0);
-                let d_user = (c.user_time - p.user_time).max(0);
-                let total = (d_kernel + d_user).max(1);
-                let busy = (total - d_idle).max(0);
-                sum_busy += busy;
-                sum_total += total;
-                per_core.push(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32);
+                if let Some((busy, total, pct)) = core_usage_delta(
+                    p.idle_time,
+                    p.kernel_time,
+                    p.user_time,
+                    c.idle_time,
+                    c.kernel_time,
+                    c.user_time,
+                ) {
+                    sum_busy += busy;
+                    sum_total += total;
+                    per_core.push(pct);
+                } else {
+                    per_core.push(0.0);
+                }
             }
         }
         self.prev = cur;
@@ -252,5 +257,43 @@ fn detect_core_topology() -> (u32, u32) {
         let p = classes.iter().filter(|&&c| c == max_class).count() as u32;
         let e = classes.len() as u32 - p;
         (p, e)
+    }
+}
+
+fn core_usage_delta(
+    prev_idle: i64,
+    prev_kernel: i64,
+    prev_user: i64,
+    cur_idle: i64,
+    cur_kernel: i64,
+    cur_user: i64,
+) -> Option<(i64, i64, f32)> {
+    let raw_total = (cur_kernel - prev_kernel) + (cur_user - prev_user);
+    if raw_total <= 0 {
+        return None;
+    }
+    let d_idle = (cur_idle - prev_idle).max(0);
+    // kernel_time includes idle_time on Windows.
+    let d_kernel = (cur_kernel - prev_kernel).max(0);
+    let d_user = (cur_user - prev_user).max(0);
+    let total = d_kernel + d_user;
+    if total <= 0 {
+        return None;
+    }
+    let busy = (total - d_idle).max(0);
+    let pct = ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    Some((busy, total, pct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::core_usage_delta;
+
+    #[test]
+    fn zero_or_negative_raw_delta_reports_none_never_hundred_pct() {
+        assert_eq!(core_usage_delta(100, 200, 50, 100, 200, 50), None);
+        assert_eq!(core_usage_delta(100, 200, 50, 100, 195, 52), None);
+        let (_, _, pct) = core_usage_delta(100, 200, 50, 150, 300, 50).unwrap();
+        assert!((pct - 50.0).abs() < 0.01);
     }
 }

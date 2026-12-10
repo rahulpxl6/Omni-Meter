@@ -141,46 +141,55 @@ fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<(f32, Option<S
             &mut count,
             None,
         );
-        if buf_sz == 0 || count == 0 {
+        if buf_sz == 0 {
             return None;
         }
         let mut raw = vec![0u8; buf_sz as usize];
-        let ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_sz,
-            &mut count,
-            Some(ptr),
-        ) != 0
-        {
-            return None;
-        }
-        let mut max_c = 0.0_f32;
-        let mut max_name: Option<String> = None;
-        for item in std::slice::from_raw_parts(ptr, count as usize) {
-            if item.FmtValue.CStatus > 1 {
+        for _ in 0..3 {
+            let mut sz = raw.len() as u32;
+            count = 0;
+            let ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            let status = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut sz,
+                &mut count,
+                Some(ptr),
+            );
+            if status == 0 {
+                let mut max_c = 0.0_f32;
+                let mut max_name: Option<String> = None;
+                for item in std::slice::from_raw_parts(ptr, count as usize) {
+                    if item.FmtValue.CStatus > 1 {
+                        continue;
+                    }
+                    let raw_k = item.FmtValue.Anonymous.doubleValue as f32;
+                    let c = if tenths_kelvin && raw_k > 1000.0 {
+                        (raw_k / 10.0) - 273.15
+                    } else {
+                        raw_k - 273.15
+                    };
+                    if (5.0..=125.0).contains(&c) && c > max_c {
+                        max_c = c;
+                        let z = item
+                            .szName
+                            .to_string()
+                            .unwrap_or_default()
+                            .trim()
+                            .trim_start_matches('\\')
+                            .to_string();
+                        max_name = (!z.is_empty()).then_some(z);
+                    }
+                }
+                return (max_c > 0.0).then_some((max_c, max_name));
+            }
+            if status == 0x8000_07D2 || sz > raw.len() as u32 {
+                raw.resize((sz as usize).max(raw.len() * 2), 0);
                 continue;
             }
-            let raw_k = item.FmtValue.Anonymous.doubleValue as f32;
-            let c = if tenths_kelvin && raw_k > 1000.0 {
-                (raw_k / 10.0) - 273.15
-            } else {
-                raw_k - 273.15
-            };
-            if (5.0..=125.0).contains(&c) && c > max_c {
-                max_c = c;
-                let z = item
-                    .szName
-                    .to_string()
-                    .unwrap_or_default()
-                    .trim()
-                    .trim_start_matches('\\')
-                    .to_string();
-                max_name = (!z.is_empty()).then_some(z);
-            }
+            return None;
         }
-        (max_c > 0.0).then_some((max_c, max_name))
+        None
     }
 }
 

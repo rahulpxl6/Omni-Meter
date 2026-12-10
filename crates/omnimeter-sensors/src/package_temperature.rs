@@ -33,15 +33,15 @@ impl CpuPackageReader {
                 }
                 let mut service: Option<(IWbemServices, u32)> = None;
                 loop {
-                    let started = Instant::now();
                     if service.is_none() {
                         service = connect();
                     }
                     let reading = service
                         .as_ref()
                         .and_then(|(svc, src)| read(svc).map(|r| (r, *src)));
+                    let observed = Instant::now();
                     if let Ok(mut slot) = output.lock() {
-                        *slot = reading.map(|(r, src)| (started, r, src));
+                        *slot = reading.map(|(r, src)| (observed, r, src));
                     }
                     if reading.is_none() {
                         service = None;
@@ -70,7 +70,7 @@ impl CpuPackageReader {
         let (at, r, src) = (*self.value.lock().ok()?)?;
         let temp = r.temp_c?;
         let age = at.elapsed();
-        (age < Duration::from_secs(5)).then(|| {
+        (age < Duration::from_secs(9)).then(|| {
             (
                 temp,
                 chrono::Utc::now().timestamp_millis() - age.as_millis() as i64,
@@ -84,7 +84,7 @@ impl CpuPackageReader {
         let power = r.power_w?;
         let age = at.elapsed();
         let power_src = if wmi_src == 2 { 5 } else { 6 };
-        (age < Duration::from_secs(5)).then(|| {
+        (age < Duration::from_secs(9)).then(|| {
             (
                 power,
                 chrono::Utc::now().timestamp_millis() - age.as_millis() as i64,
@@ -163,10 +163,9 @@ fn read(service: &IWbemServices) -> Option<LhmReading> {
             let name = BSTR::try_from(&name).ok()?.to_string();
             let val = f64::try_from(&value).ok()? as f32;
             if sensor_type == "Temperature" && is_package(&parent, &name) {
-                if !(1.0..=150.0).contains(&val) || temp_c.is_some() {
-                    return None;
+                if temp_c.is_none() && (1.0..=150.0).contains(&val) {
+                    temp_c = Some(val);
                 }
-                temp_c = Some(val);
             } else if sensor_type == "Power" && is_package_power(&parent, &name) && (0.05..=1000.0).contains(&val) && power_w.is_none() {
                 power_w = Some(val);
             }

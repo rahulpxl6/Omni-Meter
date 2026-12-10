@@ -895,8 +895,10 @@ impl<T: 'static> StackedTrafficChart<T> {
         }
         let mut mx = 0.0_f64;
         for d in &self.data {
-            let first = (self.rx)(d).max(0.0);
-            let second = (self.tx)(d).max(0.0);
+            let raw1 = (self.rx)(d);
+            let raw2 = (self.tx)(d);
+            let first = if raw1.is_finite() { raw1.max(0.0) } else { 0.0 };
+            let second = if raw2.is_finite() { raw2.max(0.0) } else { 0.0 };
             mx = mx.max(if self.stacked { first + second } else { first.max(second) });
         }
         (mx * 1.12).max(if !self.custom_axis && self.stacked { 1024.0 } else { 60.0 })
@@ -1086,8 +1088,11 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                 let ys = y_scale.clone();
                 let rx_fn = rx_fn.clone();
                 move |(_, d)| {
-                    let r = rx_fn(d).max(0.0);
-                    ys.tick(&r)
+                    let r = rx_fn(d);
+                    if !r.is_finite() || r <= 0.0 {
+                        return None;
+                    }
+                    ys.tick(&r.min(hi))
                 }
             })
             .corner_radii(Corners {
@@ -1119,7 +1124,8 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                 let ys = y_scale.clone();
                 let rx_fn = rx_fn.clone();
                 move |(_, d)| {
-                    let r = rx_fn(d).max(0.0);
+                    let raw = rx_fn(d);
+                    let r = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
                     if stacked { ys.tick(&r).unwrap_or(height) } else { height }
                 }
             })
@@ -1128,8 +1134,10 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                 let rx_fn = rx_fn.clone();
                 let tx_fn = tx_fn.clone();
                 move |(_, d)| {
-                    let r = rx_fn(d).max(0.0);
-                    let u = tx_fn(d).max(0.0);
+                    let r_raw = rx_fn(d);
+                    let u_raw = tx_fn(d);
+                    let r = if r_raw.is_finite() { r_raw.max(0.0) } else { 0.0 };
+                    let u = if u_raw.is_finite() { u_raw.max(0.0) } else { 0.0 };
                     if u <= 0.0 {
                         return None;
                     }
@@ -1327,9 +1335,13 @@ pub fn smooth_sparkline(
                 .enumerate()
                 .map(|(i, &v)| {
                     let t = i as f32 / (n - 1).max(1) as f32;
-                    let norm = ((v - lo) / span).clamp(0.0, 1.0);
                     let x = left_x + t * w;
-                    let y = top_y + (1.0 - norm) * usable_h;
+                    let y = if v.is_finite() {
+                        let norm = ((v - lo) / span).clamp(0.0, 1.0);
+                        top_y + (1.0 - norm) * usable_h
+                    } else {
+                        f32::NAN
+                    };
                     point(px(x), px(y))
                 })
                 .collect();

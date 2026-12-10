@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
     FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -19,8 +21,12 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
-use windows::core::{HSTRING, w};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+const MAX_CONTROL_FRAME_BYTES: usize = 32 * 1024;
 
 pub fn pipe_name() -> String {
     format!(r"\\.\pipe\OmniMeter.Control.v1{}", instance_suffix())
@@ -128,7 +134,7 @@ fn send_to(pipe: &str, cmd: &ControlCommand) -> Result<ControlReply, String> {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            Default::default(),
+            FILE_FLAG_OVERLAPPED,
             None,
         )
     };
@@ -153,33 +159,32 @@ fn send_to(pipe: &str, cmd: &ControlCommand) -> Result<ControlReply, String> {
         }
     }
     let handle = handle.ok_or_else(|| format!("agent pipe unreachable: {:?}", last_err))?;
+    let event = unsafe { CreateEventW(None, true, false, None) }
+        .map_err(|e| format!("pipe event failed: {e}"))?;
 
-    struct Guard(HANDLE);
+    struct Guard(HANDLE, HANDLE);
     impl Drop for Guard {
         fn drop(&mut self) {
             unsafe {
+                let _ = CloseHandle(self.1);
                 let _ = CloseHandle(self.0);
             }
         }
     }
-    let _g = Guard(handle);
+    let _g = Guard(handle, event);
 
     let mut payload = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
     payload.push(b'\n');
-    let mut written = 0u32;
-    unsafe {
-        WriteFile(handle, Some(&payload), Some(&mut written), None)
-            .map_err(|e| format!("pipe write failed: {e}"))?;
+    if !overlapped_write(handle, event, &payload, 3_000) {
+        return Err("pipe write failed or timed out".into());
     }
 
-    let mut buf = [0u8; 4096];
-    let mut read = 0u32;
-    unsafe {
-        ReadFile(handle, Some(&mut buf), Some(&mut read), None)
-            .map_err(|e| format!("pipe read failed: {e}"))?;
-    }
-    let slice = &buf[..read as usize];
-    serde_json::from_slice(slice).map_err(|e| format!("invalid reply JSON: {e}"))
+    let raw = overlapped_read_line(handle, event, 4_000)
+        .ok_or_else(|| "pipe read failed or timed out".to_string())?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|e| format!("invalid reply UTF-8: {e}"))?
+        .trim();
+    serde_json::from_str(text).map_err(|e| format!("invalid reply JSON: {e}"))
 }
 
 /// Spawns the control pipe listener thread inside `omnimeter-agent`.
@@ -270,6 +275,93 @@ fn overlapped_write(pipe: HANDLE, event: HANDLE, bytes: &[u8], timeout_ms: u32) 
     }
 }
 
+fn overlapped_read_line(pipe: HANDLE, event: HANDLE, timeout_ms: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(512);
+    let mut chunk = [0u8; 2048];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+    loop {
+        let rem = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .map(|d| d.as_millis().min(u128::from(u32::MAX)) as u32)
+            .unwrap_or(0);
+        if rem == 0 && !out.is_empty() {
+            break;
+        }
+        let Some(n) = overlapped_read(pipe, event, &mut chunk, rem.max(1)) else {
+            return if out.is_empty() { None } else { Some(out) };
+        };
+        if n == 0 {
+            break;
+        }
+        let room = MAX_CONTROL_FRAME_BYTES.saturating_sub(out.len());
+        let slice = &chunk[..n.min(room)];
+        out.extend_from_slice(slice);
+        if out.contains(&b'\n') || out.len() >= MAX_CONTROL_FRAME_BYTES {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn current_user_pipe_sddl() -> Option<SddlAttributes> {
+    let mut token = HANDLE::default();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_ok();
+    let user_sid_str = if ok {
+        let mut needed = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        }
+        let sid_str = if needed > 0 {
+            let mut buf = vec![0u8; needed as usize];
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr().cast()),
+                    needed,
+                    &mut needed,
+                )
+            }
+            .is_ok()
+            {
+                let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+                let mut wide = PWSTR::null();
+                if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut wide) }.is_ok()
+                    && !wide.0.is_null()
+                {
+                    let s = unsafe { wide.to_string().ok() };
+                    unsafe {
+                        let _ = LocalFree(HLOCAL(wide.0.cast()));
+                    }
+                    s
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        sid_str
+    } else {
+        None
+    };
+
+    if let Some(sid) = user_sid_str {
+        let sddl = HSTRING::from(format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)(A;;GRGW;;;{sid})"
+        ));
+        if let Some(attrs) = SddlAttributes::from_sddl(PCWSTR(sddl.as_ptr())) {
+            return Some(attrs);
+        }
+    }
+    SddlAttributes::from_sddl(w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)"))
+}
+
 fn spawn_named_server(
     pipe: String,
     handler: impl Fn(ControlCommand) -> ControlReply + Send + Sync + 'static,
@@ -281,8 +373,8 @@ fn spawn_named_server(
             let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
                 return;
             };
-            // Allow SYSTEM, Admins, owner, and authenticated local user processes (e.g. elevated Studio).
-            let sec = SddlAttributes::from_sddl(w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)(A;;GRGW;;;AU)"));
+            // Restrict pipe read/write to SYSTEM, Builtin Admins, Creator Owner, and the current user SID.
+            let sec = current_user_pipe_sddl();
             let sa_ptr = sec.as_ref().map(|s| &s.attrs as *const _);
             let mut pipe = INVALID_HANDLE_VALUE;
             loop {
@@ -325,9 +417,8 @@ fn spawn_named_server(
                     }
                 };
                 if connected {
-                    let mut buf = [0u8; 4096];
-                    let reply = if let Some(n) = overlapped_read(pipe, event, &mut buf, 1500) {
-                        let line = std::str::from_utf8(&buf[..n])
+                    let reply = if let Some(buf) = overlapped_read_line(pipe, event, 2000) {
+                        let line = std::str::from_utf8(&buf)
                             .unwrap_or("")
                             .trim()
                             .trim_start_matches('\u{feff}');
@@ -340,7 +431,7 @@ fn spawn_named_server(
                     };
                     if let Ok(mut bytes) = serde_json::to_vec(&reply) {
                         bytes.push(b'\n');
-                        let _ = overlapped_write(pipe, event, &bytes, 1500);
+                        let _ = overlapped_write(pipe, event, &bytes, 2000);
                     }
                     unsafe {
                         let _ = DisconnectNamedPipe(pipe);

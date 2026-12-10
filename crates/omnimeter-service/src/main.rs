@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>) {
+pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>, on_ready: Option<fn()>) -> u32 {
     let mut note = |line: &str| {
         if let Some(f) = log.as_mut() {
             let _ = writeln!(f, "[{}] {line}", chrono::Local::now().format("%H:%M:%S%.3f"));
@@ -28,20 +28,24 @@ pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>) {
         Ok(p) => p,
         Err(e) => {
             note(&format!("can't create shared table: {e}"));
-            return;
+            return 1;
         }
     };
+    if let Some(ready) = on_ready {
+        ready();
+    }
 
     let (ev_tx, ev_rx) = mpsc::sync_channel::<RawEvent>(65_536);
     let shared: &'static etw::Shared = Box::leak(Box::new(etw::Shared::new(ev_tx)));
 
-    let agg_stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let agg_stop = std::sync::Arc::new(AtomicBool::new(false));
+    let agg_stop_worker = std::sync::Arc::clone(&agg_stop);
     let counters_handle = std::thread::Builder::new()
         .name("omnimeter-svc-agg".into())
         .spawn(move || {
             let mut counters = Counters::new();
             let mut last_pub = Instant::now();
-            while !agg_stop.load(Ordering::Acquire) {
+            while !agg_stop_worker.load(Ordering::Acquire) {
                 match ev_rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(ev) => {
                         counters.apply(ev);
@@ -89,8 +93,17 @@ pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>) {
                 shared.set_error(&err);
             }
         });
-        std::thread::sleep(Duration::from_millis(400));
-        session.request_rundown();
+        let rundown_deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < rundown_deadline
+            && !stop.load(Ordering::Acquire)
+            && !consumer.is_finished()
+            && !shared.active.load(Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !stop.load(Ordering::Acquire) && shared.active.load(Ordering::Acquire) {
+            session.request_rundown();
+        }
 
         while !stop.load(Ordering::Acquire) && !consumer.is_finished() {
             std::thread::sleep(Duration::from_millis(500));
@@ -108,6 +121,7 @@ pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>) {
     if let Some(h) = counters_handle {
         let _ = h.join();
     }
+    0
 }
 
 fn main() {
@@ -124,7 +138,8 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(secs));
                 stop.store(true, Ordering::Release);
             });
-            run(stop, log);
+            let code = run(stop, log, None);
+            std::process::exit(code as i32);
         }
         _ => {
             scm::dispatch();
