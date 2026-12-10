@@ -2052,144 +2052,103 @@ impl OmniStudio {
                     })
             });
 
-        // Lower Stage: Categories (left) & Top Apps / Sites (right), plus full-width Calendar below in Month view
+        // Lower Stage: Categories (left) & Calendar (under Categories in Month view) + Top Apps / Sites (right)
         let eff_vw = eff_viewport_w(vw, cx);
         let cal_card = if self.st_scale == HistScale::Month {
             let compact_cal = eff_vw < 720.0;
             let dense_cal = eff_vw < 480.0;
-            Some(
-                hairline_panel(cx)
-                    .w_full()
-                    .p(if dense_cal { px(12.) } else { px(16.) })
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .pb_2()
-                            .border_b_1()
-                            .border_color(hairline)
-                            .child(archive_heading(
-                                IconName::CalendarDays,
-                                format!("{} Calendar", self.st_anchor.format("%B %Y")),
-                                cx,
-                            ))
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(div().child("Less"))
-                                    .children([0.14f32, 0.30, 0.50, 0.72, 0.94].into_iter().map(|op| {
-                                        div().w(px(10.)).h(px(10.)).rounded_sm().bg(cx.theme().primary.opacity(op))
-                                    }))
-                                    .child(div().child("More")),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(if dense_cal { px(2.) } else if compact_cal { px(3.) } else { px(5.) })
-                            .children(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].into_iter().map(|d| {
-                                div().flex_1().min_w_0().text_center().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(if compact_cal { &d[..1] } else { d })
-                            })),
-                    )
-                    .children(weeks.into_iter().map(|wk| {
-                        let tile_h = if dense_cal { px(42.) } else { px(50.) };
-                        h_flex().gap(if dense_cal { px(2.) } else if compact_cal { px(3.) } else { px(5.) }).children(wk.into_iter().map(|cell| {
-                            if let Some((day, secs)) = cell {
+            let mut active_days = 0u64;
+            let mut sum_secs = 0u64;
+            let mut peak_day: Option<(u32, u64)> = None;
+            for wk in &weeks {
+                for &(day, secs) in wk.iter().flatten() {
+                    if secs > 0 {
+                        active_days += 1;
+                        sum_secs = sum_secs.saturating_add(secs);
+                        if peak_day.is_none_or(|(_, best)| secs > best) {
+                            peak_day = Some((day, secs));
+                        }
+                    }
+                }
+            }
+            let peak_num = peak_day.map(|(d, _)| d);
+            let mut summary_chips = Vec::new();
+            if active_days > 0 {
+                summary_chips.push((
+                    format!("{} active {}", active_days, if active_days == 1 { "day" } else { "days" }),
+                    None,
+                ));
+                summary_chips.push((
+                    format!("Avg {}/day", format::duration_compact(sum_secs / active_days)),
+                    None,
+                ));
+                if let Some((pd, ps)) = peak_day {
+                    if let Some(dt) = NaiveDate::from_ymd_opt(y, m, pd) {
+                        summary_chips.push((
+                            format!("Peak {} · {}", dt.format("%b %d"), format::duration_compact(ps)),
+                            Some(cx.theme().chart_3),
+                        ));
+                    }
+                }
+            }
+            let today_key = tsdb::day_key(today);
+            let cal_weeks: Vec<Vec<Option<super::CalendarCellInfo>>> = weeks
+                .into_iter()
+                .map(|wk| {
+                    wk.into_iter()
+                        .map(|cell| {
+                            cell.map(|(day, secs)| {
                                 let key = format!("{y:04}-{m:02}-{day:02}");
-                                let is_future = key > tsdb::day_key(today);
+                                let is_future = key > today_key;
+                                let recorded = live_rows.iter().any(|row| row.key == key);
                                 let is_today = y == today.year() && m == today.month() && day == today.day();
-                                let intensity = (secs as f32 / max_day_secs as f32).clamp(0.0, 1.0);
-                                let tile_bg = if secs == 0 {
-                                    cx.theme().secondary
-                                } else {
-                                    cx.theme().primary.opacity(0.14 + intensity * 0.44)
-                                };
-                                let tip_lbl = if let Some(dt) = NaiveDate::from_ymd_opt(y, m, day) {
-                                    format!(
-                                        "{} · {}",
-                                        dt.format("%b %d, %Y"),
-                                        if is_future {
-                                            "Future date".into()
-                                        } else if secs > 0 {
-                                            format::duration_secs(secs)
-                                        } else {
-                                            "No screen time".into()
-                                        }
-                                    )
-                                } else {
-                                    String::new()
-                                };
-                                let ring = cx.theme().ring;
-                                div()
-                                    .id(("st-cal-day", day as usize))
-                                    .when(is_future, |d| d.opacity(0.4))
-                                    .when(!is_future, |d| {
-                                        let tip_aria = tip_lbl.clone();
-                                        d.role(Role::Button)
-                                            .when(!tip_aria.is_empty(), |el| el.aria_label(tip_aria))
-                                            .cursor_pointer()
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(move |s| s.border_color(ring))
-                                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                                    if let Some(d) = NaiveDate::from_ymd_opt(y, m, day) {
-                                                        this.st_anchor = d;
-                                                        this.st_scale = HistScale::Day;
-                                                        this.st_pinned_hour = None;
-                                                        this.st_hour_apps.clear();
-                                                        this.st_hour_contexts.clear();
-                                                        this.st_apps_scroll.reset();
-                                                        this.reload_screentime_async(cx);
-                                                        cx.stop_propagation();
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }))
-                                            .hover(|s| s.border_color(cx.theme().foreground.opacity(0.35)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(d) = NaiveDate::from_ymd_opt(y, m, day) {
-                                                    this.st_anchor = d;
-                                                    this.st_scale = HistScale::Day;
-                                                    this.st_pinned_hour = None;
-                                                    this.st_hour_apps.clear();
-                                                    this.st_hour_contexts.clear();
-                                                    this.st_apps_scroll.reset();
-                                                    this.reload_screentime_async(cx);
-                                                    cx.notify();
-                                                }
-                                            }))
+                                let is_peak = peak_num == Some(day);
+                                let tooltip = NaiveDate::from_ymd_opt(y, m, day)
+                                    .map(|dt| {
+                                        format!(
+                                            "{} · {}",
+                                            dt.format("%b %d, %Y"),
+                                            if is_future {
+                                                "Future date".into()
+                                            } else if secs > 0 {
+                                                format::duration_secs(secs)
+                                            } else {
+                                                "No screen time recorded".into()
+                                            }
+                                        )
                                     })
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(tile_h)
-                                    .p(if dense_cal { px(3.) } else { px(5.) })
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(if is_today { cx.theme().primary } else { cx.theme().border.opacity(0.65) })
-                                    .bg(tile_bg)
-                                    .tooltip(move |w, cx| Tooltip::new(tip_lbl.clone()).build(w, cx))
-                                    .child(
-                                        v_flex()
-                                            .h_full()
-                                            .justify_between()
-                                            .child(div().text_size(px(10.5)).font_medium().text_color(if is_today { cx.theme().primary } else { cx.theme().foreground }).child(day.to_string()))
-                                            .when(secs > 0, |c| {
-                                                c.child(div().text_size(px(9.5)).font_features(tabular_nums()).text_color(cx.theme().muted_foreground).truncate().child(format::duration_compact(secs)))
-                                            }),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div().flex_1().min_w_0().h(tile_h).into_any_element()
-                            }
-                        }))
-                    })),
-            )
+                                    .unwrap_or_default();
+                                super::CalendarCellInfo {
+                                    day,
+                                    value: secs,
+                                    recorded,
+                                    is_future,
+                                    is_today,
+                                    is_peak,
+                                    short_label: if secs > 0 {
+                                        format::duration_compact(secs)
+                                    } else {
+                                        String::new()
+                                    },
+                                    tooltip,
+                                }
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            Some(self.render_month_calendar(
+                "st-cal-day",
+                self.st_anchor,
+                cal_weeks,
+                summary_chips,
+                max_day_secs,
+                eff_vw >= super::ARCHIVE_SPLIT_MIN_WIDTH || compact_cal,
+                dense_cal,
+                true,
+                hairline,
+                cx,
+            ))
         } else {
             None
         };
@@ -2238,20 +2197,37 @@ impl OmniStudio {
         }
 
         if eff_vw >= super::ARCHIVE_SPLIT_MIN_WIDTH {
-            root = root.child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(gap)
-                    .child(cat_panel.w(px((vw * 0.34).clamp(270., 380.))).flex_shrink_0())
-                    .child(apps_panel.flex_1().min_w_0()),
-            );
+            if let Some(cal) = cal_card {
+                root = root.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(gap)
+                        .child(
+                            v_flex()
+                                .w(px((eff_vw * 0.37).clamp(350., 430.)))
+                                .flex_shrink_0()
+                                .gap(gap)
+                                .child(cat_panel.w_full())
+                                .child(cal.w_full()),
+                        )
+                        .child(apps_panel.flex_1().min_w_0()),
+                );
+            } else {
+                root = root.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(gap)
+                        .child(cat_panel.w(px((eff_vw * 0.34).clamp(270., 380.))).flex_shrink_0())
+                        .child(apps_panel.flex_1().min_w_0()),
+                );
+            }
         } else {
             root = root.child(cat_panel).child(apps_panel);
-        }
-
-        if let Some(cal) = cal_card {
-            root = root.child(cal);
+            if let Some(cal) = cal_card {
+                root = root.child(cal.w_full());
+            }
         }
 
         root.into_any_element()

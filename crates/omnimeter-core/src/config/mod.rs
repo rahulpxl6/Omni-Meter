@@ -858,6 +858,12 @@ mod tests {
         let mut cfg = Config::default();
         assert!(cfg.wellbeing.enabled);
         assert!(!cfg.wellbeing.track_window_context);
+        assert!(!cfg.alerts.enabled);
+        assert!(!cfg.alerts.battery_charge_alerts);
+        assert!(!cfg.limits.notify);
+        assert_eq!(cfg.wellbeing.eye_rest_interval_mins, 0);
+        assert!(!cfg.wellbeing.bedtime_enabled);
+        assert_eq!(cfg.wellbeing.daily_screen_limit_mins, 0);
         assert_eq!(cfg.wellbeing.idle_threshold_secs, 120);
         cfg.wellbeing.idle_threshold_secs = 5;
         cfg.wellbeing.focus_minutes = 999;

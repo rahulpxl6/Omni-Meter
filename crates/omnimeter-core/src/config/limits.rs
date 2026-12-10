@@ -72,7 +72,7 @@ impl Default for Limits {
             decimal_gb: true,
             bar: true,
             bar_shows: BarShows::Closest,
-            notify: true,
+            notify: false,
             profile_name: String::new(),
         }
     }
@@ -103,14 +103,14 @@ pub struct AlertRules {
 impl Default for AlertRules {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             cpu_temp_c: 90.0,
             gpu_temp_c: 85.0,
             nvme_temp_c: 70.0,
             high_ping_ms: 150.0,
             cpu_sustained_pct: 95.0,
             sustained_secs: 30,
-            battery_charge_alerts: true,
+            battery_charge_alerts: false,
             app_hourly_gb_limit: 0.0,
         }
     }

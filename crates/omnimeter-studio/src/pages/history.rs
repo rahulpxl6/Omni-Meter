@@ -1040,13 +1040,6 @@ impl OmniStudio {
         let eff_vw = eff_viewport_w(vw, cx);
         let compact_cal = eff_vw < 720.0;
         let dense_cal = eff_vw < 480.0;
-        let cal_gap_val: f32 = if dense_cal {
-            2.0
-        } else if compact_cal {
-            3.0
-        } else {
-            5.0
-        };
         let side_by_side = self.hist_scale == HistScale::Month && eff_vw >= super::ARCHIVE_SPLIT_MIN_WIDTH;
 
         let apps_section = hairline_panel(cx)
@@ -1739,197 +1732,126 @@ impl OmniStudio {
         }
 
         if self.hist_scale == HistScale::Month {
-            let cal_gap = px(cal_gap_val);
-            let cal_card = hairline_panel(cx)
-                .p(if dense_cal { px(12.) } else { px(16.) })
-                .gap_3()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .pb_2()
-                        .border_b_1()
-                        .border_color(hairline)
-                        .child(archive_heading(
-                            IconName::CalendarDays,
-                            format!("{} Calendar", self.hist_anchor.format("%B %Y")),
-                            cx,
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(div().child("Less"))
-                                .children([0.14f32, 0.30, 0.50, 0.72, 0.94].into_iter().map(|op| {
-                                    div().w(px(10.)).h(px(10.)).rounded_sm().bg(cx.theme().primary.opacity(op))
-                                }))
-                                .child(div().child("More")),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap(cal_gap)
-                        .children(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].into_iter().map(|d| {
-                            div().flex_1().min_w_0().text_center().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(if compact_cal { &d[..1] } else { d })
-                        })),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap(cal_gap)
-                        .children(weeks.into_iter().map(|wk| {
-                            let tile_h = if dense_cal { px(48.) } else if compact_cal { px(54.) } else { px(60.) };
-                            h_flex().gap(cal_gap).children(wk.into_iter().map(|cell| {
-                                if let Some((day, total)) = cell {
-                                    let key = format!("{y:04}-{m:02}-{day:02}");
-                                    let is_future = key > tsdb::day_key(today);
-                                    let recorded = live_rows.iter().any(|row| row.key == key);
-                                    let is_today = y == today.year()
-                                        && m == today.month()
-                                        && day == today.day();
-                                    let intensity =
-                                        (total as f32 / max_day_bytes as f32).clamp(0.0, 1.0);
-                                    let tile_bg = if total == 0 {
-                                        cx.theme().secondary
-                                    } else {
-                                        cx.theme().primary.opacity(0.14 + intensity * 0.44)
-                                    };
-                                    let tip_lbl =
-                                        if let Some(dt) = NaiveDate::from_ymd_opt(y, m, day) {
-                                            format!(
-                                                "{} · {}",
-                                                dt.format("%b %d, %Y"),
-                                                if is_future {
-                                                    "Future date".into()
-                                                } else if recorded {
-                                                    format::bytes_with_unit(total, dec)
-                                                } else {
-                                                    "No data".into()
-                                                }
-                                            )
-                                        } else {
-                                            String::new()
-                                        };
-                                    div()
-                                        .id(("cal-day", day as usize))
-                                        .when(is_future, |d| d.opacity(0.4))
-                                        .when(!is_future, |d| {
-                                            let ring = cx.theme().ring;
-                                            let tip_aria = tip_lbl.clone();
-                                            d.role(Role::Button)
-                                                .when(!tip_aria.is_empty(), |el| el.aria_label(tip_aria))
-                                                .cursor_pointer()
-                                                .focusable()
-                                                .tab_stop(true)
-                                                .focus_visible(move |s| s.border_color(ring))
-                                                .on_key_down(cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                                        if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
-                                                            this.select_history_day(target, cx);
-                                                            cx.stop_propagation();
-                                                        }
-                                                    }
-                                                }))
-                                        })
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(tile_h)
-                                        .p(if dense_cal {
-                                            px(3.)
-                                        } else if compact_cal {
-                                            px(4.)
-                                        } else {
-                                            px(6.)
-                                        })
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(if is_today {
-                                            cx.theme().primary
-                                        } else {
-                                            cx.theme().border.opacity(0.65)
-                                        })
-                                        .bg(tile_bg)
-                                        .hover(|s| {
-                                            s.border_color(cx.theme().foreground.opacity(0.35))
-                                        })
-                                        .when(!tip_lbl.is_empty(), |d| {
-                                            d.tooltip(move |window, cx| {
-                                                Tooltip::new(tip_lbl.clone()).build(window, cx)
-                                            })
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(target) = NaiveDate::from_ymd_opt(y, m, day).filter(|_| !is_future) {
-                                                this.select_history_day(target, cx);
+            let mut active_days = 0u64;
+            let mut sum_bytes = 0u64;
+            let mut peak_day: Option<(u32, u64)> = None;
+            for wk in &weeks {
+                for &(day, total) in wk.iter().flatten() {
+                    if total > 0 {
+                        active_days += 1;
+                        sum_bytes = sum_bytes.saturating_add(total);
+                        if peak_day.is_none_or(|(_, best)| total > best) {
+                            peak_day = Some((day, total));
+                        }
+                    }
+                }
+            }
+            let peak_num = peak_day.map(|(d, _)| d);
+            let mut summary_chips = Vec::new();
+            if active_days > 0 {
+                summary_chips.push((
+                    format!("{} active {}", active_days, if active_days == 1 { "day" } else { "days" }),
+                    None,
+                ));
+                summary_chips.push((
+                    format!("Avg {}/day", format::bytes_with_unit(sum_bytes / active_days, dec)),
+                    None,
+                ));
+                if let Some((pd, pv)) = peak_day {
+                    if let Some(dt) = NaiveDate::from_ymd_opt(y, m, pd) {
+                        summary_chips.push((
+                            format!("Peak {} · {}", dt.format("%b %d"), format::bytes_with_unit(pv, dec)),
+                            Some(cx.theme().chart_3),
+                        ));
+                    }
+                }
+            }
+            let today_key = tsdb::day_key(today);
+            let cal_weeks: Vec<Vec<Option<super::CalendarCellInfo>>> = weeks
+                .into_iter()
+                .map(|wk| {
+                    wk.into_iter()
+                        .map(|cell| {
+                            cell.map(|(day, total)| {
+                                let key = format!("{y:04}-{m:02}-{day:02}");
+                                let is_future = key > today_key;
+                                let recorded = live_rows.iter().any(|row| row.key == key);
+                                let is_today = y == today.year() && m == today.month() && day == today.day();
+                                let is_peak = peak_num == Some(day);
+                                let tooltip = NaiveDate::from_ymd_opt(y, m, day)
+                                    .map(|dt| {
+                                        format!(
+                                            "{} · {}",
+                                            dt.format("%b %d, %Y"),
+                                            if is_future {
+                                                "Future date".into()
+                                            } else if recorded {
+                                                format::bytes_with_unit(total, dec)
+                                            } else {
+                                                "No traffic recorded".into()
                                             }
-                                        }))
-                                        .child(
-                                            v_flex()
-                                                .justify_between()
-                                                .size_full()
-                                                .child(
-                                                    h_flex()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_features(tabular_nums())
-                                                                .font_medium()
-                                                                .text_color(cx.theme().foreground)
-                                                                .child(format!("{day:02}")),
-                                                        )
-                                                        .when(is_today, |d| {
-                                                            d.child(
-                                                                div()
-                                                                    .w(px(5.))
-                                                                    .h(px(5.))
-                                                                    .rounded_full()
-                                                                    .bg(cx.theme().primary),
-                                                            )
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(if dense_cal {
-                                                            px(9.0)
-                                                        } else {
-                                                            px(10.5)
-                                                        })
-                                                        .font_features(tabular_nums())
-                                                        .truncate()
-                                                        .text_color(if total > 0 {
-                                                            cx.theme().foreground
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        })
-                                                        .child(if recorded {
-                                                            let (n, unit) = if dec {
-                                                                format::bytes_parts_decimal(total)
-                                                            } else {
-                                                                format::bytes_parts(total)
-                                                            };
-                                                            let n = if n.contains('.') {
-                                                                n.trim_end_matches('0').trim_end_matches('.')
-                                                            } else {
-                                                                &n
-                                                            };
-                                                            format!("{n}{unit}")
-                                                        } else {
-                                                            "—".into()
-                                                        }),
-                                                ),
                                         )
-                                        .into_any_element()
+                                    })
+                                    .unwrap_or_default();
+                                let short_label = if total > 0 {
+                                    let (n, unit) = if dec {
+                                        format::bytes_parts_decimal(total)
+                                    } else {
+                                        format::bytes_parts(total)
+                                    };
+                                    if side_by_side || compact_cal || dense_cal {
+                                        let num_compact = n
+                                            .parse::<f64>()
+                                            .map(|v| {
+                                                if v >= 100.0 {
+                                                    format!("{v:.0}")
+                                                } else {
+                                                    let s = format!("{v:.1}");
+                                                    s.trim_end_matches('0').trim_end_matches('.').to_string()
+                                                }
+                                            })
+                                            .unwrap_or_else(|_| n.clone());
+                                        let u_short = unit.chars().next().map(|c| c.to_string()).unwrap_or_default();
+                                        format!("{num_compact}{u_short}")
+                                    } else {
+                                        let n = if n.contains('.') {
+                                            n.trim_end_matches('0').trim_end_matches('.')
+                                        } else {
+                                            &n
+                                        };
+                                        format!("{n}{unit}")
+                                    }
                                 } else {
-                                    div().flex_1().min_w_0().h(tile_h).into_any_element()
+                                    String::new()
+                                };
+                                super::CalendarCellInfo {
+                                    day,
+                                    value: total,
+                                    recorded,
+                                    is_future,
+                                    is_today,
+                                    is_peak,
+                                    short_label,
+                                    tooltip,
                                 }
-                            }))
-                        })),
-                );
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let cal_card = self.render_month_calendar(
+                "cal-day",
+                self.hist_anchor,
+                cal_weeks,
+                summary_chips,
+                max_day_bytes,
+                side_by_side || compact_cal,
+                dense_cal,
+                false,
+                hairline,
+                cx,
+            );
 
             if side_by_side {
                 root = root.child(
@@ -1939,7 +1861,7 @@ impl OmniStudio {
                         .gap(gap)
                         .child(
                             cal_card
-                                .w(px((vw * 0.43).clamp(360., 500.)))
+                                .w(px((eff_vw * 0.37).clamp(350., 430.)))
                                 .flex_shrink_0(),
                         )
                         .child(apps_section.flex_1().min_w_0()),

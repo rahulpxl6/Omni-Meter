@@ -805,30 +805,32 @@ impl OmniStudio {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .items_center()
-                            .children([
-                                (SocketFilter::All, "All", "sf-all"),
-                                (SocketFilter::TcpV4, "TCPv4", "sf-tcp4"),
-                                (SocketFilter::TcpV6, "TCPv6", "sf-tcp6"),
-                                (SocketFilter::Udp, "UDP", "sf-udp"),
-                                (SocketFilter::Established, "Established", "sf-est"),
-                                (SocketFilter::Listening, "Listening", "sf-lst"),
-                            ].into_iter().map(|(flt, lbl, id)| {
-                                let on = self.socket_filter == flt;
-                                Button::new(id)
-                                    .xsmall()
-                                    .when(on, |b| b.primary())
-                                    .when(!on, |b| b.outline())
-                                    .label(lbl)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.socket_filter = flt;
-                                        this.socket_limit = 64;
-                                        cx.notify();
-                                    }))
-                            })),
+                        crate::pages::segmented_tabs(
+                            "sock-filter",
+                            match self.socket_filter {
+                                SocketFilter::All => 0,
+                                SocketFilter::TcpV4 => 1,
+                                SocketFilter::TcpV6 => 2,
+                                SocketFilter::Udp => 3,
+                                SocketFilter::Established => 4,
+                                SocketFilter::Listening => 5,
+                            },
+                            crate::pages::SegSize::XSmall,
+                            ["All", "TCPv4", "TCPv6", "UDP", "Established", "Listening"],
+                            cx.listener(|this, ix: &usize, _, cx| {
+                                this.socket_filter = match *ix {
+                                    1 => SocketFilter::TcpV4,
+                                    2 => SocketFilter::TcpV6,
+                                    3 => SocketFilter::Udp,
+                                    4 => SocketFilter::Established,
+                                    5 => SocketFilter::Listening,
+                                    _ => SocketFilter::All,
+                                };
+                                this.socket_limit = 64;
+                                cx.notify();
+                            }),
+                            cx,
+                        ),
                     )
                     .when_some(self.selected_socket.clone(), |col, sel| {
                         let pid_live = self.pid_names.contains_key(&sel.pid);

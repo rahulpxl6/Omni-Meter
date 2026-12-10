@@ -827,7 +827,7 @@ impl Default for WellbeingConfig {
             idle_threshold_secs: 120,
             count_media_while_idle: true,
             focus_minutes: 25,
-            eye_rest_interval_mins: 20,
+            eye_rest_interval_mins: 0,
             bedtime_enabled: false,
             bedtime_start_hour: 23,
             bedtime_end_hour: 7,

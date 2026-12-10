@@ -671,10 +671,7 @@ impl OmniStudio {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .when(!self.cfg.alerts.enabled, |r| {
-                                        r.child(meta_chip("Toast alerts muted", Some(cx.theme().yellow), cx))
-                                    })
-                                    .child(studio_switch("set-alerts", self.cfg.alerts.enabled, cx).label(if self.cfg.alerts.enabled { "Enabled" } else { "Muted" }).on_click(cx.listener(|this, &v, window, cx| {
+                                    .child(studio_switch("set-alerts", self.cfg.alerts.enabled, cx).label(if self.cfg.alerts.enabled { "Enabled" } else { "Off" }).on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.alerts.enabled = v;
                                         this.save_and_apply(window, cx);
                                     })))

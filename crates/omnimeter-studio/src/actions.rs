@@ -833,6 +833,22 @@ impl OmniStudio {
         cx.notify();
     }
 
+    pub(crate) fn select_screentime_day(&mut self, date: NaiveDate, cx: &mut Context<Self>) {
+        if date > Local::now().date_naive() {
+            return;
+        }
+        self.st_anchor = date;
+        self.st_scale = HistScale::Day;
+        self.st_pinned_hour = None;
+        self.st_hour_apps.clear();
+        self.st_hour_contexts.clear();
+        self.st_selected_app = None;
+        self.st_app_series.clear();
+        self.st_apps_scroll.reset();
+        self.reload_screentime_async(cx);
+        cx.notify();
+    }
+
     pub(crate) fn on_history_bar_click(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(row) = self.hist_rows.get(ix).cloned() else {
             return;

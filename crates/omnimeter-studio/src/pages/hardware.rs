@@ -108,9 +108,9 @@ impl OmniStudio {
             "GPU THERMAL",
             gpu_temp_headline,
             if gpu_kpi_mhz > 0 {
-                format!("{} · {} MHz · VRAM {}", latest.sensor_age(latest.gpu_timestamp_ms), gpu_kpi_mhz, format::sensor_bytes_with_unit(gpu_kpi_vram, dec))
+                format!("{} MHz · VRAM {}", gpu_kpi_mhz, format::sensor_bytes_with_unit(gpu_kpi_vram, dec))
             } else {
-                format!("{} · VRAM {}", latest.sensor_age(latest.gpu_timestamp_ms), format::sensor_bytes_with_unit(gpu_kpi_vram, dec))
+                format!("VRAM {} · {}", format::sensor_bytes_with_unit(gpu_kpi_vram, dec), latest.sensor_age(latest.gpu_timestamp_ms))
             },
             gpu_temp_col,
             IconName::Flame,

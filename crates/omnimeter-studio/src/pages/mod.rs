@@ -13,7 +13,7 @@ pub(crate) mod settings;
 
 use crate::brand::tabular_nums;
 use crate::theme_engine::switch_active_color;
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveDate};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, StyledExt};
 use gpui_kit::prelude::*;
@@ -465,7 +465,18 @@ pub(super) fn pick_open_restore_path() -> Option<PathBuf> {
     }
 }
 
-pub(super) const ARCHIVE_SPLIT_MIN_WIDTH: f32 = 900.0;
+pub(super) const ARCHIVE_SPLIT_MIN_WIDTH: f32 = 1040.0;
+
+pub(super) struct CalendarCellInfo {
+    pub day: u32,
+    pub value: u64,
+    pub recorded: bool,
+    pub is_future: bool,
+    pub is_today: bool,
+    pub is_peak: bool,
+    pub short_label: String,
+    pub tooltip: String,
+}
 
 /// Shared section heading using the 15/22 semibold scale with an optional aligned 16 px icon.
 pub(crate) fn section_heading(
@@ -687,6 +698,246 @@ impl crate::OmniStudio {
                         ),
                 )
             })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_month_calendar(
+        &self,
+        id_prefix: &'static str,
+        anchor: NaiveDate,
+        weeks: Vec<Vec<Option<CalendarCellInfo>>>,
+        summary_chips: Vec<(String, Option<Hsla>)>,
+        max_value: u64,
+        compact: bool,
+        dense: bool,
+        screen_time: bool,
+        hairline: Hsla,
+        cx: &Context<Self>,
+    ) -> Div {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::tooltip::Tooltip;
+        use gpui_kit::Role;
+
+        let cal_gap = px(if dense { 2.5 } else if compact { 3.5 } else { 6.0 });
+        let tile_h = px(if dense { 48.0 } else if compact { 52.0 } else { 58.0 });
+        let y = anchor.year();
+        let m = anchor.month();
+        let max_denom = max_value.max(1) as f32;
+
+        crate::hairline_panel(cx)
+            .min_w_0()
+            .p(if dense { px(12.) } else { px(16.) })
+            .gap_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pb_2p5()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(archive_heading(
+                                IconName::CalendarDays,
+                                anchor.format("%B %Y").to_string(),
+                                cx,
+                            ))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(div().child("Less"))
+                                    .children([0.08f32, 0.16, 0.24, 0.32, 0.40].into_iter().map(|op| {
+                                        div()
+                                            .w(px(10.))
+                                            .h(px(10.))
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(cx.theme().primary.opacity(0.24))
+                                            .bg(cx.theme().primary.opacity(op))
+                                    }))
+                                    .child(div().child("More")),
+                            ),
+                    )
+                    .when(!summary_chips.is_empty(), |hdr| {
+                        hdr.child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .children(summary_chips.into_iter().map(|(label, accent)| {
+                                    crate::meta_chip(&label, accent, cx)
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap(cal_gap)
+                    .children(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].into_iter().map(|d| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_center()
+                            .text_size(px(10.5))
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if dense { &d[..1] } else { d })
+                    })),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(cal_gap)
+                    .children(weeks.into_iter().map(|wk| {
+                        h_flex().gap(cal_gap).children(wk.into_iter().map(|slot| {
+                            if let Some(cell) = slot {
+                                let day = cell.day;
+                                let intensity = (cell.value as f32 / max_denom).clamp(0.0, 1.0);
+                                let tile_bg = if cell.is_future {
+                                    cx.theme().secondary.opacity(0.28)
+                                } else if cell.value > 0 {
+                                    let alpha = (0.10 + intensity * 0.26).max(if cell.is_today { 0.16 } else { 0.10 });
+                                    cx.theme().primary.opacity(alpha)
+                                } else if cell.is_today {
+                                    cx.theme().primary.opacity(0.08)
+                                } else {
+                                    cx.theme().secondary.opacity(0.55)
+                                };
+                                let border_col = if cell.is_today {
+                                    cx.theme().primary
+                                } else if cell.is_peak && cell.value > 0 {
+                                    cx.theme().chart_3.opacity(0.75)
+                                } else if cell.value > 0 {
+                                    cx.theme().primary.opacity(0.28)
+                                } else if cell.is_future {
+                                    hairline.opacity(0.32)
+                                } else {
+                                    hairline.opacity(0.55)
+                                };
+                                let day_col = if cell.is_today {
+                                    cx.theme().primary
+                                } else if cell.value > 0 {
+                                    cx.theme().foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                };
+                                let tip = cell.tooltip;
+                                let ring = cx.theme().ring;
+
+                                div()
+                                    .id((id_prefix, day as usize))
+                                    .when(cell.is_future, |d| d.opacity(0.38))
+                                    .when(!cell.is_future, |d| {
+                                        let tip_aria = tip.clone();
+                                        d.role(Role::Button)
+                                            .when(!tip_aria.is_empty(), |el| el.aria_label(tip_aria))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(move |s| s.border_color(ring))
+                                            .hover(|s| s.border_color(cx.theme().foreground.opacity(0.45)))
+                                            .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                    if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
+                                                        if screen_time {
+                                                            this.select_screentime_day(target, cx);
+                                                        } else {
+                                                            this.select_history_day(target, cx);
+                                                        }
+                                                        cx.stop_propagation();
+                                                    }
+                                                }
+                                            }))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
+                                                    if screen_time {
+                                                        this.select_screentime_day(target, cx);
+                                                    } else {
+                                                        this.select_history_day(target, cx);
+                                                    }
+                                                }
+                                            }))
+                                    })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(tile_h)
+                                    .p(if dense { px(3.) } else if compact { px(4.) } else { px(7.) })
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .bg(tile_bg)
+                                    .when(!tip.is_empty(), |d| {
+                                        d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .justify_between()
+                                            .size_full()
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .font_features(tabular_nums())
+                                                            .when(cell.is_today || cell.is_peak || cell.value > 0, |d| d.font_semibold())
+                                                            .when(!(cell.is_today || cell.is_peak || cell.value > 0), |d| d.font_medium())
+                                                            .text_color(day_col)
+                                                            .child(day.to_string()),
+                                                    )
+                                                    .when(cell.is_today, |d| {
+                                                        d.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(cx.theme().primary))
+                                                    })
+                                                    .when(!cell.is_today && cell.is_peak && cell.value > 0, |d| {
+                                                        d.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(cx.theme().chart_3))
+                                                    }),
+                                            )
+                                            .when(cell.value > 0, |c| {
+                                                c.child(
+                                                    div()
+                                                        .w_full()
+                                                        .text_size(if dense { px(9.0) } else if compact { px(10.0) } else { px(11.) })
+                                                        .font_features(tabular_nums())
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().foreground)
+                                                        .truncate()
+                                                        .child(cell.short_label),
+                                                )
+                                            })
+                                            .when(cell.value == 0 && cell.recorded && !cell.is_future, |c| {
+                                                c.child(
+                                                    div()
+                                                        .w(px(4.))
+                                                        .h(px(4.))
+                                                        .rounded_full()
+                                                        .bg(cx.theme().muted_foreground.opacity(0.35)),
+                                                )
+                                            }),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().flex_1().min_w_0().h(tile_h).into_any_element()
+                            }
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Click any recorded day or press Enter to drill into hourly detail"),
+            )
     }
 }
 
