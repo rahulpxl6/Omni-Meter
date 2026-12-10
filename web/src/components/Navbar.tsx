@@ -9,7 +9,8 @@ import { LATEST_RELEASE } from "@/data/release";
 const NAV_LINKS = [
   { href: "/#pill-sandbox", label: "Pill Sandbox" },
   { href: "/#studio-atlas", label: "Studio Atlas" },
-  { href: "/#architecture", label: "Architecture" },
+  { href: "/#capabilities", label: "Capabilities" },
+  { href: "/#command-hud", label: "HUD" },
   { href: "/docs", label: "Docs" },
   { href: "/changelog", label: "Changelog" },
 ];

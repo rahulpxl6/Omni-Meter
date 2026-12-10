@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { ArrowDownToLine, Check, Copy, ExternalLink, ShieldCheck } from "lucide-react";
 import { LATEST_RELEASE, SITE_META } from "@/data/release";
+import { BorderBeam } from "@/components/shaders/BorderBeam";
 import { SpotlightCard } from "@/components/SpotlightCard";
 
 export function DownloadBanner() {
@@ -20,9 +21,10 @@ export function DownloadBanner() {
     <section id="download" className="bg-[#09090b] py-16 sm:py-24">
       <div className="mx-auto max-w-5xl px-4 sm:px-6">
         <SpotlightCard
-          className="border-white/15 p-6 sm:p-10"
+          className="relative border-white/15 p-6 sm:p-10"
           spotlightColor="rgba(248, 113, 113, 0.16)"
         >
+          <BorderBeam colorFrom="#f87171" colorTo="#34d399" durationSecs={9} />
           <div className="beam-hairline mb-6 h-[1px] w-full" />
           <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-center">
             <div className="space-y-3">

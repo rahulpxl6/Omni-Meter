@@ -132,7 +132,7 @@ export function ScreenTimeMatrix() {
         <div className="mb-10 grid gap-6 lg:grid-cols-12 lg:items-end">
           <div className="space-y-2 lg:col-span-7">
             <div className="font-mono text-[11px] uppercase tracking-widest text-[#34d399]">
-              [03 // Desktop-Native Screen Time]
+              [05 // Desktop-Native Screen Time]
             </div>
             <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-4xl">
               Phones Have One App On Screen. PCs Don&apos;t.

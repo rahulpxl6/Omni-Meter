@@ -217,7 +217,7 @@ export const STUDIO_SCREENS: StudioScreen[] = [
     shortcut: "Overlay",
     title: "Gaming OSD v2",
     subtitle: "Click-through DXGI Present/s, CPU/GPU/VRAM & thermal corner HUD for fullscreen play",
-    image: "/images/gaming-osd.png",
+    image: "/images/gaming-osd-v2.png",
     accent: "#34d399",
     bullets: [
       "Uses WS_EX_TRANSPARENT click-through Direct2D composition — zero frame interception.",

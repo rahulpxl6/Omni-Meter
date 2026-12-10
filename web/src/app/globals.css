@@ -64,6 +64,25 @@ body {
   );
 }
 
+@keyframes omni-beam-spin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+.omni-border-beam {
+  animation: omni-beam-spin 7s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .omni-border-beam {
+    animation: none;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowDownToLine, ArrowUpRight, BookOpen, Check, Copy, Cpu, Sparkles } from "lucide-react";
 import { LATEST_RELEASE } from "@/data/release";
+import { BorderBeam } from "@/components/shaders/BorderBeam";
 import { ScrambleText } from "@/components/shaders/ScrambleText";
 import {
   type ShaderMode,
@@ -137,37 +138,34 @@ export function HeroSection() {
               multitasking-aware <span className="text-white">PC Screen Time</span>.
             </p>
 
-            {/* Quick capability micro-badges */}
+            {/* Quick capability micro-badges — balanced single row */}
             <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
-              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0]">
-                Desktop AC &amp; Laptop BMS Aware
+              <span className="whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[#d4d8e0]">
+                Desktop AC &amp; Laptop BMS
               </span>
-              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0]">
-                12h / 24h &amp; SI Units
+              <span className="whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[#d4d8e0]">
+                Global Ctrl+K HUD
               </span>
-              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0]">
-                Global Ctrl+K Command HUD
-              </span>
-              <span className="rounded-md border border-[#34d399]/25 bg-[#34d399]/10 px-2 py-1 text-[#34d399]">
-                Zero Unsolicited Popups
+              <span className="whitespace-nowrap rounded-md border border-[#34d399]/25 bg-[#34d399]/10 px-2.5 py-1 text-[#34d399]">
+                Quiet Zero-Popup Defaults
               </span>
             </div>
 
-            {/* Live simulated 1 Hz telemetry ribbon with rolling sparkline */}
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-[#111216]/90 p-3 font-mono text-xs backdrop-blur-md sm:grid-cols-4">
-              <div className="flex items-end justify-between gap-1.5">
-                <div>
+            {/* Live simulated 1 Hz telemetry ribbon with aligned columns */}
+            <div className="grid grid-cols-2 gap-3 rounded-xl border border-white/10 bg-[#111216]/90 px-3.5 py-3 font-mono text-xs backdrop-blur-md sm:grid-cols-[1.55fr_1fr_0.95fr_1.15fr] sm:gap-0 sm:divide-x sm:divide-white/[0.08]">
+              <div className="flex items-center justify-between gap-2 sm:pr-3">
+                <div className="min-w-0">
                   <div className="text-[10px] text-[#98a0ad]">DOWN / UP</div>
-                  <div className="mt-0.5 font-semibold text-white tnum">
+                  <div className="mt-0.5 whitespace-nowrap font-semibold text-white tnum">
                     <span className="text-[#f87171]">{pulse.down}</span>
                     <span className="text-[#98a0ad]"> / </span>
                     <span className="text-[#38bdf8]">{pulse.up}</span>{" "}
-                    <span className="text-[10px] text-[#98a0ad]">MB/s</span>
+                    <span className="text-[10px] font-normal text-[#98a0ad]">M/s</span>
                   </div>
                 </div>
                 <svg
                   viewBox="0 0 48 18"
-                  className="hidden h-4 w-10 shrink-0 sm:block"
+                  className="hidden h-4 w-9 shrink-0 xl:block"
                   aria-hidden="true"
                 >
                   <polyline
@@ -186,22 +184,22 @@ export function HeroSection() {
                   />
                 </svg>
               </div>
-              <div>
+              <div className="sm:px-3">
                 <div className="text-[10px] text-[#98a0ad]">CPU / RAM</div>
-                <div className="mt-0.5 font-semibold text-white tnum">
+                <div className="mt-0.5 whitespace-nowrap font-semibold text-white tnum">
                   {pulse.cpu}% · {pulse.ram}%
                 </div>
               </div>
-              <div>
+              <div className="sm:px-3">
                 <div className="text-[10px] text-[#98a0ad]">GATEWAY RTT</div>
-                <div className="mt-0.5 font-semibold text-[#34d399] tnum">
+                <div className="mt-0.5 whitespace-nowrap font-semibold text-[#34d399] tnum">
                   {pulse.ping} ms
                 </div>
               </div>
-              <div>
+              <div className="sm:pl-3">
                 <div className="text-[10px] text-[#98a0ad]">SELF-COST</div>
-                <div className="mt-0.5 font-semibold text-white tnum">
-                  ~18 MB · 0% Cloud
+                <div className="mt-0.5 whitespace-nowrap font-semibold text-white tnum">
+                  ~18 MB · Local
                 </div>
               </div>
             </div>
@@ -256,7 +254,8 @@ export function HeroSection() {
               aria-hidden="true"
               className="pointer-events-none absolute -inset-3 rounded-3xl bg-gradient-to-tr from-[#f87171]/15 via-transparent to-[#38bdf8]/15 blur-2xl"
             />
-            <div className="relative rounded-2xl border border-white/15 bg-[#0e1015]/95 p-2 shadow-2xl shadow-black/70">
+            <div className="relative rounded-2xl border border-white/15 bg-[#0e1015]/95 p-2.5 shadow-2xl shadow-black/70">
+              <BorderBeam colorFrom="#f87171" colorTo="#38bdf8" durationSecs={8} />
               <div className="beam-hairline h-[1px] w-full" />
               <div className="flex items-center justify-between border-b border-white/[0.07] px-3 py-2 text-[11px]">
                 <div className="flex items-center gap-2 font-mono text-[#98a0ad]">
@@ -293,18 +292,18 @@ export function HeroSection() {
                 </div>
                 <div className="flex items-center gap-2">
                   <Image
-                    src="/images/pill-stacked.png"
-                    alt="OmniMeter stacked taskbar pill"
-                    width={260}
-                    height={44}
-                    className="h-8 w-auto rounded-lg border border-white/10 shadow-md"
+                    src="/images/pill-cyberhud.png"
+                    alt="OmniMeter CyberHUD pill"
+                    width={320}
+                    height={56}
+                    className="h-8 w-auto rounded-lg object-contain"
                   />
                   <Image
-                    src="/images/pill-capsule-inline.png"
-                    alt="OmniMeter inline capsule pill"
-                    width={260}
-                    height={44}
-                    className="hidden h-8 w-auto rounded-lg border border-white/10 shadow-md sm:block"
+                    src="/images/pill-aurora-teal.png"
+                    alt="OmniMeter Aurora Teal focus pill"
+                    width={320}
+                    height={56}
+                    className="hidden h-8 w-auto rounded-lg object-contain sm:block"
                   />
                 </div>
               </div>

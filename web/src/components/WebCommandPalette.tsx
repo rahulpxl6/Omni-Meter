@@ -111,6 +111,30 @@ export function WebCommandPalette() {
         },
       },
       {
+        id: "capabilities",
+        group: "Sections",
+        label: "Jump to Capabilities & Standby Trim Bento",
+        hint: "Interactive",
+        keywords: "bento ram trim standby smbios desktop laptop etw ping",
+        icon: <Sparkles className="h-4 w-4 text-[#38bdf8]" />,
+        run: () => {
+          setOpen(false);
+          router.push("/#capabilities");
+        },
+      },
+      {
+        id: "command-hud",
+        group: "Sections",
+        label: "Jump to Command HUD & Native Footprint",
+        hint: "Ctrl+Alt+Space",
+        keywords: "hud command palette footprint electron rust",
+        icon: <Sparkles className="h-4 w-4 text-[#f87171]" />,
+        run: () => {
+          setOpen(false);
+          router.push("/#command-hud");
+        },
+      },
+      {
         id: "docs",
         group: "Navigation",
         label: "Open Visual User Guide & Docs",

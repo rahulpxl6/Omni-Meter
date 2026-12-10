@@ -12,7 +12,7 @@
 [![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
 [![License](https://img.shields.io/badge/License-MIT-18181b?style=flat-square)](LICENSE)
 
-[**Live Website**](https://omni-meter.vercel.app) &nbsp;·&nbsp; [**Download Installer**](https://omni-meter.vercel.app/changelog#download) &nbsp;·&nbsp; [**Visual Docs**](https://omni-meter.vercel.app/docs) &nbsp;·&nbsp; [Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Build](#build-from-source)
+[**Live Website**](https://omni-meter.vercel.app) &nbsp;·&nbsp; [**Download Installer**](https://omni-meter.vercel.app/changelog#download) &nbsp;·&nbsp; [**Visual Docs**](https://omni-meter.vercel.app/docs) &nbsp;·&nbsp; [Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Desktop vs Laptop](#adaptive-hardware-intelligence) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Build](#build-from-source)
 
 <br />
 
@@ -65,36 +65,55 @@ OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill
     <td width="50%" align="center">
       <strong>Obsidian Dither · Stacked Unified Pill</strong><br />
       <sub>Dual-line upload/download throughput, sparkline graph &amp; CPU° / RAM / GPU° / Disk I/O</sub><br /><br />
-      <img src="assets/screenshots/pill-stacked.png" alt="Stacked Unified Obsidian Dither Pill" />
+      <img src="assets/screenshots/pill-stacked.png" alt="Stacked Unified Obsidian Dither Pill" width="380" />
     </td>
     <td width="50%" align="center">
-      <strong>CyberHUD · Capsule Inline Bar</strong><br />
-      <sub>Ultra-compact single-row bar with live WAN RTT latency (<code>ms</code>), curve, CPU &amp; RAM</sub><br /><br />
-      <img src="assets/screenshots/pill-capsule-inline.png" alt="Capsule Inline CyberHUD Pill" />
+      <strong>CyberHUD · Stacked Network &amp; Ping</strong><br />
+      <sub>High-contrast route RTT latency (<code>9ms</code>), network sparkline, CPU &amp; GPU thermals</sub><br /><br />
+      <img src="assets/screenshots/pill-cyberhud.png" alt="CyberHUD Stacked Pill" width="380" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Aurora Teal · Active Focus Countdown</strong><br />
+      <sub>Live Pomodoro countdown (<code>23:45</code>) inline alongside live upload/download curves &amp; RAM</sub><br /><br />
+      <img src="assets/screenshots/pill-aurora-teal.png" alt="Aurora Teal Focus Timer Pill" width="380" />
+    </td>
+    <td width="50%" align="center">
+      <strong>Crimson Noir · Adaptive Heat Bars</strong><br />
+      <sub>Dynamic thermal warning color ramps &amp; fill gauges under heavy CPU/GPU/Disk stress</sub><br /><br />
+      <img src="assets/screenshots/pill-crimson-noir.png" alt="Crimson Noir Thermal Load Pill" width="380" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <strong>Solar Amber · Laptop &amp; Screen Time Mode</strong><br />
       <sub>Tracks network throughput, CPU temperature, battery charge % &amp; active session time</sub><br /><br />
-      <img src="assets/screenshots/pill-amber-focus.png" alt="Solar Amber Pill with Battery and Screen Time" />
+      <img src="assets/screenshots/pill-amber-focus.png" alt="Solar Amber Pill with Battery and Screen Time" width="380" />
     </td>
     <td width="50%" align="center">
       <strong>Fluent Light · Adaptive Daylight Polarity</strong><br />
       <sub>Automatically shifts surface &amp; ink tokens alongside Windows 11 Light/Dark taskbar settings</sub><br /><br />
-      <img src="assets/screenshots/pill-fluent-light.png" alt="Fluent Light Capsule Pill" />
+      <img src="assets/screenshots/pill-fluent-light.png" alt="Fluent Light Capsule Pill" width="380" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <strong>Aurora Teal · Separate Micro-Pills</strong><br />
-      <sub>Detach individual metrics into standalone mini-pills positioned around any monitor</sub><br /><br />
-      <img src="assets/screenshots/pill-separate.png" alt="Separate Floating Micro-Pills" />
+      <strong>Inline Capsule · Ultra-Slim Single Row</strong><br />
+      <sub>Minimal single-line taskbar footprint with WAN RTT latency, sparkline, CPU &amp; memory</sub><br /><br />
+      <img src="assets/screenshots/pill-capsule-inline.png" alt="Capsule Inline Pill" width="380" />
     </td>
     <td width="50%" align="center">
-      <strong>Click-Through Gaming OSD v2</strong><br />
-      <sub>Live DXGI <code>Present/s</code> frame pacing + CPU, GPU, RAM &amp; throughput in a zero-distraction strip</sub><br /><br />
-      <img src="assets/screenshots/gaming-osd.png" alt="Click-Through Gaming OSD v2" />
+      <strong>Separate Micro-Pills · Detachable Islands</strong><br />
+      <sub>Split individual metrics into standalone draggable pills across ultrawide or multi-monitor setups</sub><br /><br />
+      <img src="assets/screenshots/pill-separate.png" alt="Separate Floating Micro-Pills" width="380" />
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <strong>Click-Through Gaming OSD v2 (<code>Ctrl+Alt+O</code>) · <code>WS_EX_TRANSPARENT</code> Overlay</strong><br />
+      <sub>Live DXGI <code>Present/s</code> frame pacing (<code>142 · 7.0ms</code>), GPU package wattage (<code>185W</code>), VRAM, CPU thermals, ping &amp; net without DLL injection</sub><br /><br />
+      <img src="assets/screenshots/gaming-osd-v2.png" alt="Click-Through Gaming OSD v2 with Present/s FPS" width="760" />
     </td>
   </tr>
 </table>
@@ -108,6 +127,26 @@ OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill
 - **Click & Double-Click Behaviors:** Configure single-click and double-click separately (open Command HUD, launch Studio, or cycle metrics directly on the pill)
 
 </details>
+
+---
+
+## Adaptive Hardware Intelligence
+
+OmniMeter automatically reads **SMBIOS Type 3 System Enclosure** firmware tables alongside live ACPI power status so Desktop PCs never display dead laptop battery widgets, while laptops keep full BMS wear diagnostics:
+
+| Machine Form Factor | System &amp; Health (`Ctrl+3`) | Screen Time (`Ctrl+8`) | Pill Studio &amp; Tray Menu |
+| :--- | :--- | :--- | :--- |
+| **Desktop / Tower / Mini PC** *(No Battery)* | Shows **Power &amp; Chassis (`Direct AC`)**, **Package / GPU Board Watts**, Commit/Standby pool &amp; Uptime; hides empty BMS wear &amp; Longevity Analyzer | Adapts Wellness KPI to **Focus / Direct AC &amp; Breaks**; hides irrelevant **AC vs. Battery** chart tab *(unless historical battery data exists)* | Omits redundant `Battery` chip picker &amp; `80%/20%` alerts by default while preserving imported configs |
+| **Laptop / Notebook / 2-in-1** | Shows **Battery Health (%)**, Full vs. Design Wh, cycle count, live pack voltage/watts &amp; **Battery Longevity Analyzer** *(with OEM 80% cap checks)* | Tracks **On-Battery Screen Time share** + full **AC vs. Battery** chart breakdown | Full `Battery` chip &amp; `80% AC / 20% Low` notification threshold controls |
+| **Desktop PC + USB HID UPS** | Detects `VALID_BATTERY` automatically and keeps live backup charge &amp; power draw visible | Preserves battery-mode Screen Time accounting during outages | Retains optional Battery/Power chip |
+
+### Native Footprint vs. WebView Utilities
+
+| Metric | OmniMeter Agent (`omnimeter.exe`) | OmniMeter Studio (`omnimeter-studio.exe`) | Typical Electron / WebView Monitor |
+| :--- | :--- | :--- | :--- |
+| **Working Set RAM** | **~18 MB** *(always-on tray &amp; pill)* | **~68 MB** *(DX11 GPU-accelerated)* | 320–580 MB |
+| **Idle CPU Usage** | **&lt; 0.2%** *(Direct2D dirty-rect loop)* | **0% background** *(closes to tray)* | 2–5% background Chromium |
+| **One-Click Cache Trim** | Reclaim idle Windows **Standby RAM** via `Ctrl+K` without stopping open apps | Live Working Set vs. Standby Cache split | Rarely exposed |
 
 ---
 
@@ -175,9 +214,9 @@ Hit `Ctrl+Alt+Space` globally from **any full-screen app or editor** for a Rayca
 
 Explore the companion web experience at [**omni-meter.vercel.app**](https://omni-meter.vercel.app):
 
-- **WebGPU / Canvas Shader Engine** — Live Bayer 8×8 ordered dither, ASCII glyph matrix, and thermal telemetry backdrops reacting to cursor and scroll.
-- **Interactive Taskbar Pill Sandbox** — Test Stacked, Capsule, and Separate Pill modes, 6 theme presets, and live Desktop AC vs. Laptop BMS chip adaptation directly in your browser.
-- **9-View Studio Atlas** — Inspect full-resolution captures across every Studio workspace route before installing.
+- **Interactive Shader & Scroll Horizons** — Live Bayer 8×8 ordered dither, ASCII glyph matrix, and thermal contour canvas (`dithercn` + `asciicn` + `scrollshaders` inspired) reacting to pointer and scroll.
+- **Interactive Taskbar Pill Sandbox** — Test Stacked, Inline Capsule, and Separate Pill geometries, Docked vs. Floating placement, 6 Direct2D themes, **Desktop AC vs. Laptop BMS** hardware switching, and click-to-preview real captures directly in your browser.
+- **9-View Studio Atlas, Bento & Command HUD** — Inspect locked-height full-resolution screenshots across every Studio view, test simulated `Trim Standby RAM` / `ETW WAN vs LAN` bento cards, and try interactive `Ctrl+K` HUD commands.
 - **Visual Docs, Changelog & Release API** — Browse [**`omni-meter.vercel.app/docs`**](https://omni-meter.vercel.app/docs), [**`omni-meter.vercel.app/changelog`**](https://omni-meter.vercel.app/changelog), or query JSON metadata at [`/api/release/latest`](https://omni-meter.vercel.app/api/release/latest) and direct installer redirects at [`/api/download/latest`](https://omni-meter.vercel.app/api/download/latest).
 
 ## Install

@@ -3,7 +3,8 @@
 import Image from "next/image";
 import { useEffect, useState } from "react";
 import { motion } from "motion/react";
-import { Laptop, Layers, Monitor, Sliders, Wifi } from "lucide-react";
+import { Laptop, Layers, Monitor, Sliders, Terminal, Wifi } from "lucide-react";
+import { BorderBeam } from "@/components/shaders/BorderBeam";
 import { SpotlightCard } from "@/components/SpotlightCard";
 
 type PillLayout = "stacked" | "inline" | "separate";
@@ -91,7 +92,7 @@ const REAL_PILL_GALLERY: {
   hint: string;
   src: string;
   w: number;
-  lightSurface?: boolean;
+  lightWell?: boolean;
   preset: { layout: PillLayout; theme: PillThemeKey };
 }[] = [
   {
@@ -103,32 +104,53 @@ const REAL_PILL_GALLERY: {
   },
   {
     label: "Inline Capsule",
-    hint: "Single-row compact pill",
+    hint: "Single-row compact bar",
     src: "/images/pill-capsule-inline.png",
     w: 280,
     preset: { layout: "inline", theme: "cyber" },
   },
   {
+    label: "CyberHUD",
+    hint: "Ping · CPU · GPU capsule",
+    src: "/images/pill-cyberhud.png",
+    w: 320,
+    preset: { layout: "stacked", theme: "cyber" },
+  },
+  {
+    label: "Aurora Focus",
+    hint: "Focus timer countdown",
+    src: "/images/pill-aurora-teal.png",
+    w: 320,
+    preset: { layout: "stacked", theme: "aurora" },
+  },
+  {
+    label: "Crimson Thermal",
+    hint: "Dynamic heat bar alerts",
+    src: "/images/pill-crimson-noir.png",
+    w: 320,
+    preset: { layout: "stacked", theme: "crimson" },
+  },
+  {
     label: "Separate Chips",
-    hint: "Individual islands",
+    hint: "Detachable micro-pills",
     src: "/images/pill-separate.png",
     w: 280,
     preset: { layout: "separate", theme: "obsidian" },
   },
   {
     label: "Amber Focus",
-    hint: "Warm focus contrast",
+    hint: "Warm laptop battery",
     src: "/images/pill-amber-focus.png",
     w: 280,
     preset: { layout: "stacked", theme: "amber" },
   },
   {
     label: "Fluent Light",
-    hint: "Daytime Windows theme",
+    hint: "Windows light polarity",
     src: "/images/pill-fluent-light.png",
-    w: 280,
-    lightSurface: true,
-    preset: { layout: "stacked", theme: "light" },
+    w: 320,
+    lightWell: true,
+    preset: { layout: "inline", theme: "light" },
   },
 ];
 
@@ -557,31 +579,38 @@ export function PillPlayground() {
             </div>
 
             {/* Live Simulated Windows 11 Taskbar Stage */}
-            <div className="flex flex-col justify-between gap-5 lg:col-span-7">
+            <div className="flex flex-col justify-between gap-4 lg:col-span-7">
               <div
-                className={`relative flex min-h-[268px] flex-col justify-end overflow-hidden rounded-2xl border border-white/10 p-4 ${
+                className={`relative flex min-h-[268px] flex-col justify-between overflow-hidden rounded-2xl border border-white/15 p-3.5 sm:p-4 ${
                   theme === "light"
-                    ? "bg-gradient-to-br from-[#dbe4f0] via-[#cbd5e1] to-[#94a3b8]"
-                    : "bg-gradient-to-br from-[#141722] via-[#0d0f15] to-[#070709]"
+                    ? "bg-gradient-to-br from-[#e2e8f0] via-[#cbd5e1] to-[#94a3b8]"
+                    : "bg-gradient-to-br from-[#141724] via-[#0c0e14] to-[#070709]"
                 }`}
               >
-                <div className="mb-auto flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                <BorderBeam
+                  colorFrom={th.accent}
+                  colorTo="#38bdf8"
+                  durationSecs={10}
+                />
+
+                {/* Top Status Chips */}
+                <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px]">
                   <span
-                    className={`rounded-md px-2 py-1 ${
+                    className={`rounded-md border px-2 py-1 ${
                       theme === "light"
-                        ? "bg-black/10 text-[#111827]"
-                        : "bg-white/[0.06] text-[#98a0ad]"
+                        ? "border-black/10 bg-black/10 text-[#111827]"
+                        : "border-white/10 bg-black/45 text-[#98a0ad]"
                     }`}
                   >
                     {placement === "floating"
-                      ? "Floating Desk Capsule · Snap & Drag Anywhere"
-                      : "Docked Taskbar · Auto-Clearance Beside Tray"}
+                      ? "Floating Desk Capsule · Drag Anywhere"
+                      : "Docked Taskbar · UIA Space Clear"}
                   </span>
                   <span
-                    className={`rounded-md px-2 py-1 ${
+                    className={`rounded-md border px-2 py-1 ${
                       theme === "light"
-                        ? "bg-black/10 text-[#111827]"
-                        : "bg-white/[0.06] text-[#98a0ad]"
+                        ? "border-black/10 bg-black/10 text-[#111827]"
+                        : "border-white/10 bg-black/45 text-[#98a0ad]"
                     }`}
                   >
                     {chassis === "desktop" ? "SMBIOS Desktop · Direct AC" : "Laptop + ACPI BMS"} ·{" "}
@@ -589,15 +618,15 @@ export function PillPlayground() {
                   </span>
                 </div>
 
-                {/* Floating Desk Gadget preview above taskbar when floating selected */}
-                {placement === "floating" && (
-                  <div className="my-auto flex items-center justify-center py-4">
+                {/* Desktop Canvas Content: Simulated Active App Window OR Floating Capsule */}
+                {placement === "floating" ? (
+                  <div className="relative z-10 my-auto flex flex-col items-center justify-center gap-2 py-5">
                     <motion.div
                       layout
                       transition={{ type: "spring", stiffness: 380, damping: 30 }}
                       className={
                         isSeparate
-                          ? "flex flex-wrap items-center gap-2"
+                          ? "flex flex-wrap items-center justify-center gap-2"
                           : `flex flex-wrap items-center gap-3 border px-3 py-1.5 font-mono shadow-2xl tnum ${
                               layout === "inline" ? "rounded-full" : "rounded-xl"
                             } ${th.bg} ${th.border} ${th.text}`
@@ -605,20 +634,94 @@ export function PillPlayground() {
                     >
                       {visibleChips.map((k, idx) => renderChip(k, idx))}
                     </motion.div>
+                    <span
+                      className={`font-mono text-[10px] ${
+                        theme === "light" ? "text-[#1e293b]/75" : "text-[#98a0ad]"
+                      }`}
+                    >
+                      Snaps across multi-monitor edges · Auto-hides behind fullscreen apps
+                    </span>
+                  </div>
+                ) : (
+                  <div className="relative z-10 my-3 grid gap-2.5 sm:grid-cols-12">
+                    {/* Simulated active workspace window so the desktop mockup never feels empty */}
+                    <div
+                      className={`sm:col-span-7 rounded-xl border p-3 font-mono text-[10.5px] ${
+                        theme === "light"
+                          ? "border-black/10 bg-white/75 text-[#0f172a]"
+                          : "border-white/10 bg-[#0b0d13]/85 text-[#cfd6e3]"
+                      }`}
+                    >
+                      <div className="mb-2 flex items-center justify-between border-b border-current/10 pb-1.5">
+                        <span className="inline-flex items-center gap-1.5 font-semibold">
+                          <Terminal className="h-3 w-3 text-[#f87171]" />
+                          {profile === "compile"
+                            ? "cargo build --release"
+                            : profile === "idle"
+                              ? "OmniMeter Background Service"
+                              : "Workspace · Active Stream"}
+                        </span>
+                        <span className="text-[9.5px] opacity-65">Foreground</span>
+                      </div>
+                      <div className="space-y-1 text-[10px] opacity-85 tnum">
+                        <div>
+                          Active App:{" "}
+                          <span className="font-semibold">
+                            {profile === "compile"
+                              ? "rustc.exe · 84% CPU"
+                              : profile === "idle"
+                                ? "Explorer · 6% CPU"
+                                : "brave.exe (YouTube) · ↓46.8 MB/s"}
+                          </span>
+                        </div>
+                        <div className="opacity-70">
+                          Taskbar probe keeps pinned icons unobstructed beside clock
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Mini hardware spark card on desktop */}
+                    <div
+                      className={`sm:col-span-5 rounded-xl border p-3 font-mono text-[10.5px] tnum ${
+                        theme === "light"
+                          ? "border-black/10 bg-white/70 text-[#0f172a]"
+                          : "border-white/10 bg-[#0b0d13]/80 text-[#cfd6e3]"
+                      }`}
+                    >
+                      <div className="mb-1.5 flex items-center justify-between text-[9.5px] opacity-70">
+                        <span>DIRECT2D LOOP</span>
+                        <span>1.0 HZ</span>
+                      </div>
+                      <div className="flex items-baseline justify-between">
+                        <span className="text-xs font-semibold">
+                          {profile === "compile" ? "76°C Package" : `${base.temp}°C Package`}
+                        </span>
+                        <span className="text-[10px] text-[#34d399]">0 Resets</span>
+                      </div>
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-current/10">
+                        <div
+                          className="h-full rounded-full transition-all duration-500"
+                          style={{
+                            width: `${cpuPct}%`,
+                            backgroundColor: cpuPct >= 75 ? "#fbbf24" : th.accent,
+                          }}
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
 
                 {/* Windows 11 Taskbar Surface */}
                 <div
-                  className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2 backdrop-blur-xl ${
+                  className={`relative z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2 backdrop-blur-xl ${
                     theme === "light"
-                      ? "border-black/10 bg-white/75 text-[#111827]"
+                      ? "border-black/10 bg-white/80 text-[#111827]"
                       : "border-white/10 bg-[#0b0c10]/90 text-white"
                   }`}
                 >
                   <div className="hidden items-center gap-2 sm:flex">
-                    <span className="h-6 w-6 rounded-md border border-white/10 bg-white/10" />
-                    <span className="h-6 w-20 rounded-md border border-white/10 bg-white/10" />
+                    <span className="h-6 w-6 rounded-md border border-current/15 bg-current/10" />
+                    <span className="h-6 w-16 rounded-md border border-current/15 bg-current/10" />
                   </div>
 
                   {placement === "docked" ? (
@@ -652,13 +755,13 @@ export function PillPlayground() {
                 </div>
               </div>
 
-              {/* Actual Captured Desktop Pill Previews (click any card to load its style above!) */}
+              {/* Actual Captured Desktop Pill Previews (8 cards, uniform spacing & crisp contrast) */}
               <div>
                 <div className="mb-2 flex items-center justify-between font-mono text-[11px] text-[#98a0ad]">
                   <span>Actual Windows 11 Direct2D Captures from Pill Studio:</span>
-                  <span className="hidden text-white/60 sm:inline">Click card to preview style</span>
+                  <span className="hidden text-white/60 sm:inline">Click card to audition preset</span>
                 </div>
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {REAL_PILL_GALLERY.map((item) => {
                     const isMatched =
                       layout === item.preset.layout && theme === item.preset.theme;
@@ -670,32 +773,32 @@ export function PillPlayground() {
                           setLayout(item.preset.layout);
                           setTheme(item.preset.theme);
                         }}
-                        className={`flex flex-col items-center justify-between gap-2 rounded-xl border p-2.5 text-center transition ${
-                          item.lightSurface
-                            ? "bg-[#e5e9f0] text-[#111827]"
-                            : "bg-black/55 text-white"
-                        } ${
+                        className={`flex flex-col justify-between gap-2 rounded-xl border bg-[#0d0e13] p-2.5 text-center transition ${
                           isMatched
                             ? "border-[#f87171]/70 ring-1 ring-[#f87171]/40"
                             : "border-white/[0.08] hover:border-white/25"
                         }`}
                       >
-                        <Image
-                          src={item.src}
-                          alt={item.label}
-                          width={item.w}
-                          height={44}
-                          className="h-8 w-auto object-contain"
-                        />
+                        <div
+                          className={`flex h-11 w-full items-center justify-center rounded-lg px-2 ${
+                            item.lightWell
+                              ? "bg-gradient-to-r from-[#dbe4f0] to-[#cbd5e1]"
+                              : "bg-black/50"
+                          }`}
+                        >
+                          <Image
+                            src={item.src}
+                            alt={item.label}
+                            width={item.w}
+                            height={52}
+                            className="max-h-9 w-auto object-contain"
+                          />
+                        </div>
                         <div className="space-y-0.5">
-                          <div className="font-mono text-[10px] font-medium">
+                          <div className="truncate font-mono text-[10.5px] font-medium text-white">
                             {item.label}
                           </div>
-                          <div
-                            className={`text-[9px] ${
-                              item.lightSurface ? "text-[#4b5563]" : "text-[#98a0ad]"
-                            }`}
-                          >
+                          <div className="truncate text-[9.5px] text-[#98a0ad]">
                             {item.hint}
                           </div>
                         </div>

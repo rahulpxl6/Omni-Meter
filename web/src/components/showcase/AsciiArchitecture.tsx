@@ -79,7 +79,7 @@ export function AsciiArchitecture() {
       <div className="mx-auto max-w-7xl px-4 sm:px-6">
         <div className="mb-10 space-y-2">
           <div className="font-mono text-[11px] uppercase tracking-widest text-[#fbbf24]">
-            [04 // System Architecture]
+            [06 // System Architecture]
           </div>
           <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-4xl">
             Built Like a Flight Recorder, Not an Electron Tab
