@@ -156,7 +156,7 @@ pub(crate) fn aggregate_smart_categories(
             continue;
         }
         let low_key = app.key.to_ascii_lowercase();
-        let has_override = wb.category_overrides.contains_key(&low_key);
+        let has_override = wb.has_category_override(&app.key);
         let base_cat = wb.category_for(&app.key, &app.name);
         if wb.smart_context_categories && !has_override && base_cat == AppCategory::Browsers {
             if let Some(entries) = ctx_by_app.get(&low_key) {
@@ -406,7 +406,7 @@ pub(crate) fn group_contexts_by_app<'a>(
         .into_values()
         .map(|mut g| {
             // Reflect explicit user override on host app if present; otherwise static app category.
-            g.app_cat = if wb.category_overrides.contains_key(&g.app_key.to_ascii_lowercase()) {
+            g.app_cat = if wb.has_category_override(&g.app_key) {
                 wb.category_for(&g.app_key, &g.app_name)
             } else {
                 AppCategory::classify(&g.app_key, &g.app_name)

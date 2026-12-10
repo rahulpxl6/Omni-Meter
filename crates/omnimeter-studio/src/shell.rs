@@ -138,6 +138,17 @@ impl OmniStudio {
             st.set_value(ping_initial, window, cx);
             st
         });
+        let st_rule_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Executable or domain (e.g. unigetui.exe or reddit.com)")
+                .clean_on_escape()
+        });
+        let repo_initial = cfg.maintenance.update_repo.clone();
+        let update_repo_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("owner/repo (e.g. mp902/omnimeter)");
+            st.set_value(repo_initial, window, cx);
+            st
+        });
         let palette_cmd = cx.new(|cx| CommandState::new(window, cx));
 
         let sub_act = cx.subscribe_in(&activity_search, window, |this, inp, ev: &InputEvent, _, cx| {
@@ -173,6 +184,37 @@ impl OmniStudio {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 let host = inp.read(cx).value().to_string();
                 this.run_traceroute_async(host, cx);
+            }
+        });
+        let sub_rule_in = cx.subscribe_in(&st_rule_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_wellbeing_rule_from_input(window, cx);
+            }
+        });
+        let sub_repo_in = cx.subscribe_in(&update_repo_input, window, |this, inp, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let raw = inp.read(cx).value().to_string();
+                match omnimeter_core::updater::normalize_github_repo(&raw) {
+                    Ok(slug) if slug != this.cfg.maintenance.update_repo => {
+                        this.cfg.maintenance.update_repo = slug.clone();
+                        inp.update(cx, |s, cx| s.set_value(slug, window, cx));
+                        this.save_and_apply(window, cx);
+                    }
+                    Ok(slug) => {
+                        if raw.trim() != slug {
+                            inp.update(cx, |s, cx| s.set_value(slug, window, cx));
+                        }
+                    }
+                    Err(_) if matches!(ev, InputEvent::Blur) => {
+                        let back = this.cfg.maintenance.update_repo.clone();
+                        inp.update(cx, |s, cx| s.set_value(back, window, cx));
+                    }
+                    Err(msg) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(msg.into());
+                        cx.notify();
+                    }
+                }
             }
         });
 
@@ -538,6 +580,15 @@ impl OmniStudio {
             st_ctx_app_filter: None,
             st_ctx_collapsed: std::collections::HashSet::new(),
             st_apps_scroll: smooth_scroll::SmoothScroll::new(),
+            st_show_rules: false,
+            st_rule_is_site: false,
+            st_rule_cat: config::AppCategory::Utilities,
+            st_rule_input,
+            update_repo_input,
+            update_release_url: None,
+            auto_backup_status: None,
+            auto_export_status: None,
+            maintenance_meta_checked: None,
             adapters: omnimeter_sensors::network::list_adapters(),
             show_all_adapters: false,
             sockets: Vec::new(),
@@ -652,6 +703,8 @@ impl OmniStudio {
                 sub_sock,
                 sub_ping,
                 sub_trace,
+                sub_rule_in,
+                sub_repo_in,
                 sub_table,
                 sub_radius,
                 sub_custom_acc_hue,
@@ -669,6 +722,12 @@ impl OmniStudio {
         studio.reload_history_async(cx);
         studio.reload_screentime_async(cx);
         studio.refresh_service_status_async(cx);
+        if studio.cfg.auto_update && !config::is_isolated_instance() {
+            studio.check_version_status_async(true, cx);
+        }
+        if initial_page == StudioPage::Settings && studio.settings_section == pages::SettingsSection::Maintenance {
+            studio.refresh_maintenance_meta_async(cx);
+        }
         if initial_page == StudioPage::Diagnostics {
             studio.refresh_diagnostics(cx);
         } else if initial_page == StudioPage::Activity {

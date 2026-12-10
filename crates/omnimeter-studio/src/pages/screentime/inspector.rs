@@ -49,8 +49,9 @@ impl OmniStudio {
             let auto_cat = AppCategory::classify(&sel_key, &sel_display);
             let current_cat = self.cfg.wellbeing.category_for(&sel_key, &sel_display);
             let override_key = sel_key.to_ascii_lowercase();
-            let is_overridden = self.cfg.wellbeing.category_overrides.contains_key(&override_key);
-            let cur_rule = self.cfg.wellbeing.app_limits.get(&override_key).cloned();
+            let exe_key = override_key.rsplit(['\\', '/']).next().unwrap_or(&override_key).to_string();
+            let is_overridden = self.cfg.wellbeing.has_category_override(&sel_key);
+            let cur_rule = self.cfg.wellbeing.app_limit_for(&sel_key).cloned();
             let cur_limit_mins = cur_rule.as_ref().map(|r| r.daily_mins).unwrap_or(0);
             let cur_action = cur_rule.as_ref().map(|r| r.action).unwrap_or(LimitAction::Notify);
             let app_filter = sel_key
@@ -239,7 +240,9 @@ impl OmniStudio {
                 .child({
                     let view = cx.entity().downgrade();
                     let k_menu = override_key.clone();
+                    let k_menu_exe = exe_key.clone();
                     let k_auto = override_key.clone();
+                    let k_auto_exe = exe_key.clone();
                     h_flex()
                         .flex_wrap()
                         .items_center()
@@ -263,6 +266,7 @@ impl OmniStudio {
                                 .dropdown_menu(move |menu, _, _| {
                                     let v_auto = view.clone();
                                     let k_a = k_menu.clone();
+                                    let k_ae = k_menu_exe.clone();
                                     let mut m = menu
                                         .label("App category override")
                                         .item(
@@ -270,8 +274,10 @@ impl OmniStudio {
                                                 .checked(!is_overridden)
                                                 .on_click(move |_, window, cx| {
                                                     let k = k_a.clone();
+                                                    let ke = k_ae.clone();
                                                     let _ = v_auto.update(cx, |this, cx| {
                                                         this.cfg.wellbeing.category_overrides.remove(&k);
+                                                        this.cfg.wellbeing.category_overrides.remove(&ke);
                                                         this.save_and_apply(window, cx);
                                                     });
                                                 }),
@@ -303,6 +309,7 @@ impl OmniStudio {
                                     .label("Use automatic category")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.cfg.wellbeing.category_overrides.remove(&k_auto);
+                                        this.cfg.wellbeing.category_overrides.remove(&k_auto_exe);
                                         this.save_and_apply(window, cx);
                                     })),
                             )
@@ -317,20 +324,22 @@ impl OmniStudio {
                         .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).mr_1().child("Daily limit:"))
                         .children([(0u32, "Off"), (30, "30m"), (60, "1h"), (120, "2h"), (180, "3h"), (240, "4h")].into_iter().map(|(mins, lbl)| {
                             let k = override_key.clone();
+                            let ke = exe_key.clone();
                             let active = cur_limit_mins == mins;
                             let b = Button::new(("st-lim-set", mins as usize)).xsmall();
                             let b = if active { b.primary() } else { b.outline() };
                             b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
                                 if mins == 0 {
                                     this.cfg.wellbeing.app_limits.remove(&k);
+                                    this.cfg.wellbeing.app_limits.remove(&ke);
                                 } else {
                                     let action = this
                                         .cfg
                                         .wellbeing
-                                        .app_limits
-                                        .get(&k)
+                                        .app_limit_for(&k)
                                         .map(|r| r.action)
                                         .unwrap_or(LimitAction::Notify);
+                                    this.cfg.wellbeing.app_limits.remove(&ke);
                                     this.cfg
                                         .wellbeing
                                         .app_limits
@@ -343,11 +352,17 @@ impl OmniStudio {
                             row.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).ml_2().child("Action:"))
                                 .children([LimitAction::Notify, LimitAction::Nudge, LimitAction::Minimize].into_iter().enumerate().map(|(ai, act)| {
                                     let k = override_key.clone();
+                                    let ke = exe_key.clone();
                                     let active = cur_action == act;
                                     let b = Button::new(("st-act-set", ai)).xsmall();
                                     let b = if active { b.primary() } else { b.outline() };
                                     b.label(act.label()).on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(rule) = this.cfg.wellbeing.app_limits.get_mut(&k) {
+                                        let rule_key = if this.cfg.wellbeing.app_limits.contains_key(&k) {
+                                            k.clone()
+                                        } else {
+                                            ke.clone()
+                                        };
+                                        if let Some(rule) = this.cfg.wellbeing.app_limits.get_mut(&rule_key) {
                                             rule.action = act;
                                             this.save_and_apply(window, cx);
                                         }

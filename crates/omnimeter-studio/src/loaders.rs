@@ -884,6 +884,11 @@ impl OmniStudio {
         {
             self.refresh_self_cost(cx);
         }
+        if self.page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Maintenance
+            && self.maintenance_meta_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.refresh_maintenance_meta_async(cx);
+        }
         let fresh = self.snap.is_fresh();
         if self.was_fresh != fresh {
             self.was_fresh = fresh;

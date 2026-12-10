@@ -394,3 +394,16 @@ pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
     Ok(c)
 }
 
+pub fn get_meta(c: &Connection, key: &str) -> Option<String> {
+    c.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0))
+        .ok()
+}
+
+pub fn set_meta(c: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO meta(k, v) VALUES(?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+

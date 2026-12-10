@@ -159,6 +159,8 @@ pub(crate) struct Agent {
     pub(crate) session_locked: bool,
     pub(crate) battery_saver: bool,
     pub(crate) ticks: u64,
+    pub(crate) last_maint_check: Instant,
+    pub(crate) maint_busy: Arc<AtomicBool>,
     pub(crate) label: (String, String),
     pub(crate) demo: bool,
 }
@@ -244,6 +246,8 @@ impl Agent {
             session_locked: false,
             battery_saver: read_battery_saver(),
             ticks: 0,
+            last_maint_check: Instant::now() - Duration::from_secs(240),
+            maint_busy: Arc::new(AtomicBool::new(false)),
             label: (String::new(), String::new()),
             demo,
             cfg_mtime: std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok()),
@@ -360,6 +364,7 @@ impl Agent {
             self.wellbeing = WellbeingRuntime::new(Local::now());
         }
         if history_changed || prev_billing_day != self.cfg.limits.month_starts { self.load_totals(); }
+        self.reload_category_totals_and_prune_latches();
         self.dark = sys::taskbar_is_dark();
         self.apps_dark = sys::apps_are_dark();
         self.sampler.refresh = true;
@@ -383,6 +388,128 @@ impl Agent {
         self.render_all();
     }
 
+    fn maybe_run_scheduled_maintenance(&mut self) {
+        if self.demo || config::is_isolated_instance() {
+            return;
+        }
+        if !self.cfg.maintenance.auto_backup_enabled && !self.cfg.maintenance.auto_export_enabled {
+            return;
+        }
+        if self.last_maint_check.elapsed() < Duration::from_secs(300) {
+            return;
+        }
+        self.last_maint_check = Instant::now();
+        if self.maint_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let writer = self.writer.clone();
+        let busy = Arc::clone(&self.maint_busy);
+        let _ = std::thread::Builder::new()
+            .name("omnimeter-maint".into())
+            .spawn(move || {
+                struct BusyReset(Arc<AtomicBool>);
+                impl Drop for BusyReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = BusyReset(busy);
+                let db_path = config::db_path();
+                let Ok(db) = tsdb::open_readonly(&db_path) else {
+                    return;
+                };
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if cfg.maintenance.auto_backup_enabled {
+                    let last_ms = tsdb::get_meta(&db, "auto_backup_last_ms")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let interval_ms = i64::from(cfg.maintenance.auto_backup_interval_days) * 86_400_000;
+                    if last_ms <= 0 || now_ms.saturating_sub(last_ms) >= interval_ms {
+                        let dir = cfg.resolved_backup_dir();
+                        match tsdb::run_scheduled_backup(&db_path, &dir, cfg.maintenance.auto_backup_keep as usize) {
+                            Ok(path) => {
+                                let p_str = path.to_string_lossy().into_owned();
+                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_ms".into(), now_ms.to_string()));
+                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_path".into(), p_str.clone()));
+                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_err".into(), String::new()));
+                                writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
+                                    id: 0,
+                                    ts: now_ms / 1000,
+                                    kind: "auto_backup".into(),
+                                    severity: "info".into(),
+                                    title: "Automatic SQLite Backup".into(),
+                                    detail: format!("Saved backup to {p_str}"),
+                                    pid: 0,
+                                    app: String::new(),
+                                }));
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_err".into(), msg.clone()));
+                                writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
+                                    id: 0,
+                                    ts: now_ms / 1000,
+                                    kind: "auto_backup".into(),
+                                    severity: "warn".into(),
+                                    title: "Automatic Backup Failed".into(),
+                                    detail: msg,
+                                    pid: 0,
+                                    app: String::new(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                if cfg.maintenance.auto_export_enabled {
+                    let last_ms = tsdb::get_meta(&db, "auto_export_last_ms")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let interval_ms = i64::from(cfg.maintenance.auto_export_interval_days) * 86_400_000;
+                    if last_ms <= 0 || now_ms.saturating_sub(last_ms) >= interval_ms {
+                        let dir = cfg.resolved_export_dir();
+                        match tsdb::run_scheduled_export(
+                            &db_path,
+                            &dir,
+                            cfg.maintenance.auto_export_format,
+                            cfg.maintenance.auto_export_keep as usize,
+                        ) {
+                            Ok(path) => {
+                                let p_str = path.to_string_lossy().into_owned();
+                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_ms".into(), now_ms.to_string()));
+                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_path".into(), p_str.clone()));
+                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_err".into(), String::new()));
+                                writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
+                                    id: 0,
+                                    ts: now_ms / 1000,
+                                    kind: "auto_export".into(),
+                                    severity: "info".into(),
+                                    title: "Scheduled Data Export".into(),
+                                    detail: format!("Saved {} export to {p_str}", cfg.maintenance.auto_export_format.label()),
+                                    pid: 0,
+                                    app: String::new(),
+                                }));
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_err".into(), msg.clone()));
+                                writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
+                                    id: 0,
+                                    ts: now_ms / 1000,
+                                    kind: "auto_export".into(),
+                                    severity: "warn".into(),
+                                    title: "Scheduled Export Failed".into(),
+                                    detail: msg,
+                                    pid: 0,
+                                    app: String::new(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
     fn tick(&mut self) {
         self.ticks += 1;
         // Fallback config reload in case an external writer/elevated Studio updated config.toml.
@@ -390,6 +517,7 @@ impl Agent {
         if disk_mtime.is_some() && disk_mtime != self.cfg_mtime {
             self.reload_cfg_from_disk(false);
         }
+        self.maybe_run_scheduled_maintenance();
         self.sampler.request(&self.cfg);
     }
 

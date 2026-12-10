@@ -76,6 +76,12 @@ The integration checks cover units, inline/stacked layout, unified/separate pill
 - **Pill Studio, Gaming OSD v2 & Studio Polish:** Curated Pill Profile Presets + JSON import/export, 1:1 pill (fixed shadow padding) & Gaming OSD v2 (`Present/s`) live previews, configurable Command Palette sizes (`Compact`, `Classic`, `Custom`), configurable Gaming OSD hotkey (`Ctrl+Alt+O`, `Ctrl+Shift+O`, `Off`), DXGI `Present/s` frame timing, animated toast/panel transitions, `Telemetry diagnostics` & `Version & service status` panel in **Preferences → Maintenance**, and an auditable Alert Event Timeline in **Preferences → Monitoring**.
 - **Power, Multi-DPI & Installer Polish:** Adaptive background polling on Battery Saver, Condvar-driven auto-hide taskbar layout watcher (`WM_APP_TASKBAR_LAYOUT`), `WM_DPICHANGED` scaling, per-monitor fullscreen pill auto-hide, single-elevation Inno Setup service upgrades, and optional Authenticode signing flags + `signtool verify /pa` checks in [installer/build.ps1](installer/build.ps1) (`-SignThumbprint`, `-PfxPath`, `-TimestampUrl`).
 
+## Version 2.1 (Digital Wellbeing Rules, Category Budgets & Automation)
+
+- **Expanded Desktop Taxonomy & Rule Engine:** Built-in classification & friendly naming for additional Windows desktop tools (`UniGetUI`, `Wallpaper Engine`, `Lumo Sync Music Player`, `NectarLink`, `Helium`, `LocalSend`, `Anytype`, `Proton Pass`, `KMPlayer`, etc.) plus executable-basename and domain-pattern matching for custom overrides and limits.
+- **In-Studio Rules & Category Budgets:** Interactive **Rules & Budgets** panel in **Screen Time** (`Screen Time → Rules & Budgets`) for adding, editing, and removing custom app/site category rules, setting per-category daily budgets with soft toast reminders (at 80% and 100%) and optional nudge/auto-minimize actions logged to the **Alert Event Timeline**, and viewing budget progress directly on **Category Mix** rows.
+- **Scheduled Maintenance & GitHub Update Checker:** Configurable scheduled automatic SQLite backups (with rolling retention and SQLite integrity verification), scheduled CSV/JSON report bundles, and a WinHTTP GitHub Releases update checker (respecting `auto_update` and customizable `owner/repo` slug) in **Preferences → Maintenance**.
+
 ## Build & Code Signing
 
 ```powershell

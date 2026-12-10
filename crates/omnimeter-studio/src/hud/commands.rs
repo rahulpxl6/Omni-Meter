@@ -436,7 +436,8 @@ pub(crate) fn build_palette_entries(
         ),
     ];
     type SubNavSpec<'a> = (StudioPage, &'static str, IconName, &'a str, &'a str, &'a [&'a str]);
-    let sub_nav_specs: [SubNavSpec<'_>; 8] = [
+    let sub_nav_specs: [SubNavSpec<'_>; 9] = [
+        (StudioPage::ScreenTime, "rules", IconName::SlidersHorizontal, "Screen Time → Rules & Budgets", "Custom app/site category rules, app limits & category budgets", &["rules", "budgets", "category", "limits", "overrides", "screen time"]),
         (StudioPage::Designer, "appearance", IconName::Palette, "Pill Studio → Appearance", "Shape, corner radius, spacing & opacity", &["appearance", "shape", "radius", "spacing", "opacity"]),
         (StudioPage::Designer, "metrics", IconName::SlidersHorizontal, "Pill Studio → Metrics", "Choose metric chips, order, placement & click action", &["metrics", "chips", "placement", "floating", "dock", "click", "click action"]),
         (StudioPage::Designer, "themes", IconName::Palette, "Pill Studio → Themes", "Accent color presets & custom swatch palette", &["themes", "colors", "presets", "swatch", "heatmap"]),
@@ -444,7 +445,7 @@ pub(crate) fn build_palette_entries(
         (StudioPage::Settings, "monitoring", IconName::Activity, "Preferences → Monitoring", "Gaming OSD corner/metrics, alert thresholds & LAN filter", &["monitoring", "alerts", "thresholds", "osd", "corner", "temperature", "battery"]),
         (StudioPage::Settings, "wellbeing", IconName::Monitor, "Preferences → Wellbeing", "Screen Time tracking, sites/workspaces toggle, focus & bedtime", &["wellbeing", "screen time", "focus", "bedtime", "eye rest", "sites", "idle"]),
         (StudioPage::Settings, "quotas", IconName::Database, "Preferences → Data limits", "Daily/weekly/monthly caps, billing day & quota alerts", &["quotas", "data limits", "limits", "cap", "billing"]),
-        (StudioPage::Settings, "maintenance", IconName::HardDrive, "Preferences → Maintenance", "Backup, restore, self-cost & ETW capture service", &["maintenance", "backup", "restore", "etw", "self-cost", "reset"]),
+        (StudioPage::Settings, "maintenance", IconName::HardDrive, "Preferences → Maintenance", "Scheduled backups, scheduled CSV/JSON exports, GitHub updates & service", &["maintenance", "backup", "restore", "export", "update", "github", "etw", "self-cost", "reset"]),
     ];
 
     let mut nav_group = CommandGroup::new().label("Navigation");

@@ -56,7 +56,8 @@ impl OmniStudio {
             .st_selected_context
             .as_ref()
             .is_some_and(|k| k == &ctx_key);
-        let is_overridden = self.cfg.wellbeing.context_overrides.contains_key(&ctx_key);
+        let matched_override = self.cfg.wellbeing.matching_context_override(&ctx_key);
+        let is_overridden = matched_override.is_some();
         let hover_bg = cx.theme().secondary_hover;
         let click_key = ctx_key.clone();
 
@@ -176,6 +177,7 @@ impl OmniStudio {
             )
             .when(is_editing, |row| {
                 let auto_key = ctx_key.clone();
+                let auto_pat = matched_override.as_ref().map(|(p, _)| p.clone());
                 row.child(
                     h_flex()
                         .flex_wrap()
@@ -193,6 +195,9 @@ impl OmniStudio {
                             b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.cfg.wellbeing.context_overrides.remove(&auto_key);
+                                if let Some(pat) = auto_pat.as_deref() {
+                                    this.cfg.wellbeing.context_overrides.remove(pat);
+                                }
                                 this.save_and_apply(window, cx);
                             }))
                         })

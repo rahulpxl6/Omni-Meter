@@ -31,6 +31,7 @@ use std::collections::HashMap;
 mod analytics;
 mod contexts;
 mod inspector;
+mod rules;
 
 use analytics::*;
 
@@ -224,29 +225,61 @@ impl OmniStudio {
                             })),
                     ),
             )
-            .child(
-                TabBar::new("st-scale")
-                    .segmented()
-                    .small()
-                    .selected_index(scale_ix)
-                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                        if let Some(&(s, _)) = scales.get(*ix) {
-                            this.st_scale = s;
-                            this.st_selected_app = None;
-                            this.scroll.reset();
-                            this.st_pinned_hour = None;
-                            this.st_hour_apps.clear();
-                            this.st_hour_contexts.clear();
-                            this.st_apps_scroll.reset();
-                            this.reload_screentime_async(cx);
+            .child({
+                let rules_total = self.cfg.wellbeing.category_overrides.len()
+                    + self.cfg.wellbeing.context_overrides.len()
+                    + self.cfg.wellbeing.app_limits.len()
+                    + self
+                        .cfg
+                        .wellbeing
+                        .category_limits
+                        .values()
+                        .filter(|r| r.daily_mins > 0)
+                        .count();
+                let rules_label = if rules_total > 0 {
+                    format!("Rules & Budgets ({rules_total})")
+                } else {
+                    "Rules & Budgets".into()
+                };
+                h_flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(
+                        TabBar::new("st-scale")
+                            .segmented()
+                            .small()
+                            .selected_index(scale_ix)
+                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                                if let Some(&(s, _)) = scales.get(*ix) {
+                                    this.st_scale = s;
+                                    this.st_selected_app = None;
+                                    this.scroll.reset();
+                                    this.st_pinned_hour = None;
+                                    this.st_hour_apps.clear();
+                                    this.st_hour_contexts.clear();
+                                    this.st_apps_scroll.reset();
+                                    this.reload_screentime_async(cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Tab::new().label("Day"))
+                            .child(Tab::new().label("Month"))
+                            .child(Tab::new().label("Year"))
+                            .child(Tab::new().label("All")),
+                    )
+                    .child({
+                        let b = Button::new("st-rules-toggle")
+                            .small()
+                            .icon(IconName::SlidersHorizontal)
+                            .label(rules_label);
+                        let b = if self.st_show_rules { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.st_show_rules = !this.st_show_rules;
                             cx.notify();
-                        }
-                    }))
-                    .child(Tab::new().label("Day"))
-                    .child(Tab::new().label("Month"))
-                    .child(Tab::new().label("Year"))
-                    .child(Tab::new().label("All")),
-            );
+                        }))
+                    })
+            });
         div()
             .w_full()
             .flex_shrink_0()
@@ -668,8 +701,8 @@ impl OmniStudio {
                                 Button::new("st-open-settings")
                                     .xsmall()
                                     .outline()
-                                    .icon(IconName::SlidersHorizontal)
-                                    .label("Rules")
+                                    .icon(IconName::Settings)
+                                    .label("Settings")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.push_nav_return("Screen Time", cx);
                                         this.settings_section = crate::pages::SettingsSection::Wellbeing;
@@ -720,7 +753,7 @@ impl OmniStudio {
                     }
                     if self.cfg.wellbeing.smart_context_categories
                         && base == AppCategory::Browsers
-                        && !self.cfg.wellbeing.category_overrides.contains_key(&a.key.to_ascii_lowercase())
+                        && !self.cfg.wellbeing.has_category_override(&a.key)
                     {
                         return browser_context_cats
                             .get(&a.key.to_ascii_lowercase())
@@ -933,6 +966,22 @@ impl OmniStudio {
                             let col = category_color(cat, is_dark);
                             let selected = self.st_category_filter == Some(cat);
                             let hover_bg = cx.theme().secondary_hover;
+                            let cat_budget = if self.st_scale == HistScale::Day && includes_today {
+                                self.cfg.wellbeing.category_limit_for(cat).map(|r| u64::from(r.daily_mins) * 60)
+                            } else {
+                                None
+                            };
+                            let budget_badge = cat_budget.map(|cap| {
+                                let b_pct = secs as f64 / cap as f64;
+                                let b_col = if b_pct >= 1.0 {
+                                    Some(cx.theme().red)
+                                } else if b_pct >= 0.8 {
+                                    Some(cx.theme().yellow)
+                                } else {
+                                    None
+                                };
+                                (format!("/ {}", format::duration_compact(cap)), b_col)
+                            });
                             v_flex()
                                 .id(("st-cat-row", ci))
                                 .cursor_pointer()
@@ -973,6 +1022,9 @@ impl OmniStudio {
                                                 .gap_1p5()
                                                 .flex_shrink_0()
                                                 .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format::duration_secs(secs)))
+                                                .when_some(budget_badge, |row, (txt, b_col)| {
+                                                    row.child(meta_chip(&txt, b_col, cx))
+                                                })
                                                 .child(meta_chip(&format!("{pct:.0}%"), None, cx)),
                                         ),
                                 )
@@ -1596,6 +1648,14 @@ impl OmniStudio {
                     }),
             )
             .when(is_today || focus_active, |page| page.child(focus_card))
+            .when(self.st_show_rules, |page| {
+                page.child(self.render_st_rules_panel(
+                    vw.min(STUDIO_CONTENT_MAX),
+                    is_dark,
+                    &cats,
+                    cx,
+                ))
+            })
             // Right Now on Your PC: Live Multitasking Radar
             .when(
                 is_today && self.cfg.wellbeing.enabled && !self.cfg.wellbeing.paused && fresh && !self.snap.screen.live_windows.is_empty(),

@@ -1,7 +1,8 @@
 use crate::models::io_error;
 use crate::schema::{open_readonly, table_has_column};
+use chrono::Local;
 use rusqlite::{Connection, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreSource {
     OmniMeterBackup,
@@ -43,6 +44,66 @@ pub fn backup_to_path(src_db: &Path, dst_path: &Path) -> rusqlite::Result<()> {
         .and_then(|f| f.sync_all())
         .map_err(io_error)?;
     staged.persist(dst_path).map_err(io_error)?;
+    Ok(())
+}
+
+pub fn run_scheduled_backup(
+    src_db: &Path,
+    dir: &Path,
+    keep: usize,
+) -> rusqlite::Result<PathBuf> {
+    std::fs::create_dir_all(dir).map_err(io_error)?;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let mut dst = dir.join(format!("omnimeter-backup-{stamp}.db"));
+    let mut seq = 1u32;
+    while dst.exists() {
+        dst = dir.join(format!("omnimeter-backup-{stamp}_{seq:02}.db"));
+        seq += 1;
+    }
+    backup_to_path(src_db, &dst)?;
+    let _ = prune_rotated_entries(dir, "omnimeter-backup-", Some("db"), false, keep.max(1));
+    Ok(dst)
+}
+
+pub(crate) fn prune_rotated_entries(
+    dir: &Path,
+    prefix: &str,
+    ext: Option<&str>,
+    dirs_only: bool,
+    keep: usize,
+) -> std::io::Result<()> {
+    let mut matches: Vec<(String, PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let path = e.path();
+            let is_dir = path.is_dir();
+            if is_dir != dirs_only {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            if !name.starts_with(prefix) {
+                return None;
+            }
+            if let Some(expected_ext) = ext {
+                if path.extension().and_then(|s| s.to_str()) != Some(expected_ext) {
+                    return None;
+                }
+            }
+            Some((name, path))
+        })
+        .collect();
+    if matches.len() <= keep {
+        return Ok(());
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    let drop_count = matches.len() - keep;
+    for (_, path) in matches.into_iter().take(drop_count) {
+        if dirs_only {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     Ok(())
 }
 

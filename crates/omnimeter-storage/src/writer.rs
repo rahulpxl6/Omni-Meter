@@ -503,6 +503,7 @@ pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
 
 /// The writer retains failed records on disk. The bounded RAM queue is used only
 /// while the filesystem itself cannot accept a journal record.
+#[derive(Clone)]
 pub struct HistoryWriter {
     sender: mpsc::SyncSender<WriteMsg>,
     status: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -627,6 +628,7 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             let mut unsaved = std::collections::VecDeque::new();
             let mut pending_focus = std::collections::VecDeque::new();
             let mut pending_alerts = std::collections::VecDeque::new();
+            let mut pending_meta: Vec<(String, String)> = Vec::new();
             let mut retention = None;
             let mut acknowledgements = Vec::new();
             let mut history_clears = Vec::new();
@@ -635,6 +637,7 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                     Ok(WriteMsg::Bucket(minute, apps)) => unsaved.push_back((minute, apps)),
                     Ok(WriteMsg::Focus(focus)) => pending_focus.push_back(focus),
                     Ok(WriteMsg::Alert(ev)) => pending_alerts.push_back(ev),
+                    Ok(WriteMsg::SetMeta(k, v)) => pending_meta.push((k, v)),
                     Ok(WriteMsg::Prune {
                         keep_days,
                         context_days,
@@ -651,6 +654,7 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         WriteMsg::Bucket(minute, apps) => unsaved.push_back((minute, apps)),
                         WriteMsg::Focus(focus) => pending_focus.push_back(focus),
                         WriteMsg::Alert(ev) => pending_alerts.push_back(ev),
+                        WriteMsg::SetMeta(k, v) => pending_meta.push((k, v)),
                         WriteMsg::Prune {
                             keep_days,
                             context_days,
@@ -688,6 +692,10 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         while let Some(ev) = pending_alerts.front() {
                             insert_alert_event(db, ev)?;
                             pending_alerts.pop_front();
+                        }
+                        while let Some((k, v)) = pending_meta.first().cloned() {
+                            crate::schema::set_meta(db, &k, &v)?;
+                            pending_meta.remove(0);
                         }
                         if let Some((days, context_days)) = retention {
                             prune(db, days, context_days)?;

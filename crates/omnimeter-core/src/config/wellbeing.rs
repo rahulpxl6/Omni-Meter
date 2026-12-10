@@ -143,6 +143,8 @@ impl AppCategory {
                 | "docker desktop.exe" | "githubdesktop.exe" | "fork.exe" | "sourcetree.exe"
                 | "pgadmin4.exe" | "cargo.exe" | "rustc.exe" | "node.exe" | "python.exe"
                 | "python3.exe" | "go.exe" | "git.exe" | "gh.exe" | "wsl.exe" | "ubuntu.exe"
+                | "adb.exe" | "scrcpy.exe" | "gitkraken.exe" | "lazygit.exe" | "mobaxterm.exe"
+                | "termius.exe" | "winscp.exe" | "filezilla.exe" | "wireshark.exe" | "fiddler.exe"
         ) || exe.starts_with("language_server")
             || path_low.contains("jetbrains")
             || path_low.contains("microsoft vs code")
@@ -154,11 +156,12 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "obsidian.exe" | "notion.exe" | "anki.exe" | "zotero.exe" | "logseq.exe"
+            "obsidian.exe" | "notion.exe" | "anytype.exe" | "anki.exe" | "zotero.exe" | "logseq.exe"
                 | "ollama.exe" | "ollama app.exe" | "lmstudio.exe" | "lm studio.exe"
                 | "claude.exe" | "chatgpt.exe" | "codex.exe" | "perplexity.exe"
         ) || low_name.contains("obsidian")
             || low_name.contains("notion")
+            || low_name.contains("anytype")
             || low_name.contains("ollama")
             || low_name.contains("lm studio")
             || path_low.contains("openai.codex")
@@ -199,13 +202,16 @@ impl AppCategory {
             "discord.exe" | "slack.exe" | "ms-teams.exe" | "teams.exe" | "telegram.exe"
                 | "whatsapp.root.exe" | "whatsapp.exe" | "signal.exe" | "zoom.exe"
                 | "webex.exe" | "olk.exe" | "outlook.exe" | "thunderbird.exe" | "skype.exe"
-                | "hxmail.exe" | "hxcalendarappimm.exe"
+                | "hxmail.exe" | "hxcalendarappimm.exe" | "nectarlink-desktop.exe"
+                | "nectarlink-agent.exe" | "phonexperiencehost.exe"
         ) || low_name.contains("whatsapp")
             || low_name.contains("discord")
             || low_name.contains("slack")
             || low_name.contains("telegram")
             || low_name.contains("microsoft teams")
             || low_name.contains("outlook")
+            || (low_name.contains("nectarlink") && !exe.contains("setup") && !exe.contains("uninstall"))
+            || low_name.contains("phone link")
         {
             return Self::Communication;
         }
@@ -213,18 +219,23 @@ impl AppCategory {
             exe.as_str(),
             "spotify.exe" | "music.ui.exe" | "applemusic.exe" | "itunes.exe" | "musicbee.exe"
                 | "foobar2000.exe" | "aimp.exe" | "fxsound.exe" | "tidal.exe"
-                | "voicemeeter.exe" | "voicemeeter8.exe"
+                | "voicemeeter.exe" | "voicemeeter8.exe" | "lumosync.exe" | "plexamp.exe"
         ) || low_name.contains("spotify")
             || low_name.contains("apple music")
             || low_name.contains("soundcloud")
+            || low_name.contains("lumo sync")
+            || low_name.contains("music player")
         {
             return Self::Audio;
         }
         if matches!(
             exe.as_str(),
             "vlc.exe" | "mpv.exe" | "mpc-hc64.exe" | "mpc-be64.exe" | "potplayermini64.exe"
-                | "video.ui.exe" | "stremio.exe" | "plex.exe" | "netflix.exe" | "kodi.exe"
+                | "video.ui.exe" | "stremio.exe" | "plex.exe" | "plex htpc.exe"
+                | "netflix.exe" | "kodi.exe" | "kmplayer64.exe" | "kmplayer.exe"
+                | "kmploading.exe" | "moonlight.exe"
         ) || low_name.contains("media player")
+            || low_name.contains("kmplayer")
             || low_name.contains("vlc")
         {
             return Self::Entertainment;
@@ -266,11 +277,28 @@ impl AppCategory {
                 | "windowspackagemanagerserver.exe" | "softlandingtask.exe"
                 | "microsoftstartfeedprovider.exe" | "mpdefendercoreservice.exe"
                 | "msmpeng.exe" | "mpcmdrun.exe" | "mspcmanagerservice.exe"
-                | "mspcmanagercore.exe" | "asusverifyjwt.exe" | "asussoftwaremanager.exe"
+                | "mspcmanagercore.exe" | "mspcmanager.exe" | "asusverifyjwt.exe"
+                | "asussoftwaremanager.exe" | "asusmyasus.exe" | "asuskeyboardhost.exe"
+                | "unigetui.exe" | "wingetui.exe" | "winget.exe" | "wallpaper64.exe"
+                | "wallpaper32.exe" | "wallpaperui.exe" | "web-desktop.exe" | "localsend_app.exe"
+                | "abdownloadmanager.exe" | "abdownloadmanagernativemessaginghost.exe"
+                | "misterdownloadmanager.exe" | "protonpass.exe" | "proton-authenticator.exe"
+                | "rtkuwp.exe" | "photos.exe" | "winstore.app.exe" | "widgetboard.exe"
+                | "pickerhost.exe" | "openwith.exe" | "yt-dlp.exe" | "prism.exe"
+                | "prism-native-host.exe" | "twindesk.exe" | "flow.launcher.exe"
+                | "wiztree.exe" | "wiztree64.exe" | "treesizefree.exe" | "tailscale-ipn.exe"
+                | "tailscaled.exe" | "wireguard.exe" | "sharex.exe" | "greenshot.exe"
+                | "flameshot.exe" | "eartrumpet.exe" | "translucenttb.exe" | "rainmeter.exe"
+                | "rufus.exe" | "wixstdba.exe"
         ) || low_name.contains("windows security")
             || low_name.contains("task manager")
             || low_name.contains("powertoys")
             || low_name.contains("nvidia")
+            || low_name.contains("unigetui")
+            || low_name.contains("wallpaper engine")
+            || path_low.contains(r"\web\engine\")
+            || exe.ends_with("setup.exe")
+            || exe.contains("uninstall")
             || path_low.starts_with(r"c:\windows\")
             || path_low.starts_with("pid:")
         {
@@ -602,6 +630,10 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         .unwrap_or(app_key)
         .trim();
     let base_low = base.to_ascii_lowercase();
+    let path_low = app_key.to_ascii_lowercase();
+    if base_low == "chrome.exe" && path_low.contains(r"\helium\") {
+        return "Helium".to_string();
+    }
     let mapped = match base_low.as_str() {
         "brave.exe" => Some("Brave Browser"),
         "chrome.exe" => Some("Google Chrome"),
@@ -703,9 +735,36 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         "msmpeng.exe" => Some("Microsoft Defender"),
         "mpdefendercoreservice.exe" => Some("Microsoft Defender Core"),
         "mpcmdrun.exe" => Some("Microsoft Defender CLI"),
-        "mspcmanagerservice.exe" | "mspcmanagercore.exe" => Some("Microsoft PC Manager"),
+        "mspcmanagerservice.exe" | "mspcmanagercore.exe" | "mspcmanager.exe" => Some("Microsoft PC Manager"),
         "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe" => Some("Microsoft Office"),
         "asusverifyjwt.exe" | "asussoftwaremanager.exe" => Some("ASUS System Service"),
+        "asusmyasus.exe" | "asuskeyboardhost.exe" => Some("MyASUS"),
+        "unigetui.exe" | "wingetui.exe" => Some("UniGetUI"),
+        "winget.exe" => Some("WinGet"),
+        "lumosync.exe" => Some("Lumo Sync Music Player"),
+        "nectarlink-desktop.exe" | "nectarlink-agent.exe" => Some("NectarLink"),
+        "wallpaper64.exe" | "wallpaper32.exe" | "wallpaperui.exe" => Some("Wallpaper Engine"),
+        "web-desktop.exe" => Some("W.E.B."),
+        "localsend_app.exe" => Some("LocalSend"),
+        "abdownloadmanager.exe" => Some("AB Download Manager"),
+        "misterdownloadmanager.exe" => Some("Mister Download Manager"),
+        "protonpass.exe" => Some("Proton Pass"),
+        "proton-authenticator.exe" => Some("Proton Authenticator"),
+        "anytype.exe" => Some("Anytype"),
+        "twindesk.exe" => Some("TwinDesk"),
+        "prism.exe" => Some("Prism"),
+        "kmplayer64.exe" | "kmplayer.exe" => Some("KMPlayer"),
+        "photos.exe" => Some("Windows Photos"),
+        "winstore.app.exe" => Some("Microsoft Store"),
+        "rtkuwp.exe" => Some("Realtek Audio Console"),
+        "widgetboard.exe" => Some("Windows Widgets"),
+        "adb.exe" => Some("Android Debug Bridge"),
+        "scrcpy.exe" => Some("scrcpy"),
+        "yt-dlp.exe" => Some("yt-dlp"),
+        "tailscale-ipn.exe" => Some("Tailscale"),
+        "sharex.exe" => Some("ShareX"),
+        "eartrumpet.exe" => Some("EarTrumpet"),
+        "flow.launcher.exe" => Some("Flow Launcher"),
         "speedmeter.exe" => Some("SpeedMeter"),
         _ if base_low.starts_with("pid:") => Some("Transient System Process"),
         _ => None,
@@ -749,6 +808,7 @@ pub struct WellbeingConfig {
     pub daily_screen_limit_mins: u32,
     pub daily_limit_action: LimitAction,
     pub app_limits: BTreeMap<String, AppLimitRule>,
+    pub category_limits: BTreeMap<AppCategory, AppLimitRule>,
     pub category_overrides: BTreeMap<String, AppCategory>,
     pub context_overrides: BTreeMap<String, AppCategory>,
 }
@@ -774,33 +834,77 @@ impl Default for WellbeingConfig {
             daily_screen_limit_mins: 0,
             daily_limit_action: LimitAction::Notify,
             app_limits: BTreeMap::new(),
+            category_limits: BTreeMap::new(),
             category_overrides: BTreeMap::new(),
             context_overrides: BTreeMap::new(),
         }
     }
 }
 
+fn exe_basename_lower(app_key: &str) -> &str {
+    app_key.rsplit(['\\', '/']).next().unwrap_or(app_key)
+}
+
 impl WellbeingConfig {
+    pub fn has_category_override(&self, app_key: &str) -> bool {
+        let low = app_key.to_ascii_lowercase();
+        if self.category_overrides.contains_key(&low) {
+            return true;
+        }
+        let exe = exe_basename_lower(&low);
+        !exe.is_empty() && exe != low && self.category_overrides.contains_key(exe)
+    }
+
     pub fn category_for(&self, app_key: &str, name: &str) -> AppCategory {
-        self.category_overrides
-            .get(&app_key.to_ascii_lowercase())
-            .copied()
-            .unwrap_or_else(|| AppCategory::classify(app_key, name))
+        let low = app_key.to_ascii_lowercase();
+        if let Some(&cat) = self.category_overrides.get(&low) {
+            return cat;
+        }
+        let exe = exe_basename_lower(&low);
+        if !exe.is_empty() {
+            if let Some(&cat) = self.category_overrides.get(exe) {
+                return cat;
+            }
+        }
+        AppCategory::classify(app_key, name)
+    }
+
+    pub fn matching_context_override(&self, context: &str) -> Option<(String, AppCategory)> {
+        let k = context.trim().to_ascii_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        if let Some(&cat) = self.context_overrides.get(&k) {
+            return Some((k, cat));
+        }
+        self.context_overrides
+            .iter()
+            .filter(|(pat, _)| !pat.is_empty() && k.contains(pat.as_str()))
+            .max_by_key(|(pat, _)| pat.len())
+            .map(|(pat, &cat)| (pat.clone(), cat))
     }
 
     pub fn category_for_context(&self, context: &str, app_key: &str, app_name: &str) -> AppCategory {
-        let k = context.trim().to_ascii_lowercase();
-        if !k.is_empty() {
-            if let Some(&override_cat) = self.context_overrides.get(&k) {
-                return override_cat;
-            }
+        if let Some((_, override_cat)) = self.matching_context_override(context) {
+            return override_cat;
         }
         AppCategory::classify_context_for_app(context, app_key, app_name)
     }
 
     pub fn app_limit_for(&self, app_key: &str) -> Option<&AppLimitRule> {
+        let low = app_key.to_ascii_lowercase();
         self.app_limits
-            .get(&app_key.to_ascii_lowercase())
+            .get(&low)
+            .or_else(|| {
+                let exe = exe_basename_lower(&low);
+                (!exe.is_empty()).then(|| self.app_limits.get(exe)).flatten()
+            })
+            .filter(|r| r.daily_mins > 0)
+    }
+
+    pub fn category_limit_for(&self, category: AppCategory) -> Option<&AppLimitRule> {
+        self.category_limits
+            .get(&category)
             .filter(|r| r.daily_mins > 0)
     }
 }

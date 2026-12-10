@@ -1,7 +1,7 @@
 use crate::tray::ToastStyle;
 use crate::Agent;
 use chrono::{Local, Timelike};
-use omnimeter_core::config::{self, Config, LimitAction};
+use omnimeter_core::config::{self, AppCategory, Config, LimitAction};
 use omnimeter_core::{format, i18n, sys};
 use omnimeter_ipc::shm::{
     AppActivityState, LIVE_WINDOWS_CAP, LiveApp, LiveWindowApp, ScreenTimeSnapshot, StudioPage,
@@ -48,6 +48,10 @@ pub(crate) struct WellbeingRuntime {
     pub(crate) app_limit_80: HashSet<String>,
     pub(crate) app_limit_100: HashSet<String>,
     pub(crate) app_last_nudge: HashMap<String, Instant>,
+    pub(crate) category_today_secs: HashMap<AppCategory, u64>,
+    pub(crate) category_limit_80: HashSet<AppCategory>,
+    pub(crate) category_limit_100: HashSet<AppCategory>,
+    pub(crate) category_last_nudge: HashMap<AppCategory, Instant>,
     pub(crate) daily_last_nudge: Option<Instant>,
     pub(crate) last_tick_at: Instant,
     pub(crate) pending_focus: tsdb::FocusMinute,
@@ -85,6 +89,10 @@ impl WellbeingRuntime {
             app_limit_80: HashSet::new(),
             app_limit_100: HashSet::new(),
             app_last_nudge: HashMap::new(),
+            category_today_secs: HashMap::new(),
+            category_limit_80: HashSet::new(),
+            category_limit_100: HashSet::new(),
+            category_last_nudge: HashMap::new(),
             daily_last_nudge: None,
             last_tick_at: Instant::now(),
             pending_focus: tsdb::FocusMinute {
@@ -506,6 +514,10 @@ impl Agent {
             self.wellbeing.app_limit_80.clear();
             self.wellbeing.app_limit_100.clear();
             self.wellbeing.app_last_nudge.clear();
+            self.wellbeing.category_today_secs.clear();
+            self.wellbeing.category_limit_80.clear();
+            self.wellbeing.category_limit_100.clear();
+            self.wellbeing.category_last_nudge.clear();
             self.wellbeing.daily_last_nudge = None;
             self.wellbeing.focus_sessions_today = 0;
         }
@@ -614,6 +626,23 @@ impl Agent {
         let app_total = self.wellbeing.app_today_secs.entry(fg.app_key.clone()).or_insert(0);
         *app_total = app_total.saturating_add(dt);
         let app_total_val = *app_total;
+
+        let base_cat = self.cfg.wellbeing.category_for(&fg.app_key, &fg.app_name);
+        let fg_cat = if self.cfg.wellbeing.smart_context_categories
+            && self.cfg.wellbeing.track_window_context
+            && !fg.context.is_empty()
+            && !self.cfg.wellbeing.has_category_override(&fg.app_key)
+            && matches!(base_cat, AppCategory::Browsers | AppCategory::Other)
+        {
+            self.cfg
+                .wellbeing
+                .category_for_context(&fg.context, &fg.app_key, &fg.app_name)
+        } else {
+            base_cat
+        };
+        let cat_total = self.wellbeing.category_today_secs.entry(fg_cat).or_insert(0);
+        *cat_total = cat_total.saturating_add(dt);
+        let cat_total_val = *cat_total;
 
         self.update_desktop_states(desktop, live_apps, true, dt);
 
@@ -748,8 +777,69 @@ impl Agent {
                             &line1,
                             &line2,
                             "Screen Time · Limit Reached",
-                            "Open Screen Time",
-                            (ToastStyle::Warning, (StudioPage::ScreenTime, None)),
+                            "Open Rules & Budgets",
+                            (ToastStyle::Warning, (StudioPage::ScreenTime, Some("rules"))),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Per-Category Daily Time Budget
+        if let Some(rule) = self.cfg.wellbeing.category_limit_for(fg_cat).cloned() {
+            let cap_secs = u64::from(rule.daily_mins) * 60;
+            let cat_lbl = fg_cat.label();
+            let app_friendly = config::friendly_app_name(&fg.app_key, &fg.app_name);
+            if !self.wellbeing.category_limit_80.contains(&fg_cat)
+                && cat_total_val * 5 >= cap_secs * 4
+                && cat_total_val < cap_secs
+            {
+                self.wellbeing.category_limit_80.insert(fg_cat);
+                let title = format!("{cat_lbl} · 80% Budget");
+                let line1 = format!("{} active today across {cat_lbl}", format::duration_secs(cat_total_val));
+                let line2 = format!("Daily category budget: {}", format::duration_secs(cap_secs));
+                let msg = format!("{line1} ({line2})");
+                self.record_alert("category_limit", "warn", &title, &msg, fg.pid, app_friendly);
+                self.tray.notify_card(
+                    &title,
+                    &line1,
+                    &line2,
+                    "Screen Time · Category Budget",
+                    "Open Rules & Budgets",
+                    (ToastStyle::Wellbeing, (StudioPage::ScreenTime, Some("rules"))),
+                );
+            } else if cat_total_val >= cap_secs {
+                let first = self.wellbeing.category_limit_100.insert(fg_cat);
+                let due_nudge = rule.action == LimitAction::Nudge
+                    && self
+                        .wellbeing
+                        .category_last_nudge
+                        .get(&fg_cat)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(900));
+                let due_min = rule.action == LimitAction::Minimize
+                    && self
+                        .wellbeing
+                        .category_last_nudge
+                        .get(&fg_cat)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                if first || due_nudge || due_min {
+                    self.wellbeing.category_last_nudge.insert(fg_cat, Instant::now());
+                    if rule.action == LimitAction::Minimize {
+                        omnimeter_sensors::wellbeing::minimize_window(fg.hwnd_raw);
+                    }
+                    if first || due_nudge {
+                        let title = format!("{cat_lbl} Budget Reached");
+                        let line1 = format!("Reached {} daily {cat_lbl} budget", format::duration_secs(cap_secs));
+                        let line2 = format!("Total used today: {}", format::duration_secs(cat_total_val));
+                        let msg = format!("{line1} ({line2})");
+                        self.record_alert("category_limit", "crit", &title, &msg, fg.pid, app_friendly);
+                        self.tray.notify_card(
+                            &title,
+                            &line1,
+                            &line2,
+                            "Screen Time · Category Budget",
+                            "Open Rules & Budgets",
+                            (ToastStyle::Warning, (StudioPage::ScreenTime, Some("rules"))),
                         );
                     }
                 }

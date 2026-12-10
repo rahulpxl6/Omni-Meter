@@ -340,29 +340,223 @@ impl OmniStudio {
         .detach();
     }
 
-    pub(crate) fn check_version_status_async(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_version_status_async(&mut self, silent: bool, cx: &mut Context<Self>) {
         if self.update_check_busy {
             return;
         }
         self.update_check_busy = true;
+        let repo = self.cfg.maintenance.update_repo.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let ver = env!("CARGO_PKG_VERSION");
-            let svc_ok = cx
-                .background_spawn(async { is_telemetry_service_running() })
+            let (svc_ok, outcome) = cx
+                .background_spawn(async move {
+                    let svc = is_telemetry_service_running();
+                    let rel = omnimeter_core::updater::check_github_release(&repo, ver);
+                    (svc, rel)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.update_check_busy = false;
-                this.update_check_status = Some(format!(
-                    "Running OmniMeter v{ver} (x64 Release) · Service: {}",
-                    if svc_ok.1 { "running" } else if svc_ok.0 { "installed" } else { "not installed" }
-                ));
-                this.status_is_err = false;
-                this.status_toast = Some(format!("Read local status for OmniMeter v{ver}"));
+                let svc_txt = if svc_ok.1 {
+                    "Service running"
+                } else if svc_ok.0 {
+                    "Service installed"
+                } else {
+                    "Service not installed"
+                };
+                let line = outcome.status_line(ver);
+                this.update_release_url = outcome.release_url().map(ToString::to_string);
+                this.update_check_status = Some(format!("{line} · {svc_txt}"));
+                let is_update = matches!(
+                    outcome,
+                    omnimeter_core::updater::UpdateCheckOutcome::UpdateAvailable(_)
+                );
+                let is_err = matches!(
+                    outcome,
+                    omnimeter_core::updater::UpdateCheckOutcome::Error(_)
+                );
+                if !silent || is_update {
+                    this.status_is_err = is_err;
+                    this.status_toast = Some(line);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn refresh_maintenance_meta_async(&mut self, cx: &mut Context<Self>) {
+        self.maintenance_meta_checked = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            let (bak, exp) = cx
+                .background_spawn(async {
+                    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+                        return (None, None);
+                    };
+                    let parse = |prefix: &str| -> Option<(i64, String, String)> {
+                        let ts = tsdb::get_meta(&db, &format!("{prefix}_last_ms"))
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let path = tsdb::get_meta(&db, &format!("{prefix}_last_path")).unwrap_or_default();
+                        let err = tsdb::get_meta(&db, &format!("{prefix}_last_err")).unwrap_or_default();
+                        (ts > 0 || !path.is_empty() || !err.is_empty()).then_some((ts, path, err))
+                    };
+                    (parse("auto_backup"), parse("auto_export"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.auto_backup_status = bak;
+                this.auto_export_status = exp;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_scheduled_backup_now(&mut self, cx: &mut Context<Self>) {
+        if self.maintenance_busy {
+            return;
+        }
+        self.maintenance_busy = true;
+        let dir = self.cfg.resolved_backup_dir();
+        let keep = self.cfg.maintenance.auto_backup_keep as usize;
+        self.status_is_err = false;
+        self.status_toast = Some("Running automatic SQLite backup…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db_path = config::db_path();
+                    let out = tsdb::run_scheduled_backup(&db_path, &dir, keep)
+                        .map_err(|e| e.to_string())?;
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let p_str = out.to_string_lossy().into_owned();
+                    if let Ok(w) = tsdb::open_writer(&db_path) {
+                        let _ = tsdb::set_meta(&w, "auto_backup_last_ms", &now_ms.to_string());
+                        let _ = tsdb::set_meta(&w, "auto_backup_last_path", &p_str);
+                        let _ = tsdb::set_meta(&w, "auto_backup_last_err", "");
+                        let _ = tsdb::insert_alert_event(
+                            &w,
+                            &tsdb::AlertEventRow {
+                                id: 0,
+                                ts: now_ms / 1000,
+                                kind: "auto_backup".into(),
+                                severity: "info".into(),
+                                title: "Automatic SQLite Backup".into(),
+                                detail: format!("Saved backup to {p_str}"),
+                                pid: 0,
+                                app: String::new(),
+                            },
+                        );
+                    }
+                    Ok::<(std::path::PathBuf, std::path::PathBuf), String>((out, dir))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.maintenance_busy = false;
+                this.alert_events_loaded = false;
+                match res {
+                    Ok((out, folder)) => {
+                        this.status_is_err = false;
+                        this.toast_open_folder = Some(folder);
+                        this.status_toast = Some(format!("Automatic backup saved to {}", out.display()));
+                        this.refresh_maintenance_meta_async(cx);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Automatic backup failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_scheduled_export_now(&mut self, cx: &mut Context<Self>) {
+        if self.maintenance_busy {
+            return;
+        }
+        self.maintenance_busy = true;
+        let dir = self.cfg.resolved_export_dir();
+        let format = self.cfg.maintenance.auto_export_format;
+        let keep = self.cfg.maintenance.auto_export_keep as usize;
+        self.status_is_err = false;
+        self.status_toast = Some("Running scheduled export…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db_path = config::db_path();
+                    let out = tsdb::run_scheduled_export(&db_path, &dir, format, keep)
+                        .map_err(|e| e.to_string())?;
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let p_str = out.to_string_lossy().into_owned();
+                    if let Ok(w) = tsdb::open_writer(&db_path) {
+                        let _ = tsdb::set_meta(&w, "auto_export_last_ms", &now_ms.to_string());
+                        let _ = tsdb::set_meta(&w, "auto_export_last_path", &p_str);
+                        let _ = tsdb::set_meta(&w, "auto_export_last_err", "");
+                        let _ = tsdb::insert_alert_event(
+                            &w,
+                            &tsdb::AlertEventRow {
+                                id: 0,
+                                ts: now_ms / 1000,
+                                kind: "auto_export".into(),
+                                severity: "info".into(),
+                                title: "Scheduled Data Export".into(),
+                                detail: format!("Saved {} export to {p_str}", format.label()),
+                                pid: 0,
+                                app: String::new(),
+                            },
+                        );
+                    }
+                    Ok::<std::path::PathBuf, String>(out)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.maintenance_busy = false;
+                this.alert_events_loaded = false;
+                match res {
+                    Ok(out) => {
+                        this.status_is_err = false;
+                        this.toast_open_folder = Some(out.clone());
+                        this.status_toast = Some(format!("Exported {} snapshot to {}", format.label(), out.display()));
+                        this.refresh_maintenance_meta_async(cx);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Scheduled export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn add_wellbeing_rule_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.st_rule_input.read(cx).value().trim().to_ascii_lowercase();
+        if raw.is_empty() {
+            self.status_is_err = true;
+            self.status_toast = Some(if self.st_rule_is_site {
+                "Enter a website domain or title keyword first.".into()
+            } else {
+                "Enter an executable name (e.g. unigetui.exe) or app path first.".into()
+            });
+            cx.notify();
+            return;
+        }
+        let cat = self.st_rule_cat;
+        if self.st_rule_is_site {
+            self.cfg.wellbeing.context_overrides.insert(raw.clone(), cat);
+        } else {
+            self.cfg.wellbeing.category_overrides.insert(raw.clone(), cat);
+        }
+        self.st_rule_input.update(cx, |st, cx| st.set_value("", window, cx));
+        self.status_is_err = false;
+        self.status_toast = Some(format!("Categorized '{raw}' as {}", cat.label()));
+        self.save_and_apply(window, cx);
     }
 
     pub(crate) fn validate_probe_host(raw: &str) -> Result<String, &'static str> {
@@ -1281,6 +1475,11 @@ impl OmniStudio {
                     "themes" | "colors" | "presets" => 2,
                     _ => 0,
                 };
+            }
+            StudioPage::ScreenTime => {
+                if matches!(key.as_str(), "rules" | "budgets" | "categories") {
+                    self.st_show_rules = true;
+                }
             }
             _ => {}
         }

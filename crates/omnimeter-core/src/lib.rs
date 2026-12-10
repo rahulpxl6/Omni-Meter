@@ -10,3 +10,4 @@ pub mod i18n;
 pub mod limits;
 pub mod pill_layout;
 pub mod sys;
+pub mod updater;

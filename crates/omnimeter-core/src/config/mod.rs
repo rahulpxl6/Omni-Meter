@@ -57,6 +57,59 @@ impl ClockFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Csv,
+    Json,
+    #[default]
+    Both,
+}
+
+impl ExportFormat {
+    pub const ALL: [Self; 3] = [Self::Csv, Self::Json, Self::Both];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Json => "JSON",
+            Self::Both => "CSV + JSON",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaintenanceConfig {
+    pub auto_backup_enabled: bool,
+    pub auto_backup_interval_days: u32,
+    pub auto_backup_keep: u32,
+    pub auto_backup_dir: String,
+    pub auto_export_enabled: bool,
+    pub auto_export_interval_days: u32,
+    pub auto_export_format: ExportFormat,
+    pub auto_export_keep: u32,
+    pub auto_export_dir: String,
+    pub update_repo: String,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            auto_backup_enabled: true,
+            auto_backup_interval_days: 7,
+            auto_backup_keep: 5,
+            auto_backup_dir: String::new(),
+            auto_export_enabled: false,
+            auto_export_interval_days: 7,
+            auto_export_format: ExportFormat::Both,
+            auto_export_keep: 5,
+            auto_export_dir: String::new(),
+            update_repo: crate::updater::DEFAULT_GITHUB_REPO.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -114,6 +167,7 @@ pub struct Config {
     pub limits: Limits,
     pub alerts: AlertRules,
     pub wellbeing: WellbeingConfig,
+    pub maintenance: MaintenanceConfig,
 }
 
 impl Default for Config {
@@ -172,6 +226,7 @@ impl Default for Config {
             limits: Limits::default(),
             alerts: AlertRules::default(),
             wellbeing: WellbeingConfig::default(),
+            maintenance: MaintenanceConfig::default(),
         }
     }
 }
@@ -179,6 +234,24 @@ impl Default for Config {
 impl Config {
     pub fn use_24h_clock(&self) -> bool {
         self.clock_format.use_24h()
+    }
+
+    pub fn resolved_backup_dir(&self) -> PathBuf {
+        let custom = self.maintenance.auto_backup_dir.trim();
+        if !custom.is_empty() {
+            PathBuf::from(custom)
+        } else {
+            data_dir().join("backups")
+        }
+    }
+
+    pub fn resolved_export_dir(&self) -> PathBuf {
+        let custom = self.maintenance.auto_export_dir.trim();
+        if !custom.is_empty() {
+            PathBuf::from(custom)
+        } else {
+            data_dir().join("exports")
+        }
     }
 
     pub fn palette_dimensions(&self, in_studio_modal: bool) -> (f32, f32) {
@@ -428,6 +501,16 @@ fn sanitize(mut c: Config) -> Config {
             (k.to_ascii_lowercase(), v)
         })
         .collect();
+    c.wellbeing.category_limits = c
+        .wellbeing
+        .category_limits
+        .into_iter()
+        .filter(|(_, v)| v.daily_mins > 0)
+        .map(|(cat, mut v)| {
+            v.daily_mins = v.daily_mins.clamp(1, 1440);
+            (cat, v)
+        })
+        .collect();
     c.wellbeing.category_overrides = c
         .wellbeing
         .category_overrides
@@ -441,6 +524,14 @@ fn sanitize(mut c: Config) -> Config {
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
         .filter(|(k, _)| !k.is_empty())
         .collect();
+    c.maintenance.auto_backup_interval_days = c.maintenance.auto_backup_interval_days.clamp(1, 90);
+    c.maintenance.auto_backup_keep = c.maintenance.auto_backup_keep.clamp(1, 30);
+    c.maintenance.auto_backup_dir = c.maintenance.auto_backup_dir.trim().to_string();
+    c.maintenance.auto_export_interval_days = c.maintenance.auto_export_interval_days.clamp(1, 90);
+    c.maintenance.auto_export_keep = c.maintenance.auto_export_keep.clamp(1, 30);
+    c.maintenance.auto_export_dir = c.maintenance.auto_export_dir.trim().to_string();
+    c.maintenance.update_repo = crate::updater::normalize_github_repo(&c.maintenance.update_repo)
+        .unwrap_or_else(|_| crate::updater::DEFAULT_GITHUB_REPO.to_string());
     c
 }
 
@@ -779,5 +870,25 @@ mod tests {
         assert!(s.wellbeing.app_limits.contains_key(r"c:\apps\brave.exe"));
         assert!(!s.wellbeing.app_limits.contains_key("zero.exe"));
         assert_eq!(s.wellbeing.category_for_context("YouTube", "chrome.exe", "Chrome"), AppCategory::AiResearch);
+
+        // Desktop app signatures & basename/substring rule matching
+        assert_eq!(AppCategory::classify(r"C:\Users\u\AppData\Local\Programs\UniGetUI\UniGetUI.exe", "UniGetUI"), AppCategory::Utilities);
+        assert_eq!(AppCategory::classify(r"C:\Users\u\AppData\Local\WEB\engine\wallpaper64.exe", "Wallpaper Engine"), AppCategory::Utilities);
+        assert_eq!(AppCategory::classify(r"C:\Users\u\lumosync.exe", "Lumo Sync Music Player"), AppCategory::Audio);
+        assert_eq!(AppCategory::classify(r"C:\Program Files\NectarLink\nectarlink-desktop.exe", "NectarLink"), AppCategory::Communication);
+        assert_eq!(friendly_app_name(r"C:\Users\u\AppData\Local\imput\Helium\Application\chrome.exe", "chrome.exe"), "Helium");
+        assert_eq!(friendly_app_name(r"C:\Apps\lumosync.exe", ""), "Lumo Sync Music Player");
+
+        let mut custom = Config::default();
+        custom.wellbeing.category_overrides.insert("customtool.exe".into(), AppCategory::Creative);
+        custom.wellbeing.context_overrides.insert("docs.internal".into(), AppCategory::CodeDev);
+        custom.wellbeing.app_limits.insert("customtool.exe".into(), AppLimitRule { daily_mins: 45, action: LimitAction::Nudge });
+        custom.wellbeing.category_limits.insert(AppCategory::Gaming, AppLimitRule { daily_mins: 90, action: LimitAction::Notify });
+        let custom = sanitize(custom);
+        assert_eq!(custom.wellbeing.category_for(r"D:\Tools\CustomTool.exe", "Custom"), AppCategory::Creative);
+        assert!(custom.wellbeing.has_category_override(r"D:\Tools\CustomTool.exe"));
+        assert_eq!(custom.wellbeing.app_limit_for(r"D:\Tools\CustomTool.exe").unwrap().daily_mins, 45);
+        assert_eq!(custom.wellbeing.category_limit_for(AppCategory::Gaming).unwrap().daily_mins, 90);
+        assert_eq!(custom.wellbeing.category_for_context("API Spec — docs.internal", "brave.exe", "Brave"), AppCategory::CodeDev);
     }
 }

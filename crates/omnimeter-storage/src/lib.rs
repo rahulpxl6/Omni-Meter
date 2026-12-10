@@ -15,10 +15,12 @@ mod schema;
 mod wellbeing;
 mod writer;
 
-pub use backup::{backup_to_path, restore_from_path, RestoreSource, RestoreSummary};
+pub use backup::{
+    backup_to_path, restore_from_path, run_scheduled_backup, RestoreSource, RestoreSummary,
+};
 pub use export::{
     export_apps_csv, export_days_csv, export_focus_apps_csv, export_focus_contexts_csv,
-    export_focus_range_csv, export_range_csv,
+    export_focus_range_csv, export_range_csv, export_summary_json, run_scheduled_export,
 };
 pub use models::{
     AlertEventRow, AppDelta, AppFocusRow, AppFocusTrendDay, AppHistoryRow, AppMinute,
@@ -31,7 +33,7 @@ pub use queries::{
     recent_minutes, sum_days, years_summary,
 };
 pub use rusqlite::Connection;
-pub use schema::{merge_duplicate_apps_with, open_readonly, open_writer};
+pub use schema::{get_meta, merge_duplicate_apps_with, open_readonly, open_writer, set_meta};
 pub use wellbeing::{
     focus_app_history_series, focus_apps_between, focus_apps_for_hour, focus_completions_between,
     focus_contexts_between, focus_contexts_for_hour, focus_day_totals, focus_days_of_month,
@@ -793,5 +795,62 @@ mod tests {
 
         let today_map = today_app_focus_map(&c, "2026-12-03");
         assert_eq!(today_map.get(r"c:\program files\brave\brave.exe"), Some(&900));
+    }
+
+    #[test]
+    fn scheduled_backup_and_export_rotate_and_write_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("sched.db");
+        let mut c = open_writer(&db_p).unwrap();
+        let day = "2026-12-03";
+        write_minute(
+            &mut c,
+            &MinuteRecord {
+                ts: 1700000000,
+                day: day.into(),
+                rx: 4096,
+                tx: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_meta(&c, "auto_backup_last_ms", "1700000000000").unwrap();
+        assert_eq!(
+            get_meta(&c, "auto_backup_last_ms").as_deref(),
+            Some("1700000000000")
+        );
+        drop(c);
+
+        let backups = dir.path().join("backups");
+        let b1 = run_scheduled_backup(&db_p, &backups, 2).unwrap();
+        let b2 = run_scheduled_backup(&db_p, &backups, 2).unwrap();
+        let b3 = run_scheduled_backup(&db_p, &backups, 2).unwrap();
+        assert!(!b1.exists());
+        assert!(b2.exists() && b3.exists());
+
+        let exports = dir.path().join("exports");
+        let e1 = run_scheduled_export(
+            &db_p,
+            &exports,
+            omnimeter_core::config::ExportFormat::Both,
+            2,
+        )
+        .unwrap();
+        let e2 = run_scheduled_export(
+            &db_p,
+            &exports,
+            omnimeter_core::config::ExportFormat::Both,
+            2,
+        )
+        .unwrap();
+        let e3 = run_scheduled_export(
+            &db_p,
+            &exports,
+            omnimeter_core::config::ExportFormat::Both,
+            2,
+        )
+        .unwrap();
+        assert!(!e1.exists());
+        assert!(e2.exists() && e3.join("omnimeter-report.json").exists() && e3.join("traffic-days.csv").exists());
     }
 }

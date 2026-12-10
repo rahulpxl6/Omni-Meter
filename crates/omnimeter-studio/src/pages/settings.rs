@@ -9,14 +9,15 @@ use crate::{
 use chrono::{Datelike, Local, TimeZone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
-    self, BarShows, ClockFormat, Config, LimitAction, MetricChip, OsdCorner, OsdShortcut,
-    PaletteShortcut, PaletteSizeMode, MB,
+    self, BarShows, ClockFormat, Config, ExportFormat, LimitAction, MetricChip, OsdCorner,
+    OsdShortcut, PaletteShortcut, PaletteSizeMode, MB,
 };
 use omnimeter_ipc::shm::StudioPage;
 use omnimeter_core::format::{self, UnitMode};
@@ -31,6 +32,9 @@ fn friendly_alert_kind(kind: &str) -> String {
         "bedtime" => "Wind-Down".into(),
         "screen_limit" => "Daily Cap".into(),
         "app_limit" => "App Limit".into(),
+        "category_limit" => "Category Budget".into(),
+        "auto_backup" => "Auto Backup".into(),
+        "auto_export" => "Auto Export".into(),
         "quota" => "Data Quota".into(),
         "app_hourly" => "App Spike".into(),
         "battery_high" | "battery_low" => "Battery".into(),
@@ -138,6 +142,9 @@ impl OmniStudio {
                             if section == SettingsSection::Quotas { this.refresh_quota_usage(); }
                             if section == SettingsSection::Monitoring && !this.alert_events_loaded {
                                 this.load_alert_events_async(cx);
+                            }
+                            if section == SettingsSection::Maintenance {
+                                this.refresh_maintenance_meta_async(cx);
                             }
                             cx.notify();
                         }
@@ -906,7 +913,7 @@ impl OmniStudio {
                                 let sev_col = match ev.severity.as_str() {
                                     "critical" | "crit" | "error" => cx.theme().red,
                                     "warn" | "warning" => cx.theme().yellow,
-                                    _ if matches!(ev.kind.as_str(), "eye_rest" | "focus_done" | "bedtime" | "screen_limit" | "app_limit") => cx.theme().green,
+                                    _ if matches!(ev.kind.as_str(), "eye_rest" | "focus_done" | "bedtime" | "screen_limit" | "app_limit" | "category_limit") => cx.theme().green,
                                     _ => cx.theme().primary,
                                 };
                                 let kind_lbl = friendly_alert_kind(&ev.kind);
@@ -1217,24 +1224,58 @@ impl OmniStudio {
                         hairline_panel(cx)
                             .overflow_hidden()
                             .child(settings_row_for(vw, 
-                                "Version & service status",
+                                "Version & GitHub Updates",
                                 self.update_check_status.as_deref().unwrap_or(
-                                    concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Inspect this installation and telemetry service")
+                                    concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Check GitHub Releases or inspect the telemetry service")
                                 ),
                                 h_flex()
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
+                                    .when_some(self.update_release_url.clone(), |row, url| {
+                                        row.child(
+                                            Button::new("open-release-btn")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::ArrowUpRight)
+                                                .label("Open Release")
+                                                .on_click(cx.listener(move |_, _, _, _| {
+                                                    if url.starts_with("https://") {
+                                                        let _ = std::process::Command::new("explorer.exe").arg(&url).spawn();
+                                                    }
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("check-updates-btn")
                                             .outline()
                                             .small()
                                             .disabled(self.update_check_busy)
                                             .icon(IconName::RefreshCw)
-                                            .label(if self.update_check_busy { "Checking..." } else { "Check status" })
+                                            .label(if self.update_check_busy { "Checking..." } else { "Check for updates" })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.check_version_status_async(cx);
+                                                this.check_version_status_async(false, cx);
                                             })),
+                                    )
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .child(settings_row_for(vw,
+                                "Automatic Update Checks & Repository",
+                                "Check GitHub Releases automatically on launch against this owner/repo slug.",
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(studio_switch("set-auto-update", self.cfg.auto_update, cx).on_click(cx.listener(|this, v: &bool, window, cx| {
+                                        this.cfg.auto_update = *v;
+                                        this.save_and_apply(window, cx);
+                                    })))
+                                    .child(
+                                        div()
+                                            .w(px(190.))
+                                            .child(Input::new(&self.update_repo_input).xsmall()),
                                     )
                                     .into_any_element(),
                                 Some(hairline.opacity(0.6)),
@@ -1257,6 +1298,140 @@ impl OmniStudio {
                                 Some(hairline.opacity(0.6)),
                                 cx,
                             ))
+                            .child({
+                                let use_24h = self.cfg.use_24h_clock();
+                                let status_desc = match &self.auto_backup_status {
+                                    Some((_, _, err)) if !err.is_empty() => format!("Last backup error: {err}"),
+                                    Some((ts_ms, _, _)) if *ts_ms > 0 => {
+                                        let when = Local
+                                            .timestamp_millis_opt(*ts_ms)
+                                            .single()
+                                            .map(|dt| format::clock_md_hms(dt, use_24h))
+                                            .unwrap_or_else(|| "recently".into());
+                                        format!("Verified SQLite copies saved every {}d (keep {}). Last run: {when}", self.cfg.maintenance.auto_backup_interval_days, self.cfg.maintenance.auto_backup_keep)
+                                    }
+                                    _ => format!("Verified SQLite copies saved to {} (keep {}). Not run yet.", self.cfg.resolved_backup_dir().display(), self.cfg.maintenance.auto_backup_keep),
+                                };
+                                let bak_dir = self.cfg.resolved_backup_dir();
+                                settings_row_for(
+                                    vw,
+                                    "Scheduled Automatic Backups",
+                                    &status_desc,
+                                    v_flex()
+                                        .items_end()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(studio_switch("set-auto-backup", self.cfg.maintenance.auto_backup_enabled, cx).on_click(cx.listener(|this, v: &bool, window, cx| {
+                                                    this.cfg.maintenance.auto_backup_enabled = *v;
+                                                    this.save_and_apply(window, cx);
+                                                })))
+                                                .children([(1u32, "Daily"), (3, "3d"), (7, "Weekly"), (30, "Monthly")].into_iter().map(|(days, lbl)| {
+                                                    let active = self.cfg.maintenance.auto_backup_interval_days == days;
+                                                    let b = Button::new(("bak-int", days as usize)).xsmall();
+                                                    let b = if active { b.primary() } else { b.outline() };
+                                                    b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.cfg.maintenance.auto_backup_interval_days = days;
+                                                        this.save_and_apply(window, cx);
+                                                    }))
+                                                }))
+                                                .children([(3u32, "Keep 3"), (5, "Keep 5"), (10, "Keep 10")].into_iter().map(|(k, lbl)| {
+                                                    let active = self.cfg.maintenance.auto_backup_keep == k;
+                                                    let b = Button::new(("bak-keep", k as usize)).xsmall();
+                                                    let b = if active { b.primary() } else { b.outline() };
+                                                    b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.cfg.maintenance.auto_backup_keep = k;
+                                                        this.save_and_apply(window, cx);
+                                                    }))
+                                                })),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(Button::new("bak-run-now").xsmall().outline().disabled(self.maintenance_busy).icon(IconName::Download).label("Back up now").on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_scheduled_backup_now(cx);
+                                                })))
+                                                .child(Button::new("bak-open-dir").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(cx.listener(move |_, _, _, _| {
+                                                    let _ = std::fs::create_dir_all(&bak_dir);
+                                                    let _ = std::process::Command::new("explorer.exe").arg(&bak_dir).spawn();
+                                                }))),
+                                        )
+                                        .into_any_element(),
+                                    Some(hairline.opacity(0.6)),
+                                    cx,
+                                )
+                            })
+                            .child({
+                                let use_24h = self.cfg.use_24h_clock();
+                                let exp_desc = match &self.auto_export_status {
+                                    Some((_, _, err)) if !err.is_empty() => format!("Last export error: {err}"),
+                                    Some((ts_ms, _, _)) if *ts_ms > 0 => {
+                                        let when = Local
+                                            .timestamp_millis_opt(*ts_ms)
+                                            .single()
+                                            .map(|dt| format::clock_md_hms(dt, use_24h))
+                                            .unwrap_or_else(|| "recently".into());
+                                        format!("Periodic {} bundles written every {}d (keep {}). Last run: {when}", self.cfg.maintenance.auto_export_format.label(), self.cfg.maintenance.auto_export_interval_days, self.cfg.maintenance.auto_export_keep)
+                                    }
+                                    _ => format!("Write scheduled {} reports to {} (keep {}).", self.cfg.maintenance.auto_export_format.label(), self.cfg.resolved_export_dir().display(), self.cfg.maintenance.auto_export_keep),
+                                };
+                                let exp_dir = self.cfg.resolved_export_dir();
+                                settings_row_for(
+                                    vw,
+                                    "Scheduled CSV / JSON Exports",
+                                    &exp_desc,
+                                    v_flex()
+                                        .items_end()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(studio_switch("set-auto-export", self.cfg.maintenance.auto_export_enabled, cx).on_click(cx.listener(|this, v: &bool, window, cx| {
+                                                    this.cfg.maintenance.auto_export_enabled = *v;
+                                                    this.save_and_apply(window, cx);
+                                                })))
+                                                .children(ExportFormat::ALL.into_iter().enumerate().map(|(fi, fmt)| {
+                                                    let active = self.cfg.maintenance.auto_export_format == fmt;
+                                                    let b = Button::new(("exp-fmt", fi)).xsmall();
+                                                    let b = if active { b.primary() } else { b.outline() };
+                                                    b.label(fmt.label()).on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.cfg.maintenance.auto_export_format = fmt;
+                                                        this.save_and_apply(window, cx);
+                                                    }))
+                                                }))
+                                                .children([(1u32, "Daily"), (7, "Weekly"), (30, "Monthly")].into_iter().map(|(days, lbl)| {
+                                                    let active = self.cfg.maintenance.auto_export_interval_days == days;
+                                                    let b = Button::new(("exp-int", days as usize)).xsmall();
+                                                    let b = if active { b.primary() } else { b.outline() };
+                                                    b.label(lbl).on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.cfg.maintenance.auto_export_interval_days = days;
+                                                        this.save_and_apply(window, cx);
+                                                    }))
+                                                })),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(Button::new("exp-run-now").xsmall().outline().disabled(self.maintenance_busy).icon(IconName::FileText).label("Export now").on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_scheduled_export_now(cx);
+                                                })))
+                                                .child(Button::new("exp-open-dir").xsmall().ghost().icon(IconName::FolderOpen).label("Open folder").on_click(cx.listener(move |_, _, _, _| {
+                                                    let _ = std::fs::create_dir_all(&exp_dir);
+                                                    let _ = std::process::Command::new("explorer.exe").arg(&exp_dir).spawn();
+                                                }))),
+                                        )
+                                        .into_any_element(),
+                                    Some(hairline.opacity(0.6)),
+                                    cx,
+                                )
+                            })
                             .child(settings_row_for(vw, 
                                 "OmniMeter Self-Cost",
                                 &format!(
@@ -1820,20 +1995,22 @@ impl OmniStudio {
                                 cx,
                             ))
                             .child(settings_row_for(vw, 
-                                "Per-app daily limits & category overrides",
+                                "App limits, category budgets & custom rules",
                                 &format!(
-                                    "{} app limits · {} custom app/site category rules configured",
+                                    "{} app limits · {} category budgets · {} custom app/site category rules configured",
                                     self.cfg.wellbeing.app_limits.len(),
+                                    self.cfg.wellbeing.category_limits.values().filter(|r| r.daily_mins > 0).count(),
                                     self.cfg.wellbeing.category_overrides.len()
                                         + self.cfg.wellbeing.context_overrides.len()
                                 ),
                                 Button::new("set-wb-open-st")
                                     .small()
                                     .outline()
-                                    .icon(IconName::Monitor)
-                                    .label("Open Screen Time")
+                                    .icon(IconName::SlidersHorizontal)
+                                    .label("Rules & Budgets")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.push_nav_return("Preferences", cx);
+                                        this.st_show_rules = true;
                                         this.navigate_to_page(StudioPage::ScreenTime, cx);
                                         cx.notify();
                                     }))

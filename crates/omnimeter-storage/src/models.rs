@@ -197,6 +197,7 @@ pub enum WriteMsg {
     Bucket(MinuteRecord, AppMinute),
     Focus(FocusMinute),
     Alert(AlertEventRow),
+    SetMeta(String, String),
     Prune {
         keep_days: u32,
         context_days: Option<u32>,

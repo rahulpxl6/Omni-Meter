@@ -63,6 +63,7 @@ impl Agent {
             for app in self.wellbeing.pending_apps.values() {
                 *self.wellbeing.app_today_secs.entry(app.key.clone()).or_insert(0) += app.active_secs;
             }
+            self.refresh_category_today_totals(&c, &day);
         }
         self.totals = Totals {
             day,
@@ -72,6 +73,111 @@ impl Agent {
             week_before,
             period_before,
         };
+    }
+
+    pub(crate) fn refresh_category_today_totals(&mut self, c: &tsdb::Connection, day: &str) {
+        let mut totals: HashMap<config::AppCategory, u64> = HashMap::new();
+        let db_apps = tsdb::focus_apps_between(c, day, day);
+        let db_ctxs = if self.cfg.wellbeing.smart_context_categories && self.cfg.wellbeing.track_window_context {
+            tsdb::focus_contexts_between(c, day, day)
+        } else {
+            Vec::new()
+        };
+        let mut ctx_by_app: HashMap<String, Vec<(config::AppCategory, u64)>> = HashMap::new();
+        for row in &db_ctxs {
+            if row.foreground_secs == 0 {
+                continue;
+            }
+            let cat = self.cfg.wellbeing.category_for_context(&row.context, &row.app_key, &row.app_name);
+            ctx_by_app
+                .entry(row.app_key.to_ascii_lowercase())
+                .or_default()
+                .push((cat, row.foreground_secs));
+        }
+        for app in &db_apps {
+            if app.active_secs == 0 {
+                continue;
+            }
+            let low_key = app.key.to_ascii_lowercase();
+            let base = self.cfg.wellbeing.category_for(&app.key, &app.name);
+            if self.cfg.wellbeing.smart_context_categories
+                && self.cfg.wellbeing.track_window_context
+                && !self.cfg.wellbeing.has_category_override(&app.key)
+                && matches!(base, config::AppCategory::Browsers | config::AppCategory::Other)
+            {
+                if let Some(entries) = ctx_by_app.get(&low_key) {
+                    let sum: u64 = entries.iter().map(|(_, s)| *s).sum();
+                    if sum > 0 {
+                        let mut used = 0u64;
+                        for &(cat, secs) in entries {
+                            let scaled = if sum > app.active_secs {
+                                (u128::from(secs) * u128::from(app.active_secs) / u128::from(sum)) as u64
+                            } else {
+                                secs
+                            };
+                            *totals.entry(cat).or_insert(0) += scaled;
+                            used = used.saturating_add(scaled);
+                        }
+                        let rem = app.active_secs.saturating_sub(used);
+                        if rem > 0 {
+                            *totals.entry(base).or_insert(0) += rem;
+                        }
+                        continue;
+                    }
+                }
+            }
+            *totals.entry(base).or_insert(0) += app.active_secs;
+        }
+        for app in self.wellbeing.pending_apps.values() {
+            if app.active_secs > 0 {
+                let cat = self.cfg.wellbeing.category_for(&app.key, &app.name);
+                *totals.entry(cat).or_insert(0) += app.active_secs;
+            }
+        }
+        self.wellbeing.category_today_secs = totals;
+    }
+
+    pub(crate) fn reload_category_totals_and_prune_latches(&mut self) {
+        let day = self.wellbeing.day.clone();
+        if let Ok(c) = tsdb::open_readonly(&config::db_path()) {
+            self.refresh_category_today_totals(&c, &day);
+        }
+        self.wellbeing.app_limit_80.retain(|k| {
+            self.cfg
+                .wellbeing
+                .app_limit_for(k)
+                .is_some_and(|r| {
+                    let used = self.wellbeing.app_today_secs.get(k).copied().unwrap_or(0);
+                    used * 5 >= u64::from(r.daily_mins) * 60 * 4
+                })
+        });
+        self.wellbeing.app_limit_100.retain(|k| {
+            self.cfg
+                .wellbeing
+                .app_limit_for(k)
+                .is_some_and(|r| {
+                    let used = self.wellbeing.app_today_secs.get(k).copied().unwrap_or(0);
+                    used >= u64::from(r.daily_mins) * 60
+                })
+        });
+        self.wellbeing.category_limit_80.retain(|cat| {
+            self.cfg
+                .wellbeing
+                .category_limit_for(*cat)
+                .is_some_and(|r| {
+                    let used = self.wellbeing.category_today_secs.get(cat).copied().unwrap_or(0);
+                    used * 5 >= u64::from(r.daily_mins) * 60 * 4
+                })
+        });
+        self.wellbeing.category_limit_100.retain(|cat| {
+            self.cfg
+                .wellbeing
+                .category_limit_for(*cat)
+                .is_some_and(|r| {
+                    let used = self.wellbeing.category_today_secs.get(cat).copied().unwrap_or(0);
+                    used >= u64::from(r.daily_mins) * 60
+                })
+        });
     }
 
     pub(crate) fn record_alert(
