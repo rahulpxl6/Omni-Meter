@@ -173,8 +173,17 @@ impl OmniStudio {
             cpu_pct_disp,
             format::ghz(latest.cpu_mhz),
             if self.snap.specs.cpu_threads > 0 { format!("{} logical threads", self.snap.specs.cpu_threads) } else { "Thread count unavailable".into() },
-            if latest.cpu_temp_c > 0.0 {
+            if latest.cpu_temp_c > 0.0 && latest.cpu_power_w > 0.0 {
+                format!(
+                    "{} · {:.1} W · {}",
+                    format::temp_c(latest.cpu_temp_c),
+                    latest.cpu_power_w,
+                    latest.cpu_temperature_label()
+                )
+            } else if latest.cpu_temp_c > 0.0 {
                 format!("{} · {}", format::temp_c(latest.cpu_temp_c), latest.cpu_temperature_label())
+            } else if latest.cpu_power_w > 0.0 {
+                format!("{:.1} W · {}", latest.cpu_power_w, latest.cpu_power_label())
             } else {
                 "Processor Load".into()
             },
@@ -1207,17 +1216,18 @@ impl OmniStudio {
                             .flex_wrap()
                             .min_w_0()
                             .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("System & Health"))
-                            .when(latest.cpu_temp_c > 0.0, |r| {
-                                let col = crate::brand::temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx);
-                                r.child(meta_chip(
-                                    &if latest.cpu_power_w > 0.0 {
+                            .when(latest.cpu_temp_c > 0.0 || latest.cpu_power_w > 0.0, |r| {
+                                let (text, col) = if latest.cpu_temp_c > 0.0 {
+                                    let label = if latest.cpu_power_w > 0.0 {
                                         format!("CPU {:.0}°C · {:.0}W", latest.cpu_temp_c, latest.cpu_power_w)
                                     } else {
                                         format!("CPU {:.0}°C", latest.cpu_temp_c)
-                                    },
-                                    Some(col),
-                                    cx,
-                                ))
+                                    };
+                                    (label, Some(crate::brand::temp_accent(latest.cpu_temp_c, self.cfg.alerts.cpu_temp_c, cx)))
+                                } else {
+                                    (format!("CPU {:.1}W", latest.cpu_power_w), None)
+                                };
+                                r.child(meta_chip(&text, col, cx))
                             })
                             .when(latest.soc_temp_c > 0.0 || latest.board_temp_c > 0.0, |r| {
                                 let t = if latest.soc_temp_c > 0.0 { latest.soc_temp_c } else { latest.board_temp_c };

@@ -60,6 +60,8 @@ struct HwSnapshot {
     disk_temp_timestamp_ms: i64,
     package_timestamp_ms: i64,
     package_source: u32,
+    package_power_source: u32,
+    package_temp_diag: u32,
 }
 
 pub(super) struct Sampler {
@@ -79,7 +81,7 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
             let mut gpu = GpuSampler::new();
             let mut disk = DiskSampler::new();
             let mut power = PowerSampler::new();
-            let thermal = ThermalSampler::new();
+            let mut thermal = ThermalSampler::new();
             let package_reader = CpuPackageReader::new();
             let mut sys_specs = specs::collect_static_specs(&power.sample());
             let mut tick = 0u64;
@@ -94,13 +96,29 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                 let mut therm = thermal.sample(&gpu.aux_sensors(), &disks);
                 let thermal_ts = chrono::Utc::now().timestamp_millis();
 
-                let mut pkg_ts = gpu_ts.min(thermal_ts);
-                let mut pkg_src = u32::from(therm.cpu_temp_c > 0.0);
+                let mut pkg_ts = if therm.cpu_temp_source == 1 || therm.cpu_power_source == 2 {
+                    gpu_ts.min(thermal_ts)
+                } else {
+                    thermal_ts
+                };
+                let mut pkg_src = therm.cpu_temp_source;
+                let mut pkg_diag = therm.cpu_temp_diag;
                 if pkg_src == 0 {
                     if let Some((temp, observed, src)) = package_reader.latest_with_source() {
                         therm.cpu_temp_c = temp;
                         pkg_ts = observed;
                         pkg_src = src;
+                        pkg_diag = 0;
+                    }
+                }
+                let mut pwr_src = therm.cpu_power_source;
+                if pwr_src == 0 {
+                    if let Some((watts, observed, src)) = package_reader.latest_power_with_source() {
+                        therm.cpu_power_w = watts;
+                        pwr_src = src;
+                        if pkg_src == 0 {
+                            pkg_ts = observed;
+                        }
                     }
                 }
 
@@ -123,6 +141,8 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                         disk_temp_timestamp_ms: disk.temperature_timestamp_ms,
                         package_timestamp_ms: pkg_ts,
                         package_source: pkg_src,
+                        package_power_source: pwr_src,
+                        package_temp_diag: pkg_diag,
                     };
                 }
 
@@ -224,9 +244,21 @@ impl Sampler {
                             g.power_w = 0.0;
                             g.vram_used_bytes = u64::MAX;
                         }
+                        hw.thermal.soc_temp_c = 0.0;
+                        if hw.package_source == 1 {
+                            hw.thermal.cpu_temp_c = 0.0;
+                            hw.package_source = 0;
+                        }
+                        if hw.package_power_source == 2 {
+                            hw.thermal.cpu_power_w = 0.0;
+                            hw.package_power_source = 0;
+                        }
+                    }
+                    if hw.package_timestamp_ms > 0 && now - hw.package_timestamp_ms > 12_000 {
                         hw.thermal.cpu_temp_c = 0.0;
                         hw.thermal.cpu_power_w = 0.0;
-                        hw.thermal.soc_temp_c = 0.0;
+                        hw.package_source = 0;
+                        hw.package_power_source = 0;
                     }
                     if hw.disk_temp_timestamp_ms > 0 && now - hw.disk_temp_timestamp_ms > 20_000 {
                         for d in &mut hw.disks {
@@ -316,6 +348,7 @@ impl Sampler {
                         valid_mask |= VALID_WIFI;
                     }
                     if hw.thermal.cpu_temp_c > 0.0
+                        || hw.thermal.cpu_power_w > 0.0
                         || hw.thermal.board_temp_c > 0.0
                         || hw.thermal.nvme_max_temp_c > 0.0
                     {
@@ -358,6 +391,8 @@ impl Sampler {
                         probe_attempt: probe.attempt,
                         probe_target_id: ping_target_id(&probe.target),
                         cpu_temperature_source: hw.package_source,
+                        cpu_power_source: hw.package_power_source,
+                        cpu_temp_diag: hw.package_temp_diag,
                         storage_status: 0,
                         valid_mask,
                         pill_dock_no_space: 0,

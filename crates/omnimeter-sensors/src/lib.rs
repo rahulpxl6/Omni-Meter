@@ -11,6 +11,8 @@
 
 pub mod battery_advisor;
 pub mod cpu;
+pub mod cpu_power;
+pub mod cpu_telemetry;
 pub mod gpu;
 pub mod memory;
 pub mod network;

@@ -16,9 +16,13 @@ use windows::Win32::System::Performance::{
 pub struct ThermalReading {
     pub cpu_temp_c: f32,
     pub cpu_power_w: f32,
+    pub cpu_core_power_w: f32,
     pub soc_temp_c: f32,
     pub board_temp_c: f32,
     pub nvme_max_temp_c: f32,
+    pub cpu_temp_source: u32,
+    pub cpu_power_source: u32,
+    pub cpu_temp_diag: u32,
 }
 
 pub struct ThermalSampler {
@@ -26,6 +30,8 @@ pub struct ThermalSampler {
     hi_counter: isize,
     std_counter: isize,
     last_zone: std::sync::Mutex<Option<String>>,
+    cpu_power: crate::cpu_power::CpuPowerSampler,
+    cpu_telemetry: crate::cpu_telemetry::CpuTelemetryReader,
 }
 
 impl Default for ThermalSampler {
@@ -61,6 +67,8 @@ impl ThermalSampler {
             hi_counter,
             std_counter,
             last_zone: std::sync::Mutex::new(None),
+            cpu_power: crate::cpu_power::CpuPowerSampler::new(),
+            cpu_telemetry: crate::cpu_telemetry::CpuTelemetryReader::new(),
         }
     }
 
@@ -69,7 +77,7 @@ impl ThermalSampler {
     }
 
     pub fn sample(
-        &self,
+        &mut self,
         adl: &AdlAuxSensors,
         disks: &[LiveDisk],
     ) -> ThermalReading {
@@ -77,23 +85,17 @@ impl ThermalSampler {
         if let Ok(mut g) = self.last_zone.lock() {
             *g = acpi_zone;
         }
-        let cpu_temp_c = adl.cpu_temp_c.unwrap_or(0.0);
-        let cpu_power_w = adl.package_power_w.unwrap_or(0.0);
-        let soc_temp_c = adl.soc_temp_c.unwrap_or(0.0);
-        let board_temp_c = acpi_tz.unwrap_or(0.0);
-        let nvme_max_temp_c = disks
-            .iter()
-            .map(|d| d.temp_c)
-            .filter(|&t| (1.0..=130.0).contains(&t))
-            .fold(0.0_f32, f32::max);
-
-        ThermalReading {
-            cpu_temp_c,
-            cpu_power_w,
-            soc_temp_c,
-            board_temp_c,
-            nvme_max_temp_c,
-        }
+        let rapl = self.cpu_power.sample();
+        // Only spend a syscall/IOCTL reading CPU MSRs if we still lack either
+        // a CPU package temperature or an OS RAPL package power reading.
+        let need_direct_temp = adl.cpu_temp_c.is_none();
+        let need_direct_power = rapl.package_watts.is_none() && adl.package_power_w.is_none();
+        let direct = if need_direct_temp || need_direct_power {
+            self.cpu_telemetry.sample()
+        } else {
+            crate::cpu_telemetry::CpuTelemetrySample::default()
+        };
+        combine_reading(acpi_tz, adl, rapl, direct, disks)
     }
 
     fn sample_acpi_tz_c(&self) -> (Option<f32>, Option<String>) {
@@ -182,14 +184,137 @@ fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<(f32, Option<S
     }
 }
 
+pub(crate) fn combine_reading(
+    acpi_tz: Option<f32>,
+    adl: &AdlAuxSensors,
+    rapl: crate::cpu_power::CpuPowerReading,
+    direct: crate::cpu_telemetry::CpuTelemetrySample,
+    disks: &[LiveDisk],
+) -> ThermalReading {
+    let (cpu_temp_c, cpu_temp_source, cpu_temp_diag) = if let Some(t) = adl.cpu_temp_c {
+        (t, 1, 0)
+    } else if let Some(t) = direct.temp_c {
+        (t, direct.temp_source, 0)
+    } else {
+        (0.0, 0, direct.diag_code)
+    };
+
+    let (cpu_power_w, cpu_power_source) = if let Some(w) = rapl.package_watts {
+        (w, 1)
+    } else if let Some(w) = adl.package_power_w {
+        (w, 2)
+    } else if let Some(w) = direct.power_w {
+        (w, direct.power_source)
+    } else {
+        (0.0, 0)
+    };
+
+    let cpu_core_power_w = rapl.cores_watts.unwrap_or(0.0);
+    let soc_temp_c = adl.soc_temp_c.unwrap_or(0.0);
+    let board_temp_c = acpi_tz.unwrap_or(0.0);
+    let nvme_max_temp_c = disks
+        .iter()
+        .map(|d| d.temp_c)
+        .filter(|&t| (1.0..=130.0).contains(&t))
+        .fold(0.0_f32, f32::max);
+
+    ThermalReading {
+        cpu_temp_c,
+        cpu_power_w,
+        cpu_core_power_w,
+        soc_temp_c,
+        board_temp_c,
+        nvme_max_temp_c,
+        cpu_temp_source,
+        cpu_power_source,
+        cpu_temp_diag,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu_power::CpuPowerReading;
+    use crate::cpu_telemetry::{
+        CpuTelemetrySample, DIAG_DRIVER_MISSING, POWER_SRC_PAWNIO_RAPL, TEMP_SRC_PAWNIO_INTEL_MSR,
+    };
+
     #[test]
     fn acpi_zone_is_never_a_cpu_fallback() {
-        let sampler = ThermalSampler::new();
+        let isolated = combine_reading(
+            Some(61.5),
+            &AdlAuxSensors::default(),
+            CpuPowerReading::default(),
+            CpuTelemetrySample {
+                diag_code: DIAG_DRIVER_MISSING,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(isolated.board_temp_c, 61.5);
+        assert_eq!(isolated.cpu_temp_c, 0.0);
+        assert_eq!(isolated.cpu_temp_source, 0);
+        assert_eq!(isolated.cpu_power_w, 0.0);
+        assert_eq!(isolated.cpu_power_source, 0);
+        assert_eq!(isolated.cpu_temp_diag, DIAG_DRIVER_MISSING);
+
+        let mut sampler = ThermalSampler::new();
         let reading = sampler.sample(&AdlAuxSensors::default(), &[]);
-        assert_eq!(reading.cpu_temp_c, 0.0);
-        assert_eq!(reading.cpu_power_w, 0.0);
+        if reading.cpu_temp_source == 0 {
+            assert_eq!(reading.cpu_temp_c, 0.0);
+        }
+    }
+
+    #[test]
+    fn prioritizes_self_contained_sensors_without_conflating_domains() {
+        let reading = combine_reading(
+            Some(54.0),
+            &AdlAuxSensors {
+                cpu_temp_c: Some(68.0),
+                package_power_w: Some(25.0),
+                soc_temp_c: Some(59.0),
+            },
+            CpuPowerReading {
+                package_watts: Some(31.4),
+                cores_watts: Some(19.2),
+            },
+            CpuTelemetrySample {
+                temp_c: Some(71.0),
+                temp_source: TEMP_SRC_PAWNIO_INTEL_MSR,
+                power_w: Some(30.0),
+                power_source: POWER_SRC_PAWNIO_RAPL,
+                diag_code: 0,
+            },
+            &[],
+        );
+        assert_eq!(reading.cpu_temp_c, 68.0);
+        assert_eq!(reading.cpu_temp_source, 1);
+        assert_eq!(reading.cpu_power_w, 31.4);
+        assert_eq!(reading.cpu_power_source, 1);
+        assert_eq!(reading.cpu_core_power_w, 19.2);
+        assert_eq!(reading.board_temp_c, 54.0);
+        assert_eq!(reading.soc_temp_c, 59.0);
+
+        let fallback = combine_reading(
+            None,
+            &AdlAuxSensors::default(),
+            CpuPowerReading {
+                package_watts: None,
+                cores_watts: Some(14.5),
+            },
+            CpuTelemetrySample {
+                temp_c: Some(64.0),
+                temp_source: TEMP_SRC_PAWNIO_INTEL_MSR,
+                power_w: Some(28.0),
+                power_source: POWER_SRC_PAWNIO_RAPL,
+                diag_code: 0,
+            },
+            &[],
+        );
+        assert_eq!(fallback.cpu_temp_c, 64.0);
+        assert_eq!(fallback.cpu_temp_source, TEMP_SRC_PAWNIO_INTEL_MSR);
+        assert_eq!(fallback.cpu_power_w, 28.0);
+        assert_eq!(fallback.cpu_power_source, POWER_SRC_PAWNIO_RAPL);
+        assert_eq!(fallback.cpu_core_power_w, 14.5);
     }
 }

@@ -24,7 +24,7 @@ pub const MAX_CORES: usize = 128;
 pub const LIVE_WINDOWS_CAP: usize = 12;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 7;
+const BUS_VERSION: u32 = 8;
 
 pub const VALID_BATTERY_REMAINING: u32 = 1 << 13;
 pub const VALID_BATTERY_POWER: u32 = 1 << 12;
@@ -109,8 +109,12 @@ pub struct TelemetrySample {
     pub probe_timestamp_ms: i64,
     pub probe_attempt: u64,
     pub probe_target_id: u64,
-    /// 0 unavailable, 1 AMD driver. ACPI zones never identify a CPU sensor.
+    /// 0 unavailable, 1 AMD driver, 2 LHM, 3 OHM, 4 PawnIO Intel MSR, 5 PawnIO AMD SMU, 6 Intel Power Gadget.
     pub cpu_temperature_source: u32,
+    /// 0 unavailable, 1 Windows Energy Meter, 2 AMD driver, 3 PawnIO RAPL, 4 Intel Power Gadget, 5 LHM, 6 OHM.
+    pub cpu_power_source: u32,
+    /// 0 none/ok, 1 driver missing, 2 PawnIO access denied, 3 PawnIO module missing.
+    pub cpu_temp_diag: u32,
     /// 0 committed, 1 pending/retrying, 2 memory buffer full.
     pub storage_status: u32,
     /// Bitmask of `VALID_*` flags.
@@ -284,6 +288,33 @@ impl TelemetrySample {
             1 => "AMD CPU sensor",
             2 => "LibreHardwareMonitor CPU sensor",
             3 => "OpenHardwareMonitor CPU sensor",
+            4 => "PawnIO Intel MSR",
+            5 => "PawnIO AMD SMU",
+            6 => "Intel Power Gadget",
+            _ => "CPU sensor unavailable",
+        }
+    }
+
+    pub fn cpu_power_label(&self) -> &'static str {
+        match self.cpu_power_source {
+            1 => "Windows Energy Meter",
+            2 => "AMD CPU driver",
+            3 => "PawnIO RAPL MSR",
+            4 => "Intel Power Gadget",
+            5 => "LibreHardwareMonitor CPU sensor",
+            6 => "OpenHardwareMonitor CPU sensor",
+            _ => "CPU power unavailable",
+        }
+    }
+
+    pub fn cpu_temperature_diagnostic(&self) -> &'static str {
+        if self.cpu_temp_c > 0.0 {
+            return self.cpu_temperature_label();
+        }
+        match self.cpu_temp_diag {
+            1 => "Blocked by Windows without PawnIO, Intel Power Gadget, or LHM",
+            2 => "PawnIO installed, but access to \\\\.\\PawnIO was denied",
+            3 => "PawnIO opened, but signed CPU module (.bin) was not found",
             _ => "CPU sensor unavailable",
         }
     }
@@ -309,6 +340,38 @@ impl TelemetrySample {
 
     pub fn display_net_speeds(&self, exclude_lan: bool) -> [f32; 2] {
         self.net_speeds(exclude_lan).unwrap_or([f32::NAN; 2])
+    }
+}
+
+#[cfg(test)]
+mod thermal_label_tests {
+    use super::*;
+
+    #[test]
+    fn maps_cpu_temperature_power_and_diagnostic_codes() {
+        let mut s = TelemetrySample::default();
+        assert_eq!(s.cpu_temperature_label(), "CPU sensor unavailable");
+        assert_eq!(s.cpu_power_label(), "CPU power unavailable");
+        assert_eq!(s.cpu_temperature_diagnostic(), "CPU sensor unavailable");
+
+        s.cpu_temp_diag = 1;
+        assert!(s.cpu_temperature_diagnostic().contains("PawnIO"));
+        s.cpu_temp_diag = 2;
+        assert!(s.cpu_temperature_diagnostic().contains("denied"));
+        s.cpu_temp_diag = 3;
+        assert!(s.cpu_temperature_diagnostic().contains(".bin"));
+
+        s.cpu_temperature_source = 4;
+        s.cpu_temp_c = 62.0;
+        s.cpu_power_source = 1;
+        assert_eq!(s.cpu_temperature_label(), "PawnIO Intel MSR");
+        assert_eq!(s.cpu_temperature_diagnostic(), "PawnIO Intel MSR");
+        assert_eq!(s.cpu_power_label(), "Windows Energy Meter");
+
+        s.cpu_temperature_source = 5;
+        s.cpu_power_source = 5;
+        assert_eq!(s.cpu_temperature_label(), "PawnIO AMD SMU");
+        assert_eq!(s.cpu_power_label(), "LibreHardwareMonitor CPU sensor");
     }
 }
 

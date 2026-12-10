@@ -1859,7 +1859,8 @@ impl OmniStudio {
             .map_or("No graphics adapter detected", |(_, gpu)| gpu.name.as_str());
         let readings = [
             ("CPU utilization", "Windows processor counters", sample.valid_mask & VALID_CPU != 0, sample.cpu_timestamp_ms),
-            ("CPU temperature", sample.cpu_temperature_label(), sample.cpu_temp_c > 0.0, sample.thermal_timestamp_ms),
+            ("CPU temperature", sample.cpu_temperature_diagnostic(), sample.cpu_temp_c > 0.0, sample.thermal_timestamp_ms),
+            ("CPU package power", sample.cpu_power_label(), sample.cpu_power_w > 0.0, sample.thermal_timestamp_ms),
             ("Memory", "Windows physical memory counters", sample.valid_mask & VALID_MEMORY != 0, sample.memory_timestamp_ms),
             ("GPU utilization", gpu_name, sample.valid_mask & VALID_GPU != 0, sample.gpu_timestamp_ms),
             ("Storage throughput", "Windows volume counters", sample.valid_mask & VALID_DISK_IO != 0, sample.disk_timestamp_ms),

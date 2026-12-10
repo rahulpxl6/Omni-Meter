@@ -9,7 +9,7 @@ OmniMeter detects hardware when the agent starts on Windows 11 x64-compatible sy
 | Reading | Provider selection |
 | --- | --- |
 | Graphics | Windows enumerates hardware adapters. Each driver's WDDM interface can supply temperature, memory clock and fan speed. Radeon ADL and NVIDIA NVML supply additional readings when the adapter can be identified. Windows GPU engine counters provide utilization when vendor utilization is unavailable. |
-| CPU temperature | An AMD driver CPU sensor takes priority. An already-running LibreHardwareMonitor WMI provider can supply an Intel package or AMD Tctl/Tdie reading. Studio names the source. Firmware thermal zones appear separately. |
+| CPU temperature & power | CPU package power reads Windows Energy Meter RAPL counters natively on Intel and AMD when exposed, falling back to AMD driver, optional PawnIO RAPL MSR, Intel Power Gadget, or LibreHardwareMonitor WMI. CPU package temperature uses AMD driver sensors, optional PawnIO (`IntelMSR`/`AMDFamily17`/`RyzenSMU`) or Intel Power Gadget runtimes, or an already-running LibreHardwareMonitor/OpenHardwareMonitor WMI provider. Studio names each source and reports Windows driver diagnostics when blocked. Firmware ACPI zones appear separately. |
 | Battery | Windows supplies system charge and runtime. Full capacity, wear, voltage and cycles require a single identifiable battery endpoint with driver support. Battery changes trigger a refresh of the displayed pack information. |
 | Memory and storage | Windows and SMBIOS supply capacities and memory configuration. Drive temperature depends on the drive and controller exposing the reading. |
 

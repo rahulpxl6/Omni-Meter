@@ -67,10 +67,29 @@ impl OmniStudio {
         let c_cpu = self.kpi_cell(
             "CPU TEMPERATURE",
             cpu_temp_headline,
-            if latest.cpu_power_w > 0.0 {
-                format!("CPU · {:.1} W · {}", latest.cpu_power_w, latest.sensor_age(latest.thermal_timestamp_ms))
+            if latest.cpu_temp_c > 0.0 {
+                if latest.cpu_power_w > 0.0 {
+                    format!(
+                        "{} · {:.1} W · {}",
+                        latest.cpu_temperature_label(),
+                        latest.cpu_power_w,
+                        latest.sensor_age(latest.thermal_timestamp_ms)
+                    )
+                } else {
+                    format!(
+                        "{} · {}",
+                        latest.cpu_temperature_label(),
+                        latest.sensor_age(latest.thermal_timestamp_ms)
+                    )
+                }
+            } else if latest.cpu_power_w > 0.0 {
+                format!("{} · {:.1} W", latest.cpu_temperature_diagnostic(), latest.cpu_power_w)
             } else {
-                format!("{} · {}", latest.cpu_temperature_label(), latest.sensor_age(latest.thermal_timestamp_ms))
+                format!(
+                    "{} · {}",
+                    latest.cpu_temperature_diagnostic(),
+                    latest.sensor_age(latest.thermal_timestamp_ms)
+                )
             },
             cpu_temp_col,
             IconName::Cpu,
@@ -141,7 +160,7 @@ impl OmniStudio {
                 (
                     "PACKAGE POWER (AC)",
                     format!("{:.1} W", latest.cpu_power_w),
-                    format!("{volt_part}Bat idle · {}", specs.power_plan),
+                    format!("{} · {volt_part}{}", latest.cpu_power_label(), specs.power_plan),
                 )
             } else {
                 (
@@ -172,6 +191,11 @@ impl OmniStudio {
                 "CPU POWER"
             } else {
                 "BATTERY POWER"
+            };
+            let sub = if lbl == "CPU POWER" {
+                format!("{} · {}", latest.cpu_power_label(), sub)
+            } else {
+                sub
             };
             (lbl, title, sub)
         };
@@ -344,7 +368,7 @@ impl OmniStudio {
                                 "hw-tip-thermals",
                                 "Sensor scope",
                                 "Explain hardware thermal telemetry",
-                                "Available readings depend on your hardware and drivers. CPU package readings can also come from a running LibreHardwareMonitor provider. Shared physical drives report one combined sensor.".into(),
+                                "CPU package power uses Windows Energy Meter when exposed. CPU temperature prefers native AMD driver sensors, optional PawnIO or Intel Power Gadget readers, or an already-running LibreHardwareMonitor WMI provider. Firmware ACPI zones stay separate and are never relabeled as CPU readings. Shared physical drives report one combined sensor.".into(),
                                 cx,
                             )),
                     )
@@ -352,6 +376,15 @@ impl OmniStudio {
             )
             .when(thermal_rows.is_empty(), |col| {
                 col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No thermal sensors exposed."))
+            })
+            .when(latest.cpu_temp_c <= 0.0 && latest.cpu_temp_diag != 0, |col| {
+                col.child(
+                    div()
+                        .pt_1()
+                        .text_size(px(10.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("CPU temperature: {}", latest.cpu_temperature_diagnostic())),
+                )
             })
             .children(thermal_rows.into_iter().enumerate().map(|(i, (label, sub, temp_c, disp_c, col))| {
                 let norm = ((disp_c - 20.0) / 80.0 * 100.0).clamp(0.0, 100.0);
