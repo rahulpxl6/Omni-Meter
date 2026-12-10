@@ -503,7 +503,7 @@ export function AsciiArchitecture() {
               <button
                 type="button"
                 onClick={() => setSelectedNode("studio")}
-                className={`group relative h-full rounded-xl border px-4 py-3.5 text-left transition ${
+                className={`group relative h-full min-w-0 rounded-xl border px-4 py-3.5 text-left transition ${
                   selectedNode === "studio"
                     ? "border-[#fbbf24]/70 bg-[#151209]/95 shadow-[0_0_28px_-8px_rgba(251,191,36,0.42)]"
                     : "border-white/15 bg-[#0c0d12]/90 hover:border-[#fbbf24]/40"
@@ -592,7 +592,7 @@ export function AsciiArchitecture() {
               <button
                 type="button"
                 onClick={() => setSelectedNode("db")}
-                className={`group relative h-full rounded-xl border px-4 py-3.5 text-left transition ${
+                className={`group relative h-full min-w-0 rounded-xl border px-4 py-3.5 text-left transition ${
                   selectedNode === "db"
                     ? "border-[#34d399]/70 bg-[#081510]/95 shadow-[0_0_28px_-8px_rgba(52,211,153,0.42)]"
                     : "border-white/15 bg-[#0c0d12]/90 hover:border-[#34d399]/40"
@@ -617,7 +617,7 @@ export function AsciiArchitecture() {
 
             {/* Interactive Contract Inspector Strip */}
             <div className="mt-5 grid gap-3 rounded-xl border border-white/[0.08] bg-black/70 p-3.5 font-mono text-[11px] lg:grid-cols-12 lg:items-center">
-              <div className="flex items-center gap-2 lg:col-span-4">
+              <div className="flex min-w-0 items-center gap-2 lg:col-span-4">
                 <span
                   className="h-2.5 w-2.5 shrink-0 rounded-full"
                   style={{ backgroundColor: activeNode.accent }}
@@ -630,7 +630,7 @@ export function AsciiArchitecture() {
                 </div>
               </div>
 
-              <div className="border-white/[0.07] text-[#cbd5e1] lg:col-span-4 lg:border-l lg:pl-3">
+              <div className="min-w-0 border-white/[0.07] text-[#cbd5e1] lg:col-span-4 lg:border-l lg:pl-3">
                 <div className="text-[9.5px] uppercase tracking-wider text-[#98a0ad]">
                   Transport / Storage Contract
                 </div>
@@ -639,7 +639,7 @@ export function AsciiArchitecture() {
                 </div>
               </div>
 
-              <div className="border-white/[0.07] text-[#98a0ad] lg:col-span-4 lg:border-l lg:pl-3">
+              <div className="min-w-0 border-white/[0.07] text-[#98a0ad] lg:col-span-4 lg:border-l lg:pl-3">
                 <div className="text-[9.5px] uppercase tracking-wider text-[#34d399]">
                   {activeFlow.label}
                 </div>

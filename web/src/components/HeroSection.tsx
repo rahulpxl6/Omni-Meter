@@ -78,9 +78,9 @@ export function HeroSection() {
       <div className="relative z-10 mx-auto max-w-7xl px-4 pb-16 pt-12 sm:px-6 lg:pb-24 lg:pt-16">
         {/* Top instrument bar: Build Spec + Interactive Shader Selector */}
         <div className="mb-8 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#111216]/90 px-3 py-1 font-mono text-[11px] text-[#98a0ad]">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
+          <div className="flex max-w-full flex-wrap items-center gap-2">
+            <div className="inline-flex max-w-full items-center gap-2 rounded-xl border border-white/10 bg-[#111216]/90 px-2.5 py-1 font-mono text-[10px] leading-snug text-[#98a0ad] sm:rounded-full sm:px-3 sm:text-[11px]">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#34d399]" />
               <span>RUST + GPUI + DIRECT2D + ETW KERNEL · WINDOWS 11 x64</span>
             </div>
             <Link
@@ -93,7 +93,7 @@ export function HeroSection() {
           </div>
 
           <div
-            className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#111216]/95 p-1 backdrop-blur-md"
+            className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/10 bg-[#111216]/95 p-1 backdrop-blur-md"
             role="group"
             aria-label="Hero backdrop shader mode"
           >
@@ -106,7 +106,7 @@ export function HeroSection() {
                 key={m.id}
                 type="button"
                 onClick={() => setShaderMode(m.id)}
-                className={`rounded-full px-2.5 py-1 font-mono text-[10px] transition ${
+                className={`whitespace-nowrap rounded-full px-2 py-1 font-mono text-[9.5px] transition sm:px-2.5 sm:text-[10px] ${
                   shaderMode === m.id
                     ? "bg-white text-[#09090b] font-semibold"
                     : "text-[#98a0ad] hover:text-white"
@@ -118,10 +118,10 @@ export function HeroSection() {
           </div>
         </div>
 
-        <div className="grid items-center gap-10 lg:grid-cols-12">
+        <div className="grid items-center gap-8 lg:grid-cols-12 lg:gap-10">
           {/* Editorial left column */}
-          <div className="space-y-6 lg:col-span-6">
-            <h1 className="text-4xl font-semibold tracking-tight text-white sm:text-5xl lg:text-[3.4rem] lg:leading-[1.06]">
+          <div className="min-w-0 w-full space-y-5 sm:space-y-6 lg:col-span-6">
+            <h1 className="text-[2rem] leading-[1.1] font-semibold tracking-tight text-white sm:text-5xl lg:text-[3.4rem] lg:leading-[1.06]">
               Windows Telemetry,{" "}
               <span className="block text-[#f87171]">
                 <ScrambleText text="Engineered Without Bloat." />
@@ -138,15 +138,15 @@ export function HeroSection() {
               multitasking-aware <span className="text-white">PC Screen Time</span>.
             </p>
 
-            {/* Quick capability micro-badges — balanced single row */}
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
-              <span className="whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[#d4d8e0]">
+            {/* Quick capability micro-badges — wraps cleanly on small phones */}
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] sm:text-[10.5px]">
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0] sm:px-2.5">
                 Desktop AC &amp; Laptop BMS
               </span>
-              <span className="whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[#d4d8e0]">
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0] sm:px-2.5">
                 Global Ctrl+K HUD
               </span>
-              <span className="whitespace-nowrap rounded-md border border-[#34d399]/25 bg-[#34d399]/10 px-2.5 py-1 text-[#34d399]">
+              <span className="rounded-md border border-[#34d399]/25 bg-[#34d399]/10 px-2 py-1 text-[#34d399] sm:px-2.5">
                 Quiet Zero-Popup Defaults
               </span>
             </div>
@@ -204,27 +204,27 @@ export function HeroSection() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-1">
+            <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:flex-wrap sm:items-center">
               <Link
                 href="/changelog#download"
-                className="inline-flex items-center gap-2 rounded-xl bg-[#f87171] px-5 py-3 text-sm font-semibold text-[#09090b] shadow-lg shadow-[#f87171]/20 transition hover:bg-[#fca5a5]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#f87171] px-5 py-3 text-sm font-semibold text-[#09090b] shadow-lg shadow-[#f87171]/20 transition hover:bg-[#fca5a5] sm:w-auto"
               >
-                <ArrowDownToLine className="h-4 w-4" />
+                <ArrowDownToLine className="h-4 w-4 shrink-0" />
                 <span>Download OmniMeter {LATEST_RELEASE.tag}</span>
               </Link>
 
               <Link
                 href="/docs"
-                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-[#111216]/95 px-5 py-3 text-sm font-medium text-white transition hover:border-white/30 hover:bg-[#171920]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#111216]/95 px-5 py-3 text-sm font-medium text-white transition hover:border-white/30 hover:bg-[#171920] sm:w-auto"
               >
-                <BookOpen className="h-4 w-4 text-[#38bdf8]" />
+                <BookOpen className="h-4 w-4 shrink-0 text-[#38bdf8]" />
                 <span>Read Visual Docs</span>
               </Link>
             </div>
 
             {/* Verify SHA-256 micro terminal strip */}
-            <div className="flex max-w-xl items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/65 px-3 py-2 font-mono text-[11px] text-[#98a0ad]">
-              <div className="flex min-w-0 items-center gap-2">
+            <div className="flex w-full min-w-0 max-w-xl items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/65 px-3 py-2 font-mono text-[11px] text-[#98a0ad]">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
                 <Cpu className="h-3.5 w-3.5 shrink-0 text-[#f87171]" />
                 <code className="truncate text-white/85">{verifyCmd}</code>
               </div>
@@ -249,21 +249,21 @@ export function HeroSection() {
           </div>
 
           {/* Real GPUI Dashboard Stage with docked Taskbar Pill showcase */}
-          <div className="relative lg:col-span-6">
+          <div className="relative min-w-0 w-full lg:col-span-6">
             <div
               aria-hidden="true"
               className="pointer-events-none absolute -inset-3 rounded-3xl bg-gradient-to-tr from-[#f87171]/15 via-transparent to-[#38bdf8]/15 blur-2xl"
             />
-            <div className="relative rounded-2xl border border-white/15 bg-[#0e1015]/95 p-2.5 shadow-2xl shadow-black/70">
+            <div className="relative rounded-2xl border border-white/15 bg-[#0e1015]/95 p-2 shadow-2xl shadow-black/70 sm:p-2.5">
               <BorderBeam colorFrom="#f87171" colorTo="#38bdf8" durationSecs={8} />
               <div className="beam-hairline h-[1px] w-full" />
-              <div className="flex items-center justify-between border-b border-white/[0.07] px-3 py-2 text-[11px]">
-                <div className="flex items-center gap-2 font-mono text-[#98a0ad]">
-                  <span className="text-white font-medium">OmniMeter Studio</span>
+              <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-2.5 py-2 text-[10.5px] sm:px-3 sm:text-[11px]">
+                <div className="flex min-w-0 items-center gap-1.5 truncate font-mono text-[#98a0ad]">
+                  <span className="truncate text-white font-medium">OmniMeter Studio</span>
                   <span>·</span>
-                  <span>Live Monitor</span>
+                  <span className="truncate">Live Monitor</span>
                 </div>
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[10px] text-[#34d399]">
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[10px] text-[#34d399]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
                   Live · Wi-Fi
                 </span>
@@ -281,22 +281,22 @@ export function HeroSection() {
               </div>
 
               {/* Floating Direct2D Taskbar Pill preview card */}
-              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#13151b] px-3.5 py-2.5">
-                <div className="space-y-0.5">
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-white/10 bg-[#13151b] px-3 py-2.5 sm:gap-3 sm:px-3.5">
+                <div className="min-w-0 space-y-0.5">
                   <div className="text-xs font-medium text-white">
                     Always-on Direct2D Taskbar Pill
                   </div>
-                  <div className="text-[11px] text-[#98a0ad]">
+                  <div className="text-[11px] leading-snug text-[#98a0ad]">
                     Docks beside the clock or floats anywhere · Unified or Separate chips
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex max-w-full items-center gap-2">
                   <Image
                     src="/images/pill-cyberhud.png"
                     alt="OmniMeter CyberHUD pill"
                     width={320}
                     height={56}
-                    className="h-8 w-auto rounded-lg object-contain"
+                    className="h-7 w-auto max-w-full rounded-lg object-contain sm:h-8"
                   />
                   <Image
                     src="/images/pill-aurora-teal.png"

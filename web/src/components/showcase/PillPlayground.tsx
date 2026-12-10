@@ -433,10 +433,10 @@ export function PillPlayground() {
           </div>
         </div>
 
-        <SpotlightCard className="p-5 sm:p-8" spotlightColor="rgba(56, 189, 248, 0.12)">
+        <SpotlightCard className="p-4 sm:p-8" spotlightColor="rgba(56, 189, 248, 0.12)">
           <div className="grid items-stretch gap-7 lg:grid-cols-12">
             {/* Controls Column */}
-            <div className="flex flex-col justify-between gap-3.5 lg:col-span-5">
+            <div className="flex min-w-0 flex-col justify-between gap-3.5 lg:col-span-5">
               <div>
                 <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-white">
                   <Layers className="h-3.5 w-3.5 text-[#f87171]" />
@@ -683,7 +683,7 @@ export function PillPlayground() {
             </div>
 
             {/* Live Simulated Windows 11 Taskbar Stage */}
-            <div className="flex flex-col justify-between gap-4 lg:col-span-7">
+            <div className="flex min-w-0 flex-col justify-between gap-4 lg:col-span-7">
               <div
                 className={`relative flex min-h-[268px] flex-col justify-between overflow-hidden rounded-2xl border border-white/15 p-3.5 sm:p-4 ${
                   theme === "light"
@@ -748,7 +748,7 @@ export function PillPlayground() {
                   <div className="relative z-10 my-3 grid gap-2.5 sm:grid-cols-12">
                     {/* Simulated active workspace window so the desktop mockup never feels empty */}
                     <div
-                      className={`sm:col-span-7 rounded-xl border p-3 font-mono text-[10.5px] ${
+                      className={`min-w-0 sm:col-span-7 rounded-xl border p-3 font-mono text-[10.5px] ${
                         theme === "light"
                           ? "border-black/10 bg-white/75 text-[#0f172a]"
                           : "border-white/10 bg-[#0b0d13]/85 text-[#cfd6e3]"

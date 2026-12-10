@@ -63,9 +63,9 @@ export default function ChangelogPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/40 px-3.5 py-2.5 font-mono text-[11px] text-[#98a0ad]">
+          <div className="flex min-w-0 items-center gap-2 rounded-xl border border-white/[0.07] bg-black/40 px-3.5 py-2.5 font-mono text-[11px] text-[#98a0ad]">
             <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#38bdf8]" />
-            <code className="truncate">
+            <code className="min-w-0 flex-1 truncate">
               Get-FileHash .\{LATEST_RELEASE.installerName} -Algorithm SHA256
             </code>
           </div>
@@ -102,13 +102,13 @@ export default function ChangelogPage() {
               ))}
             </ul>
 
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-3 font-mono text-[11px] text-[#98a0ad]">
-              <span className="truncate">SHA-256: {rel.sha256}</span>
+            <div className="mt-4 flex min-w-0 items-center justify-between gap-2 border-t border-white/[0.05] pt-3 font-mono text-[11px] text-[#98a0ad]">
+              <span className="min-w-0 flex-1 truncate">SHA-256: {rel.sha256}</span>
               <a
                 href={rel.githubReleaseUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="text-white/80 hover:text-white"
+                className="shrink-0 text-white/80 hover:text-white"
               >
                 GitHub Release Tag
               </a>

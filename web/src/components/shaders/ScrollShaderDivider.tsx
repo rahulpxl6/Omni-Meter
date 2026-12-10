@@ -89,10 +89,10 @@ export function ScrollShaderDivider({
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 h-full w-full opacity-65"
       />
-      <div className="relative z-10 mx-auto flex max-w-7xl items-center justify-between px-4 font-mono text-[10px] tracking-widest text-[#98a0ad] sm:px-6">
-        <span className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#09090b]/90 px-2.5 py-0.5 backdrop-blur-sm">
-          <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: accent }} />
-          <span>{label}</span>
+      <div className="relative z-10 mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 font-mono text-[10px] tracking-widest text-[#98a0ad] sm:px-6">
+        <span className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-white/10 bg-[#09090b]/90 px-2.5 py-0.5 backdrop-blur-sm">
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: accent }} />
+          <span className="truncate">{label}</span>
         </span>
         <span className="hidden rounded-full border border-white/10 bg-[#09090b]/90 px-2.5 py-0.5 text-white/60 backdrop-blur-sm sm:inline-block">
           ZERO CHROMIUM · ZERO ELECTRON · DIRECT2D + DX11 GPUI

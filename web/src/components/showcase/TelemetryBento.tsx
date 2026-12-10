@@ -53,11 +53,11 @@ export function TelemetryBento() {
         <div className="grid gap-4 md:grid-cols-6">
           {/* Card 1: Memory Composition & Standby Trim (Interactive) */}
           <SpotlightCard
-            className="md:col-span-3 p-6"
+            className="min-w-0 md:col-span-3 p-5 sm:p-6"
             spotlightColor="rgba(56, 189, 248, 0.16)"
           >
             <div className="flex h-full flex-col justify-between gap-5">
-              <div className="flex items-start justify-between gap-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1.5">
                   <div className="inline-flex items-center gap-2 font-mono text-[10.5px] text-[#38bdf8]">
                     <MemoryStick className="h-3.5 w-3.5" />
@@ -86,8 +86,8 @@ export function TelemetryBento() {
                 </button>
               </div>
 
-              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-black/55 p-4 font-mono text-[11px]">
-                <div className="flex items-center justify-between text-[#98a0ad]">
+              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-black/55 p-3.5 font-mono text-[10.5px] sm:p-4 sm:text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[#98a0ad]">
                   <span>32.0 GB DDR5-6000</span>
                   <span className="text-white tnum">
                     Active 19.3 GB · Standby {standbyGb.toFixed(1)} GB · Free {freeGb.toFixed(1)} GB
@@ -127,7 +127,7 @@ export function TelemetryBento() {
 
           {/* Card 2: SMBIOS Desktop vs Laptop Adaptation */}
           <SpotlightCard
-            className="md:col-span-3 p-6"
+            className="min-w-0 md:col-span-3 p-5 sm:p-6"
             spotlightColor="rgba(52, 211, 153, 0.16)"
           >
             <div className="flex h-full flex-col justify-between gap-5">
@@ -204,7 +204,7 @@ export function TelemetryBento() {
 
           {/* Card 3: ETW WAN vs LAN Packet Attribution */}
           <SpotlightCard
-            className="md:col-span-2 p-5"
+            className="min-w-0 md:col-span-2 p-5"
             spotlightColor="rgba(248, 113, 113, 0.16)"
           >
             <div className="flex h-full flex-col justify-between gap-4">
@@ -252,7 +252,7 @@ export function TelemetryBento() {
 
           {/* Card 4: Network & Ping Diagnostics */}
           <SpotlightCard
-            className="md:col-span-2 p-5"
+            className="min-w-0 md:col-span-2 p-5"
             spotlightColor="rgba(56, 189, 248, 0.14)"
           >
             <div className="flex h-full flex-col justify-between gap-4">
@@ -283,7 +283,7 @@ export function TelemetryBento() {
 
           {/* Card 5: Quiet Defaults, Clock Format & SQLite */}
           <SpotlightCard
-            className="md:col-span-2 p-5"
+            className="min-w-0 md:col-span-2 p-5"
             spotlightColor="rgba(251, 191, 36, 0.14)"
           >
             <div className="flex h-full flex-col justify-between gap-4">

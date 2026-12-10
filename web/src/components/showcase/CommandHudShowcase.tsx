@@ -70,7 +70,7 @@ export function CommandHudShowcase() {
       <div className="mx-auto max-w-7xl px-4 sm:px-6">
         <div className="grid items-stretch gap-8 lg:grid-cols-12">
           {/* Interactive Command HUD Replica */}
-          <div className="lg:col-span-7">
+          <div className="min-w-0 lg:col-span-7">
             <SpotlightCard className="h-full p-5 sm:p-6" spotlightColor="rgba(248, 113, 113, 0.14)">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-widest text-[#f87171]">
@@ -157,7 +157,7 @@ export function CommandHudShowcase() {
           </div>
 
           {/* Native Rust vs Electron Resource Footprint */}
-          <div className="flex flex-col justify-between gap-6 lg:col-span-5">
+          <div className="flex min-w-0 flex-col justify-between gap-6 lg:col-span-5">
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-widest text-[#38bdf8]">
                 <Terminal className="h-3.5 w-3.5" />
@@ -175,9 +175,9 @@ export function CommandHudShowcase() {
 
             <div className="space-y-4 rounded-2xl border border-white/[0.09] bg-[#111216]/90 p-5 font-mono text-xs">
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="flex items-center gap-2 font-semibold text-white">
-                    <Cpu className="h-3.5 w-3.5 text-[#34d399]" />
+                    <Cpu className="h-3.5 w-3.5 shrink-0 text-[#34d399]" />
                     OmniMeter Background Agent (`omnimeter.exe`)
                   </span>
                   <span className="text-[#34d399] tnum">~18 MB RAM</span>
@@ -191,9 +191,9 @@ export function CommandHudShowcase() {
               </div>
 
               <div className="space-y-2 border-t border-white/[0.07] pt-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="flex items-center gap-2 text-[#98a0ad]">
-                    <MemoryStick className="h-3.5 w-3.5 text-[#fbbf24]" />
+                    <MemoryStick className="h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
                     OmniMeter Studio Open (`omnimeter-studio.exe`)
                   </span>
                   <span className="text-[#fbbf24] tnum">~68 MB DX11</span>
@@ -204,9 +204,9 @@ export function CommandHudShowcase() {
               </div>
 
               <div className="space-y-2 border-t border-white/[0.07] pt-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="flex items-center gap-2 text-[#98a0ad]">
-                    <Flame className="h-3.5 w-3.5 text-[#f87171]/75" />
+                    <Flame className="h-3.5 w-3.5 shrink-0 text-[#f87171]/75" />
                     Typical Electron / WebView Telemetry Apps
                   </span>
                   <span className="text-[#f87171]/80 tnum">320–580 MB</span>

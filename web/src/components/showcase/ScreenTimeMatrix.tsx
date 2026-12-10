@@ -146,7 +146,7 @@ export function ScreenTimeMatrix() {
     <section className="border-b border-white/[0.08] bg-[#09090b] py-16 sm:py-24">
       <div className="mx-auto max-w-7xl px-4 sm:px-6">
         <div className="mb-10 grid gap-6 lg:grid-cols-12 lg:items-end">
-          <div className="space-y-2 lg:col-span-7">
+          <div className="min-w-0 space-y-2 lg:col-span-7">
             <div className="font-mono text-[11px] uppercase tracking-widest text-[#34d399]">
               [05 // Desktop-Native Screen Time]
             </div>
@@ -160,7 +160,7 @@ export function ScreenTimeMatrix() {
             </p>
           </div>
 
-          <div className="flex flex-wrap gap-1.5 lg:col-span-5 lg:justify-end">
+          <div className="flex min-w-0 flex-wrap gap-1.5 lg:col-span-5 lg:justify-end">
             {SCENARIOS.map((sc) => (
               <button
                 key={sc.id}
@@ -194,9 +194,9 @@ export function ScreenTimeMatrix() {
             {current.apps.map((app) => (
               <div
                 key={app.name}
-                className="rounded-xl border border-white/[0.07] bg-black/50 p-4"
+                className="min-w-0 rounded-xl border border-white/[0.07] bg-black/50 p-4"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-sm font-semibold text-white">{app.name}</div>
                     <div className="font-mono text-[11px] text-[#98a0ad]">{app.context}</div>

@@ -76,7 +76,7 @@ export function StudioAtlasStage() {
                   key={screen.id}
                   type="button"
                   onClick={() => setActiveId(screen.id)}
-                  className={`relative flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                  className={`relative flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-medium transition sm:gap-2 sm:px-3 sm:py-2 sm:text-xs ${
                     isActive ? "text-white" : "text-[#98a0ad] hover:text-white"
                   }`}
                 >
@@ -126,7 +126,7 @@ export function StudioAtlasStage() {
           spotlightColor={`${active.accent}22`}
         >
           <div className="grid items-stretch gap-6 lg:grid-cols-12">
-            <div className="flex flex-col justify-between gap-4 lg:min-h-[468px] lg:col-span-4">
+            <div className="flex min-w-0 flex-col justify-between gap-4 lg:min-h-[468px] lg:col-span-4">
               <div className="space-y-3">
                 <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/50 px-2.5 py-1 font-mono text-[11px] text-[#98a0ad]">
                   <span
@@ -192,7 +192,7 @@ export function StudioAtlasStage() {
               </div>
             </div>
 
-            <div className="lg:col-span-8">
+            <div className="min-w-0 lg:col-span-8">
               <div
                 onClick={() => setZoomed(true)}
                 className="group relative h-[260px] w-full cursor-zoom-in overflow-hidden rounded-xl border border-white/10 bg-[#070709] sm:h-[400px] lg:h-[468px]"

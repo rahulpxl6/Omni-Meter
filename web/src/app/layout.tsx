@@ -50,7 +50,7 @@ export default function RootLayout({
     >
       <body className="min-h-full flex flex-col bg-[#09090b] text-[#f4f4f6] selection:bg-[#f87171]/30 selection:text-white">
         <Navbar />
-        <main className="flex-1 flex flex-col">{children}</main>
+        <main className="flex-1 flex flex-col overflow-x-clip">{children}</main>
         <Footer />
         <WebCommandPalette />
       </body>
