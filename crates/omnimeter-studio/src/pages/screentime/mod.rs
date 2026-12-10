@@ -1271,7 +1271,7 @@ impl OmniStudio {
                                 let net_tot = a.net_rx.saturating_add(a.net_tx);
                                 let app_icon = {
                                     let mut cache = self.icon_cache.borrow_mut();
-                                    studio_app_icon(&mut cache, &a.key, &a.file, 20.0, cx)
+                                    studio_app_icon(&mut cache, &a.key, &a.file, 22.0, cx)
                                 };
                                 let display_name = config::friendly_app_name(&a.key, &a.name);
                                 let app_key_drill = a.key.clone();
@@ -1289,21 +1289,25 @@ impl OmniStudio {
                                     .map(|(cnt, _)| *cnt)
                                     .unwrap_or(0);
                                 let is_browser_host = AppCategory::classify(&a.key, &a.name) == AppCategory::Browsers;
+                                let is_selected = self
+                                    .st_selected_app
+                                    .as_ref()
+                                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case(&a.key));
                                 let hover_bg = cx.theme().secondary_hover;
                                 let mut sub_bits = Vec::new();
                                 if a.visible_secs > 0 && self.st_state_filter != 4 {
                                     sub_bits.push(format!("{} split", format::duration_compact(a.visible_secs)));
                                 }
                                 if a.bg_work_secs > 0 && self.st_state_filter != 2 {
-                                    sub_bits.push(format!("{} background", format::duration_compact(a.bg_work_secs)));
+                                    sub_bits.push(format!("{} bg", format::duration_compact(a.bg_work_secs)));
                                 }
                                 if a.minimized_secs > 0 && self.st_state_filter != 3 {
-                                    sub_bits.push(format!("{} minimized", format::duration_compact(a.minimized_secs)));
+                                    sub_bits.push(format!("{} min", format::duration_compact(a.minimized_secs)));
                                 }
                                 if net_tot > 0 && eff_viewport_w(vw, cx) >= 620.0 {
                                     sub_bits.push(format!("Net {}", format::bytes_with_unit(net_tot, dec)));
                                 }
-                                let sub_str = std::iter::once(cat.label()).chain(sub_bits.iter().map(String::as_str)).collect::<Vec<_>>().join(" · ");
+                                let sub_str = sub_bits.join(" · ");
                                 let bar_el = if self.st_state_filter == 0 && (a.visible_secs > 0 || a.bg_work_secs > 0) {
                                     let f_w = bar_scale * (a.active_secs as f32 / row_total as f32);
                                     let v_w = bar_scale * (a.visible_secs as f32 / row_total as f32);
@@ -1332,30 +1336,23 @@ impl OmniStudio {
                                         .child(div().w(gpui_kit::relative(bar_scale)).h_full().rounded_full().bg(fill_col.opacity(0.86)))
                                         .into_any_element()
                                 };
-                                v_flex()
-                                    .id(("st-app-row", i)).flex_shrink_0()
-                                    .px_2()
-                                    .py_2()
-                                    .gap_1()
-                                    .rounded_md()
-                                    .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
-                                    .hover(move |s| s.bg(hover_bg))
+                                let row_body = v_flex()
+                                    .gap_1p5()
                                     .child(
                                         h_flex()
                                             .w_full()
+                                            .min_h(px(22.))
                                             .justify_between()
                                             .items_center()
                                             .gap_2()
                                             .child(
                                                 h_flex()
-                                                    .gap_2()
+                                                    .gap_1p5()
                                                     .items_center()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
-                                                    .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
-                                                    .child(div().flex_shrink_0().child(app_icon))
-                                                    .child(div().min_w_0().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
+                                                    .child(div().min_w_0().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(display_name.clone()))
                                                     .when_some(limit_rule, |row, rule| {
                                                         let cap_secs = u64::from(rule.daily_mins) * 60;
                                                         let over = self.st_scale == HistScale::Day && a.active_secs >= cap_secs;
@@ -1368,10 +1365,8 @@ impl OmniStudio {
                                                     .gap_1p5()
                                                     .items_center()
                                                     .flex_shrink_0()
-                                                    .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format!("{} {}", format::duration_secs(metric_secs), if self.st_state_filter != 0 { state_duration_label } else if a.active_secs > 0 { "focused" } else if row_engaged > 0 { "split / background" } else { "minimized" })))
-                                                    .when(self.st_state_filter != 0, |row| {
-                                                        row.child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
-                                                    })
+                                                    .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format!("{} {}", format::duration_secs(metric_secs), if self.st_state_filter != 0 { state_duration_label } else if a.active_secs > 0 { "focused" } else if row_engaged > 0 { "split / bg" } else { "minimized" })))
+                                                    .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
                                                     .when(host_ctx_count > 0, |row| {
                                                         let jump_key = app_key_lower.clone();
                                                         let jump_lbl = display_name.clone();
@@ -1396,13 +1391,23 @@ impl OmniStudio {
                                                                 })),
                                                         )
                                                     })
-                                                    .child(Button::new(("st-app-trend", i)).xsmall().outline()
-                                                        .label("View trend")
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.load_st_app_series_async(app_key_drill.clone(), app_name_drill.clone(), cx);
-                                                            let anchor = this.screen_trend_anchor.clone();
-                                                            window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
-                                                        })))
+                                                    .child({
+                                                        let b = Button::new(("st-app-trend", i)).xsmall();
+                                                        let b = if is_selected { b.primary() } else { b.outline() };
+                                                        b.label(if is_selected { "Close trend" } else { "View trend" })
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                if this.st_selected_app.as_ref().is_some_and(|(k, _)| k.eq_ignore_ascii_case(&app_key_drill)) {
+                                                                    this.st_selected_app = None;
+                                                                    this.st_app_series.clear();
+                                                                    this.screen_trend_loading = false;
+                                                                    cx.notify();
+                                                                } else {
+                                                                    this.load_st_app_series_async(app_key_drill.clone(), app_name_drill.clone(), cx);
+                                                                    let anchor = this.screen_trend_anchor.clone();
+                                                                    window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
+                                                                }
+                                                            }))
+                                                    })
                                                     .child(
                                                         Button::new(("st-app-act", i))
                                                             .xsmall()
@@ -1417,19 +1422,37 @@ impl OmniStudio {
                                                     ),
                                             ),
                                     )
-                                    .when(!sub_str.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .w_full()
-                                                .pl(px(52.))
-                                                .text_size(px(10.5))
-                                                .font_features(tabular_nums())
-                                                .text_color(cx.theme().muted_foreground)
-                                                .truncate()
-                                                .child(sub_str),
-                                        )
-                                    })
-                                    .child(bar_el)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(super::inline_category_pill(cat, is_dark, cx))
+                                            .when(!sub_str.is_empty(), |sub| {
+                                                sub.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(sub_str),
+                                                )
+                                            }),
+                                    )
+                                    .child(bar_el);
+                                super::ranked_entry_shell(
+                                    ("st-app-row", i),
+                                    Some(i),
+                                    Some(app_icon.into_any_element()),
+                                    is_selected,
+                                    i + 1 < count,
+                                    hover_bg,
+                                    hairline,
+                                    row_body,
+                                    cx,
+                                )
                             }));
 
                         p.child(
@@ -1689,91 +1712,108 @@ impl OmniStudio {
                                             .when(min_n > 0, |r| r.child(meta_chip(&format!("{min_n} Minimized"), None, cx))),
                                     ),
                             )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .children(self.snap.screen.live_windows.iter().enumerate().map(|(wi, win)| {
-                                        let badge_col = state_badge_color(win.state, cx);
-                                        let app_icon = {
-                                            let mut cache = self.icon_cache.borrow_mut();
-                                            studio_app_icon(&mut cache, &win.app_key, &win.app_key, 16.0, cx)
-                                        };
-                                        let title = if win.context.is_empty() {
-                                            win.app_name.clone()
-                                        } else {
-                                            format!("{} · {}", win.app_name, win.context)
-                                        };
-                                        let mut detail_parts = Vec::new();
-                                        if win.audio_active {
-                                            detail_parts.push("Audio".to_string());
-                                        }
-                                        if win.cpu_pct >= 2.0 {
-                                            detail_parts.push(format!("CPU {:.0}%", win.cpu_pct));
-                                        }
-                                        if win.net_bps >= 1024.0 {
-                                            detail_parts.push(format!("Network {}", format::speed_short_with_base(f64::from(win.net_bps), self.cfg.unit, dec)));
-                                        }
-                                        if win.session_secs > 0 {
-                                            detail_parts.push(format!(
-                                                "In this state for {}",
-                                                format::duration_compact(u64::from(win.session_secs)),
-                                            ));
-                                        }
-                                        let tile_eff_vw = eff_viewport_w(vw, cx);
-                                        let tile_w = if tile_eff_vw >= 920.0 {
-                                            px(236.)
-                                        } else if tile_eff_vw >= 580.0 {
-                                            px(210.)
-                                        } else {
-                                            px(180.)
-                                        };
-                                        v_flex()
-                                            .id(("st-live-win", wi))
-                                            .min_w(tile_w)
-                                            .flex_1()
-                                            .px_2p5()
-                                            .py_2()
-                                            .gap_1()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(if win.state == AppActivityState::Foreground {
-                                                badge_col.opacity(0.65)
+                            .child({
+                                let cols: usize = if eff_viewport_w(vw, cx) >= 980.0 {
+                                    3
+                                } else if eff_viewport_w(vw, cx) >= 580.0 {
+                                    2
+                                } else {
+                                    1
+                                };
+                                let total_live = self.snap.screen.live_windows.len();
+                                v_flex().w_full().gap_2().children((0..total_live).step_by(cols).map(|start| {
+                                    let end = (start + cols).min(total_live);
+                                    let missing = cols - (end - start);
+                                    h_flex()
+                                        .w_full()
+                                        .items_stretch()
+                                        .gap_2()
+                                        .children((start..end).map(|wi| {
+                                            let win = &self.snap.screen.live_windows[wi];
+                                            let badge_col = state_badge_color(win.state, cx);
+                                            let app_icon = {
+                                                let mut cache = self.icon_cache.borrow_mut();
+                                                studio_app_icon(&mut cache, &win.app_key, &win.app_key, 18.0, cx)
+                                            };
+                                            let mut detail_parts = Vec::new();
+                                            if !win.context.is_empty() {
+                                                detail_parts.push(win.context.clone());
+                                            }
+                                            if win.audio_active {
+                                                detail_parts.push("Audio".to_string());
+                                            }
+                                            if win.cpu_pct >= 2.0 {
+                                                detail_parts.push(format!("CPU {:.0}%", win.cpu_pct));
+                                            }
+                                            if win.net_bps >= 1024.0 {
+                                                detail_parts.push(format!("Net {}", format::speed_short_with_base(f64::from(win.net_bps), self.cfg.unit, dec)));
+                                            }
+                                            if win.session_secs > 0 {
+                                                detail_parts.push(format!(
+                                                    "In state {}",
+                                                    format::duration_compact(u64::from(win.session_secs)),
+                                                ));
+                                            }
+                                            let sub_line = if detail_parts.is_empty() {
+                                                "Active now".to_string()
                                             } else {
-                                                hairline
-                                            })
-                                            .bg(if win.state == AppActivityState::Foreground {
-                                                badge_col.opacity(0.08)
+                                                detail_parts.join(" · ")
+                                            };
+                                            let card_tip = if win.context.is_empty() {
+                                                format!("{} · {} ({})", win.app_name, win.state.label(), sub_line)
                                             } else {
-                                                cx.theme().secondary.opacity(0.45)
-                                            })
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .child(app_icon)
-                                                            .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(title)),
-                                                    )
-                                                    .child(meta_chip(win.state.label(), Some(badge_col), cx)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .font_features(tabular_nums())
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(detail_parts.join(" · ")),
-                                            )
-                                    })),
-                            ),
+                                                format!("{} — {} · {}", win.app_name, win.context, win.state.label())
+                                            };
+                                            v_flex()
+                                                .id(("st-live-win", wi))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px_3()
+                                                .py_2p5()
+                                                .gap_1p5()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if win.state == AppActivityState::Foreground {
+                                                    badge_col.opacity(0.65)
+                                                } else {
+                                                    hairline
+                                                })
+                                                .bg(if win.state == AppActivityState::Foreground {
+                                                    badge_col.opacity(0.08)
+                                                } else {
+                                                    cx.theme().secondary.opacity(0.45)
+                                                })
+                                                .tooltip(move |w, cx| Tooltip::new(card_tip.clone()).build(w, cx))
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .child(div().flex_shrink_0().child(app_icon))
+                                                                .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(win.app_name.clone())),
+                                                        )
+                                                        .child(div().flex_shrink_0().child(meta_chip(win.state.label(), Some(badge_col), cx))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .text_size(px(11.))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(sub_line),
+                                                )
+                                        }))
+                                        .children((0..missing).map(|_| div().flex_1().min_w_0()))
+                                }))
+                            }),
                     )
                 },
             )

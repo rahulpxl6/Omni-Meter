@@ -42,6 +42,83 @@ pub(super) fn category_color(cat: AppCategory, is_dark: bool) -> Hsla {
     hsla(cat.hue(), 0.72, if is_dark { 0.64 } else { 0.44 }, 1.0)
 }
 
+pub(super) fn inline_category_pill(
+    cat: AppCategory,
+    is_dark: bool,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let col = category_color(cat, is_dark);
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .py(px(1.))
+        .rounded_sm()
+        .bg(col.opacity(0.11))
+        .border_1()
+        .border_color(col.opacity(0.24))
+        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(col))
+        .child(
+            div()
+                .text_size(px(10.))
+                .font_medium()
+                .text_color(cx.theme().foreground.opacity(0.88))
+                .child(cat.label()),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ranked_entry_shell(
+    id: (&'static str, usize),
+    rank: Option<usize>,
+    icon: Option<gpui_kit::AnyElement>,
+    selected: bool,
+    divider: bool,
+    hover_bg: Hsla,
+    hairline: Hsla,
+    body: Div,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
+    let has_lead = rank.is_some() || icon.is_some();
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .w_full()
+        .items_start()
+        .px_2p5()
+        .py_2()
+        .gap_2p5()
+        .rounded_md()
+        .when(selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
+        .when(divider, |r| r.border_b_1().border_color(hairline.opacity(0.55)))
+        .hover(move |s| s.bg(hover_bg))
+        .when(has_lead, |row| {
+            row.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h(px(22.))
+                    .items_center()
+                    .gap_2()
+                    .when_some(rank, |lead, rk| {
+                        lead.child(
+                            div()
+                                .w(px(28.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_features(tabular_nums())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("#{:02}", rk + 1)),
+                        )
+                    })
+                    .when_some(icon, |lead, ic| lead.child(div().flex_shrink_0().child(ic))),
+            )
+        })
+        .child(body.flex_1().min_w_0())
+}
+
 pub(super) fn studio_switch(id: impl Into<ElementId>, checked: bool, cx: &App) -> Switch {
     Switch::new(id)
         .checked(checked)

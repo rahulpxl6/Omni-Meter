@@ -1190,16 +1190,20 @@ impl OmniStudio {
                 )
             })
             .when(!filtered_entries.is_empty() || !cat_rows.is_empty(), |panel| {
-                panel.child(h_flex().px_4().gap_1().flex_wrap().children(sort_labels.into_iter().enumerate().map(|(i, label)| {
-                    Button::new(("hist-app-sort", i)).xsmall().label(label)
-                        .when(i == sort, |b| b.primary())
-                        .when(i != sort, |b| b.outline())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.hist_app_sort = i;
+                panel.child(
+                    h_flex().px_4().child(segmented_tabs(
+                        "hist-app-sort",
+                        sort.min(3),
+                        SegSize::XSmall,
+                        sort_labels,
+                        cx.listener(|this, ix: &usize, _, cx| {
+                            this.hist_app_sort = (*ix).min(3);
                             this.hist_apps_scroll.reset();
                             cx.notify();
-                        }))
-                })))
+                        }),
+                        cx,
+                    )),
+                )
             })
             .when(tab_ix == 0 && !filtered_entries.is_empty(), |panel| {
                 let count = filtered_entries.len();
@@ -1228,7 +1232,7 @@ impl OmniStudio {
                         let cat = entry.category;
                         let app_icon = {
                             let mut cache = self.icon_cache.borrow_mut();
-                            studio_app_icon(&mut cache, &a.key, &a.file, 20.0, cx)
+                            studio_app_icon(&mut cache, &a.key, &a.file, 22.0, cx)
                         };
                         let app_key_drill = a.key.clone();
                         let app_name_drill = entry.display_name.clone();
@@ -1272,40 +1276,30 @@ impl OmniStudio {
                             ));
                         }
                         if disk_tot > 0 {
-                            sub_bits.push(format!("Process I/O {}", format::bytes_with_unit(disk_tot, dec)));
+                            sub_bits.push(format!("I/O {}", format::bytes_with_unit(disk_tot, dec)));
                         }
-                        let sub_str = std::iter::once(cat.label()).chain(sub_bits.iter().map(String::as_str)).collect::<Vec<_>>().join(" · ");
+                        let sub_str = sub_bits.join(" · ");
 
-                        v_flex()
-                            .id(("hist-app", i)).flex_shrink_0()
-                            .px_2()
-                            .py_2()
-                            .gap_1()
-                            .rounded_md()
-                            .when(is_selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
-                            .when(i + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
-                            .hover(move |s| s.bg(hover_bg))
-                            .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
+                        let row_body = v_flex()
+                            .gap_1p5()
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .min_h(px(22.))
                                     .justify_between()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap_1p5()
                                             .items_center()
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).w(px(24.)).flex_shrink_0().child(format!("#{:02}", i + 1)))
-                                            .child(div().flex_shrink_0().child(app_icon))
-                                            .child(div().min_w(px(72.)).text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
+                                            .child(div().min_w(px(72.)).text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
                                             .when_some(dup_hint, |row, hint| {
                                                 row.child(div().min_w_0().flex_shrink(1.0).max_w(px(120.)).text_xs().text_color(cx.theme().muted_foreground).truncate().child(hint))
-                                            })
-                                            ,
+                                            }),
                                     )
                                     .child(
                                         h_flex()
@@ -1314,21 +1308,24 @@ impl OmniStudio {
                                             .flex_shrink_0()
                                             .child(div().text_xs().font_features(tabular_nums()).font_semibold().text_color(cx.theme().foreground).child(format::bytes_with_unit(selected_total, dec)))
                                             .child(meta_chip(&if share_pct > 0.0 && share_pct < 1.0 { "<1%".into() } else { format!("{share_pct:.0}%") }, None, cx))
-                                             .child(Button::new(("hist-view-trend", i)).xsmall().ghost()
-                                                .label(if is_selected { "Close trend" } else { "View trend" })
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if this.hist_selected_app.as_ref().is_some_and(|(k, name)| {
-                                                        config::app_history_identity(k, "", name) == identity
-                                                    }) {
-                                                        this.hist_selected_app = None;
-                                                        this.hist_app_series.clear();
-                                                        cx.notify();
-                                                    } else {
-                                                        this.load_app_history_async(app_key_drill.clone(), app_name_drill.clone(), cx);
-                                                        let anchor = this.history_trend_anchor.clone();
-                                                        window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
-                                                    }
-                                                })))
+                                            .child({
+                                                let b = Button::new(("hist-view-trend", i)).xsmall();
+                                                let b = if is_selected { b.primary() } else { b.outline() };
+                                                b.label(if is_selected { "Close trend" } else { "View trend" })
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if this.hist_selected_app.as_ref().is_some_and(|(k, name)| {
+                                                            config::app_history_identity(k, "", name) == identity
+                                                        }) {
+                                                            this.hist_selected_app = None;
+                                                            this.hist_app_series.clear();
+                                                            cx.notify();
+                                                        } else {
+                                                            this.load_app_history_async(app_key_drill.clone(), app_name_drill.clone(), cx);
+                                                            let anchor = this.history_trend_anchor.clone();
+                                                            window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
+                                                        }
+                                                    }))
+                                            })
                                             .child(
                                                 Button::new(("hist-app-act", i))
                                                     .xsmall()
@@ -1343,33 +1340,40 @@ impl OmniStudio {
                                             ),
                                     ),
                             )
-                            .when(!sub_str.is_empty() || today_focus > 0, |row| {
-                                row.child(
-                                    h_flex()
-                                        .w_full()
-                                        .pl(px(52.))
-                                        .justify_between()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap_x_2()
-                                        .gap_y_1()
-                                        .child(
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(super::inline_category_pill(cat, is_dark, cx))
+                                            .when(!sub_str.is_empty(), |sub| {
+                                                sub.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(sub_str),
+                                                )
+                                            }),
+                                    )
+                                    .when(today_focus > 0, |sub| {
+                                        sub.child(
                                             div()
-                                                .min_w_0()
-                                                .text_size(px(10.5))
-                                                .font_features(tabular_nums())
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(sub_str),
+                                                .flex_shrink_0()
+                                                .child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx)),
                                         )
-                                        .when(today_focus > 0, |sub| {
-                                            sub.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .child(meta_chip(&format!("Today on screen {}", format::duration_compact(today_focus)), None, cx)),
-                                            )
-                                        }),
-                                )
-                            })
+                                    }),
+                            )
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1379,7 +1383,19 @@ impl OmniStudio {
                                     .bg(cx.theme().muted)
                                     .when(dl_w > 0.0, |b| b.child(div().w(gpui_kit::relative(dl_w)).h_full().bg(cx.theme().chart_1.opacity(0.9))))
                                     .when(ul_w > 0.0, |b| b.child(div().w(gpui_kit::relative(ul_w)).h_full().bg(cx.theme().chart_2.opacity(0.9)))),
-                            )
+                            );
+                        super::ranked_entry_shell(
+                            ("hist-app", i),
+                            Some(i),
+                            Some(app_icon.into_any_element()),
+                            is_selected,
+                            i + 1 < count,
+                            hover_bg,
+                            hairline,
+                            row_body,
+                            cx,
+                        )
+                        .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
                     }));
 
                 panel.child(
@@ -1429,44 +1445,23 @@ impl OmniStudio {
                         }
                         let sub_str = sub_bits.join(" · ");
                         let tip = format!("Click to filter Top Apps to {}", cat.label());
-                        v_flex()
-                            .id(("hist-cat-row", ci))
-                            .cursor_pointer()
-                            .px_2()
-                            .py_2()
-                            .gap_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if selected { col } else { cx.theme().border.opacity(0.0) })
-                            .when(selected, |r| r.bg(col.opacity(0.10)))
-                            .when(ci + 1 < count, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
-                            .hover(move |s| s.bg(hover_bg))
-                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.hist_category_filter = if this.hist_category_filter == Some(cat) {
-                                    None
-                                } else {
-                                    Some(cat)
-                                };
-                                this.hist_apps_tab = 0;
-                                this.hist_apps_scroll.reset();
-                                cx.notify();
-                            }))
+                        let row_body = v_flex()
+                            .gap_1p5()
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .min_h(px(22.))
                                     .justify_between()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap_1p5()
                                             .items_center()
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .child(div().w(px(8.)).h(px(8.)).flex_shrink_0().rounded_full().bg(col))
-                                            .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(cat.label()))
+                                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(cat.label()))
                                             .child(div().flex_shrink_0().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("({} {noun})", cr.app_count))),
                                     )
                                     .child(
@@ -1482,8 +1477,7 @@ impl OmniStudio {
                                 row.child(
                                     div()
                                         .w_full()
-                                        .pl(px(16.))
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.))
                                         .font_features(tabular_nums())
                                         .text_color(cx.theme().muted_foreground)
                                         .truncate()
@@ -1497,7 +1491,33 @@ impl OmniStudio {
                                     .rounded_full()
                                     .bg(cx.theme().muted)
                                     .child(div().w(gpui_kit::relative(bar_scale)).h_full().rounded_full().bg(col.opacity(0.88))),
-                            )
+                            );
+                        super::ranked_entry_shell(
+                            ("hist-cat-row", ci),
+                            None,
+                            Some(div().w(px(10.)).h(px(10.)).rounded_full().bg(col).into_any_element()),
+                            selected,
+                            ci + 1 < count,
+                            hover_bg,
+                            hairline,
+                            row_body,
+                            cx,
+                        )
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if selected { col } else { cx.theme().border.opacity(0.0) })
+                        .when(selected, |r| r.bg(col.opacity(0.10)))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.hist_category_filter = if this.hist_category_filter == Some(cat) {
+                                None
+                            } else {
+                                Some(cat)
+                            };
+                            this.hist_apps_tab = 0;
+                            this.hist_apps_scroll.reset();
+                            cx.notify();
+                        }))
                     }));
 
                 panel.child(self.archive_list("history-category-list", list_col, false, count > 6, cx))

@@ -296,10 +296,8 @@ impl OmniStudio {
                             .items_center()
                             .flex_wrap()
                             .child(
-                                v_flex()
-                                    .gap_1()
-                                    .map(|d| if eff_vw < 720.0 { d.flex_1().min_w(px(180.)) } else { d.w(px(240.)) })
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(search_label))
+                                div()
+                                    .map(|d| if eff_vw < 720.0 { d.flex_1().min_w(px(180.)) } else { d.w(px(250.)) })
                                     .child(
                                         Input::new(&self.activity_search)
                                             .small()

@@ -119,7 +119,7 @@ impl OmniStudio {
         });
         let activity_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Type to filter")
+                .placeholder("Filter name, path, or PID...")
                 .clean_on_escape()
         });
         let socket_search = cx.new(|cx| {
@@ -1718,7 +1718,7 @@ impl Render for OmniStudio {
                                 v_flex()
                                     .id("omni-nav-scroll")
                                     .w_full()
-                                    .flex_shrink(1.0)
+                                    .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .restrict_scroll_to_axis()

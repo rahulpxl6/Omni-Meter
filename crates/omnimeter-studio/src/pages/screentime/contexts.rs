@@ -1,5 +1,5 @@
 use crate::brand::{studio_app_icon, tabular_nums};
-use crate::pages::{category_color, segmented_tabs, SegSize};
+use crate::pages::{category_color, inline_category_pill, ranked_entry_shell, segmented_tabs, SegSize};
 use crate::pages::screentime::analytics::{ContextAppGroup, ContextCategoryGroup};
 use crate::{inset_well, meta_chip, OmniStudio};
 use gpui_kit::assets::IconName;
@@ -46,7 +46,7 @@ impl OmniStudio {
                 .is_none_or(|(k, _)| k != &app_key_lower);
         let app_icon = if show_host_app {
             let mut cache = self.icon_cache.borrow_mut();
-            Some(studio_app_icon(&mut cache, &c.app_key, &c.app_file, 18.0, cx))
+            Some(studio_app_icon(&mut cache, &c.app_key, &c.app_file, 20.0, cx).into_any_element())
         } else {
             None
         };
@@ -59,53 +59,27 @@ impl OmniStudio {
         let is_overridden = matched_override.is_some();
         let hover_bg = cx.theme().secondary_hover;
         let click_key = ctx_key.clone();
+        let has_sub_chips =
+            show_category_chip || c.visible_secs > 0 || c.bg_audio_secs > 0 || c.active_secs > c.foreground_secs;
 
-        v_flex()
-            .id(("st-ctx-row", row_id))
-            .cursor_pointer()
-            .px_2()
-            .py_2()
+        let mut row_body = v_flex()
             .gap_1p5()
-            .rounded_md()
-            .when(is_editing, |r| r.bg(cx.theme().primary.opacity(0.08)))
-            .when(has_bottom_border, |r| r.border_b_1().border_color(hairline.opacity(0.6)))
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.st_selected_context.as_ref().is_some_and(|k| k == &click_key) {
-                    this.st_selected_context = None;
-                } else {
-                    this.st_selected_context = Some(click_key.clone());
-                }
-                cx.notify();
-            }))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_h(px(22.))
                     .justify_between()
                     .items_center()
                     .gap_2()
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
                             .flex_1()
                             .min_w_0()
-                            .when_some(rank, |r, rk| {
-                                r.child(
-                                    div()
-                                        .text_xs()
-                                        .font_features(tabular_nums())
-                                        .text_color(cx.theme().muted_foreground)
-                                        .w(px(24.))
-                                        .child(format!("#{:02}", rk + 1)),
-                                )
-                            })
-                            .when_some(app_icon, |r, icon| r.child(icon))
-                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(c.context.clone()))
+                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(c.context.clone()))
                             .when(show_host_app, |r| {
-                                r.child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).truncate().child(format!("· {host_name}")))
-                            })
-                            .when(show_category_chip, |r| {
-                                r.child(meta_chip(cat.label(), Some(cat_col), cx))
+                                r.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).truncate().child(format!("· {host_name}")))
                             }),
                     )
                     .child(
@@ -132,105 +106,129 @@ impl OmniStudio {
                             )),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(3.0))
-                    .rounded_full()
-                    .bg(cx.theme().muted)
-                    .child(div().w(gpui_kit::relative(bar_pct / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.86))),
-            )
-            .when(
-                c.visible_secs > 0 || c.bg_audio_secs > 0 || c.active_secs > c.foreground_secs,
-                |row| {
-                    row.child(
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .when(c.visible_secs > 0, |chips| {
-                                chips.child(meta_chip(
-                                    &format!("Split {}", format::duration_compact(c.visible_secs)),
-                                    Some(cx.theme().chart_2),
-                                    cx,
-                                ))
-                            })
-                            .when(c.bg_audio_secs > 0, |chips| {
-                                chips.child(meta_chip(
-                                    &format!("Audio {}", format::duration_compact(c.bg_audio_secs)),
-                                    Some(cx.theme().yellow),
-                                    cx,
-                                ))
-                            })
-                            .when(c.active_secs > c.foreground_secs, |chips| {
-                                chips.child(meta_chip(
-                                    &format!(
-                                        "Earlier data {}",
-                                        format::duration_compact(c.active_secs - c.foreground_secs)
-                                    ),
-                                    None,
-                                    cx,
-                                ))
-                            }),
-                    )
-                },
-            )
-            .when(is_editing, |row| {
-                let auto_key = ctx_key.clone();
-                let auto_pat = matched_override.as_ref().map(|(p, _)| p.clone());
+            .when(has_sub_chips, |row| {
                 row.child(
                     h_flex()
-                        .flex_wrap()
+                        .w_full()
+                        .gap_1p5()
                         .items_center()
-                        .gap_1()
-                        .pt_1()
-                        .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(if is_overridden {
-                            "Category (Custom):"
-                        } else {
-                            "Category:"
-                        }))
-                        .child({
-                            let b = Button::new(("st-ctx-auto", row_id)).xsmall();
-                            let b = if !is_overridden { b.primary() } else { b.outline() };
-                            b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.cfg.wellbeing.context_overrides.remove(&auto_key);
-                                if let Some(pat) = auto_pat.as_deref() {
-                                    this.cfg.wellbeing.context_overrides.remove(pat);
-                                }
-                                this.save_and_apply(window, cx);
-                            }))
+                        .flex_wrap()
+                        .when(show_category_chip, |chips| {
+                            chips.child(inline_category_pill(cat, is_dark, cx))
                         })
-                        .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, choice)| {
-                            let active = is_overridden && cat == choice;
-                            let k = ctx_key.clone();
-                            let b = Button::new(("st-ctx-cat", row_id * 32 + ci)).xsmall();
-                            let b = if active { b.primary() } else { b.outline() };
-                            b.label(choice.label()).on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.cfg.wellbeing.context_overrides.insert(k.clone(), choice);
-                                this.save_and_apply(window, cx);
-                            }))
-                        }))
-                        .when(can_filter_host, |r| {
-                            let fk = app_key_lower.clone();
-                            let fnm = host_name.clone();
-                            r.child(
-                                Button::new(("st-ctx-only-app", row_id))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("Only {host_name}"))
-                                    .tooltip(format!("Filter Sites & Workspaces to {host_name}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.st_ctx_app_filter = Some((fk.clone(), fnm.clone()));
-                                        this.st_apps_scroll.reset();
-                                        cx.notify();
-                                    })),
-                            )
+                        .when(c.visible_secs > 0, |chips| {
+                            chips.child(meta_chip(
+                                &format!("Split {}", format::duration_compact(c.visible_secs)),
+                                Some(cx.theme().chart_2),
+                                cx,
+                            ))
+                        })
+                        .when(c.bg_audio_secs > 0, |chips| {
+                            chips.child(meta_chip(
+                                &format!("Audio {}", format::duration_compact(c.bg_audio_secs)),
+                                Some(cx.theme().yellow),
+                                cx,
+                            ))
+                        })
+                        .when(c.active_secs > c.foreground_secs, |chips| {
+                            chips.child(meta_chip(
+                                &format!(
+                                    "Earlier data {}",
+                                    format::duration_compact(c.active_secs - c.foreground_secs)
+                                ),
+                                None,
+                                cx,
+                            ))
                         }),
                 )
             })
-            .into_any_element()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(3.5))
+                    .rounded_full()
+                    .bg(cx.theme().muted)
+                    .child(div().w(gpui_kit::relative(bar_pct / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.86))),
+            );
+
+        if is_editing {
+            let auto_key = ctx_key.clone();
+            let auto_pat = matched_override.as_ref().map(|(p, _)| p.clone());
+            row_body = row_body.child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .pt_1()
+                    .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(if is_overridden {
+                        "Category (Custom):"
+                    } else {
+                        "Category:"
+                    }))
+                    .child({
+                        let b = Button::new(("st-ctx-auto", row_id)).xsmall();
+                        let b = if !is_overridden { b.primary() } else { b.outline() };
+                        b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.cfg.wellbeing.context_overrides.remove(&auto_key);
+                            if let Some(pat) = auto_pat.as_deref() {
+                                this.cfg.wellbeing.context_overrides.remove(pat);
+                            }
+                            this.save_and_apply(window, cx);
+                        }))
+                    })
+                    .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, choice)| {
+                        let active = is_overridden && cat == choice;
+                        let k = ctx_key.clone();
+                        let b = Button::new(("st-ctx-cat", row_id * 32 + ci)).xsmall();
+                        let b = if active { b.primary() } else { b.outline() };
+                        b.label(choice.label()).on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.cfg.wellbeing.context_overrides.insert(k.clone(), choice);
+                            this.save_and_apply(window, cx);
+                        }))
+                    }))
+                    .when(can_filter_host, |r| {
+                        let fk = app_key_lower.clone();
+                        let fnm = host_name.clone();
+                        r.child(
+                            Button::new(("st-ctx-only-app", row_id))
+                                .xsmall()
+                                .ghost()
+                                .label(format!("Only {host_name}"))
+                                .tooltip(format!("Filter Sites & Workspaces to {host_name}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.st_ctx_app_filter = Some((fk.clone(), fnm.clone()));
+                                    this.st_apps_scroll.reset();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+
+        ranked_entry_shell(
+            ("st-ctx-row", row_id),
+            rank,
+            app_icon,
+            is_editing,
+            has_bottom_border,
+            hover_bg,
+            hairline,
+            row_body,
+            cx,
+        )
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.st_selected_context.as_ref().is_some_and(|k| k == &click_key) {
+                this.st_selected_context = None;
+            } else {
+                this.st_selected_context = Some(click_key.clone());
+            }
+            cx.notify();
+        }))
+        .into_any_element()
     }
 }
 
