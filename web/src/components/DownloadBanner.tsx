@@ -5,6 +5,7 @@ import { useState } from "react";
 import { ArrowDownToLine, Check, Copy, ExternalLink, ShieldCheck } from "lucide-react";
 import { LATEST_RELEASE, SITE_META } from "@/data/release";
 import { BorderBeam } from "@/components/shaders/BorderBeam";
+import { DitherMatrixField } from "@/components/shaders/DitherMatrixField";
 import { SpotlightCard } from "@/components/SpotlightCard";
 
 export function DownloadBanner() {
@@ -21,11 +22,24 @@ export function DownloadBanner() {
     <section id="download" className="bg-[#09090b] py-16 sm:py-24">
       <div className="mx-auto max-w-5xl px-4 sm:px-6">
         <SpotlightCard
-          className="relative border-white/15 p-6 sm:p-10"
+          className="relative overflow-hidden border-white/15 p-6 sm:p-10"
           spotlightColor="rgba(248, 113, 113, 0.16)"
         >
+          <DitherMatrixField
+            focalX={0.8}
+            focalY={0.45}
+            accentRgb="248, 113, 113"
+            secondaryRgb="52, 211, 153"
+            intensity={0.3}
+            className="pointer-events-none absolute inset-0 h-full w-full opacity-75"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(12,13,17,0.45)_0%,rgba(12,13,17,0.92)_100%)]"
+          />
           <BorderBeam colorFrom="#f87171" colorTo="#34d399" durationSecs={9} />
-          <div className="beam-hairline mb-6 h-[1px] w-full" />
+          <div className="relative z-10">
+            <div className="beam-hairline mb-6 h-[1px] w-full" />
           <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-center">
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-3 py-1 font-mono text-[11px] text-[#34d399]">
@@ -92,6 +106,7 @@ export function DownloadBanner() {
                 </>
               )}
             </button>
+          </div>
           </div>
         </SpotlightCard>
       </div>

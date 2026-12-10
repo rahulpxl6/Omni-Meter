@@ -87,6 +87,14 @@ const SCENARIOS: Scenario[] = [
         sharePct: 35,
         note: "Uploading backup blocks in background",
       },
+      {
+        name: "Spotify Desktop",
+        context: "Audio · Focus Instrumentals",
+        state: "Minimized",
+        color: "#71717a",
+        sharePct: 18,
+        note: "Playing quiet ambient audio in tray",
+      },
     ],
   },
   {
@@ -109,6 +117,14 @@ const SCENARIOS: Scenario[] = [
         color: "#fbbf24",
         sharePct: 58,
         note: "Active audio stream + network sockets",
+      },
+      {
+        name: "OBS Replay Buffer",
+        context: "Recording · Background Capture",
+        state: "Background Work",
+        color: "#38bdf8",
+        sharePct: 36,
+        note: "Encoding rolling NVENC buffer quietly",
       },
       {
         name: "Steam Client",
