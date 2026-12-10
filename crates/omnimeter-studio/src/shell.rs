@@ -145,7 +145,7 @@ impl OmniStudio {
         });
         let repo_initial = cfg.maintenance.update_repo.clone();
         let update_repo_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("owner/repo (e.g. mp902/omnimeter)");
+            let mut st = InputState::new(window, cx).placeholder("owner/repo (e.g. rahulpxl6/Omni-Meter)");
             st.set_value(repo_initial, window, cx);
             st
         });

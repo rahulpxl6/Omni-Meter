@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{FreeLibrary, BOOL};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{HSTRING, PCWSTR, s, w};
 
-pub const DEFAULT_GITHUB_REPO: &str = "mp902/omnimeter";
+pub const DEFAULT_GITHUB_REPO: &str = "rahulpxl6/Omni-Meter";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -81,7 +81,7 @@ pub fn normalize_github_repo(raw: &str) -> Result<String, &'static str> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err("Use owner/repo format (for example mp902/omnimeter).");
+        return Err("Use owner/repo format (for example rahulpxl6/Omni-Meter).");
     }
     Ok(format!("{owner}/{repo}"))
 }
@@ -362,10 +362,10 @@ mod tests {
 
     #[test]
     fn normalizes_repo_slugs_and_rejects_invalid_inputs() {
-        assert_eq!(normalize_github_repo("mp902/omnimeter").unwrap(), "mp902/omnimeter");
+        assert_eq!(normalize_github_repo("rahulpxl6/Omni-Meter").unwrap(), "rahulpxl6/Omni-Meter");
         assert_eq!(
-            normalize_github_repo("https://github.com/mp902/OmniMeter.git/").unwrap(),
-            "mp902/OmniMeter"
+            normalize_github_repo("https://github.com/rahulpxl6/Omni-Meter.git/").unwrap(),
+            "rahulpxl6/Omni-Meter"
         );
         assert!(normalize_github_repo("just-owner").is_err());
         assert!(normalize_github_repo("https://evil.com/a/b").is_err());
@@ -381,25 +381,25 @@ mod tests {
         assert!(!is_newer_version("2.1.0", "v2.0.9"));
 
         let newer = parse_github_release_json(
-            "mp902/omnimeter",
+            "rahulpxl6/Omni-Meter",
             "2.0.4",
-            r#"{"tag_name":"v2.1.0","name":"OmniMeter v2.1.0","html_url":"https://github.com/mp902/omnimeter/releases/tag/v2.1.0","published_at":"2026-12-10T00:00:00Z","prerelease":false,"draft":false}"#,
+            r#"{"tag_name":"v2.1.0","name":"OmniMeter v2.1.0","html_url":"https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.1.0","published_at":"2026-12-10T00:00:00Z","prerelease":false,"draft":false}"#,
         );
         assert!(matches!(newer, UpdateCheckOutcome::UpdateAvailable(_)));
         assert_eq!(
             newer.release_url(),
-            Some("https://github.com/mp902/omnimeter/releases/tag/v2.1.0")
+            Some("https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.1.0")
         );
 
         let same = parse_github_release_json(
-            "mp902/omnimeter",
+            "rahulpxl6/Omni-Meter",
             "2.1.0",
-            r#"{"tag_name":"v2.1.0","html_url":"https://github.com/mp902/omnimeter/releases/tag/v2.1.0"}"#,
+            r#"{"tag_name":"v2.1.0","html_url":"https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.1.0"}"#,
         );
         assert!(matches!(same, UpdateCheckOutcome::UpToDate(_)));
 
         let draft = parse_github_release_json(
-            "mp902/omnimeter",
+            "rahulpxl6/Omni-Meter",
             "2.0.4",
             r#"{"tag_name":"v2.1.0","draft":true}"#,
         );
