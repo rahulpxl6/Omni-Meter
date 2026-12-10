@@ -1,95 +1,242 @@
+<div align="center">
+
+<img src="assets/app.ico" width="84" height="84" alt="OmniMeter Icon" />
+
 # OmniMeter
 
-Next-generation, all-in-one Windows 11 system & network telemetry utility built in Rust.
+**Next-generation, GPU-accelerated system telemetry, network analytics, Digital Wellbeing, and taskbar HUD suite for Windows 11 — built in pure Rust.**
 
-## Laptop hardware support
+[![Version](https://img.shields.io/badge/version-2.0.4-e11d48?style=for-the-badge)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-2021%20Workspace%20(7%20Crates)-ea580c?style=for-the-badge&logo=rust&logoColor=white)](crates/)
+[![UI Framework](https://img.shields.io/badge/UI-GPUI%20Kit%200.12%20%2B%20Direct2D-7c3aed?style=for-the-badge)](crates/omnimeter-studio/)
+[![Platform](https://img.shields.io/badge/Windows%2011-x64-0284c7?style=for-the-badge&logo=windows11&logoColor=white)](#-build-from-source)
+[![License](https://img.shields.io/badge/License-MIT-16a34a?style=for-the-badge)](LICENSE)
 
-OmniMeter detects hardware when the agent starts on Windows 11 x64-compatible systems. The same installer serves different laptop brands.
+[Highlights](#-highlights) • [Visual Tour](#-visual-tour) • [Architecture](#-architecture) • [Hardware Matrix](#-hardware--sensor-providers) • [Shortcuts & CLI](#-keyboard-shortcuts--cli) • [Build from Source](#-build-from-source)
 
-| Reading | Provider selection |
-| --- | --- |
-| Graphics | Windows enumerates hardware adapters. Each driver's WDDM interface can supply temperature, memory clock and fan speed. Radeon ADL and NVIDIA NVML supply additional readings when the adapter can be identified. Windows GPU engine counters provide utilization when vendor utilization is unavailable. |
-| CPU temperature & power | CPU package power reads Windows Energy Meter RAPL counters natively on Intel and AMD when exposed, falling back to AMD driver, optional PawnIO RAPL MSR, Intel Power Gadget, or LibreHardwareMonitor WMI. CPU package temperature uses AMD driver sensors, optional PawnIO (`IntelMSR`/`AMDFamily17`/`RyzenSMU`) or Intel Power Gadget runtimes, or an already-running LibreHardwareMonitor/OpenHardwareMonitor WMI provider. Studio names each source and reports Windows driver diagnostics when blocked. Firmware ACPI zones appear separately. |
-| Battery | Windows supplies system charge and runtime. Full capacity, wear, voltage and cycles require a single identifiable battery endpoint with driver support. Battery changes trigger a refresh of the displayed pack information. |
-| Memory and storage | Windows and SMBIOS supply capacities and memory configuration. Drive temperature depends on the drive and controller exposing the reading. |
+<br />
 
-## Workspace Crates
-- `omnimeter-ipc`: Pure `#[repr(C)]` POD shared memory (`Local\OmniMeter.Bus.v1`, `Global\OmniMeter.Service.v1`) + Named Pipe control (`\\.\pipe\OmniMeter.Control.v1`), including incremental tail reads (`read_tail_if_changed`) and single-instance Studio navigation routing (`StudioNavRequest`).
-- `omnimeter-core`: Configuration (`%LOCALAPPDATA%\OmniMeter\config.json`), formatting (`GB`/`GiB` decimal & binary units), heat ramps, quotas, Pill Profile JSON import/export, hot-reloadable i18n, and Windows Registry/AUMID identity.
-- `omnimeter-sensors`: Network (`IF_TYPE_TUNNEL`, dual IPv4/IPv6 routes, ICMP Ping/Jitter + Traceroute, timed DNS resolution, Wi-Fi PHY/band/channel telemetry), CPU (`NtQuerySystemInformation`), Memory (Commit, Standby, SMBIOS), GPU (DXGI, WDDM, NVML, ADL, 3D/Copy/Encode/Decode engines), storage (temperature, active %, latency, wear %, bus type), power, battery longevity analyzer, and Windows Startup Run-key control.
-- `omnimeter-storage`: Indexed SQLite TSDB v2 (`telemetry.db`) with transactional journaling, alert timeline storage (`alert_events`), per-hour and 30-day per-app analytics, scoped CSV exports.
-- `omnimeter-service`: Least-privilege `LocalService` (`OmniMeterTelemetry`) decoupled lock-free ETW collector (`OmniMeter-KernelTelemetry`) tracking per-PID network, disk, and DXGI Present frame timing.
-- `omnimeter-agent`: Always-running Win32/Direct2D multi-monitor taskbar & floating pill agent + click-through Gaming OSD v2 + WinRT Toast notifier + configurable global Command Palette & Gaming OSD shortcuts.
-- `omnimeter-studio`: Modular GPUI Kit (`gpui-kit v0.11.0`) Command Center (`Live Monitor`, `Apps & Processes`, `System & Health`, `Usage History`, `Network & Ping`, `Pill Studio`, `Preferences`) & Raycast-style HUD with async shell icons (`512`-entry LRU).
+<img src="assets/screenshots/live-monitor.png" alt="OmniMeter Studio Live Monitor in Obsidian Dither theme" width="960" />
 
-## Version 1.1
+</div>
 
-Live Monitor shows download, upload and round-trip time above a full-width network chart. Choose a chart window from one minute to one hour. Gaps mark missing observations. Byte rates use KiB/s and MiB/s. Bit rates use decimal Kbps and Mbps. Internet-only traffic requires an active telemetry service.
+---
 
-The agent collects hardware readings on a worker thread and commits machine and application counters together. New minute records store sample counts and individual successful IPv4 ICMP replies. The one-hour view uses persisted minute volumes for older intervals. Earlier databases keep their recorded history. Internet-only charts leave older minutes blank when collection coverage is unknown.
+## ✨ Highlights
 
-In Preferences, **Back up history** creates a standalone SQLite snapshot. **Import missing days** reads an OmniMeter backup and retains days already present locally. New profiles keep the agent running after Studio closes.
+| Telemetry & Diagnostics | Desktop Pill & Gaming HUD | Screen Time & Wellbeing | Storage & Precision |
+| :--- | :--- | :--- | :--- |
+| Live **1 Hz** Network, CPU, Standby RAM, GPU engines, Disk I/O, and gateway/WAN latency | **Direct2D Taskbar Dock & Floating Pill** with smooth easing, curves, and multi-DPI scaling | Desktop-aware **Focused / Visible Split / Background Work / Minimized** time states | **16-table transactional SQLite TSDB** (`telemetry.db`) with crash-safe WAL journaling |
+| Kernel **ETW per-PID** attribution via least-privilege `LocalService` (`OmniMeterTelemetry`) | Click-through **Gaming OSD v2** (`WS_EX_TRANSPARENT`) with corner anchoring & `Present/s` | **12 app categories**, custom app/site rules, category budgets, Focus timer & 20-20-20 breaks | Uniform decimal **`KB / MB / GB`** or binary **`KiB / MiB / GiB`** & `12h / 24h` formatting |
+| Native **Windows Energy Meter RAPL**, WDDM/NVML/ADL2 GPUs, NVMe temps, and Wi-Fi PHY | **Raycast-style Command Palette** (`Ctrl+K` / `--hud`) with instant app/service inspection | Optional privacy-first browser site & editor workspace grouping + 30-day trend drill-down | Scheduled SQLite backups, scoped **CSV / JSON** exports, and GitHub release checker |
 
-On Windows, run `cargo test --locked --workspace` for the regression suite. Run `installer/build.ps1` with the Rust toolchain, Windows shader compiler and Inno Setup 6 available to build the release binaries and installer.
+---
 
-## Version 1.2
+## 📸 Visual Tour
 
-Shared-memory payloads use OS mutexes and versioned mappings. Upgrade the agent, Studio and telemetry service together. A reader commits its snapshot only after a complete successful copy.
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Screen Time &amp; Digital Wellbeing</strong><br />
+      <img src="assets/screenshots/screen-time.png" alt="Screen Time & Digital Wellbeing" />
+    </td>
+    <td width="50%">
+      <strong>Usage History &amp; 30-Day Trends</strong><br />
+      <img src="assets/screenshots/usage-history.png" alt="Usage History" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>System &amp; Hardware Health</strong><br />
+      <img src="assets/screenshots/system-health.png" alt="System & Health" />
+    </td>
+    <td width="50%">
+      <strong>Apps, Processes &amp; Startup Manager</strong><br />
+      <img src="assets/screenshots/apps-processes.png" alt="Apps & Processes" />
+    </td>
+  </tr>
+</table>
 
-CPU and GPU temperature labels identify the actual sensor scope. ACPI readings are shown as thermal zones. The hardware page shows collection ages for CPU/GPU and disk temperatures. Failed CPU, RAM and disk reads are unavailable. The current CPU provider supports AMD driver telemetry on an unambiguously matched adapter. The unfinished PawnIO switch has been removed from Preferences. Additional CPU sensor providers remain unavailable.
+<details>
+<summary><strong>🖼️ Explore Network Diagnostics, Pill Studio, Command HUD &amp; Gaming OSD (5 more captures)</strong></summary>
+<br />
 
-Live charts preserve missing observations. ICMP statistics count each distinct probe attempt for the selected target. Process CPU and path caches use PID plus process creation time.
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Network &amp; Ping Diagnostics</strong><br />
+      Dual WAN + Gateway RTT, Wi-Fi PHY/channel/RSSI, interactive Traceroute &amp; DNS timing, and live IPv4/IPv6 socket inspector.<br /><br />
+      <img src="assets/screenshots/network-ping.png" alt="Network & Ping" />
+    </td>
+    <td width="50%">
+      <strong>Pill Studio (1:1 Live Preview &amp; Presets)</strong><br />
+      Configure floating/docked layout, custom colors, typography, 12 curated themes, Gaming OSD corner/opacity, and JSON presets.<br /><br />
+      <img src="assets/screenshots/pill-studio.png" alt="Pill Studio" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Command Palette HUD (<code>Ctrl+K</code> / <code>--hud</code>)</strong><br />
+      Keyboard-first launcher for pages, quick toggles, live process search, standby RAM trimming, and inline process actions.<br /><br />
+      <img src="assets/screenshots/command-hud.png" alt="Command Palette HUD" />
+    </td>
+    <td width="50%" align="center">
+      <strong>Click-Through Gaming OSD v2</strong><br />
+      Borderless Direct2D overlay pinned to any screen corner with optional DXGI <code>Present/s</code> frame rate and input pass-through.<br /><br />
+      <img src="assets/screenshots/gaming-osd.png" alt="Gaming OSD v2" />
+    </td>
+  </tr>
+</table>
 
-History writes are staged in the database-adjacent .pending directory and replayed transactionally with receipts. Keep that directory alongside the database when recovering interrupted writes. The writer retries failures and reports pending writes in Studio. If the filesystem itself cannot accept a journal, RAM buffering is bounded and collection applies backpressure. An unavailable disk cannot provide durable persistence until access or free space is restored.
+</details>
 
-## Version 1.3
+---
 
-A malformed pending-history record is preserved with an .invalid extension. Studio shows a persistent recovery message while valid records continue to save. Previously committed records are identified by their transaction receipt before decoding, and receipt retention follows minute-history retention after pending replay.
+## 🏗️ Architecture
 
-Battery metadata is tied to the Windows battery tag and device path. Removing, replacing or failing to read a battery invalidates cached capacities and cycle counts.
+OmniMeter separates privileged kernel collection, low-overhead Always-On rendering, transactional storage, and GPU-accelerated desktop analytics across **7 Rust crates** communicating over lock-free shared memory (`#[repr(C)]` POD rings) and named pipes.
 
-Network diagnostics shows the number of matching TCPv4 connections and can load additional batches of 64. App and process entries in the command HUD use the speed units selected in Preferences, including inspector views.
+```mermaid
+flowchart LR
+    ETW["Windows Kernel ETW (TcpIp / DiskIo / DXGI)"] --> SVC["omnimeter-service (LocalService ETW)"]
+    SVC -->|"Shared Memory · Service.v1"| AGT["omnimeter-agent (1 Hz Sampler, Pill & OSD)"]
+    HW["WDDM · NVML · ADL2 · RAPL · PDH · Wi-Fi · BMS"] --> AGT
+    AGT -->|"Transactional WAL"| DB[("SQLite TSDB v2 (16 Tables)")]
+    AGT -->|"Shared Memory · Bus.v1 (3,600s Ring)"| STU["omnimeter-studio (GPUI Kit 0.12 + --hud)"]
+    STU <-->|"Control Named Pipe"| AGT
+```
 
-## Version 1.4
+<details>
+<summary><strong>📦 Workspace Crates (7 Modules)</strong></summary>
 
-Studio, floating HUD, tray commands and pill dragging merge their edited fields with the latest settings under a per-profile OS lock. Changing one surface preserves unrelated edits from another surface. Writes use distinct temporary files.
+| Crate | Role | Key Internals |
+| :--- | :--- | :--- |
+| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Cross-process transport | `Local\OmniMeter.Bus.v1` ring, `Global\OmniMeter.Service.v1`, named pipe commands & single-instance Studio routing |
+| [`omnimeter-core`](crates/omnimeter-core/) | Shared domain & config | Atomic `config.json`, 12-category classifier, `GB`/`GiB` & `12h`/`24h` formatters, `TextScaleFactor`, WinHTTP GitHub updater |
+| [`omnimeter-sensors`](crates/omnimeter-sensors/) | Zero-dependency probes | Direct Windows WDDM/DXGI/RAPL Energy Meter, ACPI/NVMe thermals, BMS battery health, ICMP/DNS/Wi-Fi, UIA window states |
+| [`omnimeter-storage`](crates/omnimeter-storage/) | Historical persistence | 16-table SQLite TSDB, `.pending/` crash-recovery receipts, hourly DST-safe rollups, CSV/JSON/SQLite backup scheduler |
+| [`omnimeter-service`](crates/omnimeter-service/) | Telemetry background service | `LocalService` (`OmniMeterTelemetry`) kernel ETW session tracking per-PID network, disk I/O, and DXGI presents |
+| [`omnimeter-agent`](crates/omnimeter-agent/) | Always-running desktop host | Multi-monitor `Shell_TrayWnd` auto-docked pill, floating pill, Gaming OSD v2, WinRT toast cards, global hotkeys |
+| [`omnimeter-studio`](crates/omnimeter-studio/) | Interactive command center | GPUI Kit (`0.12.0`) workbench across 8 routes + standalone `--hud`, interactive zoomed charts, 12 WCAG-checked themes |
 
-Unit changes update the process table immediately. Live and history scope changes refresh their own dependent views. The floating HUD applies theme changes made in Studio. Palette actions show agent errors, preserve save failures, and can open Studio directly when the agent is unavailable. OSD command replies acknowledge the persisted setting. Repeated pill and floating-HUD navigation requests reuse the existing Studio window for that profile.
+</details>
 
-The integration checks cover units, inline/stacked layout, unified/separate pills, chip order, font and size, arrows, sparklines, temperature visibility, floating/taskbar placement, offsets, positions, theme, animation, tray visibility, background lifecycle, WAN scope, quotas, alerts and retention at their configuration/consumer boundaries. Multi-monitor placement, global-shortcut conflicts, privileged service management and hardware-dependent sensors require their corresponding Windows environment.
+---
 
-## Version 1.5 – 1.8
+## 🧩 Deep-Dive Capabilities
 
-- **Taskbar pill & Pill Studio:** Docked mode measures the full pill group against free taskbar intervals and temporarily hides when crowded. Added Pill Appearance (Rounded rectangle, Capsule, Custom radius, Spacing presets, Floating opacity/border/shadow, Preview backdrop toggle), Always-on-top controls across Pill Studio and tray/pill menus, and smooth rate animations (`anim::Track`).
-- **Telemetry accuracy & local history:** Fixed ETW per-app rates to use service capture intervals, aligned hourly app buckets to local midnight, matched Ping graph/loss/jitter to one consistent attempt window, and updated Usage History **Top apps** (up to 20 apps) to measure share against total captured application traffic.
-- **Cross-hardware detection (1.8.0):** Added Windows WDDM (`D3DKMTQueryAdapterInfo`) GPU fallback, per-adapter multi-GPU AMD/NVIDIA/Intel matching, battery replacement/tag invalidation, and optional `LibreHardwareMonitor` WMI CPU package temperature fallback.
-- **Studio UX & reliability:** Smoothly animated collapsible sidebar with locked tab positions and collapsed icon backgrounds, unified `1100px` page max-width, 12-hour X-axis timestamps with 1 Hz timer phase-drift continuity, offline static hardware specs banner, and one-click Install/Start ETW service recovery in **Apps & Processes** and **Usage History**. `installer/build.ps1` runs strict `cargo clippy` (`-D warnings`) and workspace tests before packaging.
+<details>
+<summary><strong>⏱️ Desktop-Aware Screen Time &amp; Digital Wellbeing</strong></summary>
 
-## Version 2.0.0 – 2.0.4
+- **4 Concurrent PC Window States**: Tracks `Focused` time alongside `Visible Split` (side-by-side visible windows), `Background Work` (active audio / network / high-CPU background apps), and `Minimized` windows without losing context.
+- **Sites & Workspaces (Opt-In Privacy)**: Optionally extracts normalized site domains from browser tabs and active repository names from code editors (`Top List`, `By Category`, `By App`). Can be toggled on/off anytime with custom retention windows.
+- **Rules, Budgets & Wellness**: Configure Focus sessions (`15m / 25m / 50m`), 20-20-20 eye-rest alerts, bedtime wind-down windows, per-app or per-category daily limits, and soft toast nudges / auto-minimize actions logged to the **Alert Event Timeline**.
 
-- **Consistent GB / GiB & Speed Units Everywhere:** Switching between decimal `GB` (`1000³` — `KB/s`, `MB/s`, `GB`) and binary `GiB` (`1024³` — `KiB/s`, `MiB/s`, `GiB`) or `Bits (Mbps)` applies uniformly across Studio charts, process tables, sidebar telemetry, floating/docked pills, Gaming OSD, and Command Palette (`Ctrl+K` / `--hud`).
-- **Live Monitor Interactive Scrubbing & Telemetry:** Drag across either the Network or Compute chart to zoom into custom time windows, inspect samples via synchronized dual-chart crosshairs, view Standby RAM (PDH Standby Cache counters) alongside Available Memory, and inspect logical core & volume overflow summaries.
-- **Apps, Services & Windows Startup Manager:** Multi-token search (`name path pid`), inline CPU/Net mini sparklines and multi-instance switchers for selected processes, async process termination & Windows service controls, DOS-device path normalization for **App today ↓ / ↑** totals, preserved resized column widths across tabs, and a dedicated **Startup** manager (`HKCU` / `HKLM` Run keys).
-- **System & Health Deep Telemetry:** Live GPU Copy/Encode/Decode engines, VRAM/shared memory, core/memory clocks, power, fan RPM & hotspot temperature; storage drive bus type, throughput, active %, latency & SSD wear %; smoothed Battery drain & time-to-80% / time-to-empty estimates; aligned 2×2 device/compute/GPU/storage spec sheets.
-- **Usage History Analytics & Scoped Exports:** Switch chart metrics (`Traffic`, `Compute`, `Temp`, `Peak Speed`) with independent non-stacked scales for CPU/GPU peak, thermal peak, and peak speeds; click Day hour bars (DST-safe) to filter **Top apps** to that specific hour; drill into 30-day per-app traffic & disk trends; and export period-scoped traffic or app CSV reports via native Windows Save dialogs.
-- **Network & Ping Diagnostics:** Dual Gateway vs WAN RTT comparison (`ping_gateway`), Wi-Fi band/channel/PHY/TX link speed details, interactive **Path Traceroute** and timed **DNS Lookup**, IPv4/IPv6 + `UDPv6` socket filters, and `All Interfaces` adapter aggregation.
-- **Pill Studio, Gaming OSD v2 & Studio Polish:** Curated Pill Profile Presets + JSON import/export, 1:1 pill (fixed shadow padding) & Gaming OSD v2 (`Present/s`) live previews, configurable Command Palette sizes (`Compact`, `Classic`, `Custom`), configurable Gaming OSD hotkey (`Ctrl+Alt+O`, `Ctrl+Shift+O`, `Off`), DXGI `Present/s` frame timing, animated toast/panel transitions, `Telemetry diagnostics` & `Version & service status` panel in **Preferences → Maintenance**, and an auditable Alert Event Timeline in **Preferences → Monitoring**.
-- **Power, Multi-DPI & Installer Polish:** Adaptive background polling on Battery Saver, Condvar-driven auto-hide taskbar layout watcher (`WM_APP_TASKBAR_LAYOUT`), `WM_DPICHANGED` scaling, per-monitor fullscreen pill auto-hide, single-elevation Inno Setup service upgrades, and optional Authenticode signing flags + `signtool verify /pa` checks in [installer/build.ps1](installer/build.ps1) (`-SignThumbprint`, `-PfxPath`, `-TimestampUrl`).
+</details>
 
-## Version 2.1 (Digital Wellbeing Rules, Category Budgets & Automation)
+<details>
+<summary><strong>🩺 Hardware &amp; Sensor Providers</strong></summary>
 
-- **Expanded Desktop Taxonomy & Rule Engine:** Built-in classification & friendly naming for additional Windows desktop tools (`UniGetUI`, `Wallpaper Engine`, `Lumo Sync Music Player`, `NectarLink`, `Helium`, `LocalSend`, `Anytype`, `Proton Pass`, `KMPlayer`, etc.) plus executable-basename and domain-pattern matching for custom overrides and limits.
-- **In-Studio Rules & Category Budgets:** Interactive **Rules & Budgets** panel in **Screen Time** (`Screen Time → Rules & Budgets`) for adding, editing, and removing custom app/site category rules, setting per-category daily budgets with soft toast reminders (at 80% and 100%) and optional nudge/auto-minimize actions logged to the **Alert Event Timeline**, and viewing budget progress directly on **Category Mix** rows.
-- **Scheduled Maintenance & GitHub Update Checker:** Configurable scheduled automatic SQLite backups (with rolling retention and SQLite integrity verification), scheduled CSV/JSON report bundles, and a WinHTTP GitHub Releases update checker (respecting `auto_update` and customizable `owner/repo` slug) in **Preferences → Maintenance**.
+| Domain | Primary Providers & Fallbacks |
+| :--- | :--- |
+| **Graphics** | DXGI enumeration + WDDM (`D3DKMTQueryAdapterInfo`) for 3D/Copy/Encode/Decode engines, VRAM, temperature & clocks; NVIDIA NVML & AMD ADL2 where supported |
+| **CPU Temp & Power** | Native Windows Energy Meter RAPL package/core counters; AMD driver telemetry; optional LibreHardwareMonitor/OpenHardwareMonitor WMI fallback; ACPI thermal zones shown distinctly |
+| **Memory & Storage** | Physical RAM, Commit, PDH Standby Cache counters, SMBIOS speed/slots; NVMe/SATA SSD temperature, bus type, latency, active %, and wear % |
+| **Battery & Power** | Windows BMS full-charge vs design capacity, cycle count, charge/discharge rate, voltage, time-to-empty / time-to-80%, and OEM charge-cap detection |
+| **Network & Ping** | Dual IPv4/IPv6 primary interface auto-follow or multi-adapter aggregation, WAN vs LAN filtering, gateway + WAN ICMP latency & jitter, Traceroute, DNS timing, Wi-Fi PHY, and TCPv4/v6/UDP sockets |
 
-## Build & Code Signing
+</details>
+
+<details>
+<summary><strong>🎨 Accessibility, Scaling &amp; Customization</strong></summary>
+
+- **Themes & Pill Presets**: 12 built-in dark/light/obsidian presets plus **Custom Theme Studio** (WCAG luminance contrast clamping) and curated Pill presets (`Minimal Net`, `Dev Workstation`, `Gamer HUD`, `Battery Saver`) with one-click JSON sharing.
+- **Windows Text Scaling & UIA**: Automatically adapts to Windows Accessibility `TextScaleFactor` (`100%–225%`) — converting segmented control strips into wrapping semantic tab lists and reflowing multi-column KPI bands to prevent clipping.
+
+</details>
+
+---
+
+## ⌨️ Keyboard Shortcuts & CLI
+
+<details>
+<summary><strong>View Global Hotkeys, Studio Shortcuts &amp; CLI Flags</strong></summary>
+
+| Shortcut | Scope | Action |
+| :--- | :--- | :--- |
+| `Ctrl + K` | Studio | Open / close in-window Command Palette |
+| `Ctrl + Alt + Space` | Global *(configurable)* | Toggle standalone floating Command HUD (`--hud`) |
+| `Ctrl + Alt + O` | Global *(configurable)* | Toggle Gaming OSD overlay |
+| `Ctrl + 1` … `Ctrl + 8` | Studio | Switch directly between `Live Monitor` (`1`), `Apps` (`2`), `System & Health` (`3`), `Usage History` (`4`), `Network & Ping` (`5`), `Pill Studio` (`6`), `Preferences` (`7`), and `Screen Time` (`8`) |
+| `←` / `→` / `Enter` / `Esc` | Studio Charts | Scrub & inspect buckets, drill into an hour/day, or clear selection |
 
 ```powershell
-# Run strict Clippy (-D warnings), workspace tests, release build, and Inno Setup packaging:
+# Launch Studio straight to a specific page or section
+omnimeter-studio.exe --page screentime
+omnimeter-studio.exe --page settings --section maintenance
+
+# Launch the standalone floating Command HUD
+omnimeter-studio.exe --hud
+
+# Run an isolated sandbox profile without touching your live telemetry DB
+$env:OMNIMETER_DATA_DIR = "$env:TEMP\omnimeter-sandbox"
+omnimeter.exe --background
+omnimeter-studio.exe
+```
+
+</details>
+
+---
+
+## 🛠️ Build from Source
+
+### Prerequisites (Windows 11 x64)
+- **Rust toolchain** (`1.80+`, GNU or MSVC target with `fxc.exe` shader compiler via Windows SDK or `GPUI_FXC_PATH`)
+- **Inno Setup 6** *(optional, for building the single-EXE installer)*
+
+### Commands
+
+```powershell
+# Run strict Clippy lints and the full workspace test suite
+cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+cargo test --locked --workspace
+
+# Optional: run hardware-backed Windows Energy Meter, GPU, and network tests
+cargo test --locked -p omnimeter-sensors -- --ignored
+
+# Build release binaries + Inno Setup installer (installer\Output\OmniMeter-Setup-2.0.4.exe)
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1
 
-# Package with Authenticode signing (certificate thumbprint or PFX + RFC 3161 timestamp):
+# Build with Authenticode signing (certificate thumbprint or PFX + RFC 3161 timestamp)
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -SignThumbprint "<CERT_SHA1>"
-# Or via PFX:
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -PfxPath "path\to\cert.pfx" -PfxPassword "<PASS>"
 ```
+
+<details>
+<summary><strong>📁 Clean Repository Layout</strong></summary>
+
+```text
+Omni-Meter/
+├── assets/                 # Application icon, manifest, Win32 resources & README screenshots
+├── crates/
+│   ├── omnimeter-agent/    # Background telemetry sampler, Direct2D pills, Gaming OSD & toasts
+│   ├── omnimeter-core/     # Config, wellbeing rules/categories, formatting & GitHub updater
+│   ├── omnimeter-ipc/      # Shared-memory telemetry ring & named-pipe IPC
+│   ├── omnimeter-sensors/  # Windows hardware, GPU, RAPL, storage, battery, network & window probes
+│   ├── omnimeter-service/  # Least-privilege LocalService kernel ETW collector
+│   ├── omnimeter-storage/  # Transactional SQLite TSDB, backups, exports & baseline fixture generator
+│   └── omnimeter-studio/   # GPUI Kit Command Center & standalone Command Palette HUD
+├── installer/              # Release build & signing automation + Inno Setup script
+├── Cargo.toml
+├── Cargo.lock
+├── LICENSE
+└── README.md
+```
+
+</details>
+
+---
+
+<div align="center">
+<sub>Built in Rust for Windows 11 • <a href="LICENSE">MIT License</a></sub>
+</div>

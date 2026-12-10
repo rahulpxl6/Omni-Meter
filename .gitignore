@@ -4,5 +4,7 @@
 *.pdb
 *.log
 installer/Output/
+/output/
+/docs/
 .DS_Store
 Thumbs.db
