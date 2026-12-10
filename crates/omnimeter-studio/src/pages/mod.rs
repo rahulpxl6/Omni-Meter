@@ -5,6 +5,7 @@
 pub(crate) mod activity;
 pub(crate) mod designer;
 pub(crate) mod diagnostics;
+pub(crate) mod guide;
 pub(crate) mod hardware;
 pub(crate) mod history;
 pub(crate) mod overview;
@@ -36,6 +37,14 @@ pub(crate) enum SettingsSection {
     Wellbeing,
     Quotas,
     Maintenance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuideSection {
+    Setup,
+    Atlas,
+    Workflows,
+    Shortcuts,
 }
 
 pub(super) fn category_color(cat: AppCategory, is_dark: bool) -> Hsla {
@@ -151,6 +160,7 @@ pub(crate) fn page_shortcut_label(pg: omnimeter_ipc::shm::StudioPage) -> &'stati
         StudioPage::Designer => "Ctrl+6",
         StudioPage::Settings => "Ctrl+7",
         StudioPage::ScreenTime => "Ctrl+8",
+        StudioPage::Guide => "Ctrl+9",
     }
 }
 
@@ -982,5 +992,6 @@ mod tests {
         assert_eq!(page_shortcut_label(StudioPage::Designer), "Ctrl+6");
         assert_eq!(page_shortcut_label(StudioPage::Settings), "Ctrl+7");
         assert_eq!(page_shortcut_label(StudioPage::ScreenTime), "Ctrl+8");
+        assert_eq!(page_shortcut_label(StudioPage::Guide), "Ctrl+9");
     }
 }

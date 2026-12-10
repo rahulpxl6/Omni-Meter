@@ -289,6 +289,9 @@ impl OmniStudio {
                 }
                 self.close_palette(cx);
             }
+            PaletteAction::StartTour => {
+                self.start_tour(cx);
+            }
             PaletteAction::ExportHistoryCsv => {
                 self.export_history_csv(cx);
                 self.close_palette(cx);

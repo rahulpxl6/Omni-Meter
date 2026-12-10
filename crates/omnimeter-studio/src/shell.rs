@@ -7,8 +7,8 @@ use crate::hud::{
 use crate::ui::{accent_icon, studio_sidebar_width};
 use crate::{
     config_file_mtime, hairline_panel, page_spacing, pages, shader_fx, shutdown_all_processes,
-    smooth_scroll, theme_engine, ActivityTabMode, ActivityTable, FocusSearch, HistScale, HistoryMetric, OmniStudio, QuitStudio, SocketFilter, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4,
-    SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, STUDIO_CONTENT_MAX, STUDIO_NAVIGATION,
+    smooth_scroll, theme_engine, ActivityTabMode, ActivityTable, FocusSearch, HistScale, HistoryMetric, OmniStudio, OpenGuide, QuitStudio, SocketFilter, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4,
+    SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9, STUDIO_CONTENT_MAX, STUDIO_NAVIGATION,
 };
 use chrono::Local;
 use gpui_kit::assets::IconName;
@@ -675,6 +675,9 @@ impl OmniStudio {
             custom_surface_hex,
             applied_custom_theme,
             settings_section: pages::SettingsSection::General,
+            guide_section: pages::GuideSection::Setup,
+            tour_open: false,
+            tour_step: 0,
             quota_usage: Vec::new(),
             quota_checked: None,
             confirm_clear_history: false,
@@ -715,6 +718,16 @@ impl OmniStudio {
             ],
         };
         studio.apply_nav_section(&initial_req);
+        if !studio.cfg.tour_completed
+            && initial_req.page == StudioPage::Overview
+            && initial_req.filter_pid.is_none()
+            && initial_req.section.is_none()
+            && (!config::is_isolated_instance()
+                || std::env::var_os("OMNIMETER_SHOW_FIRST_RUN_TOUR").is_some())
+        {
+            studio.tour_open = true;
+            studio.tour_step = 0;
+        }
         studio.pending_filter_pid = initial_req.filter_pid;
         studio.pending_navigation = None;
         studio.poll_bus(cx);
@@ -971,6 +984,7 @@ impl Render for OmniStudio {
             StudioPage::Activity => (self.activity_mode as usize, 0),
             StudioPage::Designer => (self.pill_studio_tab, 0),
             StudioPage::Settings => (self.settings_section as usize, 0),
+            StudioPage::Guide => (self.guide_section as usize, 0),
             StudioPage::History => (self.hist_scale as usize, self.hist_metric as u8),
             StudioPage::ScreenTime => (self.st_scale as usize, self.st_chart_mode as u8),
             _ => (0, 0),
@@ -1032,6 +1046,7 @@ impl Render for OmniStudio {
         let studio_nav = [
             (StudioPage::Designer, "Pill Studio", IconName::Palette),
             (StudioPage::Settings, "Preferences", IconName::Settings),
+            (StudioPage::Guide, "Visual Guide", IconName::FileText),
         ];
 
         let page_title = match self.page {
@@ -1043,6 +1058,7 @@ impl Render for OmniStudio {
             StudioPage::Diagnostics => "Network & Ping",
             StudioPage::Designer => "Pill Studio",
             StudioPage::Settings => "Preferences",
+            StudioPage::Guide => "Visual Guide & Docs",
         };
         let status_label = if self.snap.iface_name.is_empty() || vw < 680.0 {
             if fresh { "Live".into() } else { "Standby".into() }
@@ -1186,6 +1202,22 @@ impl Render for OmniStudio {
                 this.navigate_to_page(StudioPage::ScreenTime, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &SwitchTab9, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                this.nav_return = None;
+                this.navigate_to_page(StudioPage::Guide, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenGuide, _, cx| {
+                if this.palette_open { this.close_palette(cx); }
+                if this.tour_open {
+                    this.finish_tour(true, cx);
+                } else {
+                    this.nav_return = None;
+                    this.navigate_to_page(StudioPage::Guide, cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {
                 if this.palette_open { this.close_palette(cx); }
                 if this.page == StudioPage::Diagnostics {
@@ -1210,6 +1242,8 @@ impl Render for OmniStudio {
                     } else {
                         this.close_palette(cx);
                     }
+                } else if this.tour_open {
+                    this.finish_tour(false, cx);
                 } else if this.confirm_clear_history || this.confirm_clear_context_history || this.confirm_reset_defaults {
                     this.confirm_clear_history = false;
                     this.confirm_clear_context_history = false;
@@ -1470,6 +1504,23 @@ impl Render for OmniStudio {
                                 bar
                             })
                             .child(
+                                Button::new("hdr-guide")
+                                    .ghost()
+                                    .map(|b| if text_scale >= 1.25 { b.xsmall() } else { b.small() })
+                                    .icon(IconName::Info)
+                                    .accessibility_label("Visual Guide and Tour (F1)")
+                                    .tooltip("Visual Guide & Interactive Tour (F1)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.page == StudioPage::Guide && !this.tour_open {
+                                            this.start_tour(cx);
+                                        } else {
+                                            this.nav_return = None;
+                                            this.navigate_to_page(StudioPage::Guide, cx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
                                 Button::new("hdr-hud")
                                     .outline()
                                     .map(|b| if text_scale >= 1.25 { b.xsmall() } else { b.small() })
@@ -1504,14 +1555,14 @@ impl Render for OmniStudio {
                             96.0
                         };
                         let nav_budget = (vh - 42.0 - est_footer_h).max(200.0);
-                        let compact_h = nav_budget < 420.0;
-                        let tight_h = nav_budget < 365.0;
+                        let compact_h = nav_budget < 455.0;
+                        let tight_h = nav_budget < 395.0;
                         let compact_footer = vh < 600.0;
-                        let nav_item_h = (if tight_h { 31.0 } else if compact_h { 35.0 } else { 40.0 }) * text_scale.clamp(1.0, 1.38);
-                        let nav_hdr_h = (if tight_h { 16.0 } else if compact_h { 18.0 } else { 24.0 }) * text_scale.clamp(1.0, 1.25);
+                        let nav_item_h = (if tight_h { 28.0 } else if compact_h { 33.0 } else { 38.0 }) * text_scale.clamp(1.0, 1.38);
+                        let nav_hdr_h = (if tight_h { 15.0 } else if compact_h { 17.0 } else { 22.0 }) * text_scale.clamp(1.0, 1.25);
                         let nav_gap = if tight_h { 2.0 } else if compact_h { 3.0 } else { 4.0 };
                         let nav_py = if tight_h { 6.0 } else if compact_h { 8.0 } else { 10.0 };
-                        let nav_div_py = if tight_h { 3.0 } else if compact_h { 4.0 } else { 7.0 };
+                        let nav_div_py = if tight_h { 2.0 } else if compact_h { 4.0 } else { 6.0 };
                         let render_group = |title: &'static str,
                                             items: Vec<(StudioPage, &'static str, IconName)>,
                                             cx: &mut Context<Self>| {
@@ -2067,6 +2118,7 @@ impl Render for OmniStudio {
                                                     StudioPage::Diagnostics => this.child(self.render_diagnostics(content_width, cx)),
                                                     StudioPage::Designer => this.child(self.render_designer(content_width, cx)),
                                                     StudioPage::Settings => this.child(self.render_settings(content_width, cx)),
+                                                    StudioPage::Guide => this.child(self.render_guide(content_width, cx)),
                                                 }),
                                         ),
                                 )
@@ -2081,6 +2133,10 @@ impl Render for OmniStudio {
                             }),
                     ),
             )
+            // Interactive First-Run / Replayable Product Tour Card (floating bottom-right over light scrim)
+            .when(self.tour_open && !self.palette_open, |root| {
+                root.child(self.render_tour_overlay(vw, vh, cx))
+            })
             // Global In-Window Command Palette Modal Overlay (Smooth fade/slide open & close; Ctrl+K, Esc, backdrop, or [X])
             .when(self.palette_open || self.palette_t > 0.01, |root| {
                 let t = self.palette_t.clamp(0.0, 1.0);

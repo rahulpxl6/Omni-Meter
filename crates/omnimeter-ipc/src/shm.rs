@@ -64,6 +64,7 @@ pub enum StudioPage {
     Settings = 6,
     Hardware = 7,
     ScreenTime = 8,
+    Guide = 9,
 }
 
 impl StudioPage {
@@ -76,6 +77,7 @@ impl StudioPage {
             "hardware" | "health" | "specs" | "system" => Self::Hardware,
             "designer" => Self::Designer,
             "settings" => Self::Settings,
+            "guide" | "docs" | "help" | "tour" => Self::Guide,
             _ => Self::Overview,
         }
     }
@@ -90,6 +92,7 @@ impl StudioPage {
             Self::Hardware => "hardware",
             Self::Designer => "designer",
             Self::Settings => "settings",
+            Self::Guide => "guide",
         }
     }
 }

@@ -26,6 +26,7 @@ pub(crate) enum PaletteAction {
     ToggleLanExclusion,
     ToggleQuotaUnit,
     PinPeak,
+    StartTour,
     ExportHistoryCsv,
     ExportDiagnosticsJson,
     ToggleEtwService,
@@ -369,7 +370,7 @@ pub(crate) fn build_palette_entries(
 
     // Helper: Primary Page Navigation items with shortcut badges
     type NavSpec<'a> = (StudioPage, IconName, &'a str, &'a str, &'a str, &'a [&'a str]);
-    let nav_specs: [NavSpec<'_>; 8] = [
+    let nav_specs: [NavSpec<'_>; 9] = [
         (
             StudioPage::Overview,
             IconName::Activity,
@@ -434,9 +435,21 @@ pub(crate) fn build_palette_entries(
             "Ctrl+7",
             &["settings", "preferences", "alerts", "quotas", "limits", "service", "config"],
         ),
+        (
+            StudioPage::Guide,
+            IconName::FileText,
+            "Visual Guide & Docs",
+            "Quick start checklist, feature atlas, workflows & shortcuts",
+            "F1",
+            &["guide", "docs", "help", "manual", "tour", "atlas", "shortcuts"],
+        ),
     ];
     type SubNavSpec<'a> = (StudioPage, &'static str, IconName, &'a str, &'a str, &'a [&'a str]);
-    let sub_nav_specs: [SubNavSpec<'_>; 9] = [
+    let sub_nav_specs: [SubNavSpec<'_>; 13] = [
+        (StudioPage::Guide, "setup", IconName::CircleCheck, "Visual Guide → Quick Start & Setup", "Live telemetry service, sensors, pill dock & hotkey readiness", &["guide", "setup", "checklist", "service", "sensors", "help"]),
+        (StudioPage::Guide, "atlas", IconName::LayoutGrid, "Visual Guide → Feature Atlas", "Visual screenshots of every Studio page, Pill & Gaming OSD", &["guide", "atlas", "screenshots", "features", "osd", "pill"]),
+        (StudioPage::Guide, "workflows", IconName::Zap, "Visual Guide → Workflows & PC Screen Time", "Step-by-step recipes and PC multitasking state diagrams", &["guide", "workflows", "recipes", "tips", "screen time"]),
+        (StudioPage::Guide, "shortcuts", IconName::SlidersHorizontal, "Visual Guide → Shortcuts & Glossary", "Keyboard shortcuts, mouse tips & metric definitions", &["guide", "shortcuts", "keys", "glossary", "units"]),
         (StudioPage::ScreenTime, "rules", IconName::SlidersHorizontal, "Screen Time → Rules & Budgets", "Custom app/site category rules, app limits & category budgets", &["rules", "budgets", "category", "limits", "overrides", "screen time"]),
         (StudioPage::Designer, "appearance", IconName::Palette, "Pill Studio → Appearance", "Shape, corner radius, spacing & opacity", &["appearance", "shape", "radius", "spacing", "opacity"]),
         (StudioPage::Designer, "metrics", IconName::SlidersHorizontal, "Pill Studio → Metrics", "Choose metric chips, order, placement & click action", &["metrics", "chips", "placement", "floating", "dock", "click", "click action"]),
@@ -517,7 +530,15 @@ pub(crate) fn build_palette_entries(
     let site_badge = if data.cfg.wellbeing.track_window_context { "Sites On" } else { "Exe Only" };
 
     type CmdSpec<'a> = (IconName, &'a str, &'a str, &'a str, &'a [&'a str], PaletteAction);
-    let cmd_specs: [CmdSpec<'_>; 20] = [
+    let cmd_specs: [CmdSpec<'_>; 21] = [
+        (
+            IconName::Play,
+            "Start Interactive Tour",
+            "Step-by-step walkthrough of every OmniMeter page & desktop tool",
+            "Tour",
+            &["tour", "walkthrough", "onboarding", "tutorial", "help", "guide"],
+            PaletteAction::StartTour,
+        ),
         (
             IconName::CircleX,
             "End Task…",

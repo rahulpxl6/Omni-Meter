@@ -82,6 +82,8 @@ actions!(
         SwitchTab6,
         SwitchTab7,
         SwitchTab8,
+        SwitchTab9,
+        OpenGuide,
         FocusSearch
     ]
 );
@@ -319,6 +321,9 @@ pub(crate) struct OmniStudio {
     pub(crate) custom_surface_hex: Entity<InputState>,
     pub(crate) applied_custom_theme: omnimeter_core::config::CustomTheme,
     pub(crate) settings_section: pages::SettingsSection,
+    pub(crate) guide_section: pages::GuideSection,
+    pub(crate) tour_open: bool,
+    pub(crate) tour_step: usize,
     pub(crate) quota_usage: Vec<omnimeter_core::limits::Usage>,
     pub(crate) quota_checked: Option<Instant>,
     pub(crate) confirm_clear_history: bool,
@@ -425,6 +430,8 @@ fn main() {
             KeyBinding::new("ctrl-6", SwitchTab6, None),
             KeyBinding::new("ctrl-7", SwitchTab7, None),
             KeyBinding::new("ctrl-8", SwitchTab8, None),
+            KeyBinding::new("ctrl-9", SwitchTab9, None),
+            KeyBinding::new("f1", OpenGuide, None),
             KeyBinding::new("ctrl-f", FocusSearch, None),
         ]);
 

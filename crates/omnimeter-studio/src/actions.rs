@@ -1457,6 +1457,7 @@ impl OmniStudio {
     pub(crate) fn persist_studio_ui_prefs(&mut self) {
         if self.saved_cfg.studio_bounds == self.cfg.studio_bounds
             && self.saved_cfg.studio_sidebar_collapsed == self.cfg.studio_sidebar_collapsed
+            && self.saved_cfg.tour_completed == self.cfg.tour_completed
         {
             return;
         }
@@ -1474,6 +1475,10 @@ impl OmniStudio {
             StudioPage::Overview => {
                 if key == "pin_peak" {
                     self.pending_pin_peak = true;
+                } else if key == "tour" {
+                    self.tour_open = true;
+                    self.tour_step = 0;
+                    self.guide_section = pages::GuideSection::Setup;
                 }
             }
             StudioPage::Settings => {
@@ -1495,6 +1500,20 @@ impl OmniStudio {
             StudioPage::ScreenTime => {
                 if matches!(key.as_str(), "rules" | "budgets" | "categories") {
                     self.st_show_rules = true;
+                }
+            }
+            StudioPage::Guide => {
+                if key == "tour" {
+                    self.tour_open = true;
+                    self.tour_step = 0;
+                    self.guide_section = pages::GuideSection::Setup;
+                } else {
+                    self.guide_section = match key.as_str() {
+                        "atlas" | "screenshots" | "features" => pages::GuideSection::Atlas,
+                        "workflows" | "recipes" | "tips" => pages::GuideSection::Workflows,
+                        "shortcuts" | "keys" | "glossary" => pages::GuideSection::Shortcuts,
+                        _ => pages::GuideSection::Setup,
+                    };
                 }
             }
             _ => {}
@@ -1642,8 +1661,10 @@ impl OmniStudio {
             self.rebuild_live_points();
             self.live_points_dirty = false;
         }
-        if matches!(page, StudioPage::Activity | StudioPage::History | StudioPage::Settings)
-            && self.pending_svc_check
+        if matches!(
+            page,
+            StudioPage::Activity | StudioPage::History | StudioPage::Settings | StudioPage::Guide
+        ) && self.pending_svc_check
         {
             self.pending_svc_check = false;
             self.refresh_service_status_async(cx);
@@ -1692,7 +1713,10 @@ impl OmniStudio {
             self.rebuild_live_points();
             self.live_points_dirty = false;
         }
-        if matches!(self.page, StudioPage::Activity | StudioPage::History | StudioPage::Settings) {
+        if matches!(
+            self.page,
+            StudioPage::Activity | StudioPage::History | StudioPage::Settings | StudioPage::Guide
+        ) {
             self.pending_svc_check = false;
             self.refresh_service_status_async(cx);
         }

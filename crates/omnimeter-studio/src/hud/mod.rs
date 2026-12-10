@@ -345,6 +345,18 @@ impl RaycastHud {
                 self.start_close(window, cx);
                 return;
             }
+            PaletteAction::StartTour => {
+                let cmd = control::open_studio_target_cmd(StudioPage::Guide, false, None, Some("tour"));
+                if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe)
+                            .args(["--page", "guide", "--section", "tour"])
+                            .spawn();
+                    }
+                }
+                self.start_close(window, cx);
+                return;
+            }
             PaletteAction::ExportHistoryCsv => {
                 self.status_is_err = false;
                 self.status_msg = Some("Exporting history CSV...".into());

@@ -563,6 +563,7 @@ pub(crate) fn build_palette_panel(
             Some(PaletteAction::KillAllByName(_)) => "Select to end",
             Some(PaletteAction::FindTaskToEnd) => "Search task to end",
             Some(PaletteAction::PinPeak) => "Pin & inspect",
+            Some(PaletteAction::StartTour) => "Launch tour",
             Some(PaletteAction::ExportHistoryCsv) | Some(PaletteAction::ExportDiagnosticsJson) => "Export file",
             Some(_) => "Run command",
             None => "Open or run",
