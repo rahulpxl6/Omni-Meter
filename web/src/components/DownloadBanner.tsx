@@ -22,7 +22,7 @@ export function DownloadBanner() {
     <section id="download" className="bg-[#09090b] py-16 sm:py-24">
       <div className="mx-auto max-w-5xl px-4 sm:px-6">
         <SpotlightCard
-          className="relative overflow-hidden border-white/15 p-6 sm:p-10"
+          className="relative overflow-hidden border-white/15"
           spotlightColor="rgba(248, 113, 113, 0.16)"
         >
           <DitherMatrixField
@@ -30,16 +30,15 @@ export function DownloadBanner() {
             focalY={0.45}
             accentRgb="248, 113, 113"
             secondaryRgb="52, 211, 153"
-            intensity={0.3}
-            className="pointer-events-none absolute inset-0 h-full w-full opacity-75"
+            intensity={0.28}
+            className="pointer-events-none absolute inset-0 h-full w-full opacity-70"
           />
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(12,13,17,0.45)_0%,rgba(12,13,17,0.92)_100%)]"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(12,13,17,0.22)_0%,rgba(12,13,17,0.78)_100%)]"
           />
           <BorderBeam colorFrom="#f87171" colorTo="#34d399" durationSecs={9} />
-          <div className="relative z-10">
-            <div className="beam-hairline mb-6 h-[1px] w-full" />
+          <div className="relative z-10 p-6 sm:p-10">
           <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-center">
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-3 py-1 font-mono text-[11px] text-[#34d399]">
@@ -55,12 +54,12 @@ export function DownloadBanner() {
               </p>
             </div>
 
-            <div className="flex flex-col gap-3 sm:min-w-[260px]">
+            <div className="flex flex-col gap-3 lg:min-w-[300px] lg:shrink-0">
               <a
                 href="/api/download/latest"
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#f87171] px-5 py-3 text-sm font-semibold text-[#09090b] transition hover:bg-[#fca5a5]"
+                className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[#f87171] px-5 py-3 text-sm font-semibold text-[#09090b] transition hover:bg-[#fca5a5]"
               >
-                <ArrowDownToLine className="h-4 w-4" />
+                <ArrowDownToLine className="h-4 w-4 shrink-0" />
                 <span>Download {LATEST_RELEASE.installerName}</span>
               </a>
 
