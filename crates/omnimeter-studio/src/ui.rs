@@ -24,21 +24,13 @@ pub(crate) fn accent_icon(icon: IconName, accent: Hsla, size: f32) -> Div {
         .child(Icon::new(icon).size(px(size * 0.53)).text_color(accent))
 }
 
-/// Sleek hairline-bordered obsidian band (subtle surface elevation via luminance & top sheen).
+/// Sleek hairline-bordered obsidian band (no stacked box-in-box borders inside).
 pub(crate) fn hairline_panel(cx: &App) -> Div {
     v_flex()
         .rounded_xl()
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
-}
-
-/// Primary hero/stage panel with a whisper-subtle top accent wash & specular edge sheen.
-pub(crate) fn featured_panel(accent: Hsla, cx: &App) -> Div {
-    hairline_panel(cx)
-        .relative()
-        .overflow_hidden()
-        .child(crate::shader_fx::top_accent_wash(accent))
 }
 
 /// Responsive page header strip: uses `22 / 28` compact title below 620 px and `26 / 32` wide.
@@ -84,10 +76,10 @@ pub(crate) fn inset_well(cx: &App) -> Div {
         .bg(cx.theme().muted)
 }
 
-/// Clickable tile/swatch with crisp tactile button cap lift, pointer cursor, keyboard focus ring, and subtle accent glow.
+/// Clickable tile/swatch with crisp tactile button cap lift, pointer cursor, keyboard focus ring, and hover border brightening.
 pub(crate) fn interactive_card(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
     let hover_bg = cx.theme().button_hover;
-    let hover_border = cx.theme().primary.opacity(0.45);
+    let hover_border = cx.theme().foreground.opacity(0.28);
     let focus_ring = cx.theme().ring;
     div()
         .id(id)
@@ -129,38 +121,16 @@ pub(crate) fn meta_chip(label: &str, dot_color: Option<Hsla>, cx: &App) -> Div {
 }
 
 
-struct KpiSpark {
-    points: Vec<f32>,
-    y_range: Option<(f32, f32)>,
-}
-
 impl OmniStudio {
-    fn kpi_cell_inner(
+    pub(crate) fn kpi_cell(
+        &self,
         title: &str,
         primary: String,
         sub: String,
         accent: Hsla,
         icon: IconName,
-        spark: Option<KpiSpark>,
         cx: &Context<Self>,
     ) -> Div {
-        let spark_el = spark.and_then(|s| {
-            (s.points.len() >= 2).then(|| {
-                div()
-                    .w(px(66.))
-                    .h(px(22.))
-                    .flex_shrink_0()
-                    .child(crate::charts::smooth_sparkline(
-                        s.points,
-                        accent,
-                        1.5,
-                        0.22,
-                        s.y_range,
-                        Vec::new(),
-                        true,
-                    ))
-            })
-        });
         v_flex()
             .flex_1()
             .min_w_0()
@@ -185,52 +155,15 @@ impl OmniStudio {
                     .child(accent_icon(icon, accent, 27.0)),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(rems(1.625))
-                            .line_height(rems(2.0))
-                            .font_features(tabular_nums())
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .truncate()
-                            .child(primary),
-                    )
-                    .when_some(spark_el, |row, el| row.child(el)),
+                div()
+                    .text_size(rems(1.625))
+                    .line_height(rems(2.0))
+                    .font_features(tabular_nums())
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(primary),
             )
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(sub))
-    }
-
-    pub(crate) fn kpi_cell(
-        &self,
-        title: &str,
-        primary: String,
-        sub: String,
-        accent: Hsla,
-        icon: IconName,
-        cx: &Context<Self>,
-    ) -> Div {
-        Self::kpi_cell_inner(title, primary, sub, accent, icon, None, cx)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn kpi_spark_cell(
-        &self,
-        title: &str,
-        primary: String,
-        sub: String,
-        accent: Hsla,
-        icon: IconName,
-        points: Vec<f32>,
-        y_range: Option<(f32, f32)>,
-        cx: &Context<Self>,
-    ) -> Div {
-        Self::kpi_cell_inner(title, primary, sub, accent, icon, Some(KpiSpark { points, y_range }), cx)
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(sub))
     }
 
     #[allow(clippy::too_many_arguments)]

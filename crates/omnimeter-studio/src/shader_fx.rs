@@ -2,8 +2,8 @@
 //! anti-banding texture and crisp top ambient sheen lines.
 
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, px, Bounds, Hsla, IntoElement, ParentElement, Pixels,
-    RenderImage, Styled, Window,
+    div, linear_color_stop, linear_gradient, px, Bounds, Hsla, IntoElement, Pixels, RenderImage,
+    Styled, Window,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::smallvec;
@@ -60,20 +60,4 @@ pub fn top_sheen_line(foreground: Hsla) -> impl IntoElement {
         linear_color_stop(foreground.opacity(0.01), 0.),
         linear_color_stop(foreground.opacity(0.14), 0.5),
     ))
-}
-
-/// Non-blocking top specular edge + whisper-soft vertical ambient wash for hero Bento cards.
-pub fn top_accent_wash(accent: Hsla) -> impl IntoElement {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(px(46.))
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(accent.opacity(0.065), 0.),
-            linear_color_stop(accent.opacity(0.0), 1.),
-        ))
-        .child(top_sheen_line(accent))
 }

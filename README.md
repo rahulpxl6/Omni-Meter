@@ -6,7 +6,7 @@
 
 **Live Windows 11 system telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.1.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.0.5-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
@@ -182,13 +182,12 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download **`OmniMeter-Setup-2.1.0.exe`** (`16,931,494 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.1.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.1.0) (`Windows 11 x64`).
+Download **`OmniMeter-Setup-2.0.5.exe`** (`17,006,054 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.0.5`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.5) (`Windows 11 x64`).
 
 ```text
-SHA-256: C47974FC7576AB1FF83179F3986450C8AED6DA332F1B2B38E168648D1E9A36EB
+SHA-256: 7118BBC56B378A8E54EC213F0269FC6771E47F9979041DAE1B88B0B3EF46D51A
 ```
 
-- **What's New in `v2.1.0`:** Inline 36-second Bezier KPI micro-sparklines in **Live Monitor**, `1px` specular edge sheen across primary Studio stages & status toast alerts, unified hardware-cap segmented switches with keyboard navigation, cleaner **Screen Time** & **Usage History** row density & lifted calendar tiles, and matching `1px` top specular rims on Direct2D Taskbar Pills & Gaming OSD v2.
 - Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`) for kernel-level per-app network, disk I/O, and DXGI `Present/s` capture.
 - Includes **clean top titlebar chrome**, **quiet-by-default alerts** (wellbeing, network, and update notifications start off for clean installs and stay configurable in Preferences), and an in-app **`F1` / `Ctrl+9` Visual Guide** with a **9-step Interactive Product Tour**.
 - Built-in update checks query `https://omni-meter.vercel.app/api/release/latest` first (with automatic GitHub Releases fallback), alongside global unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI.

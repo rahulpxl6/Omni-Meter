@@ -1652,7 +1652,7 @@ impl OmniStudio {
                     }),
             )
             .child(
-                h_flex().w_full().items_center().flex_shrink_0().child(segmented_tabs(
+                div().flex_shrink_0().child(segmented_tabs(
                     "pill-studio-sections",
                     self.pill_studio_tab,
                     SegSize::Medium,

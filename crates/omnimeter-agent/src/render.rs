@@ -526,9 +526,7 @@ impl PillRenderer {
                     brush.SetColor(&rgba(pal.border, pal.border_alpha));
                     rt.DrawRoundedRectangle(&capsule, &brush, if s.floating { 1.0 } else { 0.85 }, None);
                 }
-                if ((s.floating && appearance.border) || (!s.floating && s.hover > 0.05))
-                    && s.cfg.dither_fx
-                {
+                if s.floating && pal.effective_dark && s.cfg.dither_fx && appearance.border {
                     let inner = rrect(
                         m.capsule_x + 0.9,
                         m.capsule_y + 0.9,
@@ -536,17 +534,8 @@ impl PillRenderer {
                         m.capsule_y + m.capsule_h - 0.9,
                         (m.corner_radius - 0.9).max(1.0),
                     );
-                    let rim_alpha = if pal.effective_dark { 0.05 } else { 0.42 };
-                    let rim_scale = if s.floating { 1.0 } else { s.hover.clamp(0.0, 1.0) };
-                    brush.SetColor(&rgba([255, 255, 255], rim_alpha * rim_scale));
+                    brush.SetColor(&rgba([255, 255, 255], 0.035));
                     rt.DrawRoundedRectangle(&inner, &brush, 0.75, None);
-
-                    let sheen_inset = (m.corner_radius * 0.55).max(5.0);
-                    let x0 = m.capsule_x + sheen_inset;
-                    let x1 = (w - m.capsule_x - sheen_inset).max(x0);
-                    let sheen_alpha = if pal.effective_dark { 0.11 } else { 0.65 };
-                    brush.SetColor(&rgba([255, 255, 255], sheen_alpha * rim_scale));
-                    rt.DrawLine(pt(x0, m.capsule_y + 1.05), pt(x1, m.capsule_y + 1.05), &brush, 0.85, None);
                 }
             }
 
@@ -1099,10 +1088,6 @@ impl PillRenderer {
                 rt.FillRoundedRectangle(&card, &brush);
                 brush.SetColor(&rgba([255, 255, 255], 0.14 * alpha));
                 rt.DrawRoundedRectangle(&card, &brush, 0.9, None);
-                if s.cfg.dither_fx {
-                    brush.SetColor(&rgba([255, 255, 255], 0.10 * alpha));
-                    rt.DrawLine(pt(7.0, 1.85), pt((dip_w - 7.0).max(8.0), 1.85), &brush, 0.75, None);
-                }
 
                 let gap = 10.0f32;
                 let avail = (dip_w - 22.0 - gap * segs.len().saturating_sub(1) as f32).max(60.0);

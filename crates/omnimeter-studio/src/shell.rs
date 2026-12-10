@@ -2245,117 +2245,79 @@ impl Render for OmniStudio {
                 let accent_col = if is_error { cx.theme().red } else { cx.theme().green };
                 let badge_icon = if is_error { IconName::TriangleAlert } else { IconName::Check };
                 this.child(
-                    v_flex()
-                        .when(self.toast_reveal < 0.99, |d| d.h(px(42.0 * self.toast_reveal)))
-                        .when(self.toast_reveal >= 0.99, |d| d.min_h(px(42.0)))
+                    div()
+                        .when(self.toast_reveal < 0.99, |d| d.h(px(40.0 * self.toast_reveal)))
+                        .when(self.toast_reveal >= 0.99, |d| d.min_h(px(40.0)))
                         .flex_shrink_0()
                         .overflow_hidden()
+                    .child(h_flex()
+                        .min_h(px(40.0))
+                        .py_1p5()
                         .opacity(self.toast_reveal)
+                        .px_4()
+                        .gap_3()
+                        .justify_between()
+                        .items_center()
                         .border_t_1()
-                        .border_color(if is_error {
-                            cx.theme().red.opacity(0.42)
-                        } else {
-                            cx.theme().border
-                        })
+                        .border_color(if is_error { cx.theme().red.opacity(0.35) } else { cx.theme().border })
                         .bg(cx.theme().sidebar)
-                        .child(shader_fx::top_sheen_line(accent_col))
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
                         .child(
                             h_flex()
                                 .flex_1()
-                                .min_h(px(40.0))
-                                .py_1p5()
-                                .px_4()
-                                .gap_3()
-                                .justify_between()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_2()
                                 .items_center()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
                                 .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .gap_2p5()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .size(px(22.))
-                                                .rounded_full()
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .border_1()
-                                                .border_color(accent_col.opacity(0.32))
-                                                .bg(accent_col.opacity(0.15))
-                                                .child(
-                                                    Icon::new(badge_icon)
-                                                        .size(px(12.))
-                                                        .text_color(accent_col),
-                                                ),
-                                        )
-                                        .child(if msg.ends_with("...") || msg.ends_with('…') {
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .font_medium()
-                                                .truncate()
-                                                .child(msg)
-                                                .into_any_element()
-                                        } else {
-                                            gpui_kit::component::live_region::LiveRegion::new(
-                                                "studio-status-message",
-                                                msg,
-                                            )
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_medium()
-                                            .truncate()
-                                            .into_any_element()
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
+                                    div()
+                                        .size(px(20.))
+                                        .rounded_full()
                                         .flex_shrink_0()
-                                        .when(!is_error && self.toast_open_folder.is_some(), |row| {
-                                            let folder_path = self.toast_open_folder.clone().unwrap();
-                                            row.child(
-                                                Button::new("toast-open-folder")
-                                                    .outline()
-                                                    .xsmall()
-                                                    .icon(IconName::FolderOpen)
-                                                    .label("Open Folder")
-                                                    .on_click(cx.listener(move |_, _, _, _| {
-                                                        let arg = format!(
-                                                            "/select,{}",
-                                                            folder_path.display()
-                                                        );
-                                                        let _ = std::process::Command::new(
-                                                            "explorer.exe",
-                                                        )
-                                                        .arg(arg)
-                                                        .spawn();
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("toast-close")
-                                                .outline()
-                                                .xsmall()
-                                                .label("Dismiss")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.status_toast = None;
-                                                    this.status_is_err = false;
-                                                    this.toast_open_folder = None;
-                                                    this.toast_seen_msg = None;
-                                                    this.toast_expires_at = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        ),
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(accent_col.opacity(0.16))
+                                        .child(Icon::new(badge_icon).size(px(12.)).text_color(accent_col)),
+                                )
+                                .child(if msg.ends_with("...") || msg.ends_with('…') {
+                                    div().flex_1().min_w_0().truncate().child(msg).into_any_element()
+                                } else {
+                                    gpui_kit::component::live_region::LiveRegion::new("studio-status-message", msg)
+                                        .flex_1().min_w_0().truncate().into_any_element()
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_shrink_0()
+                                .when(!is_error && self.toast_open_folder.is_some(), |row| {
+                                    let folder_path = self.toast_open_folder.clone().unwrap();
+                                    row.child(
+                                        Button::new("toast-open-folder")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Open Folder")
+                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                let arg = format!("/select,{}", folder_path.display());
+                                                let _ = std::process::Command::new("explorer.exe")
+                                                    .arg(arg)
+                                                    .spawn();
+                                            })),
+                                    )
+                                })
+                                .child(Button::new("toast-close").outline().xsmall().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                                    this.status_toast = None;
+                                    this.status_is_err = false;
+                                    this.toast_open_folder = None;
+                                    this.toast_seen_msg = None;
+                                    this.toast_expires_at = None;
+                                    cx.notify();
+                                }))),
+                        )),
                 )
             });
         self.last_render_ms = render_started.elapsed().as_secs_f32() * 1000.0;

@@ -148,7 +148,6 @@ fn paint_pill_spark(
 #[derive(Clone, Copy)]
 struct CapsuleStyle {
     floating: bool,
-    hover: bool,
     zoom: f32,
     limit_fraction: Option<f32>,
 }
@@ -385,24 +384,14 @@ fn render_capsule(
         .items_center()
         .rounded(px(m.corner_radius * z))
         .when(!is_floating || appearance.border, |body| body.border_1().border_color(border_col))
-        .when((is_floating && appearance.border || !is_floating && style.hover) && cfg.dither_fx, |body| {
-            let rim_alpha = if pal.effective_dark { 0.055 } else { 0.45 };
-            let sheen_alpha = if pal.effective_dark { 0.11 } else { 0.65 };
-            let sheen_inset = ((m.corner_radius * 0.55).max(5.0)) * z;
+        .when(is_floating && pal.effective_dark && cfg.dither_fx && appearance.border, |body| {
             body.child(
                 div()
                     .absolute()
                     .inset(px(0.9 * z))
                     .rounded(px((m.corner_radius - 0.9).max(1.0) * z))
                     .border_1()
-                    .border_color(rgb_hsla([255, 255, 255], rim_alpha))
-                    .child(
-                        div()
-                            .mx(px(sheen_inset))
-                            .w_auto()
-                            .h(px(1.0))
-                            .bg(rgb_hsla([255, 255, 255], sheen_alpha)),
-                    ),
+                    .border_color(rgb_hsla([255, 255, 255], 0.035)),
             )
         })
         .bg(bg_col)
@@ -565,7 +554,6 @@ pub(crate) fn render_osd_preview(
     }
 
     h_flex()
-        .relative()
         .px(px(10.0 * z))
         .py(px(5.0 * z))
         .gap(px(12.0 * z))
@@ -574,17 +562,6 @@ pub(crate) fn render_osd_preview(
         .bg(rgb_hsla([14, 16, 22], alpha))
         .border_1()
         .border_color(rgb_hsla([255, 255, 255], 0.14))
-        .when(cfg.dither_fx, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(6.0 * z))
-                    .right(px(6.0 * z))
-                    .h(px(1.0))
-                    .bg(rgb_hsla([255, 255, 255], 0.10)),
-            )
-        })
         .children(items.into_iter().map(|(tag, val, col)| {
             h_flex()
                 .gap(px(4.0 * z))
@@ -638,7 +615,6 @@ pub(crate) fn render_pill_simulation(
                         &pal,
                         CapsuleStyle {
                             floating: is_floating,
-                            hover: opts.sim_hover,
                             zoom: z,
                             limit_fraction: if c == MetricChip::Net { opts.limit_fraction } else { None },
                         },
@@ -654,7 +630,6 @@ pub(crate) fn render_pill_simulation(
                 &pal,
                 CapsuleStyle {
                     floating: is_floating,
-                    hover: opts.sim_hover,
                     zoom: z,
                     limit_fraction: opts.limit_fraction,
                 },
