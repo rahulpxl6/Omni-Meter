@@ -170,12 +170,26 @@ Hit `Ctrl+Alt+Space` globally from **any full-screen app or editor** for a Rayca
 
 ---
 
+## Live Website & Interactive Sandbox
+
+Explore the companion web experience at [**omni-meter.vercel.app**](https://omni-meter.vercel.app):
+
+- **WebGPU / Canvas Shader Engine** — Live Bayer 8×8 ordered dither, ASCII glyph matrix, and thermal telemetry backdrops reacting to cursor and scroll.
+- **Interactive Taskbar Pill Sandbox** — Test Compact, Detailed, Minimal, and Floating Card presets, accent themes, and real-time bitrate/memory units directly in your browser.
+- **9-View Studio Atlas** — Inspect full-resolution captures across every Studio workspace route before installing.
+- **Visual Docs, Changelog & Release API** — Browse [**`omni-meter.vercel.app/docs`**](https://omni-meter.vercel.app/docs), [**`omni-meter.vercel.app/changelog`**](https://omni-meter.vercel.app/changelog), or query JSON metadata at [`/api/release/latest`](https://omni-meter.vercel.app/api/release/latest) and direct installer redirects at [`/api/download/latest`](https://omni-meter.vercel.app/api/download/latest).
+
 ## Install
 
-Download **`OmniMeter-Setup-2.0.4.exe`** from [**Latest Releases**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4) (`Windows 11 x64`).
+Download **`OmniMeter-Setup-2.0.5.exe`** (`17,006,054 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.0.5`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.5) (`Windows 11 x64`).
 
-- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated UI (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`) for kernel-level per-app network, disk I/O, and DXGI `Present/s` capture.
-- Automatic update checks compare releases directly against GitHub Releases (with built-in unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI).
+```text
+SHA-256: 7118BBC56B378A8E54EC213F0269FC6771E47F9979041DAE1B88B0B3EF46D51A
+```
+
+- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`) for kernel-level per-app network, disk I/O, and DXGI `Present/s` capture.
+- Includes **clean top titlebar chrome**, **quiet-by-default alerts** (wellbeing, network, and update notifications start off for clean installs and stay configurable in Preferences), and an in-app **`F1` / `Ctrl+9` Visual Guide** with a **9-step Interactive Product Tour**.
+- Built-in update checks query `https://omni-meter.vercel.app/api/release/latest` first (with automatic GitHub Releases fallback), alongside global unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI.
 
 ---
 
@@ -189,7 +203,8 @@ Download **`OmniMeter-Setup-2.0.4.exe`** from [**Latest Releases**](https://gith
 | `Ctrl + Alt + Space` | Global *(configurable)* | Toggle standalone floating **Command HUD** (`--hud`) |
 | `Ctrl + Alt + O` | Global *(configurable)* | Toggle click-through **Gaming OSD v2** |
 | `Ctrl + K` | Studio | Toggle in-window **Command Palette** |
-| `Ctrl + 1` … `Ctrl + 8` | Studio | Switch directly between `Live Monitor` (`1`), `Apps` (`2`), `System & Health` (`3`), `Usage History` (`4`), `Network & Ping` (`5`), `Pill Studio` (`6`), `Preferences` (`7`), and `Screen Time` (`8`) |
+| `F1` / `Ctrl + 9` | Studio | Open built-in **Visual Guide** & **Interactive Product Tour** |
+| `Ctrl + 1` … `Ctrl + 9` | Studio | Switch directly between `Live Monitor` (`1`), `Apps` (`2`), `System & Health` (`3`), `Usage History` (`4`), `Network & Ping` (`5`), `Pill Studio` (`6`), `Preferences` (`7`), `Screen Time` (`8`), and `Visual Guide` (`9`) |
 | `←` / `→` / `Enter` / `Esc` | Studio Charts | Scrub chart buckets, drill into an hour/day, or clear pinned selection |
 
 ```powershell
@@ -245,13 +260,15 @@ flowchart LR
 | [`omnimeter-storage`](crates/omnimeter-storage/) | Crash-safe 16-table SQLite TSDB, `.pending/` journal replay, scheduled rotating backups & CSV/JSON exports |
 | [`omnimeter-service`](crates/omnimeter-service/) | Least-privilege `LocalService` (`OmniMeterTelemetry`) kernel ETW session for per-PID traffic, disk I/O & DXGI `Present` timing |
 | [`omnimeter-agent`](crates/omnimeter-agent/) | Always-running 1 Hz collector, multi-monitor `Shell_TrayWnd` taskbar pill, floating pills, Gaming OSD v2, WinRT toast cards & global hotkeys |
-| [`omnimeter-studio`](crates/omnimeter-studio/) | Interactive desktop workbench across 8 routes + standalone `--hud`, scrubbable timelines, adaptive scaling (`100%–225%`) & theme engine |
+| [`omnimeter-studio`](crates/omnimeter-studio/) | Interactive desktop workbench across 9 routes (including `F1` Visual Guide & 9-step Product Tour) + standalone `--hud`, scrubbable timelines, adaptive scaling (`100%–225%`) & theme engine |
+| [`web`](web/) | Next.js 16 showcase website deployed on Vercel with live Pill Sandbox, shader backdrop, 9-view Studio Atlas, `/docs`, `/changelog` & `/api/release/latest` |
 
 ```text
 Omni-Meter/
 ├── assets/          # Brand mark, multi-res app.ico, manifests & showcase captures
 ├── crates/          # 7-crate Rust workspace (ipc, core, sensors, storage, service, agent, studio)
 ├── installer/       # Release build script, optional Authenticode hooks & Inno Setup spec
+├── web/             # Next.js 16 website, interactive Pill Sandbox, /docs, /changelog & release API
 ├── Cargo.toml
 ├── Cargo.lock
 ├── LICENSE
@@ -284,5 +301,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -PfxPath
 
 <div align="center">
   <br />
-  <sub>MIT License · Crafted in Rust for Windows 11 · <a href="https://github.com/rahulpxl6/Omni-Meter/releases">All Releases</a></sub>
+  <sub>MIT License · Crafted in Rust for Windows 11 · <a href="https://omni-meter.vercel.app">Website</a> · <a href="https://omni-meter.vercel.app/docs">Visual Docs</a> · <a href="https://omni-meter.vercel.app/changelog">Changelog</a> · <a href="https://github.com/rahulpxl6/Omni-Meter/releases">GitHub Releases</a></sub>
 </div>
