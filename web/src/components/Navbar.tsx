@@ -50,13 +50,16 @@ export function Navbar() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  className={`relative rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                     active
                       ? "bg-white/[0.08] text-white"
                       : "text-[#98a0ad] hover:bg-white/[0.04] hover:text-white"
                   }`}
                 >
                   {item.label}
+                  {active && (
+                    <span className="absolute inset-x-2 -bottom-[1px] h-[1px] bg-gradient-to-r from-transparent via-[#f87171] to-transparent" />
+                  )}
                 </Link>
               );
             })}
@@ -109,6 +112,20 @@ export function Navbar() {
                 {item.label}
               </Link>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                openCommandPalette();
+              }}
+              className="mt-1 flex items-center justify-between rounded-lg border border-white/10 bg-[#111216] px-3 py-2 text-xs text-[#98a0ad] hover:text-white"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Command className="h-3.5 w-3.5 text-[#f87171]" />
+                <span>Quick Search &amp; Shaders</span>
+              </span>
+              <span className="font-mono text-[10px]">Ctrl K</span>
+            </button>
           </div>
         </div>
       )}

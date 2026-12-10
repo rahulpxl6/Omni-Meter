@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { ArrowDownToLine, BookOpen, Check, Copy, Cpu, Sparkles } from "lucide-react";
+import { ArrowDownToLine, ArrowUpRight, BookOpen, Check, Copy, Cpu, Sparkles } from "lucide-react";
 import { LATEST_RELEASE } from "@/data/release";
 import { ScrambleText } from "@/components/shaders/ScrambleText";
 import {
@@ -20,7 +20,14 @@ const SHADER_LABELS: { id: ShaderMode; label: string }[] = [
 export function HeroSection() {
   const [shaderMode, setShaderMode] = useState<ShaderMode>("bayer");
   const [copiedCmd, setCopiedCmd] = useState(false);
-  const [pulse, setPulse] = useState({ down: "14.8", up: "2.4", cpu: 19, ram: 44, ping: 14 });
+  const [pulse, setPulse] = useState({
+    down: "14.8",
+    up: "2.4",
+    cpu: 19,
+    ram: 44,
+    ping: 14,
+    history: [7.2, 9.4, 8.1, 12.6, 10.4, 15.8, 13.2, 11.9, 16.4, 14.2, 12.8, 14.8],
+  });
 
   useEffect(() => {
     const onShaderEvent = (e: Event) => {
@@ -34,13 +41,15 @@ export function HeroSection() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = Date.now() / 1000;
-      setPulse({
-        down: (11.2 + Math.sin(now * 1.1) * 5.6 + Math.cos(now * 2.3) * 1.8).toFixed(1),
+      const dn = Number((11.2 + Math.sin(now * 1.1) * 5.6 + Math.cos(now * 2.3) * 1.8).toFixed(1));
+      setPulse((prev) => ({
+        down: dn.toFixed(1),
         up: (1.8 + Math.cos(now * 0.9) * 0.9).toFixed(1),
         cpu: Math.round(16 + Math.sin(now * 0.8) * 6),
         ram: Math.round(42 + Math.cos(now * 0.4) * 3),
         ping: Math.round(13 + Math.sin(now * 1.5) * 2),
-      });
+        history: [...prev.history.slice(-15), dn],
+      }));
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -68,9 +77,18 @@ export function HeroSection() {
       <div className="relative z-10 mx-auto max-w-7xl px-4 pb-16 pt-12 sm:px-6 lg:pb-24 lg:pt-16">
         {/* Top instrument bar: Build Spec + Interactive Shader Selector */}
         <div className="mb-8 flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#111216]/90 px-3 py-1 font-mono text-[11px] text-[#98a0ad]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
-            <span>RUST + GPUI + DIRECT2D + ETW KERNEL · WINDOWS 11 x64</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#111216]/90 px-3 py-1 font-mono text-[11px] text-[#98a0ad]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
+              <span>RUST + GPUI + DIRECT2D + ETW KERNEL · WINDOWS 11 x64</span>
+            </div>
+            <Link
+              href="/changelog"
+              className="inline-flex items-center gap-1 rounded-full border border-[#f87171]/30 bg-[#f87171]/10 px-2.5 py-1 font-mono text-[10px] font-medium text-[#fca5a5] transition hover:border-[#f87171]/55 hover:bg-[#f87171]/15"
+            >
+              <span>{LATEST_RELEASE.tag}</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </Link>
           </div>
 
           <div
@@ -118,16 +136,38 @@ export function HeroSection() {
               , and multitasking-aware <span className="text-white">PC Screen Time</span>.
             </p>
 
-            {/* Live simulated 1 Hz telemetry ribbon */}
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-[#111216]/90 p-3 font-mono text-xs sm:grid-cols-4">
-              <div>
-                <div className="text-[10px] text-[#98a0ad]">DOWN / UP</div>
-                <div className="mt-0.5 font-semibold text-white tnum">
-                  <span className="text-[#f87171]">{pulse.down}</span>
-                  <span className="text-[#98a0ad]"> / </span>
-                  <span className="text-[#38bdf8]">{pulse.up}</span>{" "}
-                  <span className="text-[10px] text-[#98a0ad]">MB/s</span>
+            {/* Live simulated 1 Hz telemetry ribbon with rolling sparkline */}
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-[#111216]/90 p-3 font-mono text-xs backdrop-blur-md sm:grid-cols-4">
+              <div className="flex items-end justify-between gap-1.5">
+                <div>
+                  <div className="text-[10px] text-[#98a0ad]">DOWN / UP</div>
+                  <div className="mt-0.5 font-semibold text-white tnum">
+                    <span className="text-[#f87171]">{pulse.down}</span>
+                    <span className="text-[#98a0ad]"> / </span>
+                    <span className="text-[#38bdf8]">{pulse.up}</span>{" "}
+                    <span className="text-[10px] text-[#98a0ad]">MB/s</span>
+                  </div>
                 </div>
+                <svg
+                  viewBox="0 0 48 18"
+                  className="hidden h-4 w-10 shrink-0 sm:block"
+                  aria-hidden="true"
+                >
+                  <polyline
+                    fill="none"
+                    stroke="#f87171"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={pulse.history
+                      .map((v, idx, arr) => {
+                        const x = (idx / Math.max(1, arr.length - 1)) * 46 + 1;
+                        const y = 16 - (Math.min(20, Math.max(2, v)) / 20) * 14;
+                        return `${x.toFixed(1)},${y.toFixed(1)}`;
+                      })
+                      .join(" ")}
+                  />
+                </svg>
               </div>
               <div>
                 <div className="text-[10px] text-[#98a0ad]">CPU / RAM</div>
@@ -194,7 +234,11 @@ export function HeroSection() {
           </div>
 
           {/* Real GPUI Dashboard Stage with docked Taskbar Pill showcase */}
-          <div className="lg:col-span-6">
+          <div className="relative lg:col-span-6">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-3 rounded-3xl bg-gradient-to-tr from-[#f87171]/15 via-transparent to-[#38bdf8]/15 blur-2xl"
+            />
             <div className="relative rounded-2xl border border-white/15 bg-[#0e1015]/95 p-2 shadow-2xl shadow-black/70">
               <div className="beam-hairline h-[1px] w-full" />
               <div className="flex items-center justify-between border-b border-white/[0.07] px-3 py-2 text-[11px]">

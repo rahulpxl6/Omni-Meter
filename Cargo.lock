@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-agent"
-version = "2.0.5"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "omnimeter-core",
@@ -4528,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-core"
-version = "2.0.5"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "omnimeter-ipc",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-ipc"
-version = "2.0.5"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-sensors"
-version = "2.0.5"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "omnimeter-core",
@@ -4559,7 +4559,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-service"
-version = "2.0.5"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "omnimeter-ipc",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-storage"
-version = "2.0.5"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "omnimeter-core",
@@ -4581,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "omnimeter-studio"
-version = "2.0.5"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",

@@ -5,8 +5,8 @@ use crate::pages::{
     SegSize, COMPACT_PAGE_MAX_WIDTH,
 };
 use crate::{
-    hairline_panel, meta_chip, page_header_for, page_spacing, AppSortCol, ChartPoint, HistScale,
-    OmniStudio, STUDIO_CONTENT_MAX,
+    featured_panel, hairline_panel, meta_chip, page_header_for, page_spacing, AppSortCol,
+    ChartPoint, HistScale, OmniStudio, STUDIO_CONTENT_MAX,
 };
 use chrono::{Local, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
@@ -102,8 +102,30 @@ impl OmniStudio {
 
         let hover_bg = cx.theme().secondary_hover;
         let scope = if self.cfg.exclude_lan_from_live_speeds { "Internet traffic" } else { "Interface traffic" };
+        let spark_tail: Vec<_> = self.snap.samples.iter().rev().take(36).copied().collect();
+        let dn_spark: Vec<f32> = spark_tail
+            .iter()
+            .rev()
+            .map(|s| s.display_net_speeds(self.cfg.exclude_lan_from_live_speeds)[0].max(0.0))
+            .collect();
+        let up_spark: Vec<f32> = spark_tail
+            .iter()
+            .rev()
+            .map(|s| s.display_net_speeds(self.cfg.exclude_lan_from_live_speeds)[1].max(0.0))
+            .collect();
+        let dn_peak_spark = dn_spark.iter().copied().fold(0.0_f32, f32::max);
+        let up_peak_spark = up_spark.iter().copied().fold(0.0_f32, f32::max);
         let down = self
-            .kpi_cell("Download", rate_label(0), format!("Interface today · {}", format::bytes_with_unit(self.snap.today_rx, dec)), cx.theme().chart_1, IconName::Download, cx)
+            .kpi_spark_cell(
+                "Download",
+                rate_label(0),
+                format!("Interface today · {}", format::bytes_with_unit(self.snap.today_rx, dec)),
+                cx.theme().chart_1,
+                IconName::Download,
+                dn_spark,
+                Some((0.0, (dn_peak_spark * 1.15).max(1024.0))),
+                cx,
+            )
             .id("ov-kpi-down")
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
@@ -119,7 +141,16 @@ impl OmniStudio {
                 cx.notify();
             }));
         let up = self
-            .kpi_cell("Upload", rate_label(1), format!("Interface today · {}", format::bytes_with_unit(self.snap.today_tx, dec)), cx.theme().chart_2, IconName::Upload, cx)
+            .kpi_spark_cell(
+                "Upload",
+                rate_label(1),
+                format!("Interface today · {}", format::bytes_with_unit(self.snap.today_tx, dec)),
+                cx.theme().chart_2,
+                IconName::Upload,
+                up_spark,
+                Some((0.0, (up_peak_spark * 1.15).max(1024.0))),
+                cx,
+            )
             .id("ov-kpi-up")
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
@@ -140,8 +171,23 @@ impl OmniStudio {
         } else {
             self.cfg.ping_target.clone()
         };
+        let ping_spark = omnimeter_ipc::shm::probe_readings(&self.snap.samples, &self.cfg.ping_target, 36);
+        let ping_spark_max = ping_spark
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0_f32, f32::max);
         let latency_cell = self
-            .kpi_cell("Round trip", latency, latency_sub, cx.theme().chart_3, IconName::Activity, cx)
+            .kpi_spark_cell(
+                "Round trip",
+                latency,
+                latency_sub,
+                cx.theme().chart_3,
+                IconName::Activity,
+                ping_spark,
+                Some((0.0, (ping_spark_max * 1.25).max(55.0))),
+                cx,
+            )
             .id("ov-kpi-ping")
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
@@ -456,8 +502,8 @@ impl OmniStudio {
                                 )
                             })
                             .when(has_samples, |row| row
-                                .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx).min_w(px(138.0)).whitespace_nowrap())
-                                .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx).min_w(px(138.0)).whitespace_nowrap()))
+                                .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx).whitespace_nowrap())
+                                .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx).whitespace_nowrap()))
                             .when(!has_samples, |row| row.child(meta_chip("No samples in this window", None, cx)))
                             .when_some(peak_ix, |row, ix| {
                                 row.child(
@@ -795,10 +841,13 @@ impl OmniStudio {
             )
             .child(chart_readout_slot(compute_readout, inspect_ix.is_some(), cx));
 
-        let network_panel = hairline_panel(cx).overflow_hidden()
+        let network_panel = featured_panel(cx.theme().primary, cx)
             .child(network_header)
             .child(net_chart.w_full().p_4().border_t_1().border_color(hairline));
-        let compute_panel = hairline_panel(cx).w_full().p_4().child(compute_chart.w_full());
+        let compute_panel = featured_panel(cx.theme().chart_3, cx)
+            .w_full()
+            .p_4()
+            .child(compute_chart.w_full());
 
         // Upgraded Logical Core Execution observatory with peak/average summary & crisp core cells
         let (peak_idx, peak_val) = cores

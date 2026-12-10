@@ -5,8 +5,8 @@ use crate::pages::{
     pick_save_csv_path, pick_save_json_path, segmented_tabs, step_chart_focus, SegSize,
 };
 use crate::{
-    hairline_panel, meta_chip, page_header_for, page_spacing, HistScale, OmniStudio,
-    STUDIO_CONTENT_MAX,
+    featured_panel, hairline_panel, meta_chip, page_header_for, page_spacing, HistScale,
+    OmniStudio, STUDIO_CONTENT_MAX,
 };
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
@@ -1394,7 +1394,12 @@ impl OmniStudio {
                                                     .child({
                                                         let b = Button::new(("st-app-trend", i)).xsmall();
                                                         let b = if is_selected { b.primary() } else { b.outline() };
-                                                        b.label(if is_selected { "Close trend" } else { "View trend" })
+                                                        b.label(if is_selected { "Close" } else { "Trend" })
+                                                            .tooltip(if is_selected {
+                                                                "Close 30-day screen time trend"
+                                                            } else {
+                                                                "View 30-day screen time trend"
+                                                            })
                                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                                 if this.st_selected_app.as_ref().is_some_and(|(k, _)| k.eq_ignore_ascii_case(&app_key_drill)) {
                                                                     this.st_selected_app = None;
@@ -1821,7 +1826,7 @@ impl OmniStudio {
             .child({
                 let chart_focus_mode = self.st_chart_mode < 2;
                 let chart_show_split = self.st_chart_mode == 1;
-                hairline_panel(cx)
+                featured_panel(cx.theme().primary, cx)
                     .min_h(px(292.))
                     .p_4()
                     .gap_3()
@@ -2201,7 +2206,7 @@ impl OmniStudio {
                 root = root.child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_stretch()
                         .gap(gap)
                         .child(
                             v_flex()
@@ -2217,7 +2222,7 @@ impl OmniStudio {
                 root = root.child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_stretch()
                         .gap(gap)
                         .child(cat_panel.w(px((eff_vw * 0.34).clamp(270., 380.))).flex_shrink_0())
                         .child(apps_panel.flex_1().min_w_0()),

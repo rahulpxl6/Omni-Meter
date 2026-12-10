@@ -33,8 +33,8 @@ pub(crate) use activity_table::{
 };
 pub(crate) use service::{is_telemetry_service_running, manage_service_elevated, start_service_elevated};
 pub(crate) use ui::{
-    hairline_panel, inset_well, interactive_card, meta_chip, page_header_for, page_spacing,
-    STUDIO_CONTENT_MAX,
+    featured_panel, hairline_panel, inset_well, interactive_card, meta_chip, page_header_for,
+    page_spacing, STUDIO_CONTENT_MAX,
 };
 
 use app_icons::AppIconCache;

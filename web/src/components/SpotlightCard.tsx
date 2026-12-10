@@ -32,8 +32,27 @@ export function SpotlightCard({
       ref={cardRef}
       onPointerMove={handleMove}
       onPointerLeave={() => setPos((p) => ({ ...p, active: false }))}
-      className={`group relative overflow-hidden rounded-2xl border border-white/[0.085] bg-[#111216]/90 transition-colors duration-300 hover:border-white/[0.17] ${className}`}
+      className={`group relative overflow-hidden rounded-2xl border border-white/[0.09] bg-[#111216]/90 transition-all duration-300 hover:border-white/[0.2] hover:shadow-[0_14px_40px_-16px_rgba(0,0,0,0.85)] ${className}`}
     >
+      {/* Top 1px specular sheen matching OmniMeter Studio panel finish */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[1px] bg-gradient-to-r from-transparent via-white/20 to-transparent opacity-60 transition-opacity duration-300 group-hover:opacity-100"
+      />
+      {/* Cursor spotlight border ring */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 rounded-2xl p-[1px] transition-opacity duration-300"
+        style={{
+          opacity: pos.active ? 1 : 0,
+          background: `radial-gradient(300px circle at ${pos.x}px ${pos.y}px, rgba(255,255,255,0.28), transparent 60%)`,
+          WebkitMask:
+            "linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0)",
+          WebkitMaskComposite: "xor",
+          maskComposite: "exclude",
+        }}
+      />
+      {/* Soft radial surface glow */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute -inset-px rounded-2xl transition-opacity duration-300"

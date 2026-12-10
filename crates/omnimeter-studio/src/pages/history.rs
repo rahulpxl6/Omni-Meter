@@ -5,8 +5,8 @@ use crate::pages::{
     pick_save_json_path, segmented_tabs, step_chart_focus, SegSize,
 };
 use crate::{
-    hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, HistScale,
-    HistoryMetric, OmniStudio, STUDIO_CONTENT_MAX,
+    featured_panel, hairline_panel, inset_well, meta_chip, page_header_for, page_spacing,
+    HistScale, HistoryMetric, OmniStudio, STUDIO_CONTENT_MAX,
 };
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
@@ -779,7 +779,7 @@ impl OmniStudio {
             ))
             // Stacked Traffic Chart stage (Coral Download + Steel-Sky Upload)
             .child(
-                hairline_panel(cx)
+                featured_panel(cx.theme().primary, cx)
                     .min_h(px(300.))
                     .p_4()
                     .gap_3()
@@ -1271,6 +1271,9 @@ impl OmniStudio {
                         if disk_tot > 0 {
                             sub_bits.push(format!("I/O {}", format::bytes_with_unit(disk_tot, dec)));
                         }
+                        if today_focus > 0 {
+                            sub_bits.push(format!("Screen {}", format::duration_compact(today_focus)));
+                        }
                         let sub_str = sub_bits.join(" · ");
 
                         let row_body = v_flex()
@@ -1304,7 +1307,12 @@ impl OmniStudio {
                                             .child({
                                                 let b = Button::new(("hist-view-trend", i)).xsmall();
                                                 let b = if is_selected { b.primary() } else { b.outline() };
-                                                b.label(if is_selected { "Close trend" } else { "View trend" })
+                                                b.label(if is_selected { "Close" } else { "Trend" })
+                                                    .tooltip(if is_selected {
+                                                        "Close 30-day traffic trend"
+                                                    } else {
+                                                        "View 30-day traffic trend"
+                                                    })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         if this.hist_selected_app.as_ref().is_some_and(|(k, name)| {
                                                             config::app_history_identity(k, "", name) == identity
@@ -1336,34 +1344,19 @@ impl OmniStudio {
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .justify_between()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(super::inline_category_pill(cat, is_dark, cx))
-                                            .when(!sub_str.is_empty(), |sub| {
-                                                sub.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(px(11.))
-                                                        .font_features(tabular_nums())
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .truncate()
-                                                        .child(sub_str),
-                                                )
-                                            }),
-                                    )
-                                    .when(today_focus > 0, |sub| {
+                                    .child(super::inline_category_pill(cat, is_dark, cx))
+                                    .when(!sub_str.is_empty(), |sub| {
                                         sub.child(
                                             div()
-                                                .flex_shrink_0()
-                                                .child(meta_chip(&format!("Screen {}", format::duration_compact(today_focus)), None, cx)),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(11.))
+                                                .font_features(tabular_nums())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(sub_str),
                                         )
                                     }),
                             )
@@ -1857,7 +1850,7 @@ impl OmniStudio {
                 root = root.child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_stretch()
                         .gap(gap)
                         .child(
                             cal_card

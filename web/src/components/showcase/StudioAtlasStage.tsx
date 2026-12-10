@@ -1,17 +1,46 @@
 "use client";
 
 import Image from "next/image";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Check, Maximize2, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Maximize2, X } from "lucide-react";
 import { STUDIO_SCREENS } from "@/data/release";
+import { SpotlightCard } from "@/components/SpotlightCard";
 
 export function StudioAtlasStage() {
   const [activeId, setActiveId] = useState(STUDIO_SCREENS[0].id);
   const [zoomed, setZoomed] = useState(false);
 
-  const active =
-    STUDIO_SCREENS.find((s) => s.id === activeId) ?? STUDIO_SCREENS[0];
+  const activeIdx = Math.max(
+    0,
+    STUDIO_SCREENS.findIndex((s) => s.id === activeId)
+  );
+  const active = STUDIO_SCREENS[activeIdx] ?? STUDIO_SCREENS[0];
+
+  const stepScreen = (delta: number) => {
+    const next =
+      STUDIO_SCREENS[(activeIdx + delta + STUDIO_SCREENS.length) % STUDIO_SCREENS.length];
+    if (next) setActiveId(next.id);
+  };
+
+  useEffect(() => {
+    if (!zoomed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZoomed(false);
+      else if (e.key === "ArrowLeft")
+        setActiveId(
+          STUDIO_SCREENS[
+            (activeIdx - 1 + STUDIO_SCREENS.length) % STUDIO_SCREENS.length
+          ].id
+        );
+      else if (e.key === "ArrowRight")
+        setActiveId(
+          STUDIO_SCREENS[(activeIdx + 1) % STUDIO_SCREENS.length].id
+        );
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [zoomed, activeIdx]);
 
   return (
     <section
@@ -71,7 +100,11 @@ export function StudioAtlasStage() {
         </div>
 
         {/* Main Showcase Panel */}
-        <div className="grid items-stretch gap-6 rounded-2xl border border-white/[0.09] bg-[#111216] p-4 sm:p-6 lg:grid-cols-12">
+        <SpotlightCard
+          className="p-4 sm:p-6"
+          spotlightColor={`${active.accent}22`}
+        >
+          <div className="grid items-stretch gap-6 lg:grid-cols-12">
           <div className="flex flex-col justify-between space-y-5 lg:col-span-4">
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/50 px-2.5 py-1 font-mono text-[11px] text-[#98a0ad]">
@@ -134,9 +167,14 @@ export function StudioAtlasStage() {
                   />
                 </motion.div>
               </AnimatePresence>
+              <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/75 px-2.5 py-1 font-mono text-[10px] text-[#c6ccd6] opacity-0 backdrop-blur-md transition group-hover:opacity-100">
+                <Maximize2 className="h-3 w-3 text-white" />
+                <span>Zoom view</span>
+              </span>
             </div>
           </div>
-        </div>
+          </div>
+        </SpotlightCard>
       </div>
 
       {/* Lightbox Modal */}
@@ -149,18 +187,36 @@ export function StudioAtlasStage() {
             className="relative max-h-[92vh] max-w-6xl overflow-hidden rounded-2xl border border-white/15 bg-[#111216] p-3"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="mb-2 flex items-center justify-between px-2">
+            <div className="mb-2 flex items-center justify-between gap-3 px-2">
               <div className="text-xs font-medium text-white">
                 {active.title} <span className="font-mono text-[#98a0ad]">({active.shortcut})</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setZoomed(false)}
-                className="rounded-lg p-1.5 text-[#98a0ad] hover:bg-white/10 hover:text-white"
-                aria-label="Close zoom modal"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => stepScreen(-1)}
+                  className="rounded-lg border border-white/10 p-1.5 text-[#98a0ad] hover:bg-white/10 hover:text-white"
+                  aria-label="Previous Studio view"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepScreen(1)}
+                  className="rounded-lg border border-white/10 p-1.5 text-[#98a0ad] hover:bg-white/10 hover:text-white"
+                  aria-label="Next Studio view"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoomed(false)}
+                  className="rounded-lg p-1.5 text-[#98a0ad] hover:bg-white/10 hover:text-white"
+                  aria-label="Close zoom modal"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
             <Image
               src={active.image}

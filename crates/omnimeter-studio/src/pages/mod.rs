@@ -62,17 +62,15 @@ pub(super) fn inline_category_pill(
         .items_center()
         .gap_1()
         .px_1p5()
-        .py(px(1.))
+        .py(px(1.5))
         .rounded_sm()
-        .bg(col.opacity(0.11))
-        .border_1()
-        .border_color(col.opacity(0.24))
+        .bg(col.opacity(0.12))
         .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(col))
         .child(
             div()
                 .text_size(px(10.))
                 .font_medium()
-                .text_color(cx.theme().foreground.opacity(0.88))
+                .text_color(cx.theme().foreground.opacity(0.90))
                 .child(cat.label()),
         )
         .into_any_element()
@@ -176,42 +174,29 @@ where
     I: IntoIterator<Item = S>,
     S: Into<gpui_kit::SharedString>,
 {
-    use gpui_kit::component::Sizable as _;
     let labels: Vec<gpui_kit::SharedString> = labels.into_iter().map(Into::into).collect();
-    if text_scale(cx) < 1.35 {
-        let mut bar = gpui_kit::component::tab::TabBar::new(id)
-            .segmented()
-            .map(|t| match size {
-                SegSize::XSmall => t.xsmall(),
-                SegSize::Small => t.small(),
-                SegSize::Medium => t,
-            })
-            .selected_index(selected_index)
-            .on_click(on_select);
-        for lbl in labels {
-            bar = bar.child(gpui_kit::component::tab::Tab::new().label(lbl));
-        }
-        return bar.into_any_element();
-    }
+    let count = labels.len();
     let focus_ring = cx.theme().ring;
+    let is_dark = cx.theme().is_dark();
     let on_select = std::rc::Rc::new(on_select);
     h_flex()
         .id(gpui_kit::SharedString::from(format!("{id}-list")))
         .role(gpui_kit::Role::TabList)
+        .self_start()
         .flex_wrap()
-        .gap_1()
-        .p(px(2.))
+        .gap_0p5()
+        .p(px(2.5))
         .rounded_lg()
         .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().muted)
+        .border_color(cx.theme().border.opacity(0.85))
+        .bg(cx.theme().tab_bar)
         .children(labels.into_iter().enumerate().map(move |(ix, lbl)| {
             let active = ix == selected_index;
             let cb = on_select.clone();
             let hover_bg = if active {
-                cx.theme().primary.opacity(0.20)
+                cx.theme().tab_active
             } else {
-                cx.theme().secondary_hover
+                cx.theme().secondary_hover.opacity(0.75)
             };
             div()
                 .id((id, ix))
@@ -222,27 +207,44 @@ where
                 .tab_stop(true)
                 .focus_visible(move |s| s.border_color(focus_ring))
                 .cursor_pointer()
-                .px_2p5()
-                .py_1()
+                .map(|d| match size {
+                    SegSize::XSmall => d.px_2().py(px(2.5)),
+                    SegSize::Small => d.px_2p5().py_1(),
+                    SegSize::Medium => d.px_3().py_1(),
+                })
                 .rounded_md()
                 .border_1()
                 .border_color(if active {
-                    cx.theme().primary.opacity(0.55)
+                    cx.theme().primary.opacity(0.45)
                 } else {
                     gpui_kit::Hsla::transparent_black()
                 })
                 .bg(if active {
-                    cx.theme().primary.opacity(0.14)
+                    cx.theme().tab_active
                 } else {
                     gpui_kit::Hsla::transparent_black()
                 })
+                .when(active, |d| d.shadow(crate::theme_engine::control_shadow(is_dark)))
                 .hover(move |s| s.bg(hover_bg))
                 .on_key_down({
                     let cb = cb.clone();
                     move |ev: &gpui_kit::KeyDownEvent, window, cx| {
-                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                            cb(&ix, window, cx);
-                            cx.stop_propagation();
+                        match ev.keystroke.key.as_str() {
+                            "enter" | "space" => {
+                                cb(&ix, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "left" if count > 0 => {
+                                let prev = if ix == 0 { count - 1 } else { ix - 1 };
+                                cb(&prev, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "right" if count > 0 => {
+                                let next = (ix + 1) % count;
+                                cb(&next, window, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
                         }
                     }
                 })
@@ -251,10 +253,11 @@ where
                     div()
                         .map(|d| match size {
                             SegSize::XSmall => d.text_xs(),
-                            SegSize::Small | SegSize::Medium => d.text_sm(),
+                            SegSize::Small => d.text_xs(),
+                            SegSize::Medium => d.text_sm(),
                         })
-                        .when(active, |d| d.font_semibold().text_color(cx.theme().foreground))
-                        .when(!active, |d| d.font_medium().text_color(cx.theme().muted_foreground))
+                        .when(active, |d| d.font_semibold().text_color(cx.theme().tab_active_foreground))
+                        .when(!active, |d| d.font_medium().text_color(cx.theme().tab_foreground))
                         .whitespace_nowrap()
                         .child(lbl),
                 )
@@ -843,6 +846,8 @@ impl crate::OmniStudio {
                                 let tip = cell.tooltip;
                                 let ring = cx.theme().ring;
 
+                                let is_dark = cx.theme().is_dark();
+
                                 div()
                                     .id((id_prefix, day as usize))
                                     .when(cell.is_future, |d| d.opacity(0.38))
@@ -854,7 +859,10 @@ impl crate::OmniStudio {
                                             .focusable()
                                             .tab_stop(true)
                                             .focus_visible(move |s| s.border_color(ring))
-                                            .hover(|s| s.border_color(cx.theme().foreground.opacity(0.45)))
+                                            .hover(|s| s.border_color(cx.theme().primary.opacity(0.65)))
+                                            .when(cell.value > 0 || cell.is_today, |el| {
+                                                el.shadow(crate::theme_engine::control_shadow(is_dark))
+                                            })
                                             .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                                                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
                                                     if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
