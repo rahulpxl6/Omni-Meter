@@ -1,7 +1,7 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::smooth_sparkline;
 use crate::hud::{PaletteInspect, PendingKill};
-use crate::pages::{section_heading, studio_switch};
+use crate::pages::{eff_viewport_w, section_heading, segmented_tabs, studio_switch, SegSize};
 use crate::{
     hairline_panel, meta_chip, page_header_for, page_spacing, ActivityTabMode, OmniStudio,
     STUDIO_CONTENT_MAX,
@@ -10,7 +10,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollbarMode;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{DataTable, TableDelegate};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
@@ -21,6 +20,7 @@ use omnimeter_sensors::processes::{self, ServiceAction, ServiceState};
 impl OmniStudio {
     pub(crate) fn render_activity(&self, vw: f32, vh: f32, cx: &Context<Self>) -> impl IntoElement {
         let (pad, gap) = page_spacing(vw);
+        let eff_vw = eff_viewport_w(vw, cx);
         let hairline = cx.theme().border.opacity(0.70);
         let q_text = self.activity_search.read(cx).value().to_string();
         let q_len = q_text.len();
@@ -151,7 +151,7 @@ impl OmniStudio {
         let kpi_band = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 950.0 {
+            .child(if eff_vw >= 950.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()
@@ -160,7 +160,7 @@ impl OmniStudio {
                     .child(net_cell.border_r_1().border_color(hairline))
                     .child(svc_cell)
                     .into_any_element()
-            } else if vw >= 660.0 {
+            } else if eff_vw >= 660.0 {
                 v_flex()
                     .w_full()
                     .child(
@@ -241,68 +241,64 @@ impl OmniStudio {
                     .items_center()
                     .flex_wrap()
                     .gap_2p5()
-                    .child(
-                        TabBar::new("act-mode")
-                            .segmented()
-                            .small()
-                            .selected_index(mode_ix)
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                let next = match *ix {
-                                    1 => ActivityTabMode::NetworkActive,
-                                    2 => ActivityTabMode::ByApp,
-                                    3 => ActivityTabMode::Services,
-                                    4 => ActivityTabMode::Startup,
-                                    _ => ActivityTabMode::AllProcesses,
-                                };
-                                this.activity_mode = next;
-                                this.selected_pid = None;
-                                this.selected_proc_snapshot = None;
-                                this.selected_proc_exited = false;
-                                this.selected_service = None;
-                                this.selected_app_group = None;
-                                this.pending_kill = None;
-                                this.pending_service_action = None;
-                                if next == ActivityTabMode::Startup {
-                                    if this.startup_items.is_empty() {
-                                        this.reload_startup_items(cx);
-                                    }
-                                    cx.notify();
-                                    return;
+                    .child(segmented_tabs(
+                        "act-mode",
+                        mode_ix,
+                        SegSize::Small,
+                        ["All Processes", "Network Active", "By App", "Services", "Startup"],
+                        cx.listener(|this, ix: &usize, _, cx| {
+                            let next = match *ix {
+                                1 => ActivityTabMode::NetworkActive,
+                                2 => ActivityTabMode::ByApp,
+                                3 => ActivityTabMode::Services,
+                                4 => ActivityTabMode::Startup,
+                                _ => ActivityTabMode::AllProcesses,
+                            };
+                            this.activity_mode = next;
+                            this.selected_pid = None;
+                            this.selected_proc_snapshot = None;
+                            this.selected_proc_exited = false;
+                            this.selected_service = None;
+                            this.selected_app_group = None;
+                            this.pending_kill = None;
+                            this.pending_service_action = None;
+                            if next == ActivityTabMode::Startup {
+                                if this.startup_items.is_empty() {
+                                    this.reload_startup_items(cx);
                                 }
-                                if next == ActivityTabMode::Services && this.svc_snapshot.is_empty() {
-                                    this.refresh_activity_snapshot(cx);
-                                }
-                                let procs = this.proc_snapshot.clone();
-                                let groups = this.app_groups.clone();
-                                let svcs = this.svc_snapshot.clone();
-                                let today_map = this.today_app_bytes.clone();
-                                let today_focus_map = this.today_app_focus.clone();
-                                this.activity_table.update(cx, |t, cx| {
-                                    t.clear_selection(cx);
-                                    t.delegate_mut().set_mode(next);
-                                    t.delegate_mut().today_app_bytes = today_map;
-                                    t.delegate_mut().today_app_focus = today_focus_map;
-                                    t.delegate_mut().set_data(procs, groups, svcs);
-                                    t.refresh(cx);
-                                });
                                 cx.notify();
-                            }))
-                            .child(Tab::new().label("All Processes"))
-                            .child(Tab::new().label("Network Active"))
-                            .child(Tab::new().label("By App"))
-                            .child(Tab::new().label("Services"))
-                            .child(Tab::new().label("Startup")),
-                    )
+                                return;
+                            }
+                            if next == ActivityTabMode::Services && this.svc_snapshot.is_empty() {
+                                this.refresh_activity_snapshot(cx);
+                            }
+                            let procs = this.proc_snapshot.clone();
+                            let groups = this.app_groups.clone();
+                            let svcs = this.svc_snapshot.clone();
+                            let today_map = this.today_app_bytes.clone();
+                            let today_focus_map = this.today_app_focus.clone();
+                            this.activity_table.update(cx, |t, cx| {
+                                t.clear_selection(cx);
+                                t.delegate_mut().set_mode(next);
+                                t.delegate_mut().today_app_bytes = today_map;
+                                t.delegate_mut().today_app_focus = today_focus_map;
+                                t.delegate_mut().set_data(procs, groups, svcs);
+                                t.refresh(cx);
+                            });
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
                     .child(
                         h_flex()
-                            .when(vw < 720.0, |r| r.w_full())
+                            .when(eff_vw < 720.0, |r| r.w_full())
                             .gap_2()
                             .items_center()
                             .flex_wrap()
                             .child(
                                 v_flex()
                                     .gap_1()
-                                    .map(|d| if vw < 720.0 { d.flex_1().min_w(px(180.)) } else { d.w(px(240.)) })
+                                    .map(|d| if eff_vw < 720.0 { d.flex_1().min_w(px(180.)) } else { d.w(px(240.)) })
                                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(search_label))
                                     .child(
                                         Input::new(&self.activity_search)
@@ -511,6 +507,7 @@ impl OmniStudio {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::X)
+                                        .accessibility_label("Deselect process")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.selected_pid = None;
                                             this.selected_proc_snapshot = None;
@@ -756,6 +753,7 @@ impl OmniStudio {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::X)
+                                        .accessibility_label("Deselect service")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.selected_service = None;
                                             this.pending_service_action = None;

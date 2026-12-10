@@ -1,6 +1,6 @@
 use crate::brand::{rssi_accent, tabular_nums};
 use crate::charts::smooth_sparkline;
-use crate::pages::{info_popover, section_heading, truncate_middle};
+use crate::pages::{eff_viewport_w, info_popover, section_heading, truncate_middle};
 use crate::{
     hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, OmniStudio,
     SocketFilter, STUDIO_CONTENT_MAX,
@@ -251,7 +251,7 @@ impl OmniStudio {
                             .min_w(px(185.))
                             .gap_1p5()
                             .items_center()
-                            .child(div().flex_1().min_w(px(110.)).child(Input::new(&self.ping_input).small()))
+                            .child(div().flex_1().min_w(px(110.)).child(Input::new(&self.ping_input).small().aria_label("Ping target hostname or IP address")))
                             .child(
                                 Button::new("ping-apply")
                                     .small()
@@ -397,7 +397,7 @@ impl OmniStudio {
                 hairline_panel(cx)
                     .w_full()
                     .overflow_hidden()
-                    .child(if vw >= 860.0 {
+                    .child(if eff_viewport_w(vw, cx) >= 860.0 {
                         h_flex()
                             .w_full()
                             .items_stretch()
@@ -435,7 +435,7 @@ impl OmniStudio {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(div().w(px(210.)).child(Input::new(&self.trace_input).small()))
+                                    .child(div().w(px(210.)).child(Input::new(&self.trace_input).small().aria_label("Traceroute and DNS lookup target host")))
                                     .child(
                                         Button::new("diag-run-trace")
                                             .small()
@@ -505,6 +505,7 @@ impl OmniStudio {
                                                         .xsmall()
                                                         .ghost()
                                                         .icon(IconName::X)
+                                                        .accessibility_label("Clear DNS lookup result")
                                                         .tooltip("Clear DNS lookup result")
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.dns_result = None;
@@ -549,6 +550,7 @@ impl OmniStudio {
                                                 .xsmall()
                                                 .ghost()
                                                 .icon(IconName::X)
+                                                .accessibility_label("Clear traceroute hops")
                                                 .tooltip("Clear traceroute hops")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.trace_hops.clear();
@@ -796,6 +798,7 @@ impl OmniStudio {
                                 div().flex_1().min_w(px(180.)).max_w(px(260.)).child(
                                     Input::new(&self.socket_search)
                                         .small()
+                                        .aria_label("Filter active network connections")
                                         .cleanable(!sock_q.is_empty())
                                         .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground)),
                                 ),
@@ -932,7 +935,7 @@ impl OmniStudio {
                         )
                     })
                     .child({
-                        let compact_sockets = vw < 680.0;
+                        let compact_sockets = eff_viewport_w(vw, cx) < 680.0;
                         let no_sockets = filtered_sockets.is_empty();
                         let has_socket_filter = !sock_q.is_empty() || self.socket_filter != SocketFilter::All;
                         hairline_panel(cx)

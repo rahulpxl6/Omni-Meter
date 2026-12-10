@@ -1,10 +1,9 @@
 use crate::brand::{studio_app_icon, tabular_nums};
-use crate::pages::category_color;
+use crate::pages::{category_color, segmented_tabs, SegSize};
 use crate::pages::screentime::analytics::{ContextAppGroup, ContextCategoryGroup};
 use crate::{inset_well, meta_chip, OmniStudio};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, AnyElement, Context, Div, Hsla, IntoElement, ParentElement, Styled};
@@ -273,20 +272,18 @@ impl OmniStudio {
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
-                    .child(
-                        TabBar::new("st-ctx-group-mode")
-                            .segmented()
-                            .xsmall()
-                            .selected_index(self.st_ctx_group_mode.min(2))
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.st_ctx_group_mode = (*ix).min(2);
-                                this.st_apps_scroll.reset();
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label("Top List"))
-                            .child(Tab::new().label("By Category"))
-                            .child(Tab::new().label("By App")),
-                    )
+                    .child(segmented_tabs(
+                        "st-ctx-group-mode",
+                        self.st_ctx_group_mode.min(2),
+                        SegSize::XSmall,
+                        ["Top List", "By Category", "By App"],
+                        cx.listener(|this, ix: &usize, _, cx| {
+                            this.st_ctx_group_mode = (*ix).min(2);
+                            this.st_apps_scroll.reset();
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
                     .when_some(self.st_ctx_app_filter.as_ref(), |row, (_, app_lbl)| {
                         row.child(
                             Button::new("st-ctx-clear-app")

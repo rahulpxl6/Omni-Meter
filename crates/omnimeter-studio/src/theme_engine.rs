@@ -496,9 +496,11 @@ pub fn apply_theme(
     };
     Theme::change(mode, window, cx);
 
+    let text_scale = sys::windows_text_scale_factor();
     Theme::update(cx, |t| {
         t.radius = px(9.);
         t.radius_lg = px(14.);
+        t.font_size = px((16.0 * text_scale).clamp(16.0, 36.0));
         t.font_family = "Inter".into();
         t.mono_font_family = "JetBrains Mono".into();
         t.motion.duration_fast = Duration::from_millis(130);

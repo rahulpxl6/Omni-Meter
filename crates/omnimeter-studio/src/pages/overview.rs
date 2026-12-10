@@ -1,6 +1,9 @@
 use crate::brand::{tabular_nums, usage_accent};
 use crate::charts::{ChartSeries, TelemetryAreaChart};
-use crate::pages::{chart_readout_slot, section_heading, step_chart_focus, COMPACT_PAGE_MAX_WIDTH};
+use crate::pages::{
+    chart_readout_slot, eff_viewport_w, section_heading, segmented_tabs, step_chart_focus,
+    SegSize, COMPACT_PAGE_MAX_WIDTH,
+};
 use crate::{
     hairline_panel, meta_chip, page_header_for, page_spacing, AppSortCol, ChartPoint, HistScale,
     OmniStudio, STUDIO_CONTENT_MAX,
@@ -9,11 +12,11 @@ use chrono::{Local, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Styled,
+    div, px, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Role,
+    Styled,
 };
 use omnimeter_core::config::MB;
 use omnimeter_core::format;
@@ -79,10 +82,11 @@ impl OmniStudio {
         let range_ix = ranges.iter().position(|(s, _)| *s == self.live_window_secs).unwrap_or(0);
 
         let cores = &self.snap.core_pcts;
-        let compact_page = vw < COMPACT_PAGE_MAX_WIDTH;
-        let core_cols = if vw >= 840.0 {
+        let eff_vw = eff_viewport_w(vw, cx);
+        let compact_page = eff_vw < COMPACT_PAGE_MAX_WIDTH;
+        let core_cols = if eff_vw >= 840.0 {
             6
-        } else if vw >= 460.0 {
+        } else if eff_vw >= 460.0 {
             4
         } else {
             2
@@ -146,7 +150,7 @@ impl OmniStudio {
                 this.navigate_to_page(StudioPage::Diagnostics, cx);
                 cx.notify();
             }));
-        let network_header = if vw >= 640.0 {
+        let network_header = if eff_vw >= 640.0 {
             h_flex()
                 .w_full()
                 .items_stretch()
@@ -294,7 +298,7 @@ impl OmniStudio {
             cx.notify();
         }));
 
-        let kpi_band = hairline_panel(cx).w_full().overflow_hidden().child(if vw >= 780.0 {
+        let kpi_band = hairline_panel(cx).w_full().overflow_hidden().child(if eff_vw >= 780.0 {
             h_flex()
                 .items_stretch()
                 .child(cpu_cell.border_r_1().border_color(hairline))
@@ -554,6 +558,8 @@ impl OmniStudio {
             .child(
                 div()
                     .id("ov-net-chart-hit")
+                    .role(Role::Image)
+                    .aria_label("Live network throughput chart. Use Left and Right arrow keys to inspect samples, Enter to pin.")
                     .focusable()
                     .tab_stop(true)
                     .rounded_md()
@@ -694,6 +700,8 @@ impl OmniStudio {
             .child(
                 div()
                     .id("ov-compute-chart-hit")
+                    .role(Role::Image)
+                    .aria_label("Live CPU and GPU utilization chart. Use Left and Right arrow keys to inspect samples, Enter to pin.")
                     .focusable()
                     .tab_stop(true)
                     .rounded_md()
@@ -1301,22 +1309,19 @@ impl OmniStudio {
                                 this.toggle_live_pause(cx);
                             })),
                     )
-                    .child(
-                        TabBar::new("live-range")
-                            .segmented()
-                            .small()
-                            .selected_index(range_ix)
-                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                                if let Some(&(sec, _)) = ranges.get(*ix) {
-                                    this.live_paused = false;
-                                    this.set_live_window(sec, cx);
-                                }
-                            }))
-                            .child(Tab::new().label("1m"))
-                            .child(Tab::new().label("5m"))
-                            .child(Tab::new().label("15m"))
-                            .child(Tab::new().label("1h")),
-                    )
+                    .child(segmented_tabs(
+                        "live-range",
+                        range_ix,
+                        SegSize::Small,
+                        ["1m", "5m", "15m", "1h"],
+                        cx.listener(move |this, ix: &usize, _, cx| {
+                            if let Some(&(sec, _)) = ranges.get(*ix) {
+                                this.live_paused = false;
+                                this.set_live_window(sec, cx);
+                            }
+                        }),
+                        cx,
+                    ))
                     .into_any_element(),
                 cx,
             ))
@@ -1326,7 +1331,7 @@ impl OmniStudio {
             .child(wellbeing_strip)
             .child(compute_panel)
             .child(health_strip)
-            .child(if vw >= 920.0 {
+            .child(if eff_vw >= 920.0 {
                 h_flex()
                     .gap(px(28.))
                     .pt_2()

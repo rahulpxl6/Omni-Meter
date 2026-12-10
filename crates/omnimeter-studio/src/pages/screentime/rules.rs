@@ -1,11 +1,10 @@
 use crate::brand::tabular_nums;
-use crate::pages::category_color;
+use crate::pages::{category_color, segmented_tabs, SegSize};
 use crate::{hairline_panel, meta_chip, OmniStudio};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, AnyElement, Context, IntoElement, ParentElement, Styled};
@@ -105,7 +104,9 @@ impl OmniStudio {
                             .gap_1()
                             .flex_shrink_0()
                             .child({
-                                let btn = Button::new(("st-cat-bud-btn", ci)).xsmall();
+                                let btn = Button::new(("st-cat-bud-btn", ci))
+                                    .xsmall()
+                                    .accessibility_label(format!("{} daily budget: {budget_text}", cat.label()));
                                 let btn = if cur_mins > 0 { btn.primary() } else { btn.outline() };
                                 btn.label(format!("{budget_text} ▾")).dropdown_menu(move |menu, _, _| {
                                     let mut m = menu.label(format!("{} daily budget", cat.label()));
@@ -155,6 +156,11 @@ impl OmniStudio {
                                     Button::new(("st-cat-act-btn", ci))
                                         .xsmall()
                                         .outline()
+                                        .accessibility_label(format!(
+                                            "{} budget action: {}",
+                                            cat.label(),
+                                            cur_action.label()
+                                        ))
                                         .label(format!(
                                             "{} ▾",
                                             match cur_action {
@@ -322,28 +328,32 @@ impl OmniStudio {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(
-                                TabBar::new("st-rule-kind")
-                                    .segmented()
-                                    .xsmall()
-                                    .selected_index(usize::from(self.st_rule_is_site))
-                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                        this.st_rule_is_site = *ix == 1;
-                                        cx.notify();
-                                    }))
-                                    .child(Tab::new().label("App (.exe)"))
-                                    .child(Tab::new().label("Site / Keyword")),
-                            )
+                            .child(segmented_tabs(
+                                "st-rule-kind",
+                                usize::from(self.st_rule_is_site),
+                                SegSize::XSmall,
+                                ["App (.exe)", "Site / Keyword"],
+                                cx.listener(|this, ix: &usize, _, cx| {
+                                    this.st_rule_is_site = *ix == 1;
+                                    cx.notify();
+                                }),
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(200.))
-                                    .child(Input::new(&self.st_rule_input).small()),
+                                    .child(Input::new(&self.st_rule_input).small().aria_label(if self.st_rule_is_site {
+                                        "Site domain or window title keyword rule"
+                                    } else {
+                                        "Executable filename or path rule"
+                                    })),
                             )
                             .child(
                                 Button::new("st-rule-cat-pick")
                                     .small()
                                     .outline()
+                                    .accessibility_label(format!("Assign category: {}", self.st_rule_cat.label()))
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -429,7 +439,7 @@ impl OmniStudio {
                                             .items_center()
                                             .gap_1p5()
                                             .child(meta_chip("App Rule", Some(cx.theme().chart_2), cx))
-                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(label))
+                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(label.clone()))
                                             .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).truncate().child(key)),
                                     )
                                     .child(
@@ -441,6 +451,7 @@ impl OmniStudio {
                                                 Button::new(("st-rule-app-cat", ri))
                                                     .xsmall()
                                                     .outline()
+                                                    .accessibility_label(format!("Change app category for {label}: {}", cat.label()))
                                                     .child(
                                                         h_flex()
                                                             .items_center()
@@ -473,6 +484,7 @@ impl OmniStudio {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::Trash)
+                                                    .accessibility_label(format!("Delete app category rule for {label}"))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.cfg.wellbeing.category_overrides.remove(&k_del);
                                                         this.save_and_apply(window, cx);
@@ -502,7 +514,7 @@ impl OmniStudio {
                                             .items_center()
                                             .gap_1p5()
                                             .child(meta_chip("Site / Pattern", Some(cx.theme().primary), cx))
-                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(pattern)),
+                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(pattern.clone())),
                                     )
                                     .child(
                                         h_flex()
@@ -513,6 +525,7 @@ impl OmniStudio {
                                                 Button::new(("st-rule-site-cat", ri))
                                                     .xsmall()
                                                     .outline()
+                                                    .accessibility_label(format!("Change site category for {pattern}: {}", cat.label()))
                                                     .child(
                                                         h_flex()
                                                             .items_center()
@@ -545,6 +558,7 @@ impl OmniStudio {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::Trash)
+                                                    .accessibility_label(format!("Delete site category rule for {pattern}"))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.cfg.wellbeing.context_overrides.remove(&p_del);
                                                         this.save_and_apply(window, cx);
@@ -574,7 +588,7 @@ impl OmniStudio {
                                             .items_center()
                                             .gap_1p5()
                                             .child(meta_chip("App Limit", Some(cx.theme().yellow), cx))
-                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(label))
+                                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).truncate().child(label.clone()))
                                             .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).truncate().child(key)),
                                     )
                                     .child(
@@ -586,6 +600,7 @@ impl OmniStudio {
                                                 Button::new(("st-rule-lim-dur", ri))
                                                     .xsmall()
                                                     .outline()
+                                                    .accessibility_label(format!("Daily limit for {label}: {dur_str}, {}", rule.action.label()))
                                                     .label(format!("{dur_str} · {} ▾", rule.action.label()))
                                                     .dropdown_menu(move |menu, _, _| {
                                                         let mut m = menu.label("Daily app limit");
@@ -632,6 +647,7 @@ impl OmniStudio {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::Trash)
+                                                    .accessibility_label(format!("Remove daily limit for {label}"))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.cfg.wellbeing.app_limits.remove(&k_del);
                                                         this.save_and_apply(window, cx);

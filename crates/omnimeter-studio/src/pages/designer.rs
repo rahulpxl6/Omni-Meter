@@ -1,4 +1,7 @@
-use super::{hex_hsla, section_heading, settings_row_for, stepper_value_badge, studio_switch};
+use super::{
+    hex_hsla, section_heading, segmented_tabs, settings_row_for, stepper_value_badge,
+    studio_switch, SegSize,
+};
 use crate::brand::tabular_nums;
 use crate::pill_preview::{render_osd_preview, render_pill_simulation, PillPreviewOpts};
 use crate::theme_engine::{contrast_ratio_u32, dark_theme_swatches, light_and_custom_swatches, ThemeSwatch};
@@ -10,12 +13,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::{Slider, SliderValue};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, ClipboardItem, Context, Div, IntoElement, KeyDownEvent, ParentElement, Styled,
+    div, px, ClipboardItem, Context, Div, IntoElement, KeyDownEvent, ParentElement, Role, Styled,
 };
 use omnimeter_core::config::{
     self, CustomTheme, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
@@ -99,13 +101,13 @@ impl OmniStudio {
                     },
                     h_flex().gap_2().flex_wrap().items_center()
                         .when(!floating, |row| row.child(meta_chip("Floating only", None, cx)))
-                        .child(Button::new("pill-opacity-less").small().outline().label("−").disabled(!floating || appearance.opacity <= 25)
+                        .child(Button::new("pill-opacity-less").small().outline().accessibility_label("Decrease floating background opacity").label("−").disabled(!floating || appearance.opacity <= 25)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cfg.pill_appearance.opacity = this.cfg.pill_appearance.opacity.saturating_sub(5).max(25);
                                 this.save_and_apply(window, cx);
                             })))
                         .child(stepper_value_badge(format!("{}%", appearance.opacity), cx))
-                        .child(Button::new("pill-opacity-more").small().outline().label("+").disabled(!floating || appearance.opacity >= 100)
+                        .child(Button::new("pill-opacity-more").small().outline().accessibility_label("Increase floating background opacity").label("+").disabled(!floating || appearance.opacity >= 100)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cfg.pill_appearance.opacity = (this.cfg.pill_appearance.opacity + 5).min(100);
                                 this.save_and_apply(window, cx);
@@ -126,6 +128,7 @@ impl OmniStudio {
                         .when(!floating, |row| row.child(meta_chip("Floating only", None, cx)))
                         .child(
                             studio_switch("pill-border", appearance.border, cx)
+                                .accessibility_label("Floating pill border")
                                 .disabled(!floating)
                                 .on_click(cx.listener(|this, &value, window, cx| {
                                     this.cfg.pill_appearance.border = value;
@@ -297,6 +300,19 @@ impl OmniStudio {
                         interactive_card(format!("{section_id}-theme-{r_ix}-{c_ix}"), selected, cx)
                             .flex_1()
                             .min_w_0()
+                            .aria_label(format!("Theme: {} ({})", swatch.name, swatch.subtitle))
+                            .aria_selected(selected)
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    this.cfg.theme = preset;
+                                    this.designer_preview_dark = preset.is_dark_with(
+                                        omnimeter_core::sys::apps_are_dark(),
+                                        this.cfg.custom_theme.dark,
+                                    );
+                                    this.save_and_apply(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.cfg.theme = preset;
                                 this.designer_preview_dark = preset.is_dark_with(
@@ -361,6 +377,9 @@ impl OmniStudio {
             let ring = cx.theme().ring;
             div()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(format!("Color #{rgb:06X}"))
+                .aria_selected(is_selected)
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(move |s| s.border_2().border_color(ring))
@@ -961,6 +980,7 @@ impl OmniStudio {
                     .when(!is_floating, |row| row.child(meta_chip("Floating only", None, cx)))
                     .child(
                         studio_switch("des-float-topmost", self.cfg.floating_always_on_top, cx)
+                            .accessibility_label("Keep floating pill always on top")
                             .disabled(!is_floating)
                             .on_click(cx.listener(|this, &enabled, window, cx| {
                                 this.cfg.floating_always_on_top = enabled;
@@ -975,6 +995,7 @@ impl OmniStudio {
                 "Multi-Monitor Taskbars",
                 "Mirror docked pills across secondary monitor taskbars (when not Floating)",
                 studio_switch("des-multimon", self.cfg.multi_monitor == MultiMonitorMode::AllTaskbars, cx)
+                    .accessibility_label("Show docked pills on secondary monitor taskbars")
                     .on_click(cx.listener(|this, &v, window, cx| {
                         this.cfg.multi_monitor = if v { MultiMonitorMode::AllTaskbars } else { MultiMonitorMode::PrimaryOnly };
                         this.save_and_apply(window, cx);
@@ -989,12 +1010,12 @@ impl OmniStudio {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(Button::new("des-off-dec").outline().small().label("−").on_click(cx.listener(|this, _, window, cx| {
+                    .child(Button::new("des-off-dec").outline().small().accessibility_label("Move taskbar pill offset left").label("−").on_click(cx.listener(|this, _, window, cx| {
                         this.cfg.offset = (this.cfg.offset - 4).max(-40);
                         this.save_and_apply(window, cx);
                     })))
                     .child(stepper_value_badge(format!("{} px", self.cfg.offset), cx))
-                    .child(Button::new("des-off-inc").outline().small().label("+").on_click(cx.listener(|this, _, window, cx| {
+                    .child(Button::new("des-off-inc").outline().small().accessibility_label("Move taskbar pill offset right").label("+").on_click(cx.listener(|this, _, window, cx| {
                         this.cfg.offset = (this.cfg.offset + 4).min(160);
                         this.save_and_apply(window, cx);
                     })))
@@ -1118,12 +1139,12 @@ impl OmniStudio {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(Button::new("fs-dec").outline().small().label("−").on_click(cx.listener(|this, _, window, cx| {
+                            .child(Button::new("fs-dec").outline().small().accessibility_label("Decrease pill font size").label("−").on_click(cx.listener(|this, _, window, cx| {
                                 this.cfg.font_size = (this.cfg.font_size - 0.5).max(8.5);
                                 this.save_and_apply(window, cx);
                             })))
                             .child(stepper_value_badge(format!("{:.1} pt", self.cfg.font_size), cx))
-                            .child(Button::new("fs-inc").outline().small().label("+").on_click(cx.listener(|this, _, window, cx| {
+                            .child(Button::new("fs-inc").outline().small().accessibility_label("Increase pill font size").label("+").on_click(cx.listener(|this, _, window, cx| {
                                 this.cfg.font_size = (this.cfg.font_size + 0.5).min(16.0);
                                 this.save_and_apply(window, cx);
                             }))),
@@ -1299,6 +1320,22 @@ impl OmniStudio {
                                     interactive_card(format!("pill-preset-{pi}"), false, cx)
                                         .flex_1()
                                         .min_w_0()
+                                        .aria_label(format!("Apply {} pill preset: {}", preset.label(), preset.description()))
+                                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                preset.apply(&mut this.cfg);
+                                                this.designer_preview_dark =
+                                                    this.cfg.theme.is_dark_with(
+                                                        omnimeter_core::sys::apps_are_dark(),
+                                                        this.cfg.custom_theme.dark,
+                                                    );
+                                                this.status_is_err = false;
+                                                this.status_toast =
+                                                    Some(format!("Applied {} preset", preset.label()));
+                                                this.save_and_apply(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        }))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             preset.apply(&mut this.cfg);
                                             this.designer_preview_dark =
@@ -1615,19 +1652,20 @@ impl OmniStudio {
                     }),
             )
             .child(
-                div().flex_shrink_0().child(
-                    TabBar::new("pill-studio-sections").segmented().selected_index(self.pill_studio_tab)
-                        .on_click(cx.listener(|this, tab: &usize, _, cx| {
-                            if this.pill_studio_tab != *tab {
-                                this.pill_studio_tab = *tab;
-                                this.scroll.reset();
-                                cx.notify();
-                            }
-                        }))
-                        .child(Tab::new().label("Appearance"))
-                        .child(Tab::new().label("Metrics & layout"))
-                        .child(Tab::new().label("Themes")),
-                ),
+                div().flex_shrink_0().child(segmented_tabs(
+                    "pill-studio-sections",
+                    self.pill_studio_tab,
+                    SegSize::Medium,
+                    ["Appearance", "Metrics & layout", "Themes"],
+                    cx.listener(|this, tab: &usize, _, cx| {
+                        if this.pill_studio_tab != *tab {
+                            this.pill_studio_tab = *tab;
+                            this.scroll.reset();
+                            cx.notify();
+                        }
+                    }),
+                    cx,
+                )),
             )
             .child(body)
     }

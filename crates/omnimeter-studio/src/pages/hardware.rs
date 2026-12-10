@@ -208,10 +208,11 @@ impl OmniStudio {
             cx,
         );
 
+        let eff_vw = super::eff_viewport_w(vw, cx);
         let kpi_band = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 910.0 {
+            .child(if eff_vw >= 910.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()
@@ -220,7 +221,7 @@ impl OmniStudio {
                     .child(c_bat.border_r_1().border_color(hairline))
                     .child(c_eff)
                     .into_any_element()
-            } else if vw >= 640.0 {
+            } else if eff_vw >= 640.0 {
                 v_flex()
                     .w_full()
                     .child(
@@ -684,7 +685,7 @@ impl OmniStudio {
         let dual_health = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 880.0 {
+            .child(if eff_vw >= 880.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()
@@ -1085,7 +1086,7 @@ impl OmniStudio {
         let specs_pair = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 880.0 {
+            .child(if eff_vw >= 880.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()
@@ -1103,7 +1104,7 @@ impl OmniStudio {
         let io_specs_panel = hairline_panel(cx)
             .w_full()
             .overflow_hidden()
-            .child(if vw >= 880.0 {
+            .child(if eff_vw >= 880.0 {
                 h_flex()
                     .w_full()
                     .items_stretch()

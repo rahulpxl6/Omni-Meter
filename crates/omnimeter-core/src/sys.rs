@@ -128,6 +128,27 @@ pub fn apps_are_dark() -> bool {
     reg_dword(PERSONALIZE, w!("AppsUseLightTheme")).unwrap_or(0) == 0
 }
 
+/// Converts Windows' `TextScaleFactor` DWORD percentage (`100..=225`) into a UI font multiplier.
+pub fn normalize_text_scale_pct(pct: u32) -> f32 {
+    (pct.clamp(100, 225) as f32) / 100.0
+}
+
+/// Reads Windows Accessibility "Make text bigger" scale factor (`1.0..=2.25`).
+/// Isolated test profiles may pass `OMNIMETER_TEXT_SCALE` (`1.0..=2.25`) to simulate enlarged text.
+pub fn windows_text_scale_factor() -> f32 {
+    if crate::config::is_isolated_instance() {
+        if let Ok(raw) = std::env::var("OMNIMETER_TEXT_SCALE") {
+            if let Ok(v) = raw.trim().parse::<f32>() {
+                if v.is_finite() {
+                    return v.clamp(1.0, 2.25);
+                }
+            }
+        }
+    }
+    let pct = reg_dword(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor")).unwrap_or(100);
+    normalize_text_scale_pct(pct)
+}
+
 pub fn taskbar_centered() -> bool {
     reg_dword(
         w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
@@ -650,5 +671,14 @@ mod tests {
         assert_eq!(clean_pe_display_string("Microsoft® Windows® Operating System"), None);
         assert_eq!(clean_pe_display_string("OBS Studio (64-bit)").as_deref(), Some("OBS Studio"));
         assert_eq!(humanize_exe_stem(r"C:\Tools\lenovo-vantage.exe"), "Lenovo Vantage");
+    }
+
+    #[test]
+    fn clamps_windows_text_scale_percentages() {
+        assert!((normalize_text_scale_pct(0) - 1.0).abs() < 1e-5);
+        assert!((normalize_text_scale_pct(100) - 1.0).abs() < 1e-5);
+        assert!((normalize_text_scale_pct(150) - 1.5).abs() < 1e-5);
+        assert!((normalize_text_scale_pct(200) - 2.0).abs() < 1e-5);
+        assert!((normalize_text_scale_pct(400) - 2.25).abs() < 1e-5);
     }
 }

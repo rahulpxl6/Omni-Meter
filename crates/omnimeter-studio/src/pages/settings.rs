@@ -1,6 +1,6 @@
 use super::{
-    pick_open_restore_path, pick_save_backup_path, section_heading, settings_row_for,
-    stepper_value_badge, studio_switch, SettingsSection,
+    pick_open_restore_path, pick_save_backup_path, section_heading, segmented_tabs,
+    settings_row_for, stepper_value_badge, studio_switch, SegSize, SettingsSection,
 };
 use crate::brand::{tabular_nums, temp_accent, usage_accent};
 use crate::{
@@ -11,7 +11,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
@@ -123,38 +122,46 @@ impl OmniStudio {
                 "Manage display, monitoring, data limits and history",
                 IconName::Settings,
                 "Preferences",
-                TabBar::new("preference-sections")
-                    .segmented()
-                    .map(|t| if vw < 430.0 { t.xsmall() } else { t.small() })
-                    .selected_index(self.settings_section as usize)
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        let sections = [
-                            SettingsSection::General,
-                            SettingsSection::Monitoring,
-                            SettingsSection::Wellbeing,
-                            SettingsSection::Quotas,
-                            SettingsSection::Maintenance,
-                        ];
-                        if let Some(&section) = sections.get(*ix) {
-                            this.settings_section = section;
-                            this.confirm_clear_history = false;
-                            this.confirm_reset_defaults = false;
-                            if section == SettingsSection::Quotas { this.refresh_quota_usage(); }
-                            if section == SettingsSection::Monitoring && !this.alert_events_loaded {
-                                this.load_alert_events_async(cx);
+                {
+                    let compact_tabs = super::eff_viewport_w(vw, cx) < 430.0;
+                    segmented_tabs(
+                        "preference-sections",
+                        self.settings_section as usize,
+                        if compact_tabs { SegSize::XSmall } else { SegSize::Small },
+                        [
+                            "General",
+                            "Monitoring",
+                            "Wellbeing",
+                            if compact_tabs { "Limits" } else { "Data limits" },
+                            "Maintenance",
+                        ],
+                        cx.listener(|this, ix: &usize, _, cx| {
+                            let sections = [
+                                SettingsSection::General,
+                                SettingsSection::Monitoring,
+                                SettingsSection::Wellbeing,
+                                SettingsSection::Quotas,
+                                SettingsSection::Maintenance,
+                            ];
+                            if let Some(&section) = sections.get(*ix) {
+                                this.settings_section = section;
+                                this.confirm_clear_history = false;
+                                this.confirm_reset_defaults = false;
+                                if section == SettingsSection::Quotas {
+                                    this.refresh_quota_usage();
+                                }
+                                if section == SettingsSection::Monitoring && !this.alert_events_loaded {
+                                    this.load_alert_events_async(cx);
+                                }
+                                if section == SettingsSection::Maintenance {
+                                    this.refresh_maintenance_meta_async(cx);
+                                }
+                                cx.notify();
                             }
-                            if section == SettingsSection::Maintenance {
-                                this.refresh_maintenance_meta_async(cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .child(Tab::new().label("General"))
-                    .child(Tab::new().label("Monitoring"))
-                    .child(Tab::new().label("Wellbeing"))
-                    .child(Tab::new().label(if vw < 430.0 { "Limits" } else { "Data limits" }))
-                    .child(Tab::new().label("Maintenance"))
-                    .into_any_element(),
+                        }),
+                        cx,
+                    )
+                },
                 cx,
             ))
             // Section 1: General & Windows Integration
@@ -169,6 +176,7 @@ impl OmniStudio {
                                 "Start with Windows",
                                 "Launch OmniMeter background agent automatically when signing in",
                                 studio_switch("set-autostart", self.cfg.start_with_windows, cx)
+                                    .accessibility_label("Start OmniMeter at sign-in")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.start_with_windows = v;
                                         this.save_and_apply(window, cx);
@@ -181,6 +189,7 @@ impl OmniStudio {
                                 "Keep Pill running on Studio close",
                                 "When disabled, closing Studio cleanly shuts down Agent, Pill, and HUD together",
                                 studio_switch("set-keep-bg", self.cfg.keep_background_on_close, cx)
+                                    .accessibility_label("Keep Pill running after Studio closes")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.keep_background_on_close = v;
                                         this.save_and_apply(window, cx);
@@ -193,6 +202,7 @@ impl OmniStudio {
                                 "Show System Tray Icon",
                                 "Display OmniMeter quick-menu icon inside the Windows notification area",
                                 studio_switch("set-tray-icon", self.cfg.show_tray_icon, cx)
+                                    .accessibility_label("Show System Tray icon")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.show_tray_icon = v;
                                         this.save_and_apply(window, cx);
@@ -388,6 +398,7 @@ impl OmniStudio {
                                 "Background texture",
                                 "Add a fine grain to Studio and dark floating pills.",
                                 studio_switch("set-dither-fx", self.cfg.dither_fx, cx)
+                                    .accessibility_label("Background texture")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.dither_fx = v;
                                         this.save_and_apply(window, cx);
@@ -400,6 +411,7 @@ impl OmniStudio {
                                 "Animate changes",
                                 "Ease pill network speeds and hover effects, and animate Studio panels. The pill respects Windows animation settings.",
                                 studio_switch("set-anim", self.cfg.animations, cx)
+                                    .accessibility_label("Animate transitions")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.animations = v;
                                         this.save_and_apply(window, cx);
@@ -422,6 +434,7 @@ impl OmniStudio {
                                 "Desktop performance overlay",
                                 "Show a separate click-through Gaming OSD overlay in the selected screen corner.",
                                 studio_switch("toggle-osd", self.cfg.show_osd, cx)
+                                    .accessibility_label("Show desktop performance overlay")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.show_osd = v;
                                         this.save_and_apply(window, cx);
@@ -572,6 +585,7 @@ impl OmniStudio {
                                 "Probe local gateway latency",
                                 "Simultaneously ping your active router gateway alongside WAN to isolate local Wi-Fi vs ISP delays.",
                                 studio_switch("set-ping-gw", self.cfg.ping_gateway, cx)
+                                    .accessibility_label("Probe local gateway latency")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.ping_gateway = v;
                                         this.save_and_apply(window, cx);
@@ -587,7 +601,7 @@ impl OmniStudio {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(studio_switch("heat-enabled", self.cfg.heat.enabled, cx).on_click(cx.listener(|this, &v, window, cx| {
+                                    .child(studio_switch("heat-enabled", self.cfg.heat.enabled, cx).accessibility_label("Enable Speed Heat highlighting").on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.heat.enabled = v;
                                         this.save_and_apply(window, cx);
                                     })))
@@ -609,12 +623,12 @@ impl OmniStudio {
                                                     .gap_1()
                                                     .items_center()
                                                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(lbl))
-                                                    .child(Button::new(format!("heat-dec-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).label("−").on_click(cx.listener(move |this, _, window, cx| {
+                                                    .child(Button::new(format!("heat-dec-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).accessibility_label(format!("Decrease {lbl} speed heat threshold")).label("−").on_click(cx.listener(move |this, _, window, cx| {
                                                         step_heat_threshold(&mut this.cfg.heat, idx, -1.0, this.cfg.unit, this.cfg.limits.decimal_gb);
                                                         this.save_and_apply(window, cx);
                                                     })))
                                                     .child(stepper_value_badge(disp, cx))
-                                                    .child(Button::new(format!("heat-inc-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).label("+").on_click(cx.listener(move |this, _, window, cx| {
+                                                    .child(Button::new(format!("heat-inc-{idx}")).xsmall().outline().disabled(!self.cfg.heat.enabled).accessibility_label(format!("Increase {lbl} speed heat threshold")).label("+").on_click(cx.listener(move |this, _, window, cx| {
                                                         step_heat_threshold(&mut this.cfg.heat, idx, 1.0, this.cfg.unit, this.cfg.limits.decimal_gb);
                                                         this.save_and_apply(window, cx);
                                                     })))
@@ -628,6 +642,7 @@ impl OmniStudio {
                                 "Exclude LAN from Live Speeds",
                                 "Show internet-only live rates in the pill and Studio. Requires active traffic capture.",
                                 studio_switch("set-wan-live", self.cfg.exclude_lan_from_live_speeds, cx)
+                                    .accessibility_label("Exclude LAN from live speeds")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.exclude_lan_from_live_speeds = v;
                                         this.save_and_apply(window, cx);
@@ -640,6 +655,7 @@ impl OmniStudio {
                                 "Exclude LAN from App History",
                                 "Show internet-only traffic in the app history list. Recorded interface totals stay the same.",
                                 studio_switch("set-wan-hist", self.cfg.exclude_lan_from_app_history, cx)
+                                    .accessibility_label("Exclude LAN from app history")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.exclude_lan_from_app_history = v;
                                         this.save_and_apply(window, cx);
@@ -720,12 +736,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("CPU"))
-                                                .child(Button::new("al-c-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-c-dec").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Decrease CPU temperature alert threshold").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.cpu_temp_c = (this.cfg.alerts.cpu_temp_c - 5.0).max(60.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}°C", self.cfg.alerts.cpu_temp_c), cx).text_color(temp_accent(self.cfg.alerts.cpu_temp_c, 95.0, cx)))
-                                                .child(Button::new("al-c-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-c-inc").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Increase CPU temperature alert threshold").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.cpu_temp_c = (this.cfg.alerts.cpu_temp_c + 5.0).min(105.0);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -735,12 +751,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("GPU"))
-                                                .child(Button::new("al-g-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-g-dec").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Decrease GPU temperature alert threshold").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.gpu_temp_c = (this.cfg.alerts.gpu_temp_c - 5.0).max(55.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}°C", self.cfg.alerts.gpu_temp_c), cx))
-                                                .child(Button::new("al-g-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-g-inc").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Increase GPU temperature alert threshold").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.gpu_temp_c = (this.cfg.alerts.gpu_temp_c + 5.0).min(105.0);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -750,12 +766,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("NVMe"))
-                                                .child(Button::new("al-n-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-n-dec").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Decrease NVMe temperature alert threshold").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.nvme_temp_c = (this.cfg.alerts.nvme_temp_c - 5.0).max(50.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}°C", self.cfg.alerts.nvme_temp_c), cx))
-                                                .child(Button::new("al-n-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-n-inc").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Increase NVMe temperature alert threshold").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.nvme_temp_c = (this.cfg.alerts.nvme_temp_c + 5.0).min(95.0);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -765,12 +781,12 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Ping"))
-                                                .child(Button::new("al-p-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-p-dec").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Decrease ping latency alert threshold").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.high_ping_ms = (this.cfg.alerts.high_ping_ms - 25.0).max(25.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}ms", self.cfg.alerts.high_ping_ms), cx))
-                                                .child(Button::new("al-p-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-p-inc").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Increase ping latency alert threshold").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.high_ping_ms = (this.cfg.alerts.high_ping_ms + 25.0).min(1000.0);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -780,21 +796,21 @@ impl OmniStudio {
                                                 .gap_1()
                                                 .items_center()
                                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Sustained CPU"))
-                                                .child(Button::new("al-cpu-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-cpu-dec").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Decrease sustained CPU percent alert threshold").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.cpu_sustained_pct = (this.cfg.alerts.cpu_sustained_pct - 5.0).max(70.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{:.0}%", self.cfg.alerts.cpu_sustained_pct), cx))
-                                                .child(Button::new("al-cpu-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-cpu-inc").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Increase sustained CPU percent alert threshold").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.cpu_sustained_pct = (this.cfg.alerts.cpu_sustained_pct + 5.0).min(100.0);
                                                     this.save_and_apply(window, cx);
                                                 })))
-                                                .child(Button::new("al-sec-dec").small().outline().disabled(!self.cfg.alerts.enabled).label("−").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-sec-dec").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Decrease sustained CPU duration").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.sustained_secs = this.cfg.alerts.sustained_secs.saturating_sub(10).max(10);
                                                     this.save_and_apply(window, cx);
                                                 })))
                                                 .child(stepper_value_badge(format!("{}s", self.cfg.alerts.sustained_secs), cx))
-                                                .child(Button::new("al-sec-inc").small().outline().disabled(!self.cfg.alerts.enabled).label("+").on_click(cx.listener(|this, _, window, cx| {
+                                                .child(Button::new("al-sec-inc").small().outline().disabled(!self.cfg.alerts.enabled).accessibility_label("Increase sustained CPU duration").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                     this.cfg.alerts.sustained_secs = (this.cfg.alerts.sustained_secs + 10).min(180);
                                                     this.save_and_apply(window, cx);
                                                 }))),
@@ -813,6 +829,7 @@ impl OmniStudio {
                                         "Muted while master Telemetry Toast Alerts are off."
                                     },
                                     studio_switch("al-bat-charge", self.cfg.alerts.battery_charge_alerts, cx)
+                                        .accessibility_label("Battery 80% / 20% charge alerts")
                                         .disabled(!self.cfg.alerts.enabled)
                                         .on_click(cx.listener(|this, &v, window, cx| {
                                             this.cfg.alerts.battery_charge_alerts = v;
@@ -998,16 +1015,16 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(studio_switch("lim-day", self.cfg.limits.daily.on, cx).on_click(cx.listener(|this, &v, window, cx| {
+                                    .child(studio_switch("lim-day", self.cfg.limits.daily.on, cx).accessibility_label("Enable daily traffic limit").on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.limits.daily.on = v;
                                         this.save_and_apply(window, cx);
                                     })))
-                                    .child(Button::new("lim-d-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("lim-d-dec").small().outline().accessibility_label("Decrease daily traffic limit").label("−").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.limits.daily.gb = (this.cfg.limits.daily.gb - 1.0).max(1.0);
                                         this.save_and_apply(window, cx);
                                     })))
                                     .child(stepper_value_badge(format!("{:.0} {cap_unit}", self.cfg.limits.daily.gb), cx))
-                                    .child(Button::new("lim-d-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("lim-d-inc").small().outline().accessibility_label("Increase daily traffic limit").label("+").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.limits.daily.gb += 1.0;
                                         this.save_and_apply(window, cx);
                                     })))
@@ -1021,16 +1038,16 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(studio_switch("lim-wk", self.cfg.limits.weekly.on, cx).on_click(cx.listener(|this, &v, window, cx| {
+                                    .child(studio_switch("lim-wk", self.cfg.limits.weekly.on, cx).accessibility_label("Enable weekly traffic limit").on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.limits.weekly.on = v;
                                         this.save_and_apply(window, cx);
                                     })))
-                                    .child(Button::new("lim-w-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("lim-w-dec").small().outline().accessibility_label("Decrease weekly traffic limit").label("−").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.limits.weekly.gb = (this.cfg.limits.weekly.gb - 5.0).max(5.0);
                                         this.save_and_apply(window, cx);
                                     })))
                                     .child(stepper_value_badge(format!("{:.0} {cap_unit}", self.cfg.limits.weekly.gb), cx))
-                                    .child(Button::new("lim-w-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("lim-w-inc").small().outline().accessibility_label("Increase weekly traffic limit").label("+").on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.limits.weekly.gb += 5.0;
                                         this.save_and_apply(window, cx);
                                     })))
@@ -1048,7 +1065,7 @@ impl OmniStudio {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(studio_switch("lim-mon", self.cfg.limits.monthly.on, cx).on_click(cx.listener(|this, &v, window, cx| {
+                                    .child(studio_switch("lim-mon", self.cfg.limits.monthly.on, cx).accessibility_label("Enable monthly traffic limit").on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.limits.monthly.on = v;
                                         this.save_and_apply(window, cx);
                                     })))
@@ -1056,12 +1073,12 @@ impl OmniStudio {
                                         h_flex()
                                             .gap_1()
                                             .items_center()
-                                            .child(Button::new("lim-m-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                            .child(Button::new("lim-m-dec").small().outline().accessibility_label("Decrease monthly traffic limit").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.limits.monthly.gb = (this.cfg.limits.monthly.gb - 25.0).max(5.0);
                                                 this.save_and_apply(window, cx);
                                             })))
                                             .child(stepper_value_badge(format!("{:.0} {cap_unit}", self.cfg.limits.monthly.gb), cx))
-                                            .child(Button::new("lim-m-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                            .child(Button::new("lim-m-inc").small().outline().accessibility_label("Increase monthly traffic limit").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.limits.monthly.gb += 25.0;
                                                 this.save_and_apply(window, cx);
                                             }))),
@@ -1088,6 +1105,7 @@ impl OmniStudio {
                                 "Count downloads only",
                                 "Exclude uploads when calculating quota usage.",
                                 studio_switch("lim-dl-only", self.cfg.limits.download_only, cx)
+                                    .accessibility_label("Count downloads only toward traffic quotas")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.limits.download_only = v;
                                         this.save_and_apply(window, cx);
@@ -1098,6 +1116,7 @@ impl OmniStudio {
                                 "Quota bar on pill",
                                 "Draw a subtle quota progress bar along the bottom edge of the taskbar pill.",
                                 studio_switch("lim-bar", self.cfg.limits.bar, cx)
+                                    .accessibility_label("Show quota bar on pill")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.limits.bar = v;
                                         this.save_and_apply(window, cx);
@@ -1165,6 +1184,7 @@ impl OmniStudio {
                                 "Quota threshold alerts",
                                 "Show Windows toast warnings at 80% and 100%+ of an enabled data limit.",
                                 studio_switch("lim-notify", self.cfg.limits.notify, cx)
+                                    .accessibility_label("Quota threshold alerts")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.limits.notify = v;
                                         this.save_and_apply(window, cx);
@@ -1179,12 +1199,12 @@ impl OmniStudio {
                                         h_flex()
                                             .gap_1()
                                             .items_center()
-                                            .child(Button::new("ret-dec").small().outline().label("−").on_click(cx.listener(|this, _, window, cx| {
+                                            .child(Button::new("ret-dec").small().outline().accessibility_label("Decrease detailed history retention days").label("−").on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.keep_minutes_days = this.cfg.keep_minutes_days.saturating_sub(7).max(7);
                                                 this.save_and_apply(window, cx);
                                             })))
                                             .child(stepper_value_badge(format!("{}d", self.cfg.keep_minutes_days), cx))
-                                            .child(Button::new("ret-inc").small().outline().label("+").on_click(cx.listener(|this, _, window, cx| {
+                                            .child(Button::new("ret-inc").small().outline().accessibility_label("Increase detailed history retention days").label("+").on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.keep_minutes_days = (this.cfg.keep_minutes_days + 7).min(3650);
                                                 this.save_and_apply(window, cx);
                                             }))),
@@ -1268,14 +1288,14 @@ impl OmniStudio {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(studio_switch("set-auto-update", self.cfg.auto_update, cx).on_click(cx.listener(|this, v: &bool, window, cx| {
+                                    .child(studio_switch("set-auto-update", self.cfg.auto_update, cx).accessibility_label("Check GitHub Releases automatically on launch").on_click(cx.listener(|this, v: &bool, window, cx| {
                                         this.cfg.auto_update = *v;
                                         this.save_and_apply(window, cx);
                                     })))
                                     .child(
                                         div()
                                             .w(px(190.))
-                                            .child(Input::new(&self.update_repo_input).xsmall()),
+                                            .child(Input::new(&self.update_repo_input).xsmall().aria_label("GitHub repository slug (owner/repo)")),
                                     )
                                     .into_any_element(),
                                 Some(hairline.opacity(0.6)),
@@ -1325,7 +1345,7 @@ impl OmniStudio {
                                                 .flex_wrap()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .child(studio_switch("set-auto-backup", self.cfg.maintenance.auto_backup_enabled, cx).on_click(cx.listener(|this, v: &bool, window, cx| {
+                                                .child(studio_switch("set-auto-backup", self.cfg.maintenance.auto_backup_enabled, cx).accessibility_label("Enable scheduled automatic SQLite backups").on_click(cx.listener(|this, v: &bool, window, cx| {
                                                     this.cfg.maintenance.auto_backup_enabled = *v;
                                                     this.save_and_apply(window, cx);
                                                 })))
@@ -1392,7 +1412,7 @@ impl OmniStudio {
                                                 .flex_wrap()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .child(studio_switch("set-auto-export", self.cfg.maintenance.auto_export_enabled, cx).on_click(cx.listener(|this, v: &bool, window, cx| {
+                                                .child(studio_switch("set-auto-export", self.cfg.maintenance.auto_export_enabled, cx).accessibility_label("Enable scheduled CSV and JSON exports").on_click(cx.listener(|this, v: &bool, window, cx| {
                                                     this.cfg.maintenance.auto_export_enabled = *v;
                                                     this.save_and_apply(window, cx);
                                                 })))
@@ -1786,6 +1806,7 @@ impl OmniStudio {
                                 "Count fullscreen & media playback while idle",
                                 "Keep counting active time when watching fullscreen video or active audio streams without mouse input",
                                 studio_switch("set-wb-media", self.cfg.wellbeing.count_media_while_idle, cx)
+                                    .accessibility_label("Count fullscreen and media playback while idle")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.count_media_while_idle = v;
                                         this.save_and_apply(window, cx);
@@ -1798,6 +1819,7 @@ impl OmniStudio {
                                 "Track background, split-screen & minimized states",
                                 "Detect side-by-side visible windows, active background audio/downloads/builds, and minimized taskbar apps",
                                 studio_switch("set-wb-bg-states", self.cfg.wellbeing.track_background_states, cx)
+                                    .accessibility_label("Track background, split-screen, and minimized states")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.track_background_states = v;
                                         this.save_and_apply(window, cx);
@@ -1810,6 +1832,7 @@ impl OmniStudio {
                                 "Hide transient Windows shell overlays",
                                 "Filter SearchHost, ShellHost, LockApp, StartMenu and installer .tmp windows from Screen Time",
                                 studio_switch("set-wb-filter-os", self.cfg.wellbeing.ignore_os_shell_overlays, cx)
+                                    .accessibility_label("Hide transient Windows shell overlays")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.ignore_os_shell_overlays = v;
                                         this.save_and_apply(window, cx);
@@ -1822,6 +1845,7 @@ impl OmniStudio {
                                 "Exclude OmniMeter from Screen Time",
                                 "Prevent time spent viewing OmniMeter Studio itself from skewing your Top Apps and Categories",
                                 studio_switch("set-wb-exclude-self", self.cfg.wellbeing.exclude_self_app, cx)
+                                    .accessibility_label("Exclude OmniMeter from Screen Time")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.exclude_self_app = v;
                                         this.save_and_apply(window, cx);
@@ -1834,6 +1858,7 @@ impl OmniStudio {
                                 "Smart site-aware category attribution",
                                 "Attribute browser time by website category (e.g. YouTube to Video & Streaming, GitHub to Code & Dev, Gemini to AI & Research, X to Social Media)",
                                 studio_switch("set-wb-smart-cat", self.cfg.wellbeing.smart_context_categories, cx)
+                                    .accessibility_label("Smart site-aware category attribution")
                                     .on_click(cx.listener(|this, &v, window, cx| {
                                         this.cfg.wellbeing.smart_context_categories = v;
                                         this.save_and_apply(window, cx);

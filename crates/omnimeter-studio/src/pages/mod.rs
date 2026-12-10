@@ -48,6 +48,133 @@ pub(super) fn studio_switch(id: impl Into<ElementId>, checked: bool, cx: &App) -
         .color(switch_active_color(cx))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SegSize {
+    XSmall,
+    Small,
+    Medium,
+}
+
+pub(crate) fn text_scale(cx: &App) -> f32 {
+    (f32::from(cx.theme().font_size) / 16.0).clamp(1.0, 2.25)
+}
+
+pub(crate) fn eff_viewport_w(vw: f32, cx: &App) -> f32 {
+    vw / text_scale(cx)
+}
+
+pub(crate) fn page_shortcut_label(pg: omnimeter_ipc::shm::StudioPage) -> &'static str {
+    use omnimeter_ipc::shm::StudioPage;
+    match pg {
+        StudioPage::Overview => "Ctrl+1",
+        StudioPage::Activity => "Ctrl+2",
+        StudioPage::Hardware => "Ctrl+3",
+        StudioPage::History => "Ctrl+4",
+        StudioPage::Diagnostics => "Ctrl+5",
+        StudioPage::Designer => "Ctrl+6",
+        StudioPage::Settings => "Ctrl+7",
+        StudioPage::ScreenTime => "Ctrl+8",
+    }
+}
+
+pub(super) fn segmented_tabs<I, S>(
+    id: &'static str,
+    selected_index: usize,
+    size: SegSize,
+    labels: I,
+    on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui_kit::AnyElement
+where
+    I: IntoIterator<Item = S>,
+    S: Into<gpui_kit::SharedString>,
+{
+    use gpui_kit::component::Sizable as _;
+    let labels: Vec<gpui_kit::SharedString> = labels.into_iter().map(Into::into).collect();
+    if text_scale(cx) < 1.35 {
+        let mut bar = gpui_kit::component::tab::TabBar::new(id)
+            .segmented()
+            .map(|t| match size {
+                SegSize::XSmall => t.xsmall(),
+                SegSize::Small => t.small(),
+                SegSize::Medium => t,
+            })
+            .selected_index(selected_index)
+            .on_click(on_select);
+        for lbl in labels {
+            bar = bar.child(gpui_kit::component::tab::Tab::new().label(lbl));
+        }
+        return bar.into_any_element();
+    }
+    let focus_ring = cx.theme().ring;
+    let on_select = std::rc::Rc::new(on_select);
+    h_flex()
+        .id(gpui_kit::SharedString::from(format!("{id}-list")))
+        .role(gpui_kit::Role::TabList)
+        .flex_wrap()
+        .gap_1()
+        .p(px(2.))
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .children(labels.into_iter().enumerate().map(move |(ix, lbl)| {
+            let active = ix == selected_index;
+            let cb = on_select.clone();
+            let hover_bg = if active {
+                cx.theme().primary.opacity(0.20)
+            } else {
+                cx.theme().secondary_hover
+            };
+            div()
+                .id((id, ix))
+                .role(gpui_kit::Role::Tab)
+                .aria_label(lbl.clone())
+                .aria_selected(active)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_color(focus_ring))
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(if active {
+                    cx.theme().primary.opacity(0.55)
+                } else {
+                    gpui_kit::Hsla::transparent_black()
+                })
+                .bg(if active {
+                    cx.theme().primary.opacity(0.14)
+                } else {
+                    gpui_kit::Hsla::transparent_black()
+                })
+                .hover(move |s| s.bg(hover_bg))
+                .on_key_down({
+                    let cb = cb.clone();
+                    move |ev: &gpui_kit::KeyDownEvent, window, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cb(&ix, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                })
+                .on_click(move |_, window, cx| cb(&ix, window, cx))
+                .child(
+                    div()
+                        .map(|d| match size {
+                            SegSize::XSmall => d.text_xs(),
+                            SegSize::Small | SegSize::Medium => d.text_sm(),
+                        })
+                        .when(active, |d| d.font_semibold().text_color(cx.theme().foreground))
+                        .when(!active, |d| d.font_medium().text_color(cx.theme().muted_foreground))
+                        .whitespace_nowrap()
+                        .child(lbl),
+                )
+        }))
+        .into_any_element()
+}
+
 pub(super) fn stepper_value_badge(text: impl Into<String>, cx: &App) -> Div {
     div()
         .min_w(px(54.))
@@ -60,8 +187,7 @@ pub(super) fn stepper_value_badge(text: impl Into<String>, cx: &App) -> Div {
         .border_color(cx.theme().border.opacity(0.75))
         .bg(cx.theme().muted)
         .text_right()
-        .text_size(px(12.))
-        .line_height(px(16.))
+        .text_xs()
         .font_features(tabular_nums())
         .font_semibold()
         .text_color(cx.theme().foreground)
@@ -121,16 +247,14 @@ pub(super) fn settings_row_for(
         .gap_0p5()
         .child(
             div()
-                .text_size(px(14.))
-                .line_height(px(20.))
+                .text_sm()
                 .font_medium()
                 .text_color(cx.theme().foreground)
                 .child(title.to_string()),
         )
         .child(
             div()
-                .text_size(px(12.))
-                .line_height(px(16.))
+                .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(desc.to_string()),
         );
@@ -324,8 +448,7 @@ pub(crate) fn info_popover(
         .content(move |_, _, cx| {
             div()
                 .max_w(px(268.))
-                .text_size(px(12.))
-                .line_height(px(18.))
+                .text_xs()
                 .text_color(cx.theme().popover_foreground)
                 .child(body.clone())
         })
@@ -350,8 +473,7 @@ pub(crate) fn kv_row(
         .when_some(hairline, |r, c| r.border_b_1().border_color(c))
         .child(
             div()
-                .text_size(px(12.))
-                .line_height(px(18.))
+                .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .flex_shrink_0()
                 .child(label.to_string()),
@@ -518,5 +640,19 @@ mod tests {
         let cjk = "C:\\ユーザー\\文档\\長いファイル名.exe";
         let shortened = truncate_middle(cjk, 15);
         assert!(shortened.chars().count() == 15 && shortened.contains('…'));
+    }
+
+    #[test]
+    fn page_shortcut_labels_match_switch_tab_order() {
+        use super::page_shortcut_label;
+        use omnimeter_ipc::shm::StudioPage;
+        assert_eq!(page_shortcut_label(StudioPage::Overview), "Ctrl+1");
+        assert_eq!(page_shortcut_label(StudioPage::Activity), "Ctrl+2");
+        assert_eq!(page_shortcut_label(StudioPage::Hardware), "Ctrl+3");
+        assert_eq!(page_shortcut_label(StudioPage::History), "Ctrl+4");
+        assert_eq!(page_shortcut_label(StudioPage::Diagnostics), "Ctrl+5");
+        assert_eq!(page_shortcut_label(StudioPage::Designer), "Ctrl+6");
+        assert_eq!(page_shortcut_label(StudioPage::Settings), "Ctrl+7");
+        assert_eq!(page_shortcut_label(StudioPage::ScreenTime), "Ctrl+8");
     }
 }

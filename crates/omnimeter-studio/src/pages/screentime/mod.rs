@@ -1,8 +1,8 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
 use crate::pages::{
-    archive_heading, category_color, chart_readout_slot, info_popover, pick_save_csv_path,
-    pick_save_json_path, step_chart_focus,
+    archive_heading, category_color, chart_readout_slot, eff_viewport_w, info_popover,
+    pick_save_csv_path, pick_save_json_path, segmented_tabs, step_chart_focus, SegSize,
 };
 use crate::{
     hairline_panel, meta_chip, page_header_for, page_spacing, HistScale, OmniStudio,
@@ -13,13 +13,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, Anchor, AnyElement, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Styled,
+    ParentElement, Role, Styled,
 };
 use omnimeter_core::config::{self, AppCategory};
 use omnimeter_core::format;
@@ -245,29 +244,26 @@ impl OmniStudio {
                     .items_center()
                     .flex_wrap()
                     .gap_1p5()
-                    .child(
-                        TabBar::new("st-scale")
-                            .segmented()
-                            .small()
-                            .selected_index(scale_ix)
-                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                                if let Some(&(s, _)) = scales.get(*ix) {
-                                    this.st_scale = s;
-                                    this.st_selected_app = None;
-                                    this.scroll.reset();
-                                    this.st_pinned_hour = None;
-                                    this.st_hour_apps.clear();
-                                    this.st_hour_contexts.clear();
-                                    this.st_apps_scroll.reset();
-                                    this.reload_screentime_async(cx);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(Tab::new().label("Day"))
-                            .child(Tab::new().label("Month"))
-                            .child(Tab::new().label("Year"))
-                            .child(Tab::new().label("All")),
-                    )
+                    .child(segmented_tabs(
+                        "st-scale",
+                        scale_ix,
+                        SegSize::Small,
+                        ["Day", "Month", "Year", "All"],
+                        cx.listener(move |this, ix: &usize, _, cx| {
+                            if let Some(&(s, _)) = scales.get(*ix) {
+                                this.st_scale = s;
+                                this.st_selected_app = None;
+                                this.scroll.reset();
+                                this.st_pinned_hour = None;
+                                this.st_hour_apps.clear();
+                                this.st_hour_contexts.clear();
+                                this.st_apps_scroll.reset();
+                                this.reload_screentime_async(cx);
+                                cx.notify();
+                            }
+                        }),
+                        cx,
+                    ))
                     .child({
                         let b = Button::new("st-rules-toggle")
                             .small()
@@ -1158,19 +1154,18 @@ impl OmniStudio {
                             .flex_wrap()
                             .gap_2()
                             .items_center()
-                            .child(
-                                TabBar::new("st-apps-mode")
-                                    .segmented()
-                                    .xsmall()
-                                    .selected_index(self.st_apps_tab)
-                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                        this.st_apps_tab = (*ix).min(1);
-                                        this.st_apps_scroll.reset();
-                                        cx.notify();
-                                    }))
-                                    .child(Tab::new().label("Top Apps"))
-                                    .child(Tab::new().label("Sites & Workspaces"))
-                            )
+                            .child(segmented_tabs(
+                                "st-apps-mode",
+                                self.st_apps_tab,
+                                SegSize::XSmall,
+                                ["Top Apps", "Sites & Workspaces"],
+                                cx.listener(|this, ix: &usize, _, cx| {
+                                    this.st_apps_tab = (*ix).min(1);
+                                    this.st_apps_scroll.reset();
+                                    cx.notify();
+                                }),
+                                cx,
+                            ))
                             .when_some(self.st_category_filter, |row, cat| {
                                 row.child(meta_chip(cat.label(), Some(category_color(cat, is_dark)), cx))
                             })
@@ -1210,22 +1205,18 @@ impl OmniStudio {
                                 .items_center()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(
-                                    TabBar::new("st-app-state-filter")
-                                        .segmented()
-                                        .xsmall()
-                                        .selected_index(self.st_state_filter.min(4))
-                                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                            this.st_state_filter = (*ix).min(4);
-                                            this.st_apps_scroll.reset();
-                                            cx.notify();
-                                        }))
-                                        .child(Tab::new().label("All apps"))
-                                        .child(Tab::new().label("Focused"))
-                                        .child(Tab::new().label("Background"))
-                                        .child(Tab::new().label("Minimized"))
-                                        .child(Tab::new().label("Visible split")),
-                                )
+                                .child(segmented_tabs(
+                                    "st-app-state-filter",
+                                    self.st_state_filter.min(4),
+                                    SegSize::XSmall,
+                                    ["All apps", "Focused", "Background", "Minimized", "Visible split"],
+                                    cx.listener(|this, ix: &usize, _, cx| {
+                                        this.st_state_filter = (*ix).min(4);
+                                        this.st_apps_scroll.reset();
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                ))
                                 .when(self.st_state_filter == 0, |row| {
                                     row.child(
                                         h_flex()
@@ -1309,7 +1300,7 @@ impl OmniStudio {
                                 if a.minimized_secs > 0 && self.st_state_filter != 3 {
                                     sub_bits.push(format!("{} minimized", format::duration_compact(a.minimized_secs)));
                                 }
-                                if net_tot > 0 && vw >= 620.0 {
+                                if net_tot > 0 && eff_viewport_w(vw, cx) >= 620.0 {
                                     sub_bits.push(format!("Net {}", format::bytes_with_unit(net_tot, dec)));
                                 }
                                 let sub_str = std::iter::once(cat.label()).chain(sub_bits.iter().map(String::as_str)).collect::<Vec<_>>().join(" · ");
@@ -1417,6 +1408,7 @@ impl OmniStudio {
                                                             .xsmall()
                                                             .ghost()
                                                             .icon(IconName::ArrowUpRight)
+                                                            .accessibility_label(format!("Inspect {} in Apps & Processes", display_name))
                                                             .tooltip(format!("Inspect {} in Apps & Processes", display_name))
                                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                                 cx.stop_propagation();
@@ -1608,43 +1600,46 @@ impl OmniStudio {
                 hairline_panel(cx)
                     .w_full()
                     .overflow_hidden()
-                    .child(if vw >= 880.0 {
-                        h_flex()
-                            .w_full()
-                            .items_stretch()
-                            .child(stat_active.border_r_1().border_color(hairline))
-                            .child(stat_fg.border_r_1().border_color(hairline))
-                            .child(stat_focus.border_r_1().border_color(hairline))
-                            .child(stat_wellness)
-                            .into_any_element()
-                    } else if vw >= 540.0 {
-                        v_flex()
-                            .w_full()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_stretch()
-                                    .border_b_1()
-                                    .border_color(hairline)
-                                    .child(stat_active.border_r_1().border_color(hairline))
-                                    .child(stat_fg),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_stretch()
-                                    .child(stat_focus.border_r_1().border_color(hairline))
-                                    .child(stat_wellness),
-                            )
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .w_full()
-                            .child(stat_active.border_b_1().border_color(hairline))
-                            .child(stat_fg.border_b_1().border_color(hairline))
-                            .child(stat_focus.border_b_1().border_color(hairline))
-                            .child(stat_wellness)
-                            .into_any_element()
+                    .child({
+                        let kpi_vw = eff_viewport_w(vw, cx);
+                        if kpi_vw >= 880.0 {
+                            h_flex()
+                                .w_full()
+                                .items_stretch()
+                                .child(stat_active.border_r_1().border_color(hairline))
+                                .child(stat_fg.border_r_1().border_color(hairline))
+                                .child(stat_focus.border_r_1().border_color(hairline))
+                                .child(stat_wellness)
+                                .into_any_element()
+                        } else if kpi_vw >= 540.0 {
+                            v_flex()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_stretch()
+                                        .border_b_1()
+                                        .border_color(hairline)
+                                        .child(stat_active.border_r_1().border_color(hairline))
+                                        .child(stat_fg),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_stretch()
+                                        .child(stat_focus.border_r_1().border_color(hairline))
+                                        .child(stat_wellness),
+                                )
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .w_full()
+                                .child(stat_active.border_b_1().border_color(hairline))
+                                .child(stat_fg.border_b_1().border_color(hairline))
+                                .child(stat_focus.border_b_1().border_color(hairline))
+                                .child(stat_wellness)
+                                .into_any_element()
+                        }
                     }),
             )
             .when(is_today || focus_active, |page| page.child(focus_card))
@@ -1726,9 +1721,10 @@ impl OmniStudio {
                                                 format::duration_compact(u64::from(win.session_secs)),
                                             ));
                                         }
-                                        let tile_w = if vw >= 920.0 {
+                                        let tile_eff_vw = eff_viewport_w(vw, cx);
+                                        let tile_w = if tile_eff_vw >= 920.0 {
                                             px(236.)
-                                        } else if vw >= 580.0 {
+                                        } else if tile_eff_vw >= 580.0 {
                                             px(210.)
                                         } else {
                                             px(180.)
@@ -1832,19 +1828,17 @@ impl OmniStudio {
                                             })))
                                     }),
                             )
-                            .child(
-                                TabBar::new("st-chart-mode")
-                                    .segmented()
-                                    .xsmall()
-                                    .selected_index(self.st_chart_mode.min(2))
-                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                        this.st_chart_mode = (*ix).min(2);
-                                        cx.notify();
-                                    }))
-                                    .child(Tab::new().label("Background Work"))
-                                    .child(Tab::new().label("Visible Split"))
-                                    .child(Tab::new().label("AC vs Battery")),
-                            ),
+                            .child(segmented_tabs(
+                                "st-chart-mode",
+                                self.st_chart_mode.min(2),
+                                SegSize::XSmall,
+                                ["Background Work", "Visible Split", "AC vs Battery"],
+                                cx.listener(|this, ix: &usize, _, cx| {
+                                    this.st_chart_mode = (*ix).min(2);
+                                    cx.notify();
+                                }),
+                                cx,
+                            )),
                     )
                     .when(chart_focus_mode, |panel| {
                         panel.child(
@@ -1937,6 +1931,8 @@ impl OmniStudio {
                             .child(
                                 div()
                                     .id("st-chart-hit")
+                                    .role(Role::Image)
+                                    .aria_label("Screen time activity chart. Use Left and Right arrow keys to inspect buckets, Enter to filter.")
                                     .focusable()
                                     .tab_stop(true)
                                     .rounded_md()
@@ -2017,9 +2013,10 @@ impl OmniStudio {
             });
 
         // Lower Stage: Categories (left) & Top Apps / Sites (right), plus full-width Calendar below in Month view
+        let eff_vw = eff_viewport_w(vw, cx);
         let cal_card = if self.st_scale == HistScale::Month {
-            let compact_cal = vw < 720.0;
-            let dense_cal = vw < 480.0;
+            let compact_cal = eff_vw < 720.0;
+            let dense_cal = eff_vw < 480.0;
             Some(
                 hairline_panel(cx)
                     .w_full()
@@ -2092,7 +2089,10 @@ impl OmniStudio {
                                     .id(("st-cal-day", day as usize))
                                     .when(is_future, |d| d.opacity(0.4))
                                     .when(!is_future, |d| {
-                                        d.cursor_pointer()
+                                        let tip_aria = tip_lbl.clone();
+                                        d.role(Role::Button)
+                                            .when(!tip_aria.is_empty(), |el| el.aria_label(tip_aria))
+                                            .cursor_pointer()
                                             .focusable()
                                             .tab_stop(true)
                                             .focus_visible(move |s| s.border_color(ring))
@@ -2197,7 +2197,7 @@ impl OmniStudio {
             );
         }
 
-        if vw >= super::ARCHIVE_SPLIT_MIN_WIDTH {
+        if eff_vw >= super::ARCHIVE_SPLIT_MIN_WIDTH {
             root = root.child(
                 h_flex()
                     .w_full()

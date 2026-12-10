@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, App, Context, Div, ElementId, Hsla, ParentElement, Pixels, Stateful, Styled};
+use gpui_kit::{div, px, rems, App, Context, Div, ElementId, Hsla, ParentElement, Pixels, Role, Stateful, Styled};
 
 pub(crate) const STUDIO_CONTENT_MAX: f32 = 1100.0;
 
@@ -13,8 +13,9 @@ pub(crate) fn page_spacing(width: f32) -> (Pixels, Pixels) {
     (px((16.0 + 16.0 * scale).round()), px((14.0 + 10.0 * scale).round()))
 }
 
-pub(crate) fn studio_sidebar_width(expansion: f32) -> f32 {
-    64.0 + (216.0 - 64.0) * expansion
+pub(crate) fn studio_sidebar_width(expansion: f32, text_scale: f32) -> f32 {
+    let expanded_w = 216.0 * text_scale.clamp(1.0, 1.48);
+    64.0 + (expanded_w - 64.0) * expansion
 }
 
 pub(crate) fn accent_icon(icon: IconName, accent: Hsla, size: f32) -> Div {
@@ -41,9 +42,9 @@ pub(crate) fn page_header_for(
     right: gpui_kit::AnyElement,
     cx: &App,
 ) -> Div {
-    let compact = vw < pages::COMPACT_PAGE_MAX_WIDTH;
-    let title_sz = if compact { px(22.) } else { px(26.) };
-    let title_lh = if compact { px(28.) } else { px(32.) };
+    let compact = pages::eff_viewport_w(vw, cx) < pages::COMPACT_PAGE_MAX_WIDTH;
+    let title_sz = if compact { rems(1.375) } else { rems(1.625) };
+    let title_lh = if compact { rems(1.75) } else { rems(2.0) };
     let icon_sz = if compact { 36.0 } else { 44.0 };
     h_flex()
         .w_full()
@@ -59,7 +60,7 @@ pub(crate) fn page_header_for(
                 .child(accent_icon(icon, cx.theme().primary, icon_sz))
                 .child(v_flex().gap_0p5().min_w_0()
                     .child(div().text_size(title_sz).line_height(title_lh).font_semibold().text_color(cx.theme().foreground).child(title.into()))
-                    .child(div().text_size(px(14.)).line_height(px(20.)).text_color(cx.theme().muted_foreground).child(description.to_string()))),
+                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(description.to_string()))),
         )
         .child(right)
 }
@@ -82,6 +83,7 @@ pub(crate) fn interactive_card(id: impl Into<ElementId>, active: bool, cx: &App)
     let focus_ring = cx.theme().ring;
     div()
         .id(id)
+        .role(Role::Button)
         .focusable()
         .tab_stop(true)
         .focus_visible(move |s| s.border_2().border_color(focus_ring))
@@ -154,14 +156,14 @@ impl OmniStudio {
             )
             .child(
                 div()
-                    .text_size(px(26.))
-                    .line_height(px(32.))
+                    .text_size(rems(1.625))
+                    .line_height(rems(2.0))
                     .font_features(tabular_nums())
                     .font_semibold()
                     .text_color(cx.theme().foreground)
                     .child(primary),
             )
-            .child(div().text_size(px(12.)).line_height(px(16.)).text_color(cx.theme().muted_foreground).child(sub))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(sub))
     }
 
     #[allow(clippy::too_many_arguments)]

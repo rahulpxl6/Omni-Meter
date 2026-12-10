@@ -26,7 +26,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     canvas, div, px, size, App, Bounds, Context,
     Entity, Focusable, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels, Point,
-    Render, ScrollEvent, Styled, Window, WindowBounds, WindowVisibility,
+    Render, Role, ScrollEvent, Styled, Window, WindowBounds, WindowVisibility,
 };
 use omnimeter_core::config::{self};
 use omnimeter_core::format;
@@ -998,7 +998,9 @@ impl Render for OmniStudio {
             window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
         }
         let compact_sidebar = self.sidebar_collapsed;
-        let content_width = (vw - studio_sidebar_width(self.sidebar_t)).min(STUDIO_CONTENT_MAX);
+        let text_scale = pages::text_scale(cx);
+        let content_width =
+            (vw - studio_sidebar_width(self.sidebar_t, text_scale)).min(STUDIO_CONTENT_MAX);
         if self.page == StudioPage::Activity && !self.sidebar_animating {
             let (pad, _) = page_spacing(content_width);
             let table_inner_w = (content_width - f32::from(pad) * 2.0 - 18.0).max(520.0);
@@ -1276,7 +1278,7 @@ impl Render for OmniStudio {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(12.))
                                         .font_medium()
                                         .text_color(cx.theme().muted_foreground)
                                         .truncate()
@@ -1417,7 +1419,15 @@ impl Render for OmniStudio {
                                     bar = bar.child(
                                         h_flex()
                                             .id("hdr-screen-pill")
-                                            .h(px(22.))
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible({
+                                                let ring = cx.theme().ring;
+                                                move |s| s.border_color(ring)
+                                            })
+                                            .aria_label(format!("{screen_lbl}. Open Screen Time"))
+                                            .min_h(px(22.))
                                             .px_2()
                                             .items_center()
                                             .rounded_md()
@@ -1430,6 +1440,13 @@ impl Render for OmniStudio {
                                                 Tooltip::new("Today's active Screen Time & Focus · Click for Screen Time")
                                                     .build(window, cx)
                                             })
+                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                    this.navigate_to_page(StudioPage::ScreenTime, cx);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.navigate_to_page(StudioPage::ScreenTime, cx);
                                                 cx.notify();
@@ -1449,9 +1466,12 @@ impl Render for OmniStudio {
                             .child(
                                 Button::new("hdr-hud")
                                     .outline()
-                                    .small()
+                                    .map(|b| if text_scale >= 1.25 { b.xsmall() } else { b.small() })
                                     .icon(IconName::Search)
-                                    .when(vw >= 540.0, |b| b.child(Kbd::new(Keystroke::parse("ctrl-k").unwrap())))
+                                    .accessibility_label("Open Command Palette (Ctrl+K)")
+                                    .when(vw >= 540.0 * text_scale.clamp(1.0, 1.5), |b| {
+                                        b.child(Kbd::new(Keystroke::parse("ctrl-k").unwrap()))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_palette(cx))),
                             ),
                     ),
@@ -1464,7 +1484,7 @@ impl Render for OmniStudio {
                     .overflow_hidden()
                     .child({
                         let t = self.sidebar_t;
-                        let sidebar_w = studio_sidebar_width(t);
+                        let sidebar_w = studio_sidebar_width(t, text_scale);
                         let label_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
                         let collapsed_pill_alpha = (1.0 - t * 1.35).clamp(0.0, 1.0);
                         let show_labels = t > 0.16;
@@ -1481,8 +1501,8 @@ impl Render for OmniStudio {
                         let compact_h = nav_budget < 420.0;
                         let tight_h = nav_budget < 365.0;
                         let compact_footer = vh < 600.0;
-                        let nav_item_h = if tight_h { 31.0 } else if compact_h { 35.0 } else { 40.0 };
-                        let nav_hdr_h = if tight_h { 16.0 } else if compact_h { 18.0 } else { 24.0 };
+                        let nav_item_h = (if tight_h { 31.0 } else if compact_h { 35.0 } else { 40.0 }) * text_scale.clamp(1.0, 1.38);
+                        let nav_hdr_h = (if tight_h { 16.0 } else if compact_h { 18.0 } else { 24.0 }) * text_scale.clamp(1.0, 1.25);
                         let nav_gap = if tight_h { 2.0 } else if compact_h { 3.0 } else { 4.0 };
                         let nav_py = if tight_h { 6.0 } else if compact_h { 8.0 } else { 10.0 };
                         let nav_div_py = if tight_h { 3.0 } else if compact_h { 4.0 } else { 7.0 };
@@ -1552,6 +1572,10 @@ impl Render for OmniStudio {
                                     };
                                     h_flex()
                                         .id(("omni-nav-item", pg as usize))
+                                        .role(Role::TreeItem)
+                                        .aria_label(label)
+                                        .aria_selected(active)
+                                        .aria_keyshortcuts(pages::page_shortcut_label(pg))
                                         .focusable()
                                         .tab_stop(true)
                                         .focus_visible({
@@ -1718,6 +1742,18 @@ impl Render for OmniStudio {
                                 let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
                                 div()
                                     .id("rail-status-orb")
+                                    .role(Role::Button)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible({
+                                        let ring = cx.theme().ring;
+                                        move |s| s.border_color(ring)
+                                    })
+                                    .aria_label(if fresh {
+                                        "Telemetry live. Open Network & Ping"
+                                    } else {
+                                        "Telemetry in standby. Open Network & Ping"
+                                    })
                                     .opacity(((0.72 - t) / 0.22).clamp(0.0, 1.0))
                                     .flex_shrink_0()
                                     .mt(px(2.))
@@ -1735,6 +1771,13 @@ impl Render for OmniStudio {
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(if fresh { "Live Sync · Click for Network & Ping" } else { "Standby · Click for Network & Ping" }).build(window, cx)
                                     })
+                                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                            this.navigate_to_page(StudioPage::Diagnostics, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.navigate_to_page(StudioPage::Diagnostics, cx);
                                         cx.notify();
@@ -1776,6 +1819,18 @@ impl Render for OmniStudio {
                                     .child(
                                         h_flex()
                                             .id("rail-diag-btn")
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible({
+                                                let ring = cx.theme().ring;
+                                                move |s| s.border_1().border_color(ring)
+                                            })
+                                            .aria_label(if fresh {
+                                                "Live telemetry. Open Network & Ping"
+                                            } else {
+                                                "Standby. Open Network & Ping"
+                                            })
                                             .cursor_pointer()
                                             .rounded_md()
                                             .px_1()
@@ -1787,6 +1842,13 @@ impl Render for OmniStudio {
                                             .tooltip(|window, cx| {
                                                 Tooltip::new("Open Network & Ping").build(window, cx)
                                             })
+                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                    this.navigate_to_page(StudioPage::Diagnostics, cx);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.navigate_to_page(StudioPage::Diagnostics, cx);
                                                 cx.notify();
@@ -1867,6 +1929,14 @@ impl Render for OmniStudio {
                                     .child(
                                         h_flex()
                                             .id("rail-hist-btn")
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible({
+                                                let ring = cx.theme().ring;
+                                                move |s| s.border_1().border_color(ring)
+                                            })
+                                            .aria_label("Open Usage History")
                                             .cursor_pointer()
                                             .rounded_md()
                                             .px_1()
@@ -1878,6 +1948,13 @@ impl Render for OmniStudio {
                                             .tooltip(|window, cx| {
                                                 Tooltip::new("Open Usage History").build(window, cx)
                                             })
+                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                    this.navigate_to_page(StudioPage::History, cx);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.navigate_to_page(StudioPage::History, cx);
                                                 cx.notify();
@@ -2080,9 +2157,14 @@ impl Render for OmniStudio {
                 let accent_col = if is_error { cx.theme().red } else { cx.theme().green };
                 let badge_icon = if is_error { IconName::TriangleAlert } else { IconName::Check };
                 this.child(
-                    div().h(px(40.0 * self.toast_reveal)).flex_shrink_0().overflow_hidden()
+                    div()
+                        .when(self.toast_reveal < 0.99, |d| d.h(px(40.0 * self.toast_reveal)))
+                        .when(self.toast_reveal >= 0.99, |d| d.min_h(px(40.0)))
+                        .flex_shrink_0()
+                        .overflow_hidden()
                     .child(h_flex()
-                        .h(px(40.0))
+                        .min_h(px(40.0))
+                        .py_1p5()
                         .opacity(self.toast_reveal)
                         .px_4()
                         .gap_3()

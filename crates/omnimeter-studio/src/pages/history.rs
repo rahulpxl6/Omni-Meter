@@ -1,8 +1,8 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
 use crate::pages::{
-    archive_heading, category_color, chart_readout_slot, pick_save_csv_path,
-    pick_save_json_path, step_chart_focus,
+    archive_heading, category_color, chart_readout_slot, eff_viewport_w, pick_save_csv_path,
+    pick_save_json_path, segmented_tabs, step_chart_focus, SegSize,
 };
 use crate::{
     hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, HistScale,
@@ -12,13 +12,12 @@ use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, Anchor, AnyElement, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Styled,
+    ParentElement, Role, Styled,
 };
 use omnimeter_core::config::{self, AppCategory};
 use omnimeter_core::format;
@@ -427,28 +426,25 @@ impl OmniStudio {
                             })),
                     ),
             )
-            .child(
-                TabBar::new("hist-scale")
-                    .segmented()
-                    .small()
-                    .selected_index(scale_ix)
-                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                        if let Some(&(s, _)) = scales.get(*ix) {
-                            this.hist_scale = s;
-                            this.hist_selected_app = None;
-                            this.scroll.reset();
-                            this.hist_pinned_hour = None;
-                            this.hist_hour_apps.clear();
-                            this.hist_apps_scroll.reset();
-                            this.reload_history_async(cx);
-                            cx.notify();
-                        }
-                    }))
-                    .child(Tab::new().label("Day"))
-                    .child(Tab::new().label("Month"))
-                    .child(Tab::new().label("Year"))
-                    .child(Tab::new().label("All")),
-            );
+            .child(segmented_tabs(
+                "hist-scale",
+                scale_ix,
+                SegSize::Small,
+                ["Day", "Month", "Year", "All"],
+                cx.listener(move |this, ix: &usize, _, cx| {
+                    if let Some(&(s, _)) = scales.get(*ix) {
+                        this.hist_scale = s;
+                        this.hist_selected_app = None;
+                        this.scroll.reset();
+                        this.hist_pinned_hour = None;
+                        this.hist_hour_apps.clear();
+                        this.hist_apps_scroll.reset();
+                        this.reload_history_async(cx);
+                        cx.notify();
+                    }
+                }),
+                cx,
+            ));
         div()
             .w_full()
             .flex_shrink_0()
@@ -760,7 +756,7 @@ impl OmniStudio {
                 hairline_panel(cx)
                     .w_full()
                     .overflow_hidden()
-                    .child(if vw >= 760.0 {
+                    .child(if eff_viewport_w(vw, cx) >= 760.0 {
                         h_flex()
                             .w_full()
                             .child(dl_stat.border_r_1().border_color(hairline))
@@ -837,25 +833,22 @@ impl OmniStudio {
                                     }),
                             )
                             .child(
-                                div().flex_shrink_0().child(
-                                    TabBar::new("hist-metric")
-                                        .segmented()
-                                        .xsmall()
-                                        .selected_index(metric_ix)
-                                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                            this.hist_metric = match *ix {
-                                                1 => HistoryMetric::ComputePeak,
-                                                2 => HistoryMetric::MaxTemp,
-                                                3 => HistoryMetric::PeakSpeed,
-                                                _ => HistoryMetric::Network,
-                                            };
-                                            cx.notify();
-                                        }))
-                                        .child(Tab::new().label("Traffic"))
-                                        .child(Tab::new().label("Compute"))
-                                        .child(Tab::new().label("Temp"))
-                                        .child(Tab::new().label("Peak Speed")),
-                                ),
+                                div().flex_shrink_0().child(segmented_tabs(
+                                    "hist-metric",
+                                    metric_ix,
+                                    SegSize::XSmall,
+                                    ["Traffic", "Compute", "Temp", "Peak Speed"],
+                                    cx.listener(|this, ix: &usize, _, cx| {
+                                        this.hist_metric = match *ix {
+                                            1 => HistoryMetric::ComputePeak,
+                                            2 => HistoryMetric::MaxTemp,
+                                            3 => HistoryMetric::PeakSpeed,
+                                            _ => HistoryMetric::Network,
+                                        };
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                )),
                             ),
                     )
                     .child(if bars.is_empty() || (active_buckets == 0 && self.hist_scale != HistScale::Month) {
@@ -916,6 +909,8 @@ impl OmniStudio {
                             .child(
                                 div()
                                     .id("hist-chart-hit")
+                                    .role(Role::Image)
+                                    .aria_label("Usage history chart. Use Left and Right arrow keys to inspect buckets, Enter to select.")
                                     .focusable()
                                     .tab_stop(true)
                                     .rounded_md()
@@ -1042,8 +1037,9 @@ impl OmniStudio {
                 .max(merged_entries.iter().map(|e| e.row.total()).sum())
         };
         let tab_ix = self.hist_apps_tab.min(1);
-        let compact_cal = vw < 720.0;
-        let dense_cal = vw < 480.0;
+        let eff_vw = eff_viewport_w(vw, cx);
+        let compact_cal = eff_vw < 720.0;
+        let dense_cal = eff_vw < 480.0;
         let cal_gap_val: f32 = if dense_cal {
             2.0
         } else if compact_cal {
@@ -1051,7 +1047,7 @@ impl OmniStudio {
         } else {
             5.0
         };
-        let side_by_side = self.hist_scale == HistScale::Month && vw >= super::ARCHIVE_SPLIT_MIN_WIDTH;
+        let side_by_side = self.hist_scale == HistScale::Month && eff_vw >= super::ARCHIVE_SPLIT_MIN_WIDTH;
 
         let apps_section = hairline_panel(cx)
             .min_w_0()
@@ -1073,33 +1069,32 @@ impl OmniStudio {
                             .gap_2()
                             .items_center()
                             .flex_wrap()
-                            .child(
-                                TabBar::new("hist-apps-mode")
-                                    .segmented()
-                                    .xsmall()
-                                    .selected_index(tab_ix)
-                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            .child({
+                                let apps_lbl = if let Some(hr) = self.hist_pinned_hour.filter(|_| showing_hour) {
+                                    format!("Top Apps · {}", format::clock_hour_point(hr, use_24h))
+                                } else {
+                                    "Top Apps".into()
+                                };
+                                segmented_tabs(
+                                    "hist-apps-mode",
+                                    tab_ix,
+                                    SegSize::XSmall,
+                                    [apps_lbl, format!("Categories ({})", cat_rows.len())],
+                                    cx.listener(|this, ix: &usize, _, cx| {
                                         this.hist_apps_tab = (*ix).min(1);
                                         this.hist_apps_scroll.reset();
                                         cx.notify();
-                                    }))
-                                    .child(Tab::new().label(if let Some(hr) = self.hist_pinned_hour.filter(|_| showing_hour) {
-                                        format!("Top Apps · {}", format::clock_hour_point(hr, use_24h))
-                                    } else {
-                                        "Top Apps".into()
-                                    }))
-                                    .child(Tab::new().label(format!("Categories ({})", cat_rows.len()))),
-                            )
-                            .child(
-                                div()
-                                    .id("hist-top-apps-info")
-                                    .cursor_pointer()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(Icon::new(IconName::Info).small())
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Share of captured app traffic. Click an hour bar in Day view to isolate that hour, click a row for its 30-day trend, click Categories to filter by type, or click ↗ to inspect live processes.").build(window, cx)
                                     }),
-                            ),
+                                    cx,
+                                )
+                            })
+                            .child(super::info_popover(
+                                "hist-top-apps-info",
+                                "",
+                                "Explain Top Apps and captured share",
+                                "Share of captured app traffic. Click an hour bar in Day view to isolate that hour, click a row for its 30-day trend, click Categories to filter by type, or click the inspect arrow for live processes.".into(),
+                                cx,
+                            )),
                     )
                     .child(
                         h_flex()
@@ -1339,6 +1334,7 @@ impl OmniStudio {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::ArrowUpRight)
+                                                    .accessibility_label(format!("Inspect {} in Apps & Processes", entry.display_name))
                                                     .tooltip(format!("Inspect {} in Apps & Processes", entry.display_name))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         cx.stop_propagation();
@@ -1803,7 +1799,10 @@ impl OmniStudio {
                                         .when(is_future, |d| d.opacity(0.4))
                                         .when(!is_future, |d| {
                                             let ring = cx.theme().ring;
-                                            d.cursor_pointer()
+                                            let tip_aria = tip_lbl.clone();
+                                            d.role(Role::Button)
+                                                .when(!tip_aria.is_empty(), |el| el.aria_label(tip_aria))
+                                                .cursor_pointer()
                                                 .focusable()
                                                 .tab_stop(true)
                                                 .focus_visible(move |s| s.border_color(ring))
