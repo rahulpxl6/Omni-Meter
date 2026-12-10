@@ -1,0 +1,177 @@
+"use client";
+
+import Image from "next/image";
+import { useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { Check, Maximize2, X } from "lucide-react";
+import { STUDIO_SCREENS } from "@/data/release";
+
+export function StudioAtlasStage() {
+  const [activeId, setActiveId] = useState(STUDIO_SCREENS[0].id);
+  const [zoomed, setZoomed] = useState(false);
+
+  const active =
+    STUDIO_SCREENS.find((s) => s.id === activeId) ?? STUDIO_SCREENS[0];
+
+  return (
+    <section
+      id="studio-atlas"
+      className="border-b border-white/[0.08] bg-[#070709] py-16 sm:py-24"
+    >
+      <div className="mx-auto max-w-7xl px-4 sm:px-6">
+        <div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+          <div className="space-y-2">
+            <div className="font-mono text-[11px] uppercase tracking-widest text-[#38bdf8]">
+              [02 // GPUI Studio Feature Atlas]
+            </div>
+            <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-4xl">
+              Nine Purpose-Built Surfaces. Instant Navigation.
+            </h2>
+            <p className="max-w-2xl text-sm text-[#98a0ad] sm:text-base">
+              Real screenshots captured directly from <span className="text-white">omnimeter-studio.exe</span> on
+              Windows 11 — click any view below to inspect its telemetry workflow.
+            </p>
+          </div>
+          <div className="font-mono text-xs text-[#98a0ad]">
+            Use <span className="text-white">Ctrl+1..Ctrl+9</span> in desktop app
+          </div>
+        </div>
+
+        {/* Selector Tab Rail */}
+        <div className="mb-6 flex flex-wrap gap-1.5 rounded-2xl border border-white/[0.08] bg-[#111216] p-1.5">
+          {STUDIO_SCREENS.map((screen) => {
+            const isActive = screen.id === active.id;
+            return (
+              <button
+                key={screen.id}
+                type="button"
+                onClick={() => setActiveId(screen.id)}
+                className={`relative flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                  isActive ? "text-white" : "text-[#98a0ad] hover:text-white"
+                }`}
+              >
+                {isActive && (
+                  <motion.span
+                    layoutId="atlas-active-tab"
+                    className="absolute inset-0 rounded-xl border border-white/15 bg-white/[0.08]"
+                    transition={{ type: "spring", stiffness: 440, damping: 34 }}
+                  />
+                )}
+                <span
+                  className="relative z-10 h-1.5 w-1.5 rounded-full"
+                  style={{ backgroundColor: screen.accent }}
+                />
+                <span className="relative z-10">{screen.title}</span>
+                <span className="relative z-10 hidden font-mono text-[10px] text-[#98a0ad] sm:inline">
+                  {screen.shortcut}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Main Showcase Panel */}
+        <div className="grid items-stretch gap-6 rounded-2xl border border-white/[0.09] bg-[#111216] p-4 sm:p-6 lg:grid-cols-12">
+          <div className="flex flex-col justify-between space-y-5 lg:col-span-4">
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/50 px-2.5 py-1 font-mono text-[11px] text-[#98a0ad]">
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: active.accent }}
+                />
+                <span>{active.shortcut}</span>
+              </div>
+              <h3 className="text-xl font-semibold text-white sm:text-2xl">
+                {active.title}
+              </h3>
+              <p className="text-sm leading-relaxed text-[#98a0ad]">
+                {active.subtitle}
+              </p>
+            </div>
+
+            <div className="space-y-2.5 rounded-xl border border-white/[0.07] bg-black/45 p-4">
+              {active.bullets.map((line) => (
+                <div key={line} className="flex items-start gap-2.5 text-xs leading-relaxed text-[#c6ccd6]">
+                  <Check
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                    style={{ color: active.accent }}
+                  />
+                  <span>{line}</span>
+                </div>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setZoomed(true)}
+              className="inline-flex w-fit items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-white transition hover:bg-white/[0.09]"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span>Inspect full resolution</span>
+            </button>
+          </div>
+
+          <div className="lg:col-span-8">
+            <div
+              onClick={() => setZoomed(true)}
+              className="group relative flex h-full min-h-[280px] cursor-zoom-in items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#070709] p-2 sm:min-h-[420px]"
+            >
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={active.id}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  transition={{ duration: 0.22 }}
+                  className="flex w-full items-center justify-center"
+                >
+                  <Image
+                    src={active.image}
+                    alt={`${active.title} inside OmniMeter Studio`}
+                    width={1280}
+                    height={800}
+                    className="max-h-[460px] w-auto rounded-lg object-contain shadow-2xl"
+                  />
+                </motion.div>
+              </AnimatePresence>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Lightbox Modal */}
+      {zoomed && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-md"
+          onClick={() => setZoomed(false)}
+        >
+          <div
+            className="relative max-h-[92vh] max-w-6xl overflow-hidden rounded-2xl border border-white/15 bg-[#111216] p-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between px-2">
+              <div className="text-xs font-medium text-white">
+                {active.title} <span className="font-mono text-[#98a0ad]">({active.shortcut})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomed(false)}
+                className="rounded-lg p-1.5 text-[#98a0ad] hover:bg-white/10 hover:text-white"
+                aria-label="Close zoom modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <Image
+              src={active.image}
+              alt={active.title}
+              width={1600}
+              height={1000}
+              className="max-h-[82vh] w-auto rounded-xl object-contain"
+            />
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

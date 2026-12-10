@@ -1,0 +1,98 @@
+"use client";
+
+import Link from "next/link";
+import { useState } from "react";
+import { ArrowDownToLine, Check, Copy, ExternalLink, ShieldCheck } from "lucide-react";
+import { LATEST_RELEASE, SITE_META } from "@/data/release";
+import { SpotlightCard } from "@/components/SpotlightCard";
+
+export function DownloadBanner() {
+  const [copiedHash, setCopiedHash] = useState(false);
+  const mb = (LATEST_RELEASE.sizeBytes / (1024 * 1024)).toFixed(2);
+
+  const copyChecksum = () => {
+    navigator.clipboard?.writeText(LATEST_RELEASE.sha256);
+    setCopiedHash(true);
+    window.setTimeout(() => setCopiedHash(false), 1800);
+  };
+
+  return (
+    <section id="download" className="bg-[#09090b] py-16 sm:py-24">
+      <div className="mx-auto max-w-5xl px-4 sm:px-6">
+        <SpotlightCard
+          className="border-white/15 p-6 sm:p-10"
+          spotlightColor="rgba(248, 113, 113, 0.16)"
+        >
+          <div className="beam-hairline mb-6 h-[1px] w-full" />
+          <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-center">
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-2 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-3 py-1 font-mono text-[11px] text-[#34d399]">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>LATEST RELEASE · {LATEST_RELEASE.tag} · WINDOWS 11 / 10 x64</span>
+              </div>
+              <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
+                Ready for Quiet, Exact Windows Telemetry?
+              </h2>
+              <p className="max-w-xl text-sm leading-relaxed text-[#98a0ad]">
+                Install once via Inno Setup ({mb} MB). Existing OmniMeter setups upgrade smoothly
+                while preserving your SQLite history database and configuration.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-3 sm:min-w-[260px]">
+              <a
+                href="/api/download/latest"
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#f87171] px-5 py-3 text-sm font-semibold text-[#09090b] transition hover:bg-[#fca5a5]"
+              >
+                <ArrowDownToLine className="h-4 w-4" />
+                <span>Download {LATEST_RELEASE.installerName}</span>
+              </a>
+
+              <div className="flex items-center gap-2">
+                <Link
+                  href="/changelog"
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-black/50 px-3 py-2 text-xs text-white transition hover:border-white/25"
+                >
+                  <span>Release Notes</span>
+                </Link>
+                <a
+                  href={SITE_META.githubUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-black/50 px-3 py-2 text-xs text-[#98a0ad] transition hover:border-white/25 hover:text-white"
+                >
+                  <span>GitHub</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/60 px-3.5 py-2.5 font-mono text-[11px] text-[#98a0ad]">
+            <div className="min-w-0 truncate">
+              <span className="text-white/60">SHA-256: </span>
+              <span className="text-white/90">{LATEST_RELEASE.sha256}</span>
+            </div>
+            <button
+              type="button"
+              onClick={copyChecksum}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[10px] text-white hover:bg-white/[0.1]"
+            >
+              {copiedHash ? (
+                <>
+                  <Check className="h-3 w-3 text-[#34d399]" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" />
+                  <span>Copy Hash</span>
+                </>
+              )}
+            </button>
+          </div>
+        </SpotlightCard>
+      </div>
+    </section>
+  );
+}

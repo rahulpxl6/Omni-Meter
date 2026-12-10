@@ -1,0 +1,50 @@
+import type { Metadata } from "next";
+import { Inter, JetBrains_Mono } from "next/font/google";
+import "./globals.css";
+import { Navbar } from "@/components/Navbar";
+import { Footer } from "@/components/Footer";
+import { WebCommandPalette } from "@/components/WebCommandPalette";
+
+const inter = Inter({
+  variable: "--font-inter",
+  subsets: ["latin"],
+  display: "swap",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  variable: "--font-jetbrains-mono",
+  subsets: ["latin"],
+  display: "swap",
+});
+
+export const metadata: Metadata = {
+  title: "OmniMeter — Windows System Telemetry, Kernel Network & Screen Time",
+  description:
+    "GPU-accelerated Windows 11 command center in Rust & GPUI. 1 Hz CPU/GPU/RAPL thermals, ETW per-app internet attribution, multitasking-aware Screen Time, and a Direct2D taskbar pill.",
+  openGraph: {
+    title: "OmniMeter — Precision Windows 11 Telemetry & Taskbar Pill",
+    description:
+      "Local-first Windows system monitor built in Rust + GPUI + Direct2D with ETW internet attribution and PC Screen Time.",
+    type: "website",
+  },
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html
+      lang="en"
+      className={`${inter.variable} ${jetbrainsMono.variable} dark h-full antialiased`}
+    >
+      <body className="min-h-full flex flex-col bg-[#09090b] text-[#f4f4f6] selection:bg-[#f87171]/30 selection:text-white">
+        <Navbar />
+        <main className="flex-1 flex flex-col">{children}</main>
+        <Footer />
+        <WebCommandPalette />
+      </body>
+    </html>
+  );
+}

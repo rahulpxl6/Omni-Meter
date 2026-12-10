@@ -1,0 +1,247 @@
+"use client";
+
+import Image from "next/image";
+import Link from "next/link";
+import { useEffect, useState } from "react";
+import { ArrowDownToLine, BookOpen, Check, Copy, Cpu, Sparkles } from "lucide-react";
+import { LATEST_RELEASE } from "@/data/release";
+import { ScrambleText } from "@/components/shaders/ScrambleText";
+import {
+  type ShaderMode,
+  ThermalDitherCanvas,
+} from "@/components/shaders/ThermalDitherCanvas";
+
+const SHADER_LABELS: { id: ShaderMode; label: string }[] = [
+  { id: "bayer", label: "BAYER 8x8" },
+  { id: "ascii", label: "ASCII MATRIX" },
+  { id: "paper", label: "THERMAL CONTOUR" },
+];
+
+export function HeroSection() {
+  const [shaderMode, setShaderMode] = useState<ShaderMode>("bayer");
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [pulse, setPulse] = useState({ down: "14.8", up: "2.4", cpu: 19, ram: 44, ping: 14 });
+
+  useEffect(() => {
+    const onShaderEvent = (e: Event) => {
+      const detail = (e as CustomEvent<ShaderMode>).detail;
+      if (detail) setShaderMode(detail);
+    };
+    window.addEventListener("omnimeter:shader-mode", onShaderEvent);
+    return () => window.removeEventListener("omnimeter:shader-mode", onShaderEvent);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now() / 1000;
+      setPulse({
+        down: (11.2 + Math.sin(now * 1.1) * 5.6 + Math.cos(now * 2.3) * 1.8).toFixed(1),
+        up: (1.8 + Math.cos(now * 0.9) * 0.9).toFixed(1),
+        cpu: Math.round(16 + Math.sin(now * 0.8) * 6),
+        ram: Math.round(42 + Math.cos(now * 0.4) * 3),
+        ping: Math.round(13 + Math.sin(now * 1.5) * 2),
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const verifyCmd = `Get-FileHash .\\${LATEST_RELEASE.installerName} -Algorithm SHA256`;
+
+  const copyVerify = () => {
+    navigator.clipboard?.writeText(verifyCmd);
+    setCopiedCmd(true);
+    window.setTimeout(() => setCopiedCmd(false), 1800);
+  };
+
+  return (
+    <section className="relative overflow-hidden border-b border-white/[0.08] bg-hairline-grid">
+      {/* Real-time GPU-friendly ordered dither / ASCII / thermal horizon shader */}
+      <ThermalDitherCanvas
+        mode={shaderMode}
+        className="absolute inset-0 h-full w-full opacity-95"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#09090b]/45 via-[#09090b]/35 to-[#09090b]"
+      />
+
+      <div className="relative z-10 mx-auto max-w-7xl px-4 pb-16 pt-12 sm:px-6 lg:pb-24 lg:pt-16">
+        {/* Top instrument bar: Build Spec + Interactive Shader Selector */}
+        <div className="mb-8 flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#111216]/90 px-3 py-1 font-mono text-[11px] text-[#98a0ad]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
+            <span>RUST + GPUI + DIRECT2D + ETW KERNEL · WINDOWS 11 x64</span>
+          </div>
+
+          <div
+            className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#111216]/95 p-1 backdrop-blur-md"
+            role="group"
+            aria-label="Hero backdrop shader mode"
+          >
+            <span className="hidden items-center gap-1 px-2 font-mono text-[10px] text-[#98a0ad] sm:inline-flex">
+              <Sparkles className="h-3 w-3 text-[#f87171]" />
+              SHADER
+            </span>
+            {SHADER_LABELS.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setShaderMode(m.id)}
+                className={`rounded-full px-2.5 py-1 font-mono text-[10px] transition ${
+                  shaderMode === m.id
+                    ? "bg-white text-[#09090b] font-semibold"
+                    : "text-[#98a0ad] hover:text-white"
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid items-center gap-10 lg:grid-cols-12">
+          {/* Editorial left column */}
+          <div className="space-y-6 lg:col-span-6">
+            <h1 className="text-4xl font-semibold tracking-tight text-white sm:text-5xl lg:text-[3.4rem] lg:leading-[1.06]">
+              Windows Telemetry,{" "}
+              <span className="block text-[#f87171]">
+                <ScrambleText text="Engineered Without Bloat." />
+              </span>
+            </h1>
+
+            <p className="max-w-xl text-base leading-relaxed text-[#b2bac6] sm:text-lg">
+              One tiny native Rust &amp; Direct2D agent on your taskbar. One GPU-accelerated GPUI
+              Studio for{" "}
+              <span className="text-white">
+                1 Hz CPU/GPU thermals, ETW per-app internet attribution, SQLite usage history
+              </span>
+              , and multitasking-aware <span className="text-white">PC Screen Time</span>.
+            </p>
+
+            {/* Live simulated 1 Hz telemetry ribbon */}
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-[#111216]/90 p-3 font-mono text-xs sm:grid-cols-4">
+              <div>
+                <div className="text-[10px] text-[#98a0ad]">DOWN / UP</div>
+                <div className="mt-0.5 font-semibold text-white tnum">
+                  <span className="text-[#f87171]">{pulse.down}</span>
+                  <span className="text-[#98a0ad]"> / </span>
+                  <span className="text-[#38bdf8]">{pulse.up}</span>{" "}
+                  <span className="text-[10px] text-[#98a0ad]">MB/s</span>
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#98a0ad]">CPU / RAM</div>
+                <div className="mt-0.5 font-semibold text-white tnum">
+                  {pulse.cpu}% · {pulse.ram}%
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#98a0ad]">GATEWAY RTT</div>
+                <div className="mt-0.5 font-semibold text-[#34d399] tnum">
+                  {pulse.ping} ms
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#98a0ad]">SELF-COST</div>
+                <div className="mt-0.5 font-semibold text-white tnum">
+                  ~18 MB · 0% Cloud
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Link
+                href="/changelog#download"
+                className="inline-flex items-center gap-2 rounded-xl bg-[#f87171] px-5 py-3 text-sm font-semibold text-[#09090b] shadow-lg shadow-[#f87171]/20 transition hover:bg-[#fca5a5]"
+              >
+                <ArrowDownToLine className="h-4 w-4" />
+                <span>Download OmniMeter {LATEST_RELEASE.tag}</span>
+              </Link>
+
+              <Link
+                href="/docs"
+                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-[#111216]/95 px-5 py-3 text-sm font-medium text-white transition hover:border-white/30 hover:bg-[#171920]"
+              >
+                <BookOpen className="h-4 w-4 text-[#38bdf8]" />
+                <span>Read Visual Docs</span>
+              </Link>
+            </div>
+
+            {/* Verify SHA-256 micro terminal strip */}
+            <div className="flex max-w-xl items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/65 px-3 py-2 font-mono text-[11px] text-[#98a0ad]">
+              <div className="flex min-w-0 items-center gap-2">
+                <Cpu className="h-3.5 w-3.5 shrink-0 text-[#f87171]" />
+                <code className="truncate text-white/85">{verifyCmd}</code>
+              </div>
+              <button
+                type="button"
+                onClick={copyVerify}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-white hover:bg-white/[0.1]"
+              >
+                {copiedCmd ? (
+                  <>
+                    <Check className="h-3 w-3 text-[#34d399]" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Verify</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Real GPUI Dashboard Stage with docked Taskbar Pill showcase */}
+          <div className="lg:col-span-6">
+            <div className="relative rounded-2xl border border-white/15 bg-[#0e1015]/95 p-2 shadow-2xl shadow-black/70">
+              <div className="beam-hairline h-[1px] w-full" />
+              <div className="flex items-center justify-between border-b border-white/[0.07] px-3 py-2 text-[11px]">
+                <div className="flex items-center gap-2 font-mono text-[#98a0ad]">
+                  <span className="text-white font-medium">OmniMeter Studio</span>
+                  <span>·</span>
+                  <span>Live Monitor</span>
+                </div>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[10px] text-[#34d399]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
+                  Live · Wi-Fi
+                </span>
+              </div>
+
+              <div className="relative mt-2 overflow-hidden rounded-xl border border-white/[0.08] bg-black">
+                <Image
+                  src="/images/live-monitor.png"
+                  alt="OmniMeter Studio Live Monitor running on Windows 11"
+                  width={1200}
+                  height={760}
+                  priority
+                  className="h-auto w-full object-cover"
+                />
+              </div>
+
+              {/* Floating Direct2D Taskbar Pill preview card */}
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#13151b] px-3.5 py-2.5">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-medium text-white">
+                    Always-on Direct2D Taskbar Pill
+                  </div>
+                  <div className="text-[11px] text-[#98a0ad]">
+                    Docks cleanly beside the Windows 11 clock or floats anywhere
+                  </div>
+                </div>
+                <Image
+                  src="/images/pill-stacked.png"
+                  alt="OmniMeter stacked taskbar pill"
+                  width={260}
+                  height={44}
+                  className="h-9 w-auto rounded-lg border border-white/10 shadow-md"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
