@@ -6,9 +6,9 @@ use crate::{
     with, HOTKEY_HUD_ID, HOTKEY_OSD_ID, NIN_BALLOONUSERCLICK, NIN_KEYSELECT, NIN_SELECT,
     PBT_APMSUSPEND_U, TASKBAR_CREATED, TIMER_ANIM, TIMER_TICK, WM_APP_ALERT_CLICK,
     WM_APP_CLEAR_DONE, WM_APP_FLUSH_NOW, WM_APP_HISTORY_IMPORTED, WM_APP_QUIT, WM_APP_RELOAD,
-    WM_APP_SAMPLE, WM_APP_START_FOCUS, WM_APP_STOP_FOCUS, WM_APP_TASKBAR_LAYOUT,
-    WM_APP_TEST_ALERT, WM_APP_TOGGLE_OSD, WM_APP_TOGGLE_TRACKING, WM_APP_TRAY, WM_APP_WIDGET,
-    WM_WTSSESSION_CHANGE_U, WTS_SESSION_LOCK_U, WTS_SESSION_UNLOCK_U,
+    WM_APP_RESYNC_ADAPTERS, WM_APP_SAMPLE, WM_APP_START_FOCUS, WM_APP_STOP_FOCUS,
+    WM_APP_TASKBAR_LAYOUT, WM_APP_TEST_ALERT, WM_APP_TOGGLE_OSD, WM_APP_TOGGLE_TRACKING,
+    WM_APP_TRAY, WM_APP_WIDGET, WM_WTSSESSION_CHANGE_U, WTS_SESSION_LOCK_U, WTS_SESSION_UNLOCK_U,
 };
 use chrono::Local;
 use omnimeter_core::config::{
@@ -207,13 +207,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                                     .map_or(MetricChip::Net, |i| ORDER[(i + 1) % ORDER.len()]);
                                 a.cfg.chips = vec![next];
                             }
-                            if let Ok(saved) = config::save_changes(&original, &a.cfg) {
-                                a.cfg = saved;
-                                a.cfg_mtime = std::fs::metadata(config::config_path())
-                                    .ok()
-                                    .and_then(|m| m.modified().ok());
-                            }
-                            a.render_all();
+                            a.persist_settings(&original);
                         }
                     }
                 }),
@@ -250,7 +244,13 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         WM_APP_RELOAD => {
             with(|a| {
                 a.reload_cfg_from_disk(wp.0 != 0);
-                a.render_all();
+            });
+            LRESULT(0)
+        }
+        WM_APP_RESYNC_ADAPTERS => {
+            with(|a| {
+                a.sampler.resync_adapters = true;
+                a.sampler.request(&a.cfg);
             });
             LRESULT(0)
         }
@@ -282,7 +282,6 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 if config::save_changes(&original, &edited).is_ok() {
                     a.reload_cfg_from_disk(false);
                     a.sampler.request(&a.cfg);
-                    a.render_all();
                 }
             });
             LRESULT(0)
@@ -359,7 +358,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 } else if wp.0 == WTS_SESSION_UNLOCK_U {
                     a.session_locked = false;
                     a.wellbeing.last_tick_at = Instant::now();
-                    a.sampler.refresh = true;
+                    a.sampler.resync_adapters = true;
                 }
                 a.update_throttle();
                 a.render_all();
@@ -378,7 +377,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 a.spark_down.clear();
                 a.last_frame = Instant::now();
                 a.wellbeing.last_tick_at = Instant::now();
-                a.sampler.refresh = true;
+                a.sampler.reset_baselines = true;
                 a.battery_saver = read_battery_saver();
                 a.update_throttle();
                 a.render_all();
@@ -405,7 +404,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
 }
 
 fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
-    let Some((mut cfg, shortcut_registered, osd_shortcut_registered, focus_active)) = with(|a| {
+    let Some((mut cfg, shortcut_registered, osd_shortcut_registered, focus_active, is_desktop_ac)) = with(|a| {
         a.menu_open = true;
         for w in &mut a.widgets {
             w.suspend_topmost();
@@ -413,11 +412,14 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         if let Some(o) = a.osd.as_mut() {
             o.suspend_topmost();
         }
+        let has_bat = (a.last_sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0;
+        let is_desktop_ac = a.chassis_kind.is_desktop() && !has_bat;
         (
             a.cfg.clone(),
             a.palette_shortcut_registered,
             a.osd_shortcut_registered,
             a.wellbeing.focus_until.is_some_and(|u| u > Instant::now()),
+            is_desktop_ac,
         )
     }) else {
         return;
@@ -488,6 +490,12 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
                 (27u32, "Screen Time / Focus", config::MetricChip::Focus),
             ];
             for (id, label, chip) in chip_items {
+                if chip == config::MetricChip::Battery
+                    && is_desktop_ac
+                    && !cfg.chips.contains(&chip)
+                {
+                    continue;
+                }
                 add_to(sub_chips, id, label, Some(cfg.chips.contains(&chip)));
             }
         }

@@ -161,6 +161,18 @@ impl OmniStudio {
         .detach();
     }
 
+    pub(crate) fn is_desktop_ac_pc(&self) -> bool {
+        self.snap.is_desktop_ac_with(self.host_chassis.0)
+    }
+
+    pub(crate) fn effective_chassis_label(&self) -> &str {
+        if !self.snap.specs.chassis_label.is_empty() {
+            &self.snap.specs.chassis_label
+        } else {
+            &self.host_chassis.1
+        }
+    }
+
     pub(crate) fn refresh_service_status_async(&mut self, cx: &mut Context<Self>) {
         if self.svc_check_busy {
             return;

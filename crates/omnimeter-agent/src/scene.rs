@@ -219,10 +219,11 @@ impl Agent {
                                     row_max_h = 0;
                                 }
                             }
-                            (cascade_x, cascade_y)
+                            let pos = (cascade_x, cascade_y);
+                            row_max_h = row_max_h.max(ph);
+                            cascade_x += pw + gap_px;
+                            pos
                         };
-                        row_max_h = row_max_h.max(ph);
-                        cascade_x += pw + gap_px;
                         let fs_hidden = fs_mon.is_some_and(|m| {
                             let work = Widget::work_area_for(target_x, target_y, pw, ph);
                             let (cx, cy) = work

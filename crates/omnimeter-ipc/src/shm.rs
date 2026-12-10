@@ -24,7 +24,7 @@ pub const MAX_CORES: usize = 128;
 pub const LIVE_WINDOWS_CAP: usize = 12;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 8;
+const BUS_VERSION: u32 = 9;
 
 pub const VALID_BATTERY_REMAINING: u32 = 1 << 13;
 pub const VALID_BATTERY_POWER: u32 = 1 << 12;
@@ -492,6 +492,35 @@ impl Default for PodDiskInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChassisKind {
+    #[default]
+    Unknown = 0,
+    Desktop = 1,
+    Laptop = 2,
+    Tablet = 3,
+}
+
+impl ChassisKind {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Desktop,
+            2 => Self::Laptop,
+            3 => Self::Tablet,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_desktop(self) -> bool {
+        matches!(self, Self::Desktop)
+    }
+
+    pub fn is_portable(self) -> bool {
+        matches!(self, Self::Laptop | Self::Tablet)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PodSystemSpecs {
@@ -505,6 +534,9 @@ pub struct PodSystemSpecs {
     pub battery_name: [u16; 64],
     pub power_plan: [u16; 48],
     pub acpi_zone: [u16; 64],
+    pub chassis_label: [u16; 32],
+    pub chassis_kind: u8,
+    pub _pad_chassis: [u8; 7],
     pub cpu_phys_cores: u32,
     pub cpu_threads: u32,
     pub cpu_p_cores: u32,
@@ -529,6 +561,9 @@ impl Default for PodSystemSpecs {
             battery_name: [0; 64],
             power_plan: [0; 48],
             acpi_zone: [0; 64],
+            chassis_label: [0; 32],
+            chassis_kind: 0,
+            _pad_chassis: [0; 7],
             cpu_phys_cores: 0,
             cpu_threads: 0,
             cpu_p_cores: 0,
@@ -727,6 +762,8 @@ pub struct SystemSpecs {
     pub battery_name: String,
     pub power_plan: String,
     pub acpi_zone: String,
+    pub chassis_label: String,
+    pub chassis_kind: ChassisKind,
     pub cpu_phys_cores: u32,
     pub cpu_threads: u32,
     pub cpu_p_cores: u32,
@@ -736,6 +773,20 @@ pub struct SystemSpecs {
     pub l3_cache_kb: u32,
     pub cpu_base_mhz: u32,
     pub uptime_secs: u64,
+}
+
+impl SystemSpecs {
+    pub fn form_factor_label(&self, has_battery: bool) -> &str {
+        if !self.chassis_label.is_empty() {
+            &self.chassis_label
+        } else if has_battery {
+            "Laptop / Portable"
+        } else if self.chassis_kind.is_desktop() {
+            "Desktop PC"
+        } else {
+            "Windows PC"
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -891,6 +942,32 @@ impl BusSnapshot {
             )
         })
     }
+
+    pub fn has_battery(&self) -> bool {
+        self.latest()
+            .is_some_and(|s| (s.valid_mask & VALID_BATTERY) != 0)
+    }
+
+    /// True when the system should present a Direct-AC Desktop experience rather
+    /// than portable battery health / charge thresholds.
+    pub fn is_desktop_ac_with(&self, fallback_chassis: ChassisKind) -> bool {
+        if self.has_battery() {
+            return false;
+        }
+        let eff = if self.specs.chassis_kind != ChassisKind::Unknown {
+            self.specs.chassis_kind
+        } else {
+            fallback_chassis
+        };
+        if eff.is_desktop() {
+            return true;
+        }
+        eff == ChassisKind::Unknown && self.is_fresh()
+    }
+
+    pub fn is_desktop_ac_pc(&self) -> bool {
+        self.is_desktop_ac_with(ChassisKind::Unknown)
+    }
 }
 
 pub struct PublishPayload<'a> {
@@ -927,7 +1004,7 @@ pub struct PublishPayload<'a> {
 }
 
 fn mapping_name() -> HSTRING {
-    HSTRING::from(format!("Local\\OmniMeter.Bus.v7{}", instance_suffix()))
+    HSTRING::from(format!("Local\\OmniMeter.Bus.v9{}", instance_suffix()))
 }
 
 struct Mapping {
@@ -1094,6 +1171,8 @@ impl BusWriter {
         set_wide(&mut bus.specs.battery_name, &p.specs.battery_name);
         set_wide(&mut bus.specs.power_plan, &p.specs.power_plan);
         set_wide(&mut bus.specs.acpi_zone, &p.specs.acpi_zone);
+        set_wide(&mut bus.specs.chassis_label, &p.specs.chassis_label);
+        bus.specs.chassis_kind = p.specs.chassis_kind as u8;
         bus.specs.cpu_phys_cores = p.specs.cpu_phys_cores;
         bus.specs.cpu_threads = p.specs.cpu_threads;
         bus.specs.cpu_p_cores = p.specs.cpu_p_cores;
@@ -1333,6 +1412,8 @@ impl BusReader {
                     battery_name: get_wide(&sp.battery_name),
                     power_plan: get_wide(&sp.power_plan),
                     acpi_zone: get_wide(&sp.acpi_zone),
+                    chassis_label: get_wide(&sp.chassis_label),
+                    chassis_kind: ChassisKind::from_u8(sp.chassis_kind),
                     cpu_phys_cores: sp.cpu_phys_cores,
                     cpu_threads: sp.cpu_threads,
                     cpu_p_cores: sp.cpu_p_cores,
@@ -1494,6 +1575,8 @@ mod tests {
         };
         let specs = SystemSpecs {
             cpu_brand: "AMD Ryzen 5 5600H".into(),
+            chassis_kind: ChassisKind::Desktop,
+            chassis_label: "Desktop Tower".into(),
             ..Default::default()
         };
         let screen = ScreenTimeSnapshot {
@@ -1574,6 +1657,10 @@ mod tests {
         assert_eq!(snap.apps[0].pid, 4242);
         assert_eq!(snap.apps[0].disk_read_bps, 200.0);
         assert_eq!(snap.apps[0].disk_write_bps, 100.0);
+        assert_eq!(snap.specs.chassis_kind, ChassisKind::Desktop);
+        assert_eq!(snap.specs.chassis_label, "Desktop Tower");
+        assert!(snap.is_desktop_ac_pc());
+        assert!(!snap.has_battery());
 
         // Unchanged cursor returns Ok(false) without copying.
         assert_eq!(
@@ -1639,5 +1726,39 @@ mod tests {
                 .unwrap();
         });
         drop(guard);
+    }
+
+    #[test]
+    fn chassis_adaptation_distinguishes_desktop_laptop_and_ups_systems() {
+        // Offline Desktop detected locally -> desktop AC mode even before agent ticks.
+        let snap_offline = BusSnapshot::default();
+        assert!(snap_offline.is_desktop_ac_with(ChassisKind::Desktop));
+        assert!(!snap_offline.is_desktop_ac_with(ChassisKind::Laptop));
+        assert!(!snap_offline.is_desktop_ac_with(ChassisKind::Unknown));
+
+        // Desktop with an attached UPS battery (`VALID_BATTERY`) keeps battery telemetry active.
+        let mut snap_ups = BusSnapshot::default();
+        snap_ups.specs.chassis_kind = ChassisKind::Desktop;
+        snap_ups.samples.push(TelemetrySample {
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            valid_mask: VALID_BATTERY,
+            battery_pct: 100.0,
+            ..Default::default()
+        });
+        assert!(snap_ups.has_battery());
+        assert!(!snap_ups.is_desktop_ac_with(ChassisKind::Desktop));
+
+        // Live custom motherboard (`Unknown` SMBIOS) with no battery (`VALID_BATTERY == 0`) adapts to Desktop AC.
+        let mut snap_custom_desktop = BusSnapshot::default();
+        snap_custom_desktop.samples.push(TelemetrySample {
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            valid_mask: VALID_CPU,
+            ..Default::default()
+        });
+        assert!(snap_custom_desktop.is_desktop_ac_with(ChassisKind::Unknown));
+
+        // Live Laptop whose battery is temporarily removed (`ChassisKind::Laptop`, !has_battery) stays non-desktop.
+        snap_custom_desktop.specs.chassis_kind = ChassisKind::Laptop;
+        assert!(!snap_custom_desktop.is_desktop_ac_with(ChassisKind::Laptop));
     }
 }

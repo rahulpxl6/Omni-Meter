@@ -6,7 +6,7 @@
 
 **Live Windows 11 system telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.2.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.3.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
@@ -29,8 +29,8 @@
       <sub>Docks seamlessly into open taskbar space, floats across multi-monitor setups, or splits into corner micro-pills.</sub>
     </td>
     <td width="25%" valign="top">
-      <strong>Hardware-Direct</strong><br />
-      <sub>Reads package power, GPU engines, VRAM, SSD thermals, SMBIOS memory speeds, and BMS battery wear natively.</sub>
+      <strong>Hardware &amp; Chassis-Aware</strong><br />
+      <sub>Reads SMBIOS Type 3 chassis, package watts, GPU engines, VRAM, SSD thermals &amp; adapts seamlessly between Desktop AC PCs and Laptops.</sub>
     </td>
     <td width="25%" valign="top">
       <strong>PC-Aware Screen Time</strong><br />
@@ -55,7 +55,7 @@ OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill
 | :--- | :--- | :--- |
 | **Taskbar Docked** *(Left / Right)* | Clean everyday desktops without floating widgets | Probes unused Windows taskbar space via UI Automation so open app icons are never covered, matches OS Light/Dark taskbar polarity, spans **Primary** or **All Monitors**, and respects taskbar auto-hide reveals. |
 | **Floating Overlay** | Ultrawide displays, dual-monitor setups, or window headers | Drag anywhere with per-monitor coordinate memory, adjustable opacity, hairline borders, elevation shadows (`Off` / `Subtle` / `Medium`), **Always-on-Top** toggle, and fullscreen auto-hide. |
-| **Separate Metric Pills** | Spreading readouts cleanly across corners | Switches from `Unified` to `Separate` so any enabled metric (`NET`, `RTT`, `CPU`, `RAM`, `GPU`, `DISK`, `BAT`, `FOCUS`) becomes its own movable widget. |
+| **Separate Metric Pills** | Spreading readouts cleanly across corners | Switches from `Unified` to `Separate` so any enabled metric (`NET`, `RTT`, `CPU`, `RAM`, `GPU`, `DISK`, `BAT`, `FOCUS`) becomes its own movable widget while preserving live counter baselines during drags and layout swaps. |
 | **Click-Through Gaming OSD** | Borderless & fullscreen games (`Ctrl+Alt+O`) | Pins to any screen corner with `WS_EX_TRANSPARENT` click pass-through, live DXGI `Present/s` frame rate & frame-time (`ms`), GPU thermal/load readouts, and instant hotkey toggle. |
 
 ### Layouts, Groupings & Live Captures
@@ -151,7 +151,7 @@ Hit `Ctrl+Alt+Space` globally from **any full-screen app or editor** for a Rayca
     </td>
     <td width="50%" valign="top">
       <strong>System &amp; Hardware Health (<code>Ctrl+3</code>)</strong><br />
-      <sub>Live CPU package watts, multi-zone thermals (CPU, SoC, GPU, ACPI, SSD), VRAM &amp; GPU engines, Standby cache bounds, and BMS Battery Longevity with OEM 80% cap checks.</sub><br /><br />
+      <sub>Detects Desktop AC vs. Laptop chassis automatically via SMBIOS Type 3: displays package watts, multi-zone thermals (CPU, SoC, GPU, ACPI, SSD), VRAM &amp; Standby bounds, plus Battery Longevity Advisor on laptops or USB UPS setups.</sub><br /><br />
       <img src="assets/screenshots/system-health.png" alt="System & Hardware Health" />
     </td>
   </tr>
@@ -176,19 +176,20 @@ Hit `Ctrl+Alt+Space` globally from **any full-screen app or editor** for a Rayca
 Explore the companion web experience at [**omni-meter.vercel.app**](https://omni-meter.vercel.app):
 
 - **WebGPU / Canvas Shader Engine** — Live Bayer 8×8 ordered dither, ASCII glyph matrix, and thermal telemetry backdrops reacting to cursor and scroll.
-- **Interactive Taskbar Pill Sandbox** — Test Compact, Detailed, Minimal, and Floating Card presets, accent themes, and real-time bitrate/memory units directly in your browser.
+- **Interactive Taskbar Pill Sandbox** — Test Stacked, Capsule, and Separate Pill modes, 6 theme presets, and live Desktop AC vs. Laptop BMS chip adaptation directly in your browser.
 - **9-View Studio Atlas** — Inspect full-resolution captures across every Studio workspace route before installing.
 - **Visual Docs, Changelog & Release API** — Browse [**`omni-meter.vercel.app/docs`**](https://omni-meter.vercel.app/docs), [**`omni-meter.vercel.app/changelog`**](https://omni-meter.vercel.app/changelog), or query JSON metadata at [`/api/release/latest`](https://omni-meter.vercel.app/api/release/latest) and direct installer redirects at [`/api/download/latest`](https://omni-meter.vercel.app/api/download/latest).
 
 ## Install
 
-Download **`OmniMeter-Setup-2.2.0.exe`** (`17,052,905 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.2.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.2.0) (`Windows 11 x64`).
+Download **`OmniMeter-Setup-2.3.0.exe`** (`17,062,343 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.3.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.3.0) (`Windows 11 x64`).
 
 ```text
-SHA-256: 5FAB31566C6A7039F1F052C518DA8208009BEAFA5532395CCD415CC00DF2ECFF
+SHA-256: 643A9666A646AF005D85B6012AC69F532D204B2308150184688E7B49B93E55F9
 ```
 
 - Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`) for kernel-level per-app network, disk I/O, and DXGI `Present/s` capture.
+- Adapts cleanly to **both Desktop PCs and Laptops**: battery-less desktop systems automatically replace BMS battery health panels and chip pickers with Direct AC platform power metrics while preserving USB HID UPS detection.
 - Includes **clean top titlebar chrome**, **quiet-by-default alerts** (wellbeing, network, and update notifications start off for clean installs and stay configurable in Preferences), and an in-app **`F1` / `Ctrl+9` Visual Guide** with a **9-step Interactive Product Tour**.
 - Built-in update checks query `https://omni-meter.vercel.app/api/release/latest` first (with automatic GitHub Releases fallback), alongside global unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI.
 
@@ -249,13 +250,13 @@ flowchart LR
     SVC -->|"Shared Memory · Service.v1"| AGT["omnimeter-agent (1 Hz Sampler · Direct2D Overlays)"]
     HW["WDDM · NVML · ADL2 · RAPL · PDH · Wi-Fi · BMS"] --> AGT
     AGT -->|"WAL + .pending Journal"| DB[("SQLite TSDB v2 (16 Tables)")]
-    AGT -->|"Shared Memory · Bus.v1"| STU["omnimeter-studio (GPUI Desktop UI + --hud)"]
+    AGT -->|"Shared Memory · Bus.v9"| STU["omnimeter-studio (GPUI Desktop UI + --hud)"]
     STU <-->|"Named Pipe Commands"| AGT
 ```
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Lock-free shared-memory snapshots/rings (`Local\OmniMeter.Bus.v1`, `Global\OmniMeter.Service.v1`), named-pipe control & single-instance navigation |
+| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Lock-free shared-memory snapshots/rings (`Local\OmniMeter.Bus.v9`, `Global\OmniMeter.Service.v1`), named-pipe control & single-instance navigation |
 | [`omnimeter-core`](crates/omnimeter-core/) | Atomic `config.json` management, 12-category app/site taxonomy, unit/clock formatters, OS DPI text-scale sync, and WinHTTP GitHub updater |
 | [`omnimeter-sensors`](crates/omnimeter-sensors/) | Direct Windows WDDM/DXGI/RAPL Energy Meter, NVMe/ACPI thermals, BMS battery advisor, ICMP/DNS/Wi-Fi probes & UIA window occlusion |
 | [`omnimeter-storage`](crates/omnimeter-storage/) | Crash-safe 16-table SQLite TSDB, `.pending/` journal replay, scheduled rotating backups & CSV/JSON exports |

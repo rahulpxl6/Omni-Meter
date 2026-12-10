@@ -158,12 +158,12 @@ pub(crate) const TOUR_STEPS: [TourStep; 9] = [
         page: StudioPage::Hardware,
         icon: IconName::Cpu,
         badge: "Ctrl+3 · System & Health",
-        title: "Thermals, Power & Battery Longevity",
-        summary: "Inspect CPU package temperature, RAPL power draw, GPU VRAM/clocks, NVMe storage health, and battery wear.",
+        title: "Thermals, Platform Power & Health",
+        summary: "Inspect CPU package temperature, RAPL power draw, GPU VRAM/clocks, NVMe storage health, and Laptop BMS or Desktop AC power.",
         bullets: &[
+            "Adapts automatically to your chassis: shows Direct AC & package power on Desktops, or full Battery Longevity Advisor & cycles on Laptops.",
             "CPU/GPU/SoC/NVMe gauges adapt to available hardware sensors (Windows Energy Meter, AMD driver, PawnIO, or LHM).",
             "Memory Composition distinguishes Active Working Set from Standby cache, Hardware Reserved, and Commit Charge.",
-            "Battery Longevity Advisor tracks cycle count, wear percentage, full charge capacity, and charge/discharge rate.",
         ],
         tip: "If CPU temperature shows Unavailable on strict systems, check Guide -> Quick Start for sensor permissions.",
     },
@@ -664,7 +664,7 @@ impl OmniStudio {
                 6 => "Intel Power Gadget",
                 _ => "Native Windows thermal zone",
             };
-            format!("CPU thermal telemetry is active via {src}. GPU & battery metrics poll alongside it.")
+            format!("CPU thermal telemetry is active via {src}. GPU & platform power metrics poll alongside it.")
         } else {
             match latest.cpu_temp_diag {
                 2 => "PawnIO driver access was denied. Run the Telemetry Service as System or install signed PawnIO for package MSR/SMU readings.".into(),
@@ -1226,12 +1226,12 @@ impl OmniStudio {
                 icon: IconName::Cpu,
                 badge: "Ctrl+3",
                 title: "System & Health",
-                subtitle: "Thermals, package power, memory & battery advisor",
+                subtitle: "Thermals, package power, memory & AC/battery health",
                 img: AtlasImage::SystemHealth,
                 points: &[
                     "Displays CPU/GPU/SoC/Board/NVMe temperatures and RAPL package watts.",
                     "Memory composition separates Active Working Set vs. Standby Cache vs. Commit.",
-                    "Battery wear advisor monitors design capacity vs. full charge & drain rate.",
+                    "Detects Desktop vs. Laptop chassis to show Direct AC metrics or Battery Longevity Advisor.",
                 ],
             },
             AtlasSpec {

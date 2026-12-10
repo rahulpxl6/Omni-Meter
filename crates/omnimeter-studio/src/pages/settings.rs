@@ -518,7 +518,11 @@ impl OmniStudio {
                                             (MetricChip::Disk, "Disk"),
                                             (MetricChip::Battery, "Battery"),
                                             (MetricChip::Focus, "Screen Time"),
-                                        ].into_iter().map(|(chip, label)| {
+                                        ].into_iter().filter(|(chip, _)| {
+                                            *chip != MetricChip::Battery
+                                                || !self.is_desktop_ac_pc()
+                                                || self.cfg.osd_chips.contains(&MetricChip::Battery)
+                                        }).map(|(chip, label)| {
                                             let selected = self.cfg.osd_chips.contains(&chip);
                                             Button::new(format!("osd-chip-{}", chip.key()))
                                                 .small()
@@ -869,7 +873,8 @@ impl OmniStudio {
                                     cx,
                                 )),
                             )
-                            .child(
+                            .when(!self.is_desktop_ac_pc() || self.cfg.alerts.battery_charge_alerts, |col| {
+                                col.child(
                                 div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                     "Battery 80% / 20% alerts",
                                     if self.cfg.alerts.enabled {
@@ -889,6 +894,7 @@ impl OmniStudio {
                                     cx,
                                 )),
                             )
+                            })
                             .child(
                                 div().when(!self.cfg.alerts.enabled, |el| el.opacity(0.55)).child(settings_row_for(vw, 
                                     "Per-app hourly alert",
@@ -2154,6 +2160,13 @@ impl OmniStudio {
         let fresh = self.snap.is_fresh();
         let gpu_name = omnimeter_sensors::gpu::select_gpu(&self.snap.gpus, &self.cfg.preferred_gpu)
             .map_or("No graphics adapter detected", |(_, gpu)| gpu.name.as_str());
+        let has_bat = sample.valid_mask & VALID_BATTERY != 0;
+        let desktop_ac = self.is_desktop_ac_pc() && !has_bat;
+        let power_diag = if desktop_ac {
+            ("Power supply", "Desktop Direct AC (no battery)", true, sample.timestamp_ms)
+        } else {
+            ("Battery charge", "Windows power status", has_bat, sample.timestamp_ms)
+        };
         let readings = [
             ("CPU utilization", "Windows processor counters", sample.valid_mask & VALID_CPU != 0, sample.cpu_timestamp_ms),
             ("CPU temperature", sample.cpu_temperature_diagnostic(), sample.cpu_temp_c > 0.0, sample.thermal_timestamp_ms),
@@ -2161,7 +2174,7 @@ impl OmniStudio {
             ("Memory", "Windows physical memory counters", sample.valid_mask & VALID_MEMORY != 0, sample.memory_timestamp_ms),
             ("GPU utilization", gpu_name, sample.valid_mask & VALID_GPU != 0, sample.gpu_timestamp_ms),
             ("Storage throughput", "Windows volume counters", sample.valid_mask & VALID_DISK_IO != 0, sample.disk_timestamp_ms),
-            ("Battery charge", "Windows power status", sample.valid_mask & VALID_BATTERY != 0, sample.timestamp_ms),
+            power_diag,
             ("Interface traffic", "Windows network adapter counters", sample.net_speeds(false).is_some(), sample.timestamp_ms),
             ("Internet latency", "Windows ICMP echo", sample.ping_for_target(&self.cfg.ping_target).is_some(), sample.probe_timestamp_ms),
         ];

@@ -3,7 +3,7 @@
 
 use crate::memory::smbios_ram_speed_mts;
 use crate::power::PowerReading;
-use omnimeter_ipc::shm::SystemSpecs;
+use omnimeter_ipc::shm::{ChassisKind, SystemSpecs};
 use windows::core::{GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::LocalFree;
 use windows::Win32::Foundation::HLOCAL;
@@ -70,8 +70,8 @@ pub fn collect_static_specs(power: &PowerReading) -> SystemSpecs {
     };
 
     let os_version = read_os_version();
-    let ram_summary = smbios_ram_summary();
-    let battery_name = battery_label(power);
+    let (ram_summary, chassis_kind, chassis_label) = read_smbios_info();
+    let battery_name = battery_label(power, chassis_kind);
 
     SystemSpecs {
         cpu_brand,
@@ -84,6 +84,8 @@ pub fn collect_static_specs(power: &PowerReading) -> SystemSpecs {
         battery_name,
         power_plan: active_power_plan(),
         acpi_zone: String::new(),
+        chassis_label,
+        chassis_kind,
         cpu_phys_cores: phys_cores,
         cpu_threads: threads,
         cpu_p_cores: p_cores,
@@ -99,10 +101,10 @@ pub fn collect_static_specs(power: &PowerReading) -> SystemSpecs {
 pub fn refresh_dynamic_specs(specs: &mut SystemSpecs, power: &PowerReading) {
     specs.uptime_secs = unsafe { GetTickCount64() / 1000 };
     specs.power_plan = active_power_plan();
-    specs.battery_name = battery_label(power);
+    specs.battery_name = battery_label(power, specs.chassis_kind);
 }
 
-fn battery_label(power: &PowerReading) -> String {
+fn battery_label(power: &PowerReading, chassis: ChassisKind) -> String {
     if power.has_battery {
         match (power.device_name.is_empty(), power.chemistry.is_empty()) {
             (false, false) => format!("{} · {}", power.device_name, power.chemistry),
@@ -110,8 +112,10 @@ fn battery_label(power: &PowerReading) -> String {
             (true, false) => format!("System Battery · {}", power.chemistry),
             (true, true) => "System Battery".into(),
         }
+    } else if chassis.is_desktop() {
+        "Direct AC power".into()
     } else {
-        "No battery reading".into()
+        "No active battery".into()
     }
 }
 
@@ -199,29 +203,72 @@ fn active_power_plan() -> String {
     }
 }
 
-fn smbios_ram_summary() -> String {
+/// Maps an SMBIOS Type 3 System Enclosure byte (`byte & 0x7F`) to its form factor.
+pub fn decode_smbios_chassis(raw_type: u8) -> (ChassisKind, &'static str) {
+    match raw_type & 0x7F {
+        0x03 => (ChassisKind::Desktop, "Desktop"),
+        0x04 => (ChassisKind::Desktop, "Low-Profile Desktop"),
+        0x05 => (ChassisKind::Desktop, "Desktop Enclosure"),
+        0x06 => (ChassisKind::Desktop, "Mini Tower"),
+        0x07 => (ChassisKind::Desktop, "Desktop Tower"),
+        0x08 => (ChassisKind::Laptop, "Portable"),
+        0x09 => (ChassisKind::Laptop, "Laptop"),
+        0x0A => (ChassisKind::Laptop, "Notebook"),
+        0x0B => (ChassisKind::Laptop, "Handheld PC"),
+        0x0D => (ChassisKind::Desktop, "All-in-One PC"),
+        0x0E => (ChassisKind::Laptop, "Sub-Notebook"),
+        0x0F | 0x10 => (ChassisKind::Desktop, "Compact Desktop"),
+        0x11 | 0x17 | 0x1C => (ChassisKind::Desktop, "Workstation / Server"),
+        0x18 => (ChassisKind::Desktop, "Compact PC"),
+        0x1E => (ChassisKind::Tablet, "Tablet"),
+        0x1F => (ChassisKind::Laptop, "Convertible Laptop"),
+        0x20 => (ChassisKind::Tablet, "Detachable 2-in-1"),
+        0x22..=0x24 => (ChassisKind::Desktop, "Mini PC"),
+        _ => (ChassisKind::Unknown, ""),
+    }
+}
+
+fn read_smbios_raw() -> Option<Vec<u8>> {
     const RSMB: FIRMWARE_TABLE_PROVIDER = FIRMWARE_TABLE_PROVIDER(u32::from_be_bytes(*b"RSMB"));
-    let speed = smbios_ram_speed_mts();
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, None) };
     if size < 16 {
-        return if speed > 0 {
-            format!("{speed} MT/s")
-        } else {
-            String::new()
-        };
+        return None;
     }
     let mut buf = vec![0u8; size as usize];
     let got = unsafe { GetSystemFirmwareTable(RSMB, 0, Some(&mut buf)) };
     if got < 16 || got > size {
-        return String::new();
+        return None;
     }
-    let data = &buf[8..got as usize];
+    buf.truncate(got as usize);
+    Some(buf)
+}
+
+pub fn detect_smbios_chassis() -> (ChassisKind, String) {
+    let Some(buf) = read_smbios_raw() else {
+        return (ChassisKind::Unknown, String::new());
+    };
+    let (_, kind, label) = parse_smbios_tables(&buf[8..], 0);
+    (kind, label)
+}
+
+fn read_smbios_info() -> (String, ChassisKind, String) {
+    let speed = smbios_ram_speed_mts();
+    let Some(buf) = read_smbios_raw() else {
+        let ram = if speed > 0 { format!("{speed} MT/s") } else { String::new() };
+        return (ram, ChassisKind::Unknown, String::new());
+    };
+    parse_smbios_tables(&buf[8..], speed)
+}
+
+fn parse_smbios_tables(data: &[u8], speed: u32) -> (String, ChassisKind, String) {
     let mut i = 0usize;
     let mut populated_kib = 0u64;
     let mut active_slots = 0u32;
     let mut total_slots = 0u32;
     let mut mem_type_code = 0u8;
     let mut form_code = 0u8;
+    let mut chassis_kind = ChassisKind::Unknown;
+    let mut chassis_label = String::new();
 
     while i + 4 <= data.len() {
         let typ = data[i];
@@ -229,7 +276,13 @@ fn smbios_ram_summary() -> String {
         if len < 4 || i + len > data.len() {
             break;
         }
-        if typ == 17 && len >= 0x17 {
+        if typ == 3 && len >= 6 {
+            let (kind, label) = decode_smbios_chassis(data[i + 5]);
+            if chassis_kind == ChassisKind::Unknown || kind.is_portable() {
+                chassis_kind = kind;
+                chassis_label = label.into();
+            }
+        } else if typ == 17 && len >= 0x17 {
             total_slots += 1;
             let raw_mb = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
             let size_kib = match raw_mb {
@@ -276,20 +329,24 @@ fn smbios_ram_summary() -> String {
         0x09 => "DIMM",
         _ => "",
     };
-    if populated_kib == 0 { return String::new(); }
-    let capacity = omnimeter_core::format::bytes_binary(populated_kib * 1024);
-    let slot_txt = if total_slots >= active_slots && active_slots > 0 {
-        format!("{active_slots}/{total_slots} slots")
-    } else {
+    let ram_summary = if populated_kib == 0 {
         String::new()
+    } else {
+        let capacity = omnimeter_core::format::bytes_binary(populated_kib * 1024);
+        let slot_txt = if total_slots >= active_slots && active_slots > 0 {
+            format!("{active_slots}/{total_slots} slots")
+        } else {
+            String::new()
+        };
+        match (speed > 0, form.is_empty(), slot_txt.is_empty()) {
+            (true, false, false) => format!("{capacity} {ddr}-{speed} {form} · {slot_txt}"),
+            (true, true, false) => format!("{capacity} {ddr}-{speed} · {slot_txt}"),
+            (true, _, true) => format!("{capacity} {ddr}-{speed}"),
+            (false, _, false) => format!("{capacity} {ddr} · {slot_txt}"),
+            _ => format!("{capacity} {ddr}"),
+        }
     };
-    match (speed > 0, form.is_empty(), slot_txt.is_empty()) {
-        (true, false, false) => format!("{capacity} {ddr}-{speed} {form} · {slot_txt}"),
-        (true, true, false) => format!("{capacity} {ddr}-{speed} · {slot_txt}"),
-        (true, _, true) => format!("{capacity} {ddr}-{speed}"),
-        (false, _, false) => format!("{capacity} {ddr} · {slot_txt}"),
-        _ => format!("{capacity} {ddr}"),
-    }
+    (ram_summary, chassis_kind, chassis_label)
 }
 
 fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
@@ -442,5 +499,34 @@ mod tests {
         assert!(!s.cpu_brand.is_empty());
         assert!(s.cpu_threads >= 1);
         assert!(s.uptime_secs > 0);
+    }
+
+    #[test]
+    fn parses_smbios_type3_chassis_and_type17_ram() {
+        // Synthetic SMBIOS stream: Type 3 Mini Tower with lock bit (0x86) + Type 17 16GiB DDR5 DIMM.
+        let mut smbios = vec![
+            3, 9, 0x01, 0x00, // Type 3, len 9, handle 1
+            1,                // Manufacturer str
+            0x86,             // Type = Mini Tower (0x06) + lock bit 7 (0x80)
+            0, 0, 0,
+            0, 0,             // end of strings
+        ];
+        let mut type17 = vec![0u8; 0x20];
+        type17[0] = 17;
+        type17[1] = 0x20;
+        type17[0x0C..0x0E].copy_from_slice(&16384u16.to_le_bytes()); // 16384 MiB = 16 GiB
+        type17[0x0E] = 0x09; // DIMM
+        type17[0x12] = 0x22; // DDR5
+        smbios.extend_from_slice(&type17);
+        smbios.extend_from_slice(&[0, 0]);
+
+        let (ram, kind, label) = parse_smbios_tables(&smbios, 6000);
+        assert_eq!(kind, ChassisKind::Desktop);
+        assert_eq!(label, "Mini Tower");
+        assert!(ram.contains("DDR5-6000 DIMM · 1/1 slots"), "got {ram}");
+
+        assert_eq!(decode_smbios_chassis(0x0A), (ChassisKind::Laptop, "Notebook"));
+        assert_eq!(decode_smbios_chassis(0x1E), (ChassisKind::Tablet, "Tablet"));
+        assert_eq!(decode_smbios_chassis(0x23), (ChassisKind::Desktop, "Mini PC"));
     }
 }

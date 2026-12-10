@@ -214,6 +214,21 @@ export function ScreenTimeMatrix() {
               </div>
             ))}
           </div>
+
+          <div className="mt-4 grid gap-2 rounded-xl border border-white/[0.06] bg-black/40 p-3 font-mono text-[11px] text-[#98a0ad] sm:grid-cols-3">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-[#34d399]" />
+              <span>Sites &amp; Workspaces · GitHub, YouTube, IDE repos</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-[#38bdf8]" />
+              <span>Daily App &amp; Category Caps · 12h/24h timeline</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-[#fbbf24]" />
+              <span>Pomodoro Focus Timer · Opt-in Eye Break &amp; Wind-Down</span>
+            </div>
+          </div>
         </SpotlightCard>
       </div>
     </section>

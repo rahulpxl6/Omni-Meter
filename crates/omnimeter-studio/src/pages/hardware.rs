@@ -44,6 +44,8 @@ impl OmniStudio {
         };
 
         let has_bat = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0;
+        let desktop_ac = self.is_desktop_ac_pc();
+        let chassis_lbl = self.effective_chassis_label().to_string();
         let has_health = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0;
         let bat_health_col = if latest.battery_health_pct >= 80.0 {
             cx.theme().green
@@ -116,41 +118,98 @@ impl OmniStudio {
             IconName::Flame,
             cx,
         );
-        let c_bat = self.kpi_cell(
-            "BATTERY HEALTH",
-            if has_health {
-                format!("{:.1}%", latest.battery_health_pct)
-            } else if has_bat {
-                format!("{:.0}%", latest.battery_pct)
-            } else {
-                "AC".into()
-            },
-            if has_health {
+        let compact_hw = |s: &str| -> String {
+            s.replace("COMPUTER INC.", "")
+                .replace("Single Language ", "")
+                .replace("Windows 11 ", "Win 11 ")
+                .replace("Windows 10 ", "Win 10 ")
+                .replace("(TM)", "")
+                .replace("(R)", "")
+                .replace("  ", " ")
+                .trim()
+                .to_string()
+        };
+
+        let c_bat = if desktop_ac {
+            self.kpi_cell(
+                "POWER & CHASSIS",
+                "Direct AC".into(),
                 format!(
-                    "{:.1} / {:.1} Wh · {}",
-                    latest.battery_full_mwh as f32 / 1000.0,
-                    latest.battery_design_mwh as f32 / 1000.0,
-                    if latest.battery_cycles > 0 {
-                        format!("{} cycles", latest.battery_cycles)
-                    } else {
-                        "Cycles unavailable".into()
-                    },
-                )
-            } else if has_bat {
-                if latest.battery_ac_online != 0 { "AC Connected".into() } else { "On Battery".into() }
-            } else {
-                "Desktop / Direct AC".into()
-            },
-            if has_health { bat_health_col } else { cx.theme().green },
-            IconName::BatteryCharging,
-            cx,
-        );
+                    "{} · {}",
+                    specs.form_factor_label(false),
+                    specs.power_plan
+                ),
+                cx.theme().green,
+                IconName::Zap,
+                cx,
+            )
+        } else {
+            self.kpi_cell(
+                "BATTERY HEALTH",
+                if has_health {
+                    format!("{:.1}%", latest.battery_health_pct)
+                } else if has_bat {
+                    format!("{:.0}%", latest.battery_pct)
+                } else {
+                    "AC".into()
+                },
+                if has_health {
+                    format!(
+                        "{:.1} / {:.1} Wh · {}",
+                        latest.battery_full_mwh as f32 / 1000.0,
+                        latest.battery_design_mwh as f32 / 1000.0,
+                        if latest.battery_cycles > 0 {
+                            format!("{} cycles", latest.battery_cycles)
+                        } else {
+                            "Cycles unavailable".into()
+                        },
+                    )
+                } else if has_bat {
+                    if latest.battery_ac_online != 0 { "AC Connected".into() } else { "On Battery".into() }
+                } else {
+                    "No active battery · Direct AC".into()
+                },
+                if has_health { bat_health_col } else { cx.theme().green },
+                IconName::BatteryCharging,
+                cx,
+            )
+        };
         let ac_bat_idle = has_bat
             && latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0
             && latest.battery_ac_online != 0
             && latest.battery_charging == 0
             && latest.battery_watts.abs() < 0.05;
-        let (eff_label, eff_title, eff_sub) = if ac_bat_idle {
+        let (eff_label, eff_title, eff_sub) = if desktop_ac {
+            if latest.cpu_power_w > 0.0 {
+                (
+                    "PACKAGE POWER (AC)",
+                    format!("{:.1} W", latest.cpu_power_w),
+                    format!("{} · Up {uptime_fmt}", latest.cpu_temperature_label()),
+                )
+            } else if gpu0.power_w > 0.0 {
+                (
+                    "GPU BOARD POWER",
+                    format!("{:.1} W", gpu0.power_w),
+                    format!("{} · Up {uptime_fmt}", compact_hw(&gpu0.name)),
+                )
+            } else if latest.memory_valid() && latest.ram_total_bytes > 0 {
+                (
+                    "SYSTEM MEMORY",
+                    format!("{:.0}%", latest.memory_percent()),
+                    format!(
+                        "{} / {} · Up {uptime_fmt}",
+                        format::sensor_bytes_with_unit(latest.ram_used_bytes, dec),
+                        format::sensor_bytes_with_unit(latest.ram_total_bytes, dec),
+                    ),
+                )
+            } else {
+                (
+                    "PLATFORM UPTIME",
+                    uptime_fmt.clone(),
+                    specs.power_plan.clone(),
+                )
+            }
+        } else if ac_bat_idle {
             let volt_part = if latest.battery_voltage_v > 0.1 {
                 format!("{:.2}V · ", latest.battery_voltage_v)
             } else {
@@ -248,18 +307,6 @@ impl OmniStudio {
                     .child(c_eff)
                     .into_any_element()
             });
-
-        let compact_hw = |s: &str| -> String {
-            s.replace("COMPUTER INC.", "")
-                .replace("Single Language ", "")
-                .replace("Windows 11 ", "Win 11 ")
-                .replace("Windows 10 ", "Win 10 ")
-                .replace("(TM)", "")
-                .replace("(R)", "")
-                .replace("  ", " ")
-                .trim()
-                .to_string()
-        };
 
         // Compact Thermal sensor bars (with eased progress fill when animations are active)
         let mut thermal_rows: Vec<(String, String, f32, f32, gpui_kit::Hsla)> = Vec::new();
@@ -506,12 +553,20 @@ impl OmniStudio {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(section_heading(None, "Battery Health", cx))
+                            .child(section_heading(None, if desktop_ac { "Power & Platform" } else { "Battery Health" }, cx))
                             .child(info_popover(
                                 "hw-tip-bat",
-                                "Measured BMS",
-                                "Explain ACPI Battery Management System readings",
-                                "Measured directly from the ACPI Battery Management System via IOCTL_BATTERY_QUERY_INFORMATION. Hover metrics below for capacity retention and cycle details.".into(),
+                                if desktop_ac { "Desktop AC Platform" } else { "Measured BMS" },
+                                if desktop_ac {
+                                    "Explain Desktop power & platform metrics"
+                                } else {
+                                    "Explain ACPI Battery Management System readings"
+                                },
+                                if desktop_ac {
+                                    "Detected a desktop or workstation chassis without an internal battery. Windows supplies power directly via AC mains without BMS cell wear telemetry.".into()
+                                } else {
+                                    "Measured directly from the ACPI Battery Management System via IOCTL_BATTERY_QUERY_INFORMATION. Hover metrics below for capacity retention and cycle details.".into()
+                                },
                                 cx,
                             )),
                     )
@@ -519,16 +574,48 @@ impl OmniStudio {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(meta_chip("Measured (ACPI BMS)", None, cx))
                             .child(meta_chip(
-                                if has_bat { &specs.battery_name } else { "AC Desktop" },
+                                if desktop_ac { "Direct AC" } else { "Measured (ACPI BMS)" },
+                                None,
+                                cx,
+                            ))
+                            .child(meta_chip(
+                                if has_bat {
+                                    &specs.battery_name
+                                } else if !chassis_lbl.is_empty() {
+                                    &chassis_lbl
+                                } else if desktop_ac {
+                                    "Desktop PC"
+                                } else {
+                                    "No battery"
+                                },
                                 Some(if has_health { bat_health_col } else { cx.theme().green }),
                                 cx,
                             )),
                     ),
             )
-            .when(!has_bat, |col| {
-                col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No internal battery · Direct AC power."))
+            .when(!has_bat && desktop_ac, |col| {
+                let pkg_power = if latest.cpu_power_w > 0.0 {
+                    format!("{:.1} W ({})", latest.cpu_power_w, latest.cpu_power_label())
+                } else if gpu0.power_w > 0.0 {
+                    format!("{:.1} W ({})", gpu0.power_w, compact_hw(&gpu0.name))
+                } else {
+                    "AC Mains".into()
+                };
+                let mem_commit = format!(
+                    "{} commit · {} standby",
+                    format::bytes_with_unit(self.snap.ram_commit_bytes, dec),
+                    format::bytes_with_unit(self.snap.ram_standby_bytes, dec),
+                );
+                col.child(kv_row("Power source", "Direct AC Mains (No battery)", false, None, cx))
+                    .child(kv_row("Form factor", specs.form_factor_label(false), false, None, cx))
+                    .child(kv_row("Power plan", specs.power_plan.clone(), false, Some(cx.theme().green), cx))
+                    .child(kv_row("Measured draw", pkg_power, false, None, cx))
+                    .child(kv_row("Memory pool", mem_commit, false, None, cx))
+                    .child(kv_row("Uptime", uptime_fmt.clone(), false, None, cx))
+            })
+            .when(!has_bat && !desktop_ac, |col| {
+                col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No active battery detected · Running on Direct AC power."))
             })
             .when(has_bat, |col| {
                 let row = |id: &'static str, k: &'static str, v: String, tip_title: &'static str, tip_body: String| {
@@ -1369,13 +1456,18 @@ impl OmniStudio {
             .gap(gap)
             .child(page_header_for(
                 vw,
-                "Temperatures, battery and device details",
+                if desktop_ac {
+                    "Temperatures, platform power and device details"
+                } else {
+                    "Temperatures, battery and device details"
+                },
                 IconName::Cpu,
                 "System & Health",
                 h_flex()
                     .gap_2()
                     .items_center()
                     .flex_wrap()
+                    .when(!chassis_lbl.is_empty(), |b| b.child(meta_chip(&chassis_lbl, Some(cx.theme().primary), cx)))
                     .when(fresh, |b| b.child(meta_chip(&format!("Up {uptime_fmt}"), Some(cx.theme().green), cx)))
                     .when(fresh && latest.nvme_max_temp_c > 0.0, |b| b.child(meta_chip(&format!("Disk temperature · {}", latest.sensor_age(latest.disk_temperature_timestamp_ms)), None, cx)))
                     .when(!specs.power_plan.is_empty(), |b| b.child(meta_chip(&specs.power_plan, None, cx)))
@@ -1384,7 +1476,11 @@ impl OmniStudio {
             ))
             .map(|page| {
                 if fresh {
-                    page.child(kpi_band).child(dual_health).child(advisor_panel).child(specs_pair).child(io_specs_panel)
+                    page.child(kpi_band)
+                        .child(dual_health)
+                        .when(!desktop_ac, |p| p.child(advisor_panel))
+                        .child(specs_pair)
+                        .child(io_specs_panel)
                 } else {
                     page.child(
                         hairline_panel(cx)
@@ -1405,7 +1501,11 @@ impl OmniStudio {
                                                 "Waiting for hardware readings"
                                             }))
                                             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                                "Live thermals, battery draw, and clocks resume automatically when the background agent is running.",
+                                                if desktop_ac {
+                                                    "Live thermals, package power, and clocks resume automatically when the background agent is running."
+                                                } else {
+                                                    "Live thermals, battery draw, and clocks resume automatically when the background agent is running."
+                                                },
                                             )),
                                     )
                                     .child(

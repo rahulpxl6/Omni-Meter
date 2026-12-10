@@ -1,16 +1,33 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-const GLYPHS = "0123456789ABCDEF░▒▓█#%";
+const LOWER_GLYPHS = "abcdefghijklmnopqrstuvwxyz";
+const UPPER_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const DIGIT_GLYPHS = "0123456789";
+
+function pickMatchingGlyph(char: string, seed: number): string {
+  if (char >= "A" && char <= "Z") {
+    return UPPER_GLYPHS[seed % UPPER_GLYPHS.length];
+  }
+  if (char >= "a" && char <= "z") {
+    return LOWER_GLYPHS[seed % LOWER_GLYPHS.length];
+  }
+  if (char >= "0" && char <= "9") {
+    return DIGIT_GLYPHS[seed % DIGIT_GLYPHS.length];
+  }
+  return char;
+}
 
 function scrambleFrame(target: string, step: number): string {
   return target
     .split("")
     .map((char, idx) => {
-      if (char === " " || char === "/" || char === "·") return char;
+      if (char === " " || char === "/" || char === "·" || char === "." || char === ",") {
+        return char;
+      }
       if (idx < step) return char;
-      return GLYPHS[Math.floor((idx * 7 + step * 5) % GLYPHS.length)];
+      return pickMatchingGlyph(char, Math.floor(idx * 7 + step * 5));
     })
     .join("");
 }
@@ -19,17 +36,19 @@ interface ScrambleTextProps {
   text: string;
   className?: string;
   triggerOnHover?: boolean;
+  animateOnMount?: boolean;
 }
 
 export function ScrambleText({
   text,
   className = "",
   triggerOnHover = true,
+  animateOnMount = false,
 }: ScrambleTextProps) {
-  const [display, setDisplay] = useState(text);
+  const [scrambled, setScrambled] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
 
-  const beginAnimation = () => {
+  const beginAnimation = useCallback(() => {
     if (
       typeof window !== "undefined" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches
@@ -40,41 +59,34 @@ export function ScrambleText({
     let step = 0;
     const total = Math.max(10, text.length);
     timerRef.current = window.setInterval(() => {
-      step += 0.65;
+      step += 0.9;
       if (step >= total) {
         if (timerRef.current) window.clearInterval(timerRef.current);
         timerRef.current = null;
-        setDisplay(text);
+        setScrambled(null);
       } else {
-        setDisplay(scrambleFrame(text, step));
+        setScrambled(scrambleFrame(text, step));
       }
-    }, 24);
-  };
+    }, 22);
+  }, [text]);
 
   useEffect(() => {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      return;
-    }
-    let step = 0;
-    const total = Math.max(10, text.length);
-    const id = window.setInterval(() => {
-      step += 0.65;
-      if (step >= total) {
-        window.clearInterval(id);
-        setDisplay(text);
-      } else {
-        setDisplay(scrambleFrame(text, step));
+    if (!animateOnMount) return;
+    beginAnimation();
+    return () => {
+      if (timerRef.current) {
+        window.clearInterval(timerRef.current);
+        timerRef.current = null;
       }
-    }, 24);
-    return () => window.clearInterval(id);
-  }, [text]);
+    };
+  }, [animateOnMount, beginAnimation]);
 
   return (
     <span
       className={className}
       onMouseEnter={triggerOnHover ? beginAnimation : undefined}
     >
-      {display}
+      {scrambled ?? text}
     </span>
   );
 }

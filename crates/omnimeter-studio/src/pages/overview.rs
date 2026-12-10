@@ -1116,8 +1116,14 @@ impl OmniStudio {
             .replace("ASUSLaptop ", "")
             .trim()
             .to_string();
+        let chassis_tag = if !specs.chassis_label.is_empty() {
+            specs.chassis_label.as_str()
+        } else {
+            &self.host_chassis.1
+        };
         let summary_tag = [
             short_model.as_str(),
+            chassis_tag,
             short_cpu.as_str(),
             specs.power_plan.as_str(),
         ]

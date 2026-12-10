@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useEffect, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import { Check, ChevronLeft, ChevronRight, Maximize2, X } from "lucide-react";
 import { STUDIO_SCREENS } from "@/data/release";
 import { SpotlightCard } from "@/components/SpotlightCard";
@@ -67,112 +67,209 @@ export function StudioAtlasStage() {
         </div>
 
         {/* Selector Tab Rail */}
-        <div className="mb-6 flex flex-wrap gap-1.5 rounded-2xl border border-white/[0.08] bg-[#111216] p-1.5">
-          {STUDIO_SCREENS.map((screen) => {
-            const isActive = screen.id === active.id;
-            return (
-              <button
-                key={screen.id}
-                type="button"
-                onClick={() => setActiveId(screen.id)}
-                className={`relative flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
-                  isActive ? "text-white" : "text-[#98a0ad] hover:text-white"
-                }`}
-              >
-                {isActive && (
-                  <motion.span
-                    layoutId="atlas-active-tab"
-                    className="absolute inset-0 rounded-xl border border-white/15 bg-white/[0.08]"
-                    transition={{ type: "spring", stiffness: 440, damping: 34 }}
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.08] bg-[#111216] p-1.5">
+          <div className="flex flex-wrap gap-1.5">
+            {STUDIO_SCREENS.map((screen) => {
+              const isActive = screen.id === active.id;
+              return (
+                <button
+                  key={screen.id}
+                  type="button"
+                  onClick={() => setActiveId(screen.id)}
+                  className={`relative flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                    isActive ? "text-white" : "text-[#98a0ad] hover:text-white"
+                  }`}
+                >
+                  {isActive && (
+                    <motion.span
+                      layoutId="atlas-active-tab"
+                      className="absolute inset-0 rounded-xl border border-white/15 bg-white/[0.08]"
+                      transition={{ type: "spring", stiffness: 440, damping: 34 }}
+                    />
+                  )}
+                  <span
+                    className="relative z-10 h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: screen.accent }}
                   />
-                )}
-                <span
-                  className="relative z-10 h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: screen.accent }}
-                />
-                <span className="relative z-10">{screen.title}</span>
-                <span className="relative z-10 hidden font-mono text-[10px] text-[#98a0ad] sm:inline">
-                  {screen.shortcut}
-                </span>
-              </button>
-            );
-          })}
+                  <span className="relative z-10">{screen.title}</span>
+                  <span className="relative z-10 hidden font-mono text-[10px] text-[#98a0ad] sm:inline">
+                    {screen.shortcut}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="hidden items-center gap-1 pr-1 xl:flex">
+            <button
+              type="button"
+              onClick={() => stepScreen(-1)}
+              className="rounded-lg border border-white/10 bg-black/40 p-1.5 text-[#98a0ad] transition hover:border-white/25 hover:text-white"
+              aria-label="Previous surface"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => stepScreen(1)}
+              className="rounded-lg border border-white/10 bg-black/40 p-1.5 text-[#98a0ad] transition hover:border-white/25 hover:text-white"
+              aria-label="Next surface"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
 
-        {/* Main Showcase Panel */}
+        {/* Main Showcase Panel (constant locked height across all 9 views) */}
         <SpotlightCard
           className="p-4 sm:p-6"
           spotlightColor={`${active.accent}22`}
         >
           <div className="grid items-stretch gap-6 lg:grid-cols-12">
-          <div className="flex flex-col justify-between space-y-5 lg:col-span-4">
-            <div className="space-y-3">
-              <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/50 px-2.5 py-1 font-mono text-[11px] text-[#98a0ad]">
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: active.accent }}
-                />
-                <span>{active.shortcut}</span>
-              </div>
-              <h3 className="text-xl font-semibold text-white sm:text-2xl">
-                {active.title}
-              </h3>
-              <p className="text-sm leading-relaxed text-[#98a0ad]">
-                {active.subtitle}
-              </p>
-            </div>
-
-            <div className="space-y-2.5 rounded-xl border border-white/[0.07] bg-black/45 p-4">
-              {active.bullets.map((line) => (
-                <div key={line} className="flex items-start gap-2.5 text-xs leading-relaxed text-[#c6ccd6]">
-                  <Check
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0"
-                    style={{ color: active.accent }}
+            <div className="flex flex-col justify-between gap-4 lg:min-h-[468px] lg:col-span-4">
+              <div className="space-y-3">
+                <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/50 px-2.5 py-1 font-mono text-[11px] text-[#98a0ad]">
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: active.accent }}
                   />
-                  <span>{line}</span>
+                  <span>{active.shortcut}</span>
+                  <span className="text-white/25">·</span>
+                  <span className="text-white/60">
+                    {activeIdx + 1} / {STUDIO_SCREENS.length}
+                  </span>
                 </div>
-              ))}
-            </div>
+                <h3 className="text-xl font-semibold text-white sm:text-2xl">
+                  {active.title}
+                </h3>
+                <p className="min-h-[44px] text-sm leading-relaxed text-[#98a0ad]">
+                  {active.subtitle}
+                </p>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => setZoomed(true)}
-              className="inline-flex w-fit items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-white transition hover:bg-white/[0.09]"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-              <span>Inspect full resolution</span>
-            </button>
-          </div>
+              <div className="space-y-2.5 rounded-xl border border-white/[0.07] bg-black/45 p-4 lg:flex-1">
+                {active.bullets.map((line) => (
+                  <div
+                    key={line}
+                    className="flex items-start gap-2.5 text-xs leading-relaxed text-[#c6ccd6]"
+                  >
+                    <Check
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                      style={{ color: active.accent }}
+                    />
+                    <span>{line}</span>
+                  </div>
+                ))}
+              </div>
 
-          <div className="lg:col-span-8">
-            <div
-              onClick={() => setZoomed(true)}
-              className="group relative flex h-full min-h-[280px] cursor-zoom-in items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#070709] p-2 sm:min-h-[420px]"
-            >
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={active.id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.22 }}
-                  className="flex w-full items-center justify-center"
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setZoomed(true)}
+                  className="inline-flex w-fit items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-white transition hover:bg-white/[0.09]"
                 >
-                  <Image
-                    src={active.image}
-                    alt={`${active.title} inside OmniMeter Studio`}
-                    width={1280}
-                    height={800}
-                    className="max-h-[460px] w-auto rounded-lg object-contain shadow-2xl"
-                  />
-                </motion.div>
-              </AnimatePresence>
-              <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/75 px-2.5 py-1 font-mono text-[10px] text-[#c6ccd6] opacity-0 backdrop-blur-md transition group-hover:opacity-100">
-                <Maximize2 className="h-3 w-3 text-white" />
-                <span>Zoom view</span>
-              </span>
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  <span>Inspect full resolution</span>
+                </button>
+                <div className="flex items-center gap-1 xl:hidden">
+                  <button
+                    type="button"
+                    onClick={() => stepScreen(-1)}
+                    className="rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-[#98a0ad] hover:text-white"
+                    aria-label="Previous view"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepScreen(1)}
+                    className="rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-[#98a0ad] hover:text-white"
+                    aria-label="Next view"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
+
+            <div className="lg:col-span-8">
+              <div
+                onClick={() => setZoomed(true)}
+                className="group relative h-[260px] w-full cursor-zoom-in overflow-hidden rounded-xl border border-white/10 bg-[#070709] sm:h-[400px] lg:h-[468px]"
+              >
+                {STUDIO_SCREENS.map((screen) => {
+                  const isCurrent = screen.id === active.id;
+                  const isOverlayBar = screen.id === "osd";
+                  const isPalette = screen.id === "hud";
+                  return (
+                    <div
+                      key={screen.id}
+                      aria-hidden={!isCurrent}
+                      className={`absolute inset-0 flex flex-col items-center justify-center p-2.5 transition-all duration-300 ease-out sm:p-4 ${
+                        isCurrent
+                          ? "z-10 scale-100 opacity-100"
+                          : "pointer-events-none z-0 scale-[0.985] opacity-0"
+                      }`}
+                    >
+                      {isOverlayBar ? (
+                        <div className="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-xl border border-white/10 bg-[radial-gradient(ellipse_at_top_right,rgba(52,211,153,0.14),rgba(10,12,18,0.96)_60%)] p-4 sm:p-6">
+                          <div className="flex items-start justify-between gap-4">
+                            <span className="rounded-md border border-white/10 bg-black/60 px-2.5 py-1 font-mono text-[10px] text-[#98a0ad]">
+                              BORDERLESS DX12 VIEWPORT · CLICK-THROUGH OVERLAY (WS_EX_TRANSPARENT)
+                            </span>
+                            <div className="rounded-xl border border-[#34d399]/30 bg-black/75 p-2 shadow-2xl">
+                              <Image
+                                src={screen.image}
+                                alt={`${screen.title} inside OmniMeter Studio`}
+                                width={640}
+                                height={96}
+                                loading="eager"
+                                className="h-auto max-h-14 w-auto object-contain"
+                              />
+                            </div>
+                          </div>
+                          <div className="grid gap-3 sm:grid-cols-3">
+                            <div className="rounded-xl border border-white/[0.08] bg-black/55 p-3">
+                              <div className="font-mono text-[10px] text-[#34d399]">PRESENT/S HOOKLESS</div>
+                              <div className="mt-1 text-xs text-[#d1d5db]">
+                                Reads DXGI Present telemetry out-of-process without injecting game DLLs or anti-cheat triggers.
+                              </div>
+                            </div>
+                            <div className="rounded-xl border border-white/[0.08] bg-black/55 p-3">
+                              <div className="font-mono text-[10px] text-[#38bdf8]">4 CORNER ANCHORS</div>
+                              <div className="mt-1 text-xs text-[#d1d5db]">
+                                Pin top-left, top-right, bottom-left, or bottom-right with customizable translucency &amp; hotkey toggle.
+                              </div>
+                            </div>
+                            <div className="rounded-xl border border-white/[0.08] bg-black/55 p-3">
+                              <div className="font-mono text-[10px] text-[#fbbf24]">SHARED METRIC CHIPS</div>
+                              <div className="mt-1 text-xs text-[#d1d5db]">
+                                Show Present FPS, frametime ms, CPU/GPU temps, VRAM, Ping, Disk, or Battery charge cleanly.
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <Image
+                          src={screen.image}
+                          alt={`${screen.title} inside OmniMeter Studio`}
+                          width={1280}
+                          height={800}
+                          loading="eager"
+                          className={`h-full w-full rounded-lg object-contain ${
+                            isPalette ? "max-h-[390px] max-w-[760px]" : ""
+                          }`}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                <span className="pointer-events-none absolute bottom-3 right-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/75 px-2.5 py-1 font-mono text-[10px] text-[#c6ccd6] opacity-0 backdrop-blur-md transition group-hover:opacity-100">
+                  <Maximize2 className="h-3 w-3 text-white" />
+                  <span>Zoom view</span>
+                </span>
+              </div>
+            </div>
           </div>
         </SpotlightCard>
       </div>

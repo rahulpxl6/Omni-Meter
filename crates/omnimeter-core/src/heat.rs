@@ -13,7 +13,7 @@ pub enum Tier {
 }
 
 pub fn tier(bytes_per_sec: f64, h: &Heat) -> Tier {
-    if !h.enabled || bytes_per_sec < h.busy {
+    if !h.enabled || !bytes_per_sec.is_finite() || bytes_per_sec < h.busy {
         Tier::Calm
     } else if bytes_per_sec < h.heavy {
         Tier::Busy
@@ -126,7 +126,7 @@ pub fn ping_color(ms: f32, dark: bool) -> Rgb {
 
 pub fn share_color(t: f64, dark: bool) -> Rgb {
     let r = ramp(dark);
-    if t < 0.15 {
+    if !t.is_finite() || t < 0.15 {
         r.calm
     } else if t < 0.5 {
         r.busy
@@ -174,4 +174,18 @@ pub fn lerp_rgb(a: [f32; 3], b: Rgb, t: f32) -> [f32; 3] {
         a[1] + (b[1] as f32 - a[1]) * t,
         a[2] + (b[2] as f32 - a[2]) * t,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_inputs_stay_calm_instead_of_extreme() {
+        let heat = Heat::default();
+        assert_eq!(tier(f64::NAN, &heat), Tier::Calm);
+        assert_eq!(tier(f64::INFINITY, &heat), Tier::Calm);
+        assert_eq!(text_color(f64::NAN, &heat, true), None);
+        assert_eq!(share_color(f64::NAN, true), ramp(true).calm);
+    }
 }

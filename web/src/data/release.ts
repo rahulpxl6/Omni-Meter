@@ -21,26 +21,44 @@ export const SITE_META = {
 };
 
 export const LATEST_RELEASE: ReleaseArtifact = {
-  version: "2.2.0",
-  tag: "v2.2.0",
-  name: "OmniMeter v2.2.0 — Core Stability, Accuracy & Lifecycle Release",
-  publishedAt: "2026-12-10T12:41:00Z",
-  installerName: "OmniMeter-Setup-2.2.0.exe",
-  sizeBytes: 17052905,
-  sha256: "5FAB31566C6A7039F1F052C518DA8208009BEAFA5532395CCD415CC00DF2ECFF",
+  version: "2.3.0",
+  tag: "v2.3.0",
+  name: "OmniMeter v2.3.0 — Desktop/Laptop Chassis Intelligence & Pill Continuity",
+  publishedAt: "2026-12-10T14:15:00Z",
+  installerName: "OmniMeter-Setup-2.3.0.exe",
+  sizeBytes: 17062343,
+  sha256: "643A9666A646AF005D85B6012AC69F532D204B2308150184688E7B49B93E55F9",
   githubRepo: SITE_META.githubRepo,
-  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.2.0",
+  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.3.0",
   highlights: [
-    "Hardened updater SemVer pre-release ordering, HTTPS host allowlist & sanitized AlertRules bounds",
-    "Monotonic sensor freshness, PDH u32 counter checks, separate storage read/write wrap deltas & zero-sample DB fidelity",
-    "Non-blocking agent SQLite write queue, midnight Screen Time rollover cleanup & sleep/wake timer reset",
-    "Aligned Usage History & Screen Time bar drill-downs, IPC rollback without dirtying config & async Studio action guards",
-    "Graceful upgrade & uninstall shutdown before taskkill fallback, plus automated SHA-256 verification and exact release matching",
+    "SMBIOS Type 3 Chassis & ACPI Battery detection: adapts System & Health, Screen Time, Pill Studio & context menus cleanly between Desktop AC PCs and Laptops (while keeping USB HID UPS telemetry intact)",
+    "Live Pill Continuity: dragging, switching Docked/Floating/Separate placement, toggling chips, or renaming ping targets preserves network counter baselines & sparklines without mid-transfer resets",
+    "Finite NaN/negative guards keep idle/offline heat chips calm across theme presets instead of flashing peak red",
+    "Studio Sidebar Z-Layer Fix: locked nav row heights and promoted the floating Live Telemetry Dock over scrolling items at compact window heights",
+    "Website upgrades: eliminated ScrambleText block glitches, pre-mounted Studio Atlas cross-fades with zero panel shrink, and added Separate Pills + Desktop/Laptop controls in Pill Sandbox",
   ],
 };
 
 export const RELEASE_HISTORY: ReleaseArtifact[] = [
   LATEST_RELEASE,
+  {
+    version: "2.2.0",
+    tag: "v2.2.0",
+    name: "OmniMeter v2.2.0 — Core Stability, Accuracy & Lifecycle Release",
+    publishedAt: "2026-12-10T12:41:00Z",
+    installerName: "OmniMeter-Setup-2.2.0.exe",
+    sizeBytes: 17052905,
+    sha256: "5FAB31566C6A7039F1F052C518DA8208009BEAFA5532395CCD415CC00DF2ECFF",
+    githubRepo: SITE_META.githubRepo,
+    githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.2.0",
+    highlights: [
+      "Hardened updater SemVer pre-release ordering, HTTPS host allowlist & sanitized AlertRules bounds",
+      "Monotonic sensor freshness, PDH u32 counter checks, separate storage read/write wrap deltas & zero-sample DB fidelity",
+      "Non-blocking agent SQLite write queue, midnight Screen Time rollover cleanup & sleep/wake timer reset",
+      "Aligned Usage History & Screen Time bar drill-downs, IPC rollback without dirtying config & async Studio action guards",
+      "Graceful upgrade & uninstall shutdown before taskkill fallback, plus automated SHA-256 verification and exact release matching",
+    ],
+  },
   {
     version: "2.0.5",
     tag: "v2.0.5",

@@ -13,6 +13,40 @@ pub(crate) fn page_spacing(width: f32) -> (Pixels, Pixels) {
     (px((16.0 + 16.0 * scale).round()), px((14.0 + 10.0 * scale).round()))
 }
 
+pub(crate) struct SidebarRailLayout {
+    pub(crate) item_h: f32,
+    pub(crate) hdr_h: f32,
+    pub(crate) gap: f32,
+    pub(crate) py: f32,
+    pub(crate) div_py: f32,
+    pub(crate) footer_reserve_h: f32,
+}
+
+/// Computes fixed-rhythm sidebar row geometry and bottom dock scroll clearance.
+pub(crate) fn sidebar_rail_layout(
+    text_scale: f32,
+    expansion: f32,
+    show_bandwidth: bool,
+) -> SidebarRailLayout {
+    let row_scale = text_scale.clamp(1.0, 1.38);
+    let hdr_scale = text_scale.clamp(1.0, 1.25);
+    let footer_reserve_h = if expansion < 0.72 {
+        64.0
+    } else if show_bandwidth {
+        152.0 * hdr_scale
+    } else {
+        114.0 * hdr_scale
+    };
+    SidebarRailLayout {
+        item_h: 38.0 * row_scale,
+        hdr_h: 22.0 * hdr_scale,
+        gap: 4.0,
+        py: 10.0,
+        div_py: 6.0,
+        footer_reserve_h,
+    }
+}
+
 pub(crate) fn studio_sidebar_width(expansion: f32, text_scale: f32) -> f32 {
     let expanded_w = 216.0 * text_scale.clamp(1.0, 1.48);
     64.0 + (expanded_w - 64.0) * expansion
@@ -229,4 +263,22 @@ impl OmniStudio {
             )
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sidebar_rail_layout;
+
+    #[test]
+    fn sidebar_rail_keeps_fixed_row_size_and_clears_floating_footer() {
+        let collapsed = sidebar_rail_layout(1.0, 0.0, true);
+        let overview = sidebar_rail_layout(1.0, 1.0, false);
+        let full = sidebar_rail_layout(1.0, 1.0, true);
+
+        assert_eq!(collapsed.item_h, 38.0);
+        assert_eq!(overview.item_h, 38.0);
+        assert_eq!(full.item_h, 38.0);
+        assert!(collapsed.footer_reserve_h < overview.footer_reserve_h);
+        assert!(overview.footer_reserve_h < full.footer_reserve_h);
+    }
 }

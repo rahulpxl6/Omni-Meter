@@ -133,8 +133,25 @@ export function HeroSection() {
               <span className="text-white">
                 1 Hz CPU/GPU thermals, ETW per-app internet attribution, SQLite usage history
               </span>
-              , and multitasking-aware <span className="text-white">PC Screen Time</span>.
+              , adaptive <span className="text-white">Desktop/Laptop power telemetry</span>, and
+              multitasking-aware <span className="text-white">PC Screen Time</span>.
             </p>
+
+            {/* Quick capability micro-badges */}
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0]">
+                Desktop AC &amp; Laptop BMS Aware
+              </span>
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0]">
+                12h / 24h &amp; SI Units
+              </span>
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0]">
+                Global Ctrl+K Command HUD
+              </span>
+              <span className="rounded-md border border-[#34d399]/25 bg-[#34d399]/10 px-2 py-1 text-[#34d399]">
+                Zero Unsolicited Popups
+              </span>
+            </div>
 
             {/* Live simulated 1 Hz telemetry ribbon with rolling sparkline */}
             <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-[#111216]/90 p-3 font-mono text-xs backdrop-blur-md sm:grid-cols-4">
@@ -271,16 +288,25 @@ export function HeroSection() {
                     Always-on Direct2D Taskbar Pill
                   </div>
                   <div className="text-[11px] text-[#98a0ad]">
-                    Docks cleanly beside the Windows 11 clock or floats anywhere
+                    Docks beside the clock or floats anywhere · Unified or Separate chips
                   </div>
                 </div>
-                <Image
-                  src="/images/pill-stacked.png"
-                  alt="OmniMeter stacked taskbar pill"
-                  width={260}
-                  height={44}
-                  className="h-9 w-auto rounded-lg border border-white/10 shadow-md"
-                />
+                <div className="flex items-center gap-2">
+                  <Image
+                    src="/images/pill-stacked.png"
+                    alt="OmniMeter stacked taskbar pill"
+                    width={260}
+                    height={44}
+                    className="h-8 w-auto rounded-lg border border-white/10 shadow-md"
+                  />
+                  <Image
+                    src="/images/pill-capsule-inline.png"
+                    alt="OmniMeter inline capsule pill"
+                    width={260}
+                    height={44}
+                    className="hidden h-8 w-auto rounded-lg border border-white/10 shadow-md sm:block"
+                  />
+                </div>
               </div>
             </div>
           </div>

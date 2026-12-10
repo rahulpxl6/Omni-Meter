@@ -24,11 +24,11 @@ const PERMISSION_GUIDE = [
   {
     icon: Cpu,
     accent: "#fbbf24",
-    title: "CPU Package Thermal & Power Sensors",
-    status: "RAPL / PawnIO / Driver",
+    title: "Desktop AC vs. Laptop BMS Hardware Sensors",
+    status: "SMBIOS + RAPL / PawnIO",
     points: [
-      "RAM usage, GPU Direct3D stats, CPU clocks, and network counters work immediately on any Windows 10/11 system.",
-      "CPU package temperature and RAPL package watts read from Windows Energy Meter, AMD chipset drivers, PawnIO MSR/SMU, or LibreHardwareMonitor when permitted.",
+      "SMBIOS Type 3 Chassis detection automatically adapts System & Health, Screen Time, and Pill Studio for battery-less Desktop PCs vs. Laptops.",
+      "RAM usage, GPU Direct3D stats, CPU clocks, and network counters work immediately on any Windows 10/11 system; CPU watts/temps read Energy Meter, AMD drivers, or PawnIO.",
     ],
   },
   {

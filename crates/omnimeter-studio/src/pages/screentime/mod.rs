@@ -577,14 +577,33 @@ impl OmniStudio {
         } else {
             format!("Eye break {}m", self.cfg.wellbeing.eye_rest_interval_mins)
         };
-        let stat_wellness = self.kpi_cell(
-            "BATTERY & WELLNESS",
-            format!("{} ({bat_share}%)", format::duration_compact(total_battery)),
-            eye_sub,
-            cx.theme().yellow,
-            IconName::BatteryCharging,
-            cx,
-        );
+        let desktop_ac = self.is_desktop_ac_pc();
+        let stat_wellness = if desktop_ac {
+            let well_val = if fresh && self.snap.screen.focus_active {
+                format!("Focus {}", format::countdown_secs(self.snap.screen.focus_remaining_secs))
+            } else if fresh && self.snap.screen.focus_sessions_today > 0 {
+                format!("{} focus", self.snap.screen.focus_sessions_today)
+            } else {
+                "Direct AC".into()
+            };
+            self.kpi_cell(
+                "WELLNESS & BREAKS",
+                well_val,
+                eye_sub,
+                cx.theme().green,
+                IconName::ShieldCheck,
+                cx,
+            )
+        } else {
+            self.kpi_cell(
+                "BATTERY & WELLNESS",
+                format!("{} ({bat_share}%)", format::duration_compact(total_battery)),
+                eye_sub,
+                cx.theme().yellow,
+                IconName::BatteryCharging,
+                cx,
+            )
+        };
 
         // Focus Session Control Card
         let focus_active = fresh && self.snap.screen.focus_active;
@@ -1821,8 +1840,14 @@ impl OmniStudio {
             )
             // Stacked Screen Time Chart (Focused vs BG/Split | AC vs Battery)
             .child({
-                let chart_focus_mode = self.st_chart_mode < 2;
-                let chart_show_split = self.st_chart_mode == 1;
+                let show_power_tab = !desktop_ac || bars.iter().any(|b| b.battery_secs > 0);
+                let eff_chart_mode = if show_power_tab {
+                    self.st_chart_mode.min(2)
+                } else {
+                    self.st_chart_mode.min(1)
+                };
+                let chart_focus_mode = eff_chart_mode < 2;
+                let chart_show_split = eff_chart_mode == 1;
                 hairline_panel(cx)
                     .min_h(px(292.))
                     .p_4()
@@ -1870,17 +1895,31 @@ impl OmniStudio {
                                             })))
                                     }),
                             )
-                            .child(segmented_tabs(
-                                "st-chart-mode",
-                                self.st_chart_mode.min(2),
-                                SegSize::XSmall,
-                                ["Background Work", "Visible Split", "AC vs Battery"],
-                                cx.listener(|this, ix: &usize, _, cx| {
-                                    this.st_chart_mode = (*ix).min(2);
-                                    cx.notify();
-                                }),
-                                cx,
-                            )),
+                            .child(if show_power_tab {
+                                segmented_tabs(
+                                    "st-chart-mode",
+                                    eff_chart_mode,
+                                    SegSize::XSmall,
+                                    ["Background Work", "Visible Split", "AC vs Battery"],
+                                    cx.listener(|this, ix: &usize, _, cx| {
+                                        this.st_chart_mode = (*ix).min(2);
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                )
+                            } else {
+                                segmented_tabs(
+                                    "st-chart-mode",
+                                    eff_chart_mode,
+                                    SegSize::XSmall,
+                                    ["Background Work", "Visible Split"],
+                                    cx.listener(|this, ix: &usize, _, cx| {
+                                        this.st_chart_mode = (*ix).min(1);
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                )
+                            }),
                     )
                     .when(chart_focus_mode, |panel| {
                         panel.child(

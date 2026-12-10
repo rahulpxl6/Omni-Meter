@@ -346,6 +346,7 @@ pub(crate) struct OmniStudio {
     pub(crate) confirm_clear_context_history: bool,
     pub(crate) confirm_reset_defaults: bool,
     pub(crate) battery_env: omnimeter_sensors::battery_advisor::BatteryEnvProbe,
+    pub(crate) host_chassis: (omnimeter_ipc::shm::ChassisKind, String),
     pub(crate) icon_cache: Rc<RefCell<AppIconCache>>,
     pub(crate) scroll: smooth_scroll::SmoothScroll,
     pub(crate) page_scroll: HashMap<u8, Pixels>,

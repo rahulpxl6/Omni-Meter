@@ -1,4 +1,4 @@
-import { BellOff, Database, Gauge, Lock, Network, Cpu, Layers, HardDrive } from "lucide-react";
+import { BellOff, Database, Gauge, Laptop, Lock, Network, Cpu, Layers, HardDrive } from "lucide-react";
 import { SpotlightCard } from "@/components/SpotlightCard";
 
 const ARCH_CARDS = [
@@ -17,11 +17,18 @@ const ARCH_CARDS = [
     body: "Optional elevated Telemetry Service isolates external WAN internet throughput from localhost builds, SMB NAS transfers, and virtual switches.",
   },
   {
-    icon: Cpu,
+    icon: Laptop,
     accent: "#fbbf24",
+    tag: "SMBIOS AWARE",
+    title: "Desktop AC vs. Laptop BMS",
+    body: "Reads SMBIOS Type 3 System Enclosure + ACPI battery status to switch seamlessly between Desktop AC package power and Laptop wear/cycle analytics.",
+  },
+  {
+    icon: Cpu,
+    accent: "#f87171",
     tag: "RAPL & THERMAL",
     title: "Deep Hardware Sensors",
-    body: "Reads Windows Energy Meter RAPL package watts, AMD SMU, PawnIO MSR, GPU VRAM/clocks, NVMe SMART thermal limits, and Battery wear capacity.",
+    body: "Reads Windows Energy Meter RAPL package watts, AMD SMU, PawnIO MSR, GPU VRAM/clocks, NVMe SMART thermal limits, and USB HID UPS if attached.",
   },
   {
     icon: Database,
@@ -78,8 +85,8 @@ export function AsciiArchitecture() {
             Built Like a Flight Recorder, Not an Electron Tab
           </h2>
           <p className="max-w-2xl text-sm text-[#98a0ad] sm:text-base">
-            Lock-free shared memory bus (`Local\OmniMeter.Bus.v1`) decouples collection from rendering
-            so the desktop pill keeps ticking at 1 Hz even when Studio is closed.
+            Lock-free shared memory bus (<code className="font-mono text-white">Local\OmniMeter.Bus.v9</code>) decouples collection from rendering
+            so the desktop pill keeps ticking smoothly at 1 Hz even when Studio is closed.
           </p>
         </div>
 

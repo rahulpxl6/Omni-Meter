@@ -682,7 +682,8 @@ impl OmniStudio {
         let dark_swatches = dark_theme_swatches();
         let light_swatches = light_and_custom_swatches(custom_theme);
 
-        let mut all_chips = [
+        let desktop_ac = self.is_desktop_ac_pc();
+        let mut all_chips = vec![
             (
                 MetricChip::Net,
                 "Network Throughput + Curve",
@@ -697,13 +698,19 @@ impl OmniStudio {
             (MetricChip::Ram, "Memory usage", IconName::MemoryStick),
             (MetricChip::Gpu, "GPU Load & Temp", IconName::Flame),
             (MetricChip::Disk, "Storage Read/Write", IconName::HardDrive),
-            (
-                MetricChip::Battery,
-                "Battery Level",
-                IconName::BatteryCharging,
-            ),
             (MetricChip::Focus, "Screen Time & Focus", IconName::Monitor),
         ];
+        if !desktop_ac || self.cfg.chips.contains(&MetricChip::Battery) {
+            let bat_lbl = if desktop_ac {
+                "Battery Level (AC Desktop)"
+            } else {
+                "Battery Level"
+            };
+            all_chips.insert(
+                6,
+                (MetricChip::Battery, bat_lbl, IconName::BatteryCharging),
+            );
+        }
         all_chips.sort_by_key(|(chip, _, _)| {
             self.cfg
                 .chips
@@ -711,7 +718,7 @@ impl OmniStudio {
                 .position(|active| active == chip)
                 .unwrap_or(usize::MAX)
         });
-        let last_chip = all_chips.len() - 1;
+        let last_chip = all_chips.len().saturating_sub(1);
 
         let sim_dark = self.designer_preview_dark;
         let is_inline = self.cfg.layout == MeterLayout::Inline;

@@ -391,9 +391,9 @@ pub(crate) fn build_palette_entries(
             StudioPage::Hardware,
             IconName::Cpu,
             "System & Health",
-            "Battery health, component temps, efficiency & specs",
+            "Component temps, platform power, efficiency & specs",
             "Ctrl+3",
-            &["hardware", "battery", "health", "temp", "thermal", "specs", "device"],
+            &["hardware", "battery", "power", "health", "temp", "thermal", "specs", "device"],
         ),
         (
             StudioPage::History,

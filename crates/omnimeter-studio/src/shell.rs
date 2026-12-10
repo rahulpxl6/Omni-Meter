@@ -4,7 +4,7 @@ use crate::hud::{
     build_palette_panel, CloseHud, PaletteInspect, PalettePanelData,
     TogglePalette,
 };
-use crate::ui::{accent_icon, studio_sidebar_width};
+use crate::ui::{accent_icon, sidebar_rail_layout, studio_sidebar_width};
 use crate::{
     config_file_mtime, hairline_panel, page_spacing, pages, shader_fx, shutdown_all_processes,
     smooth_scroll, theme_engine, ActivityTabMode, ActivityTable, FocusSearch, HistScale, HistoryMetric, OmniStudio, OpenGuide, QuitStudio, SocketFilter, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4,
@@ -695,6 +695,7 @@ impl OmniStudio {
             confirm_clear_context_history: false,
             confirm_reset_defaults: false,
             battery_env: Default::default(),
+            host_chassis: omnimeter_sensors::specs::detect_smbios_chassis(),
             icon_cache,
             scroll,
             page_scroll: HashMap::new(),
@@ -743,7 +744,9 @@ impl OmniStudio {
         studio.pending_filter_pid = initial_req.filter_pid;
         studio.pending_navigation = None;
         studio.poll_bus(cx);
-        studio.scan_battery_env_async(cx);
+        if !studio.is_desktop_ac_pc() {
+            studio.scan_battery_env_async(cx);
+        }
         studio.reload_history_async(cx);
         studio.reload_screentime_async(cx);
         studio.refresh_service_status_async(cx);
@@ -1618,24 +1621,19 @@ impl Render for OmniStudio {
                         let label_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
                         let collapsed_pill_alpha = (1.0 - t * 1.35).clamp(0.0, 1.0);
                         let show_labels = t > 0.16;
-                        // Size sidebar rhythm from actual remaining vertical space so collapsed mode
-                        // does not over-crush icons at 520px and tall windows never stretch an empty void.
-                        let est_footer_h = if t < 0.72 {
-                            46.0
-                        } else if self.page != StudioPage::Overview {
-                            128.0
-                        } else {
-                            96.0
-                        };
-                        let nav_budget = (vh - 42.0 - est_footer_h).max(200.0);
-                        let compact_h = nav_budget < 455.0;
-                        let tight_h = nav_budget < 395.0;
-                        let compact_footer = vh < 600.0;
-                        let nav_item_h = (if tight_h { 28.0 } else if compact_h { 33.0 } else { 38.0 }) * text_scale.clamp(1.0, 1.38);
-                        let nav_hdr_h = (if tight_h { 15.0 } else if compact_h { 17.0 } else { 22.0 }) * text_scale.clamp(1.0, 1.25);
-                        let nav_gap = if tight_h { 2.0 } else if compact_h { 3.0 } else { 4.0 };
-                        let nav_py = if tight_h { 6.0 } else if compact_h { 8.0 } else { 10.0 };
-                        let nav_div_py = if tight_h { 2.0 } else if compact_h { 4.0 } else { 6.0 };
+                        // Keep navigation rows at a fixed comfortable rhythm regardless of window height;
+                        // on shorter windows the nav rail scrolls independently behind the z-layered footer dock.
+                        let rail = sidebar_rail_layout(
+                            text_scale,
+                            t,
+                            self.page != StudioPage::Overview,
+                        );
+                        let nav_item_h = rail.item_h;
+                        let nav_hdr_h = rail.hdr_h;
+                        let nav_gap = rail.gap;
+                        let nav_py = rail.py;
+                        let nav_div_py = rail.div_py;
+                        let footer_reserve_h = rail.footer_reserve_h;
                         let render_group = |title: &'static str,
                                             items: Vec<(StudioPage, &'static str, IconName)>,
                                             cx: &mut Context<Self>| {
@@ -1753,7 +1751,7 @@ impl Render for OmniStudio {
                                                             .absolute()
                                                             .left(px(0.))
                                                             .w(px(3.))
-                                                            .h(px(if tight_h { 14. } else { 16. }))
+                                                            .h(px(16.))
                                                             .rounded_full()
                                                             .bg(cx.theme().primary),
                                                     )
@@ -1780,61 +1778,66 @@ impl Render for OmniStudio {
 
                         v_flex()
                             .id("omni-nav")
+                            .relative()
                             .w(px(sidebar_w))
                             .flex_shrink_0()
                             .h_full()
                             .overflow_hidden()
-                            .px(px(12.))
-                            .py(px(nav_py))
                             .bg(cx.theme().sidebar)
                             .border_r_1()
                             .border_color(cx.theme().sidebar_border)
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .h(px(if compact_h { 28. } else { 36. }))
-                                    .mb(px(if compact_h { 2. } else { 6. }))
+                                    .px(px(12.))
+                                    .pt(px(nav_py))
+                                    .pb(px(6.))
                                     .flex_shrink_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .overflow_hidden()
-                                    .when(show_labels, |h| {
-                                        h.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .pl(px(10.))
-                                                .text_size(px(11.))
-                                                .font_semibold()
-                                                .text_color(cx.theme().muted_foreground.opacity(label_alpha))
-                                                .whitespace_nowrap()
-                                                .truncate()
-                                                .child("WORKSPACE"),
-                                        )
-                                    })
                                     .child(
-                                        div()
-                                            .when(!show_labels, |d| d.w(px(40.)))
-                                            .when(show_labels, |d| d.w(px(32.)))
-                                            .h(px(if compact_h { 28. } else { 32. }))
-                                            .flex_shrink_0()
-                                            .flex()
+                                        h_flex()
+                                            .w_full()
+                                            .h(px(36.))
                                             .items_center()
-                                            .justify_center()
+                                            .justify_between()
+                                            .overflow_hidden()
+                                            .when(show_labels, |h| {
+                                                h.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .pl(px(10.))
+                                                        .text_size(px(11.))
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().muted_foreground.opacity(label_alpha))
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .child("WORKSPACE"),
+                                                )
+                                            })
                                             .child(
-                                                SidebarToggleButton::new()
-                                                    .collapsed(compact_sidebar)
-                                                    .accessibility_label(if compact_sidebar {
-                                                        "Expand navigation sidebar"
-                                                    } else {
-                                                        "Collapse navigation sidebar"
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.sidebar_collapsed = !this.sidebar_collapsed;
-                                                        this.cfg.studio_sidebar_collapsed = this.sidebar_collapsed;
-                                                        this.persist_studio_ui_prefs();
-                                                        cx.notify();
-                                                    })),
+                                                div()
+                                                    .when(!show_labels, |d| d.w(px(40.)))
+                                                    .when(show_labels, |d| d.w(px(32.)))
+                                                    .h(px(32.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        SidebarToggleButton::new()
+                                                            .collapsed(compact_sidebar)
+                                                            .accessibility_label(if compact_sidebar {
+                                                                "Expand navigation sidebar"
+                                                            } else {
+                                                                "Collapse navigation sidebar"
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.sidebar_collapsed = !this.sidebar_collapsed;
+                                                                this.cfg.studio_sidebar_collapsed = this.sidebar_collapsed;
+                                                                this.persist_studio_ui_prefs();
+                                                                cx.notify();
+                                                            })),
+                                                    ),
                                             ),
                                     ),
                             )
@@ -1849,46 +1852,60 @@ impl Render for OmniStudio {
                                     .on_scroll(|_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .child(render_group("Monitoring", telemetry_nav.to_vec(), cx))
                                     .child(
-                                        h_flex()
+                                        v_flex()
                                             .w_full()
-                                            .px(px(10.))
-                                            .py(px(nav_div_py))
-                                            .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45))),
-                                    )
-                                    .child(render_group("Studio", studio_nav.to_vec(), cx)),
+                                            .px(px(12.))
+                                            .pb(px(footer_reserve_h))
+                                            .child(render_group("Monitoring", telemetry_nav.to_vec(), cx))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .px(px(10.))
+                                                    .py(px(nav_div_py))
+                                                    .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45))),
+                                            )
+                                            .child(render_group("Studio", studio_nav.to_vec(), cx)),
+                                    ),
                             )
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .px(px(10.))
+                                v_flex()
+                                    .id("omni-rail-footer")
+                                    .occlude()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .px(px(12.))
                                     .pt(px(nav_div_py + 2.0))
-                                    .pb(px(nav_div_py))
-                                    .child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.45))),
-                            )
-                            .child(if t < 0.72 {
-                                let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
-                                div()
-                                    .id("rail-status-orb")
-                                    .role(Role::Button)
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible({
-                                        let ring = cx.theme().ring;
-                                        move |s| s.border_color(ring)
+                                    .pb(px(nav_py))
+                                    .bg(cx.theme().sidebar)
+                                    .border_t_1()
+                                    .border_color(cx.theme().border.opacity(0.55))
+                                    .shadow(theme_engine::dock_up_shadow(cx.theme().is_dark()))
+                                    .on_scroll(|_, _, cx| {
+                                        cx.stop_propagation();
                                     })
-                                    .aria_label(if fresh {
-                                        "Telemetry live. Open Network & Ping"
-                                    } else {
-                                        "Telemetry in standby. Open Network & Ping"
-                                    })
-                                    .opacity(((0.72 - t) / 0.22).clamp(0.0, 1.0))
-                                    .flex_shrink_0()
-                                    .mt(px(2.))
-                                    .w(px(40.))
-                                    .h(px(36.))
+                                    .child(if t < 0.72 {
+                                        let orb_col = if fresh { cx.theme().green } else { cx.theme().yellow };
+                                        div()
+                                            .id("rail-status-orb")
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible({
+                                                let ring = cx.theme().ring;
+                                                move |s| s.border_color(ring)
+                                            })
+                                            .aria_label(if fresh {
+                                                "Telemetry live. Open Network & Ping"
+                                            } else {
+                                                "Telemetry in standby. Open Network & Ping"
+                                            })
+                                            .opacity(((0.72 - t) / 0.22).clamp(0.0, 1.0))
+                                            .flex_shrink_0()
+                                            .w(px(40.))
+                                            .h(px(36.))
                                     .flex()
                                     .justify_center()
                                     .items_center()
@@ -1937,10 +1954,8 @@ impl Render for OmniStudio {
                                 let card_alpha = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
                                 v_flex()
                                     .w_full()
-                                    .flex_shrink_0()
-                                    .mt(px(2.))
-                                    .when(compact_footer, |c| c.px_2().py_1p5().gap_1())
-                                    .when(!compact_footer, |c| c.p_2p5().gap_2())
+                                    .p_2p5()
+                                    .gap_2()
                                     .rounded_xl()
                                     .opacity(card_alpha)
                                     .bg(cx.theme().muted)
@@ -2098,7 +2113,8 @@ impl Render for OmniStudio {
                                             .child(div().truncate().child(if fresh { format!("Mo {}", format::bytes_with_unit(self.snap.month_rx + self.snap.month_tx, self.cfg.limits.decimal_gb)) } else { "Mo —".into() })),
                                     )
                                     .into_any_element()
-                            })
+                            }),
+                    )
                     })
                     .child(
                         div()

@@ -69,10 +69,11 @@ struct HwSnapshot {
 }
 
 pub(super) struct Sampler {
-    requests: mpsc::SyncSender<(Config, bool)>,
+    requests: mpsc::SyncSender<(Config, bool, bool)>,
     pub frames: mpsc::Receiver<Frame>,
     pub pending: bool,
-    pub refresh: bool,
+    pub resync_adapters: bool,
+    pub reset_baselines: bool,
 }
 
 fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc::SyncSender<()>) {
@@ -196,7 +197,7 @@ impl Sampler {
         demo: bool,
     ) -> Self {
         let window = hwnd.0 as isize;
-        let (requests, queue) = mpsc::sync_channel::<(Config, bool)>(1);
+        let (requests, queue) = mpsc::sync_channel::<(Config, bool, bool)>(1);
         let (output, frames) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("omnimeter-sampler".into())
@@ -209,10 +210,13 @@ impl Sampler {
                 let (hw_shared, wake_hw) = spawn_hw_worker(Arc::clone(&throttled));
                 let mut tick = 0u64;
 
-                while let Ok((cfg, refresh)) = queue.recv() {
+                while let Ok((cfg, resync_adapters, reset_baselines)) = queue.recv() {
                     tick += 1;
-                    if refresh {
+                    if reset_baselines {
                         net.reset_baselines();
+                        net.force_refresh();
+                        let _ = wake_hw.try_send(());
+                    } else if resync_adapters {
                         net.force_refresh();
                         let _ = wake_hw.try_send(());
                     }
@@ -553,7 +557,8 @@ impl Sampler {
             requests,
             frames,
             pending: false,
-            refresh: false,
+            resync_adapters: false,
+            reset_baselines: false,
         }
     }
 
@@ -569,9 +574,15 @@ impl Sampler {
     }
 
     pub fn request(&mut self, cfg: &Config) {
-        if !self.pending && self.requests.try_send((cfg.clone(), self.refresh)).is_ok() {
+        if !self.pending
+            && self
+                .requests
+                .try_send((cfg.clone(), self.resync_adapters, self.reset_baselines))
+                .is_ok()
+        {
             self.pending = true;
-            self.refresh = false;
+            self.resync_adapters = false;
+            self.reset_baselines = false;
         }
     }
 }

@@ -54,6 +54,23 @@ pub fn hud_shadow(is_dark: bool) -> Vec<BoxShadow> {
     }
 }
 
+/// Subtle upward elevation shadow for a z-layered bottom sidebar dock over scrolled items.
+pub fn dock_up_shadow(is_dark: bool) -> Vec<BoxShadow> {
+    if is_dark {
+        vec![
+            BoxShadow::new(px(0.), px(-8.), hsla(0., 0., 0., 0.34))
+                .blur_radius(px(14.))
+                .spread_radius(px(-3.)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.), px(-6.), hsla(0., 0., 0., 0.08))
+                .blur_radius(px(12.))
+                .spread_radius(px(-2.)),
+        ]
+    }
+}
+
 fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
     if dark {
         c.foreground = hsla(0., 0., 0.96, 1.0);

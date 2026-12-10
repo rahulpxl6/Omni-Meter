@@ -533,9 +533,11 @@ pub(crate) fn render_osd_preview(
                 ));
             }
             MetricChip::Battery => items.push((
-                "BAT",
+                if latest.measured_battery_pct().is_finite() { "BAT" } else { "PWR" },
                 if latest.measured_battery_pct().is_finite() {
                     format!("{:.0}%", latest.measured_battery_pct())
+                } else if snap.is_desktop_ac_pc() {
+                    "AC".into()
                 } else {
                     "—".into()
                 },

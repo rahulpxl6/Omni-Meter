@@ -26,11 +26,11 @@ use omnimeter_core::sys::{self, APP_USER_MODEL_ID};
 use omnimeter_core::{format, i18n, limits};
 use omnimeter_ipc::control::{self, ControlCommand, ControlReply};
 use omnimeter_ipc::instance_suffix;
-use omnimeter_ipc::shm::{BusWriter, LiveApp, StudioPage, TelemetrySample};
+use omnimeter_ipc::shm::{BusWriter, ChassisKind, LiveApp, StudioPage, TelemetrySample};
 use omnimeter_sensors::{memory, probe};
 use omnimeter_storage::{self as tsdb, MinuteRecord, WriteMsg};
 use render::PillRenderer;
-use scene::read_battery_saver;
+use scene::{ink, read_battery_saver};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -67,6 +67,7 @@ pub const WM_APP_ALERT_CLICK: u32 = WM_APP + 14;
 pub(crate) const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
 pub(crate) const WM_APP_FLUSH_NOW: u32 = WM_APP + 24;
 pub(crate) const WM_APP_CLEAR_DONE: u32 = WM_APP + 25;
+pub(crate) const WM_APP_RESYNC_ADAPTERS: u32 = WM_APP + 26;
 pub(crate) const WM_APP_SAMPLE: u32 = WM_APP + 7;
 pub(crate) const WM_APP_START_FOCUS: u32 = WM_APP + 8;
 pub(crate) const WM_APP_STOP_FOCUS: u32 = WM_APP + 9;
@@ -119,6 +120,7 @@ pub(crate) struct Agent {
     pub(crate) taskbars: SharedTaskbars,
     pub(crate) docked_active: Arc<AtomicBool>,
     pub(crate) oem_charge_limit_pct: u32,
+    pub(crate) chassis_kind: ChassisKind,
     pub(crate) widgets: Vec<Widget>,
     pub(crate) osd: Option<Widget>,
     pub(crate) tray: Tray,
@@ -168,6 +170,13 @@ pub(crate) struct Agent {
     pub(crate) demo: bool,
 }
 
+pub(crate) fn should_resync_sampler(previous: &Config, current: &Config) -> bool {
+    previous.connection != current.connection
+        || previous.ping_target != current.ping_target
+        || previous.ping_gateway != current.ping_gateway
+        || previous.preferred_gpu != current.preferred_gpu
+}
+
 impl Agent {
     fn new(hwnd: HWND, mut cfg: Config, writer: tsdb::HistoryWriter) -> Self {
         i18n::configure(&mut cfg.language);
@@ -204,6 +213,7 @@ impl Agent {
             taskbars: taskbar::spawn_layout_watcher(Arc::clone(&docked_active), hwnd),
             docked_active,
             oem_charge_limit_pct: 0,
+            chassis_kind: omnimeter_sensors::specs::detect_smbios_chassis().0,
             widgets: Vec::new(),
             osd: None,
             tray: Tray::new(hwnd),
@@ -278,13 +288,16 @@ impl Agent {
     }
 
     pub(crate) fn persist_settings(&mut self, original: &Config) {
-        match config::save_changes(original,&self.cfg) {
-            Ok(_) => {
-                self.cfg = original.clone();
-                self.reload_cfg_from_disk(false);
+        match config::save_changes(original, &self.cfg) {
+            Ok(saved) => {
+                self.cfg = saved;
+                self.cfg_mtime = std::fs::metadata(config::config_path())
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                self.apply_config_diff(original, false);
             }
             Err(error) => {
-                self.cfg=original.clone();
+                self.cfg = original.clone();
                 sys::log(&format!("Settings were not saved: {error}"));
             }
         }
@@ -338,32 +351,39 @@ impl Agent {
     }
 
     pub(crate) fn reload_cfg_from_disk(&mut self, history_changed: bool) {
-        let prev_billing_day = self.cfg.limits.month_starts;
-        let prev_retention = (
-            self.cfg.keep_minutes_days,
-            self.cfg.wellbeing.context_retention_days,
-        );
-        let previous_scope = self.cfg.exclude_lan_from_live_speeds;
-        let previous_shortcut = self.cfg.palette_shortcut;
-        let prev_osd_shortcut = self.cfg.osd_shortcut;
-        self.cfg = config::load();
-        if previous_shortcut != self.cfg.palette_shortcut || prev_osd_shortcut != self.cfg.osd_shortcut {
+        let next = config::load();
+        let previous = std::mem::replace(&mut self.cfg, next);
+        self.cfg_mtime = std::fs::metadata(config::config_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
+        self.apply_config_diff(&previous, history_changed);
+    }
+
+    pub(crate) fn apply_config_diff(&mut self, previous: &Config, history_changed: bool) {
+        if previous.palette_shortcut != self.cfg.palette_shortcut
+            || previous.osd_shortcut != self.cfg.osd_shortcut
+        {
             self.register_shortcuts();
         }
         if (
             self.cfg.keep_minutes_days,
             self.cfg.wellbeing.context_retention_days,
-        ) != prev_retention
-        {
+        ) != (
+            previous.keep_minutes_days,
+            previous.wellbeing.context_retention_days,
+        ) {
             let _ = self.writer.send(WriteMsg::Prune {
                 keep_days: self.cfg.keep_minutes_days,
                 context_days: self.cfg.wellbeing.context_retention_days,
             });
         }
-        self.cfg_mtime = std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok());
-        i18n::configure(&mut self.cfg.language);
-        if let Ok(mut t) = self.probe_target.lock() {
-            *t = self.cfg.ping_target.clone();
+        if previous.language != self.cfg.language {
+            i18n::configure(&mut self.cfg.language);
+        }
+        if previous.ping_target != self.cfg.ping_target {
+            if let Ok(mut t) = self.probe_target.lock() {
+                *t = self.cfg.ping_target.clone();
+            }
         }
         if history_changed {
             self.bucket.rx = 0;
@@ -374,14 +394,30 @@ impl Agent {
             self.ping_samples.clear();
             self.cpu_sum = 0.0;
             self.cpu_samples = 0;
-            self.bucket = MinuteRecord { ts: self.bucket.ts, day: self.bucket.day.clone(), ..Default::default() };
+            self.bucket = MinuteRecord {
+                ts: self.bucket.ts,
+                day: self.bucket.day.clone(),
+                ..Default::default()
+            };
             self.wellbeing = WellbeingRuntime::new(Local::now());
         }
-        if history_changed || prev_billing_day != self.cfg.limits.month_starts { self.load_totals(); }
-        self.reload_category_totals_and_prune_latches();
-        self.dark = sys::taskbar_is_dark();
-        self.apps_dark = sys::apps_are_dark();
-        self.sampler.refresh = true;
+        if history_changed || previous.limits.month_starts != self.cfg.limits.month_starts {
+            self.load_totals();
+        }
+        if history_changed || previous.wellbeing != self.cfg.wellbeing {
+            self.reload_category_totals_and_prune_latches();
+        }
+        if previous.placement != self.cfg.placement
+            || previous.theme != self.cfg.theme
+            || previous.custom_theme != self.cfg.custom_theme
+        {
+            self.dark = sys::taskbar_is_dark();
+            self.apps_dark = sys::apps_are_dark();
+        }
+        if should_resync_sampler(previous, &self.cfg) {
+            // Force a fresh adapter/sensor read without clearing active counter baselines.
+            self.sampler.resync_adapters = true;
+        }
         let next_docked = self.cfg.placement != Placement::Floating;
         let prev_docked = self.docked_active.swap(next_docked, Ordering::Release);
         if next_docked && !prev_docked {
@@ -390,14 +426,31 @@ impl Agent {
         widget::set_wait_double_click(
             self.cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble,
         );
-        self.tray.set_visible(self.cfg.show_tray_icon);
-        sys::set_autostart(self.cfg.start_with_windows);
-        let scope_changed = previous_scope != self.cfg.exclude_lan_from_live_speeds;
+        if previous.show_tray_icon != self.cfg.show_tray_icon {
+            self.tray.set_visible(self.cfg.show_tray_icon);
+        }
+        if previous.start_with_windows != self.cfg.start_with_windows {
+            sys::set_autostart(self.cfg.start_with_windows);
+        }
+        let scope_changed =
+            previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
         if scope_changed {
             self.spark_down.clear();
         }
+        let surface_changed = previous.placement != self.cfg.placement
+            || previous.theme != self.cfg.theme
+            || previous.custom_theme != self.cfg.custom_theme
+            || previous.heat != self.cfg.heat;
         if scope_changed || !self.cfg.animations || !self.motion_ok {
             self.snap_motion();
+        } else if surface_changed {
+            let [down, up] = self
+                .last_sample
+                .display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+            let dark = self.pill_surface_dark();
+            self.down.retarget(down.into(), &self.cfg.heat, dark, ink(dark));
+            self.up.retarget(up.into(), &self.cfg.heat, dark, ink(dark));
+            self.start_anim();
         }
         self.render_all();
     }
@@ -791,7 +844,7 @@ fn main() {
                 }
             }
             ControlCommand::ForceAdapterRefresh => {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RESYNC_ADAPTERS, WPARAM(0), LPARAM(0));
                 ControlReply::ok("Adapter refresh requested")
             }
             ControlCommand::TestAlert => {
@@ -901,5 +954,26 @@ mod tests {
             pick_top_cpu_app(&live),
             Some((202, "rustc.exe".to_string(), 64.5))
         );
+    }
+
+    #[test]
+    fn pill_layout_and_position_edits_do_not_resync_or_reset_sampler() {
+        use super::should_resync_sampler;
+        use omnimeter_core::config::{Connection, MetricChip, PillGrouping, Placement, ThemePreset};
+
+        let base = Config::default();
+        let mut pill_edit = base.clone();
+        pill_edit.floating_pos = Some((320, 480));
+        pill_edit.separate_positions.insert("net".into(), (100, 200));
+        pill_edit.placement = Placement::TaskbarRight;
+        pill_edit.pill_grouping = PillGrouping::Separate;
+        pill_edit.chips = vec![MetricChip::Net, MetricChip::Cpu, MetricChip::Gpu];
+        pill_edit.animations = true;
+        pill_edit.theme = ThemePreset::SolarAmber;
+        assert!(!should_resync_sampler(&base, &pill_edit));
+
+        let mut net_edit = base.clone();
+        net_edit.connection = Connection::All;
+        assert!(should_resync_sampler(&base, &net_edit));
     }
 }

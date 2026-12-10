@@ -452,6 +452,20 @@ mod live_counter_tests {
     }
 
     #[test]
+    fn force_refresh_preserves_counter_baselines_while_reset_clears_them() {
+        let mut sampler = NetSampler::new();
+        sampler.prev.insert(7, (1000, 500, Instant::now()));
+        sampler.refreshed = Some(Instant::now());
+
+        sampler.force_refresh();
+        assert!(sampler.refreshed.is_none());
+        assert_eq!(sampler.prev.len(), 1);
+
+        sampler.reset_baselines();
+        assert!(sampler.prev.is_empty());
+    }
+
+    #[test]
     #[ignore = "requires a connected Windows network adapter"]
     fn selected_adapter_bytes_match_windows_counter_bounds() {
         let adapter = list_adapters()

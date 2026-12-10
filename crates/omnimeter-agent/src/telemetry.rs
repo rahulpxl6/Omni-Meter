@@ -282,6 +282,9 @@ impl Agent {
         let mem_r = frame.memory;
         self.label = frame.label;
         self.oem_charge_limit_pct = frame.oem_charge_limit_pct;
+        if frame.specs.chassis_kind != omnimeter_ipc::shm::ChassisKind::Unknown {
+            self.chassis_kind = frame.specs.chassis_kind;
+        }
         if let Some(rtt) = sample.ping_for_target(&self.cfg.ping_target) {
             self.recent_ping = Some((sample.probe_target_id, sample.probe_attempt, rtt));
         } else if self.recent_ping.is_some_and(|(tid, att, _)| {
