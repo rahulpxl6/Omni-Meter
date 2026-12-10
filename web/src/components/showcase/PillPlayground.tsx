@@ -158,6 +158,19 @@ type ChipKey = "NET" | "PNG" | "CPU" | "RAM" | "GPU" | "DSK" | "BAT" | "FOC";
 
 const CHIP_ORDER: ChipKey[] = ["NET", "PNG", "CPU", "RAM", "GPU", "DSK", "BAT", "FOC"];
 
+const STUDIO_PRESETS: {
+  id: string;
+  label: string;
+  layout: PillLayout;
+  theme: PillThemeKey;
+  chips: ChipKey[];
+}[] = [
+  { id: "minimal", label: "Minimal Net", layout: "inline", theme: "obsidian", chips: ["NET", "PNG"] },
+  { id: "dev", label: "Dev Workstation", layout: "stacked", theme: "obsidian", chips: ["NET", "CPU", "RAM", "DSK"] },
+  { id: "gamer", label: "Gamer HUD", layout: "stacked", theme: "cyber", chips: ["NET", "PNG", "CPU", "GPU"] },
+  { id: "eco", label: "Focus Eco", layout: "stacked", theme: "aurora", chips: ["NET", "CPU", "BAT", "FOC"] },
+];
+
 export function PillPlayground() {
   const [layout, setLayout] = useState<PillLayout>("stacked");
   const [theme, setTheme] = useState<PillThemeKey>("obsidian");
@@ -165,8 +178,33 @@ export function PillPlayground() {
   const [chassis, setChassis] = useState<ChassisMode>("laptop");
   const [placement, setPlacement] = useState<PlacementMode>("docked");
   const [wanOnly, setWanOnly] = useState(true);
+  const [showSpark, setShowSpark] = useState(true);
+  const [showTemps, setShowTemps] = useState(true);
+  const [capsuleCorners, setCapsuleCorners] = useState(false);
   const [chips, setChips] = useState<ChipKey[]>(["NET", "CPU", "RAM", "GPU", "BAT"]);
   const [tick, setTick] = useState(0);
+
+  const pillRadiusClass =
+    capsuleCorners || layout === "inline" ? "rounded-full" : "rounded-xl";
+
+  const applyStudioPreset = (p: (typeof STUDIO_PRESETS)[number]) => {
+    setLayout(p.layout);
+    setTheme(p.theme);
+    setChips(
+      chassis === "desktop" ? p.chips.filter((c) => c !== "BAT") : p.chips
+    );
+  };
+
+  const isPresetMatched = (p: (typeof STUDIO_PRESETS)[number]) => {
+    const expectedChips =
+      chassis === "desktop" ? p.chips.filter((c) => c !== "BAT") : p.chips;
+    return (
+      layout === p.layout &&
+      theme === p.theme &&
+      chips.length === expectedChips.length &&
+      expectedChips.every((c) => chips.includes(c))
+    );
+  };
 
   useEffect(() => {
     const id = window.setInterval(() => setTick((t) => (t + 1) % 1000), 1000);
@@ -236,20 +274,22 @@ export function PillPlayground() {
               <span className={th.up}>↑ {upRate} MB/s</span>
               <span className={th.down}>↓ {downRate} MB/s</span>
             </div>
-            <svg viewBox="0 0 26 14" className="h-3.5 w-6 shrink-0" aria-hidden="true">
-              <polyline
-                fill="none"
-                stroke={th.accent}
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                points={[0, 1, 2, 3, 4, 5, 6]
-                  .map((i) => {
-                    const v = 5 + Math.sin(tick * 0.7 + i * 0.9) * 3.5;
-                    return `${i * 4},${(13 - v).toFixed(1)}`;
-                  })
-                  .join(" ")}
-              />
-            </svg>
+            {showSpark && (
+              <svg viewBox="0 0 26 14" className="h-3.5 w-6 shrink-0" aria-hidden="true">
+                <polyline
+                  fill="none"
+                  stroke={th.accent}
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  points={[0, 1, 2, 3, 4, 5, 6]
+                    .map((i) => {
+                      const v = 5 + Math.sin(tick * 0.7 + i * 0.9) * 3.5;
+                      return `${i * 4},${(13 - v).toFixed(1)}`;
+                    })
+                    .join(" ")}
+                />
+              </svg>
+            )}
           </div>
         );
     } else if (k === "PNG") {
@@ -274,7 +314,9 @@ export function PillPlayground() {
           </span>
         ) : (
           <div className="flex flex-col text-[10.5px] leading-tight">
-            <span className={`text-[9px] ${th.muted}`}>CPU {base.temp}°</span>
+            <span className={`text-[9px] ${th.muted}`}>
+              {showTemps ? `CPU ${base.temp}°` : "CPU"}
+            </span>
             <span className={cpuPct >= 75 ? "text-[#fbbf24] font-semibold" : th.text}>
               {cpuPct}%
             </span>
@@ -352,7 +394,7 @@ export function PillPlayground() {
         <motion.div
           key={k}
           layout
-          className={`flex items-center rounded-xl border px-2.5 py-1.5 font-mono shadow-lg tnum ${th.bg} ${th.border} ${th.text}`}
+          className={`flex items-center ${pillRadiusClass} border px-2.5 py-1.5 font-mono shadow-lg tnum ${th.bg} ${th.border} ${th.text}`}
         >
           {inner}
         </motion.div>
@@ -392,9 +434,9 @@ export function PillPlayground() {
         </div>
 
         <SpotlightCard className="p-5 sm:p-8" spotlightColor="rgba(56, 189, 248, 0.12)">
-          <div className="grid gap-8 lg:grid-cols-12">
+          <div className="grid items-stretch gap-7 lg:grid-cols-12">
             {/* Controls Column */}
-            <div className="space-y-4 lg:col-span-5">
+            <div className="flex flex-col justify-between gap-3.5 lg:col-span-5">
               <div>
                 <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-white">
                   <Layers className="h-3.5 w-3.5 text-[#f87171]" />
@@ -576,6 +618,68 @@ export function PillPlayground() {
                   </button>
                 </div>
               </div>
+
+              {/* Studio Profile Presets + Direct2D Surface Toggles */}
+              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-black/45 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-white">Curated Studio Presets</span>
+                  <span className="font-mono text-[10px] text-[#98a0ad]">1-click sync</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {STUDIO_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => applyStudioPreset(p)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-left font-mono text-[10.5px] transition ${
+                        isPresetMatched(p)
+                          ? "border-[#38bdf8]/50 bg-[#38bdf8]/12 text-white"
+                          : "border-white/10 bg-black/40 text-[#98a0ad] hover:border-white/20 hover:text-white"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-2.5 font-mono text-[10.5px]">
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowSpark((v) => !v)}
+                      className={`rounded-md border px-2 py-1 transition ${
+                        showSpark
+                          ? "border-[#f87171]/45 bg-[#f87171]/12 text-white"
+                          : "border-white/10 text-[#98a0ad]"
+                      }`}
+                    >
+                      Sparkline {showSpark ? "On" : "Off"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowTemps((v) => !v)}
+                      className={`rounded-md border px-2 py-1 transition ${
+                        showTemps
+                          ? "border-[#fbbf24]/45 bg-[#fbbf24]/12 text-white"
+                          : "border-white/10 text-[#98a0ad]"
+                      }`}
+                    >
+                      Inline °C {showTemps ? "On" : "Off"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCapsuleCorners((v) => !v)}
+                      className={`rounded-md border px-2 py-1 transition ${
+                        capsuleCorners
+                          ? "border-[#38bdf8]/45 bg-[#38bdf8]/12 text-white"
+                          : "border-white/10 text-[#98a0ad]"
+                      }`}
+                    >
+                      {capsuleCorners || layout === "inline" ? "Full Pill" : "Rounded"}
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             {/* Live Simulated Windows 11 Taskbar Stage */}
@@ -627,9 +731,7 @@ export function PillPlayground() {
                       className={
                         isSeparate
                           ? "flex flex-wrap items-center justify-center gap-2"
-                          : `flex flex-wrap items-center gap-3 border px-3 py-1.5 font-mono shadow-2xl tnum ${
-                              layout === "inline" ? "rounded-full" : "rounded-xl"
-                            } ${th.bg} ${th.border} ${th.text}`
+                          : `flex flex-wrap items-center gap-3 border px-3 py-1.5 font-mono shadow-2xl tnum ${pillRadiusClass} ${th.bg} ${th.border} ${th.text}`
                       }
                     >
                       {visibleChips.map((k, idx) => renderChip(k, idx))}
@@ -731,9 +833,7 @@ export function PillPlayground() {
                       className={
                         isSeparate
                           ? "ml-auto flex flex-wrap items-center gap-1.5"
-                          : `ml-auto flex flex-wrap items-center gap-3 border px-3 py-1.5 font-mono shadow-lg tnum ${
-                              layout === "inline" ? "rounded-full" : "rounded-xl"
-                            } ${th.bg} ${th.border} ${th.text}`
+                          : `ml-auto flex flex-wrap items-center gap-3 border px-3 py-1.5 font-mono shadow-lg tnum ${pillRadiusClass} ${th.bg} ${th.border} ${th.text}`
                       }
                     >
                       {visibleChips.map((k, idx) => renderChip(k, idx))}
