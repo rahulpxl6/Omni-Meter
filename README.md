@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
 [![License](https://img.shields.io/badge/License-MIT-18181b?style=flat-square)](LICENSE)
 
-[**Download Installer**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4) &nbsp;·&nbsp; [The Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench & Screen Time](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Shortcuts & CLI](#shortcuts-cli--telemetry-sources) &nbsp;·&nbsp; [Build from Source](#build-from-source)
+[**Download Installer**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4) &nbsp;·&nbsp; [Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Shortcuts](#shortcuts-cli--telemetry-sources) &nbsp;·&nbsp; [Build](#build-from-source)
 
 <br />
 
