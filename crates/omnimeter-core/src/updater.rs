@@ -8,6 +8,9 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{HSTRING, PCWSTR, s, w};
 
 pub const DEFAULT_GITHUB_REPO: &str = "rahulpxl6/Omni-Meter";
+pub const DEFAULT_WEBSITE_URL: &str = "https://omni-meter.vercel.app";
+const OFFICIAL_RELEASE_HOST: &str = "omni-meter.vercel.app";
+const OFFICIAL_RELEASE_PATH: &str = "/api/release/latest";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -178,6 +181,33 @@ type WinHttpQueryDataAvailableFn = unsafe extern "system" fn(HInternet, *mut u32
 type WinHttpReadDataFn = unsafe extern "system" fn(HInternet, *mut c_void, u32, *mut u32) -> BOOL;
 type WinHttpCloseHandleFn = unsafe extern "system" fn(HInternet) -> BOOL;
 
+pub fn check_for_updates(repo_input: &str, current_version: &str) -> UpdateCheckOutcome {
+    let repo = match normalize_github_repo(if repo_input.trim().is_empty() {
+        DEFAULT_GITHUB_REPO
+    } else {
+        repo_input
+    }) {
+        Ok(r) => r,
+        Err(msg) => return UpdateCheckOutcome::Error(msg.to_string()),
+    };
+
+    if repo.eq_ignore_ascii_case(DEFAULT_GITHUB_REPO) {
+        if let Ok((200, body)) =
+            winhttp_https_get(OFFICIAL_RELEASE_HOST, OFFICIAL_RELEASE_PATH, current_version)
+        {
+            let outcome = parse_github_release_json(&repo, current_version, &body);
+            if !matches!(
+                outcome,
+                UpdateCheckOutcome::Error(_) | UpdateCheckOutcome::NoReleasePublished { .. }
+            ) {
+                return outcome;
+            }
+        }
+    }
+
+    check_github_release(&repo, current_version)
+}
+
 pub fn check_github_release(repo_input: &str, current_version: &str) -> UpdateCheckOutcome {
     let repo = match normalize_github_repo(if repo_input.trim().is_empty() {
         DEFAULT_GITHUB_REPO
@@ -288,7 +318,7 @@ fn winhttp_https_get(
     let host_w = HSTRING::from(host);
     let h_connect = unsafe { fn_connect(session_guard.0, PCWSTR(host_w.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0) };
     if h_connect.is_null() {
-        return Err("Unable to connect to api.github.com".into());
+        return Err(format!("Unable to connect to {host}"));
     }
     let connect_guard = HandleGuard(h_connect, fn_close);
 
@@ -309,12 +339,12 @@ fn winhttp_https_get(
     }
     let req_guard = HandleGuard(h_req, fn_close);
 
-    let hdrs = w!("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    let hdrs = w!("Accept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
     if !unsafe { fn_send(req_guard.0, hdrs, u32::MAX, std::ptr::null(), 0, 0, 0) }.as_bool() {
         return Err("Network offline or TLS request failed".into());
     }
     if !unsafe { fn_recv(req_guard.0, std::ptr::null_mut()) }.as_bool() {
-        return Err("No response received from GitHub".into());
+        return Err(format!("No response received from {host}"));
     }
 
     let mut status_code: u32 = 0;
@@ -404,5 +434,16 @@ mod tests {
             r#"{"tag_name":"v2.1.0","draft":true}"#,
         );
         assert!(matches!(draft, UpdateCheckOutcome::NoReleasePublished { .. }));
+
+        let web_manifest = parse_github_release_json(
+            DEFAULT_GITHUB_REPO,
+            "2.0.5",
+            r#"{"tag_name":"v2.0.6","version":"2.0.6","name":"OmniMeter v2.0.6","html_url":"https://omni-meter.vercel.app/changelog","published_at":"2026-12-10T10:00:00Z","prerelease":false,"draft":false}"#,
+        );
+        assert!(matches!(web_manifest, UpdateCheckOutcome::UpdateAvailable(_)));
+        assert_eq!(
+            web_manifest.release_url(),
+            Some("https://omni-meter.vercel.app/changelog")
+        );
     }
 }

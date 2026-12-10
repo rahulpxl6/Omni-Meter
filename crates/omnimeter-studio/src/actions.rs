@@ -352,7 +352,7 @@ impl OmniStudio {
             let (svc_ok, outcome) = cx
                 .background_spawn(async move {
                     let svc = is_telemetry_service_running();
-                    let rel = omnimeter_core::updater::check_github_release(&repo, ver);
+                    let rel = omnimeter_core::updater::check_for_updates(&repo, ver);
                     (svc, rel)
                 })
                 .await;

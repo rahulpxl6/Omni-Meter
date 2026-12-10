@@ -1241,9 +1241,9 @@ impl OmniStudio {
                         hairline_panel(cx)
                             .overflow_hidden()
                             .child(settings_row_for(vw, 
-                                "Version & GitHub Updates",
+                                "Version, Website & Updates",
                                 self.update_check_status.as_deref().unwrap_or(
-                                    concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Check GitHub Releases or inspect the telemetry service")
+                                    concat!("OmniMeter v", env!("CARGO_PKG_VERSION"), " · Official site (omni-meter.vercel.app) & GitHub Releases")
                                 ),
                                 h_flex()
                                     .gap_2()
@@ -1263,6 +1263,18 @@ impl OmniStudio {
                                                 })),
                                         )
                                     })
+                                    .child(
+                                        Button::new("open-website-btn")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::ExternalLink)
+                                            .label("Website")
+                                            .on_click(cx.listener(|_, _, _, _| {
+                                                let _ = std::process::Command::new("explorer.exe")
+                                                    .arg(omnimeter_core::updater::DEFAULT_WEBSITE_URL)
+                                                    .spawn();
+                                            })),
+                                    )
                                     .child(
                                         Button::new("check-updates-btn")
                                             .outline()
@@ -1586,9 +1598,11 @@ impl OmniStudio {
                                                     this.confirm_reset_defaults = false;
                                                     let bounds = this.cfg.studio_bounds;
                                                     let collapsed = this.cfg.studio_sidebar_collapsed;
+                                                    let tour_completed = this.cfg.tour_completed;
                                                     this.cfg = Config {
                                                         studio_bounds: bounds,
                                                         studio_sidebar_collapsed: collapsed,
+                                                        tour_completed,
                                                         ..Config::default()
                                                     };
                                                     this.designer_preview_dark = this.cfg.theme.is_dark_with(

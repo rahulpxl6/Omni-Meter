@@ -6,11 +6,12 @@
 
 **Live Windows 11 system telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.0.4-Release-e11d48?style=flat-square)](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4)
+[![Latest Release](https://img.shields.io/badge/v2.0.5-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
 [![License](https://img.shields.io/badge/License-MIT-18181b?style=flat-square)](LICENSE)
 
-[**Download Installer**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.4) &nbsp;·&nbsp; [Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Shortcuts](#shortcuts-cli--telemetry-sources) &nbsp;·&nbsp; [Build](#build-from-source)
+[**Live Website**](https://omni-meter.vercel.app) &nbsp;·&nbsp; [**Download Installer**](https://omni-meter.vercel.app/changelog#download) &nbsp;·&nbsp; [**Visual Docs**](https://omni-meter.vercel.app/docs) &nbsp;·&nbsp; [Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Build](#build-from-source)
 
 <br />
 

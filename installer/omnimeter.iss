@@ -2,7 +2,7 @@
 ; Keep AppId stable so new packages seamlessly upgrade existing installations.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.4"
+  #define AppVersion "2.0.5"
 #endif
 
 #ifndef BinaryDir
@@ -15,9 +15,9 @@ AppName=OmniMeter
 AppVersion={#AppVersion}
 AppVerName=OmniMeter {#AppVersion}
 AppPublisher=Rahul Patel
-AppPublisherURL=https://github.com/rahulpxl6/Omni-Meter
-AppSupportURL=https://github.com/rahulpxl6/Omni-Meter/issues
-AppUpdatesURL=https://github.com/rahulpxl6/Omni-Meter/releases
+AppPublisherURL=https://omni-meter.vercel.app
+AppSupportURL=https://omni-meter.vercel.app/docs
+AppUpdatesURL=https://omni-meter.vercel.app/changelog
 DefaultDirName={localappdata}\Programs\OmniMeter
 DisableDirPage=auto
 DisableProgramGroupPage=yes

@@ -1116,6 +1116,33 @@ impl Render for OmniStudio {
                     cx.notify();
                     return;
                 }
+                if this.tour_open
+                    && !this.palette_open
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.platform
+                {
+                    let total = crate::pages::guide::TOUR_STEPS.len();
+                    match ev.keystroke.key.as_str() {
+                        "right" | "enter" => {
+                            if this.tour_step + 1 >= total {
+                                this.finish_tour(false, cx);
+                            } else {
+                                this.go_tour_step(this.tour_step + 1, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "left" => {
+                            if this.tour_step > 0 {
+                                this.go_tour_step(this.tour_step - 1, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let mods = &ev.keystroke.modifiers;
                 if ev.keystroke.key == "space"
                     && !mods.control
@@ -1298,8 +1325,7 @@ impl Render for OmniStudio {
                                 h_flex()
                                     .flex_shrink_0()
                                     .items_center()
-                                    .gap_1p5()
-                                    .child(crate::brand::brand_mark(18.0))
+                                    .pl_1()
                                     .child(
                                         div()
                                             .text_size(px(12.5))

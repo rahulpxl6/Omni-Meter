@@ -26,8 +26,8 @@ export const LATEST_RELEASE: ReleaseArtifact = {
   name: "OmniMeter v2.0.5 — Web Connected & Visual Guide",
   publishedAt: "2026-12-10T10:00:00Z",
   installerName: "OmniMeter-Setup-2.0.5.exe",
-  sizeBytes: 17009384,
-  sha256: "PENDING_BUILD_SHA256_WILL_UPDATE_AFTER_V205_BUILD",
+  sizeBytes: 17006054,
+  sha256: "7118BBC56B378A8E54EC213F0269FC6771E47F9979041DAE1B88B0B3EF46D51A",
   githubRepo: SITE_META.githubRepo,
   githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.0.5",
   highlights: [

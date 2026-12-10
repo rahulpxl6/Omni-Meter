@@ -761,6 +761,17 @@ impl OmniStudio {
                                                 this.guide_section = GuideSection::Atlas;
                                                 cx.notify();
                                             })),
+                                    )
+                                    .child(
+                                        Button::new("guide-open-web-docs")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::ExternalLink)
+                                            .label("Web Docs")
+                                            .on_click(cx.listener(|_, _, _, _| {
+                                                let url = format!("{}/docs", omnimeter_core::updater::DEFAULT_WEBSITE_URL);
+                                                let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+                                            })),
                                     ),
                             ),
                     )
