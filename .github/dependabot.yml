@@ -5,15 +5,54 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # gpui-kit is intentionally pinned at =0.12.0; 1.0.x alters GPUI APIs.
+      - dependency-name: "gpui-kit"
+        update-types:
+          - "version-update:semver-major"
+      # windows crate 0.59+ requires a full workspace Win32 FFI migration.
+      - dependency-name: "windows"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "windows-*"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "npm"
     directory: "/web"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Hold TypeScript on v5 until Next.js and ESLint configs support TS 7+.
+      - dependency-name: "typescript"
+        update-types:
+          - "version-update:semver-major"
+      # Keep @types/node aligned with the CI Node 22 runtime.
+      - dependency-name: "@types/node"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
     open-pull-requests-limit: 3
+    groups:
+      github-actions-updates:
+        patterns:
+          - "*"

@@ -253,6 +253,16 @@ pub fn is_newer_version(current: &str, remote_tag: &str) -> bool {
 }
 
 #[derive(Deserialize)]
+struct GitHubReleaseAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GitHubReleasePayload {
     #[serde(default)]
     tag_name: String,
@@ -270,6 +280,18 @@ struct GitHubReleasePayload {
     sha256: Option<String>,
     #[serde(default)]
     download_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
 }
 
 pub fn parse_github_release_json(
@@ -305,18 +327,37 @@ pub fn parse_github_release_json(
     } else {
         fallback_release_url(repo)
     };
+    let installer_asset = parsed
+        .assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.starts_with("omnimeter-setup-")
+                && lower.ends_with(".exe")
+                && is_allowed_installer_url(&a.browser_download_url)
+        })
+        .or_else(|| {
+            parsed.assets.iter().find(|a| {
+                a.name.to_ascii_lowercase().ends_with(".exe")
+                    && is_allowed_installer_url(&a.browser_download_url)
+            })
+        });
     let download_url = parsed
         .download_url
         .as_deref()
         .map(str::trim)
-        .filter(|u| is_allowed_release_url(u))
-        .map(ToString::to_string);
+        .filter(|u| is_allowed_release_url(u) || is_allowed_installer_url(u))
+        .map(ToString::to_string)
+        .or_else(|| installer_asset.map(|a| a.browser_download_url.trim().to_string()));
     let sha256 = parsed
         .sha256
         .as_deref()
-        .map(str::trim)
-        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase);
+        .and_then(normalize_sha256_hex)
+        .or_else(|| {
+            installer_asset
+                .and_then(|a| a.digest.as_deref())
+                .and_then(normalize_sha256_hex)
+        });
     let info = ReleaseInfo {
         repo: repo.to_string(),
         tag_name: parsed.tag_name,
@@ -945,6 +986,26 @@ mod tests {
             prerelease_for_stable.release_url(),
             Some("https://github.com/rahulpxl6/Omni-Meter/releases/latest")
         );
+
+        let gh_native = parse_github_release_json(
+            DEFAULT_GITHUB_REPO,
+            "2.4.1",
+            r#"{"tag_name":"v2.4.2","html_url":"https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.2","assets":[{"name":"OmniMeter-Setup-2.4.2.exe","browser_download_url":"https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.4.2/OmniMeter-Setup-2.4.2.exe","digest":"sha256:0d8b412df1e502305d6ed33af2996e88b88b070da14e1aa3c4f30b99c4b7fee2"}]}"#,
+        );
+        match gh_native {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.version, "2.4.2");
+                assert_eq!(
+                    info.download_url.as_deref(),
+                    Some("https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.4.2/OmniMeter-Setup-2.4.2.exe")
+                );
+                assert_eq!(
+                    info.sha256.as_deref(),
+                    Some("0d8b412df1e502305d6ed33af2996e88b88b070da14e1aa3c4f30b99c4b7fee2")
+                );
+            }
+            other => panic!("expected native GitHub fallback UpdateAvailable, got {other:?}"),
+        }
     }
 
     #[test]

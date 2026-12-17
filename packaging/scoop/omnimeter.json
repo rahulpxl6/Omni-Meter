@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.4.2/OmniMeter-Setup-2.4.2.exe",
-            "hash": "616ce779aa689ef2fa1b58ad714e4fabe55cee5d8969b6f9734323320b21c455",
+            "hash": "0d8b412df1e502305d6ed33af2996e88b88b070da14e1aa3c4f30b99c4b7fee2",
             "innosetup": true
         }
     },

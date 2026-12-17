@@ -667,9 +667,41 @@ pub const FONT_CHOICES: [&str; 5] = [
     "Cascadia Mono",
 ];
 
+fn is_cargo_test_path(path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let in_deps_dir = parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("deps"));
+    let in_build_out_dir = parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("out"))
+        && path
+            .components()
+            .any(|component| component.as_os_str().eq_ignore_ascii_case("build"));
+    let has_cargo_hash_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    (in_deps_dir || in_build_out_dir) && has_cargo_hash_stem
+}
+
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("OMNIMETER_DATA_DIR") {
         let dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    // Keep unit/integration test binaries isolated from the user's live %LOCALAPPDATA%\OmniMeter folder,
+    // even when downstream crates compile omnimeter-core without #[cfg(test)].
+    if cfg!(test)
+        || std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| is_cargo_test_path(&exe))
+    {
+        let dir = std::env::temp_dir().join(format!("omnimeter-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }
@@ -1755,5 +1787,32 @@ mod tests {
         assert_eq!(game_osd.corner, OsdCorner::TopRight);
         assert!(!game_osd.show_stutters);
         assert!(!game_osd.show_frametime_graph);
+    }
+
+    #[test]
+    fn test_runs_isolate_data_dir_from_localappdata() {
+        assert!(is_cargo_test_path(std::path::Path::new(
+            r"C:\repo\target\debug\deps\omnimeter_storage-0123456789abcdef.exe"
+        )));
+        assert!(is_cargo_test_path(std::path::Path::new(
+            r"C:\repo\target\debug\build\omnimeter-storage\c81bae3b798f1876\out\omnimeter_storage-c81bae3b798f1876.exe"
+        )));
+        assert!(!is_cargo_test_path(std::path::Path::new(
+            r"C:\repo\target\release\omnimeter-studio.exe"
+        )));
+        assert!(!is_cargo_test_path(std::path::Path::new(
+            r"C:\Program Files\OmniMeter\omnimeter.exe"
+        )));
+
+        if std::env::var_os("OMNIMETER_DATA_DIR").is_none() {
+            let resolved = data_dir();
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                let prod_dir = PathBuf::from(local).join("OmniMeter");
+                assert_ne!(resolved, prod_dir);
+            }
+            assert!(resolved
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("omnimeter-test-")));
+        }
     }
 }

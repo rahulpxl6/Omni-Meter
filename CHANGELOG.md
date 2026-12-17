@@ -4,7 +4,7 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.4.2] — ETW Generation Tracking Fix & Usage History Day Filtering (`2026-12-17`)
 
-- Installer: `OmniMeter-Setup-2.4.2.exe` (`17,675,087 bytes`, SHA-256 `616CE779AA689EF2FA1B58AD714E4FABE55CEE5D8969B6F9734323320B21C455`, published alongside `sbom-rust.cdx.json`)
+- Installer: `OmniMeter-Setup-2.4.2.exe` (`17,907,140 bytes`, SHA-256 `0D8B412DF1E502305D6ED33AF2996E88B88B070DA14E1AA3C4F30B99C4B7FEE2`, published alongside `sbom-rust.cdx.json`)
 - **Fixed `Service.v5` Publisher Generation Tracking (`omnimeter-service`):** Kept `Publisher.generation` constant across consecutive `450 ms` publishes for each service lifetime instead of incrementing every tick. Previously (`v2.4.0`–`v2.4.1`), `AppTracker` treated every publish as a service restart and reset baselines every second, zeroing out **Usage History -> Day** `Top Apps` traffic, per-app WAN attribution, live per-app network speeds, and Gaming OSD DXGI FPS / 1% Low metrics.
 - **Usage History Top Apps & Categories Polish:** Moved the `[Total network | Download | Upload | Process I/O]` filter bar directly under the card header above empty states and filtered `Categories` counts to match the active metric instead of listing `0 B` categories.
 

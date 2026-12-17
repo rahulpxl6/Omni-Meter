@@ -26,8 +26,8 @@ export const LATEST_RELEASE: ReleaseArtifact = {
   name: "OmniMeter v2.4.2 — ETW Per-App Traffic & OSD Fix",
   publishedAt: "2026-12-17T13:15:00Z",
   installerName: "OmniMeter-Setup-2.4.2.exe",
-  sizeBytes: 17675087,
-  sha256: "616CE779AA689EF2FA1B58AD714E4FABE55CEE5D8969B6F9734323320B21C455",
+  sizeBytes: 17907140,
+  sha256: "0D8B412DF1E502305D6ED33AF2996E88B88B070DA14E1AA3C4F30B99C4B7FEE2",
   githubRepo: SITE_META.githubRepo,
   githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.2",
   highlights: [
