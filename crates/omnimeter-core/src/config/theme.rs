@@ -93,7 +93,11 @@ impl CustomTheme {
 
     /// Unpacks a `0xRRGGBB` value into `(r, g, b)` bytes.
     pub const fn rgb_components(rgb: u32) -> (u8, u8, u8) {
-        (((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8)
+        (
+            ((rgb >> 16) & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            (rgb & 0xFF) as u8,
+        )
     }
 
     /// Packs `(r, g, b)` bytes into `0xRRGGBB`.
@@ -137,7 +141,11 @@ impl CustomTheme {
         if d <= 1e-5 {
             return (0.0, 0.0, l);
         }
-        let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+        let s = if l > 0.5 {
+            d / (2.0 - max - min)
+        } else {
+            d / (max + min)
+        };
         let h = if (max - r).abs() <= 1e-5 {
             ((g - b) / d + if g < b { 6.0 } else { 0.0 }) * 60.0
         } else if (max - g).abs() <= 1e-5 {
@@ -157,7 +165,11 @@ impl CustomTheme {
             let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
             return Self::from_rgb(v, v, v);
         }
-        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let q = if l < 0.5 {
+            l * (1.0 + s)
+        } else {
+            l + s - l * s
+        };
         let p = 2.0 * l - q;
         let chan = |t: f32| -> u8 {
             let t = t.rem_euclid(1.0);
@@ -204,4 +216,3 @@ impl Default for Heat {
         }
     }
 }
-

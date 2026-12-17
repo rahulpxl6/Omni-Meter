@@ -18,18 +18,29 @@ pub(crate) fn state_badge_color(state: AppActivityState, cx: &Context<OmniStudio
     }
 }
 
-pub(crate) fn format_period_bucket(scale: HistScale, anchor: NaiveDate, key: &str, use_24h: bool) -> (String, String) {
+pub(crate) fn format_period_bucket(
+    scale: HistScale,
+    anchor: NaiveDate,
+    key: &str,
+    use_24h: bool,
+) -> (String, String) {
     let _ = anchor;
     match scale {
         HistScale::Day => {
             if let Ok(h) = key.parse::<u32>() {
-                return (format::clock_hour_short(h, use_24h), format::clock_hour_range(h, use_24h));
+                return (
+                    format::clock_hour_short(h, use_24h),
+                    format::clock_hour_range(h, use_24h),
+                );
             }
             (key.to_string(), key.to_string())
         }
         HistScale::Month => {
             if let Ok(d) = NaiveDate::parse_from_str(key, "%Y-%m-%d") {
-                return (d.format("%-d").to_string(), d.format("%a, %b %-d, %Y").to_string());
+                return (
+                    d.format("%-d").to_string(),
+                    d.format("%a, %b %-d, %Y").to_string(),
+                );
             }
             let tail = key.rsplit('-').next().unwrap_or(key);
             (tail.to_string(), key.to_string())
@@ -200,7 +211,113 @@ pub(crate) fn aggregate_smart_categories(
     out
 }
 
-pub(crate) fn compute_focus_score(cats: &[(AppCategory, u64, usize)]) -> Option<(u32, u64, u64, u64)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CategoryDisplayRow {
+    pub(crate) label: String,
+    pub(crate) built_in: Option<AppCategory>,
+    pub(crate) secs: u64,
+    pub(crate) count: usize,
+}
+
+pub(crate) fn aggregate_display_categories(
+    apps: &[tsdb::AppFocusRow],
+    contexts: &[tsdb::ContextFocusRow],
+    wb: &config::WellbeingConfig,
+) -> Vec<CategoryDisplayRow> {
+    let mut ctx_by_app: HashMap<String, Vec<(String, Option<AppCategory>, u64)>> = HashMap::new();
+    if wb.smart_context_categories && !contexts.is_empty() {
+        for c in contexts {
+            if c.foreground_secs == 0 {
+                continue;
+            }
+            if let Some((_, custom_lbl)) = wb.custom_category_for_context(&c.context) {
+                ctx_by_app
+                    .entry(c.app_key.to_ascii_lowercase())
+                    .or_default()
+                    .push((custom_lbl, None, c.foreground_secs));
+            } else {
+                let cat = wb.category_for_context(&c.context, &c.app_key, &c.app_name);
+                ctx_by_app
+                    .entry(c.app_key.to_ascii_lowercase())
+                    .or_default()
+                    .push((cat.label().to_string(), Some(cat), c.foreground_secs));
+            }
+        }
+    }
+
+    let mut totals: BTreeMap<String, (Option<AppCategory>, u64, usize)> = BTreeMap::new();
+    for app in apps {
+        if app.active_secs == 0 {
+            continue;
+        }
+        let low_key = app.key.to_ascii_lowercase();
+        let has_override = wb.has_any_app_override(&app.key);
+        let base_cat = wb.category_for(&app.key, &app.name);
+        if wb.smart_context_categories && !has_override && base_cat == AppCategory::Browsers {
+            if let Some(entries) = ctx_by_app.get(&low_key) {
+                let ctx_sum: u64 = entries.iter().map(|(_, _, s)| *s).sum();
+                if ctx_sum > 0 {
+                    let budget = app.active_secs;
+                    let mut by_lbl: BTreeMap<String, (Option<AppCategory>, u64)> = BTreeMap::new();
+                    let mut used = 0u64;
+                    for (lbl, built_in, secs) in entries {
+                        let scaled = if ctx_sum > budget {
+                            (u128::from(*secs) * u128::from(budget) / u128::from(ctx_sum)) as u64
+                        } else {
+                            *secs
+                        };
+                        if scaled > 0 {
+                            let entry = by_lbl.entry(lbl.clone()).or_insert((*built_in, 0));
+                            entry.1 = entry.1.saturating_add(scaled);
+                            used = used.saturating_add(scaled);
+                        }
+                    }
+                    let remainder = budget.saturating_sub(used);
+                    if remainder > 0 {
+                        let b_lbl = AppCategory::Browsers.label().to_string();
+                        let entry = by_lbl
+                            .entry(b_lbl)
+                            .or_insert((Some(AppCategory::Browsers), 0));
+                        entry.1 = entry.1.saturating_add(remainder);
+                    }
+                    for (lbl, (built_in, secs)) in by_lbl {
+                        let agg = totals.entry(lbl).or_insert((built_in, 0, 0));
+                        agg.1 = agg.1.saturating_add(secs);
+                        agg.2 += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(custom_lbl) = wb.custom_category_for_app(&app.key) {
+            let agg = totals.entry(custom_lbl.to_string()).or_insert((None, 0, 0));
+            agg.1 = agg.1.saturating_add(app.active_secs);
+            agg.2 += 1;
+        } else {
+            let agg = totals
+                .entry(base_cat.label().to_string())
+                .or_insert((Some(base_cat), 0, 0));
+            agg.1 = agg.1.saturating_add(app.active_secs);
+            agg.2 += 1;
+        }
+    }
+
+    let mut out: Vec<CategoryDisplayRow> = totals
+        .into_iter()
+        .map(|(label, (built_in, secs, count))| CategoryDisplayRow {
+            label,
+            built_in,
+            secs,
+            count,
+        })
+        .collect();
+    out.sort_by(|a, b| b.secs.cmp(&a.secs).then_with(|| a.label.cmp(&b.label)));
+    out
+}
+
+pub(crate) fn compute_focus_score(
+    cats: &[(AppCategory, u64, usize)],
+) -> Option<(u32, u64, u64, u64)> {
     let mut deep_focus = 0u64;
     let mut collab = 0u64;
     let mut leisure = 0u64;
@@ -256,7 +373,11 @@ pub(crate) fn filter_apps_by_state<'a>(
                         a.active_secs
                     } else {
                         let bg = a.visible_secs.saturating_add(a.bg_work_secs);
-                        if bg > 0 { bg } else { a.minimized_secs }
+                        if bg > 0 {
+                            bg
+                        } else {
+                            a.minimized_secs
+                        }
                     }
                 }
             };
@@ -266,8 +387,14 @@ pub(crate) fn filter_apps_by_state<'a>(
     rows.sort_by(|(a, ma), (b, mb)| {
         mb.cmp(ma)
             .then_with(|| {
-                let ea = a.active_secs.saturating_add(a.visible_secs).saturating_add(a.bg_work_secs);
-                let eb = b.active_secs.saturating_add(b.visible_secs).saturating_add(b.bg_work_secs);
+                let ea = a
+                    .active_secs
+                    .saturating_add(a.visible_secs)
+                    .saturating_add(a.bg_work_secs);
+                let eb = b
+                    .active_secs
+                    .saturating_add(b.visible_secs)
+                    .saturating_add(b.bg_work_secs);
                 eb.cmp(&ea)
             })
             .then_with(|| a.name.cmp(&b.name))
@@ -279,7 +406,8 @@ pub(crate) fn normalize_and_merge_contexts(
     raw: &[tsdb::ContextFocusRow],
     wb: &config::WellbeingConfig,
 ) -> Vec<tsdb::ContextFocusRow> {
-    let mut merged: HashMap<(String, String), tsdb::ContextFocusRow> = HashMap::with_capacity(raw.len());
+    let mut merged: HashMap<(String, String), tsdb::ContextFocusRow> =
+        HashMap::with_capacity(raw.len());
     for c in raw {
         if (wb.ignore_os_shell_overlays && config::is_system_overlay_exe(&c.app_key))
             || (wb.exclude_self_app && config::is_self_app_exe(&c.app_key))
@@ -430,9 +558,10 @@ pub(crate) fn group_contexts_by_app<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        aggregate_smart_categories, compute_day_rhythm, compute_focus_score, filter_apps_by_state,
-        group_contexts_by_app, group_contexts_by_category, normalize_and_merge_contexts,
-        project_live_focus_rows, today_live_focus_delta,
+        aggregate_display_categories, aggregate_smart_categories, compute_day_rhythm,
+        compute_focus_score, filter_apps_by_state, group_contexts_by_app,
+        group_contexts_by_category, normalize_and_merge_contexts, project_live_focus_rows,
+        today_live_focus_delta,
     };
     use crate::HistScale;
     use chrono::NaiveDate;
@@ -454,7 +583,8 @@ mod tests {
             bg_work_secs: 45,
             ..Default::default()
         }];
-        let (projected, inc) = project_live_focus_rows(&rows, HistScale::Day, today, today, 14, da, db, dv, dbg);
+        let (projected, inc) =
+            project_live_focus_rows(&rows, HistScale::Day, today, today, 14, da, db, dv, dbg);
         assert!(inc);
         assert_eq!(projected[0].active_secs, 675);
         assert_eq!(projected[0].battery_secs, 135);
@@ -463,8 +593,10 @@ mod tests {
         assert_eq!(compute_day_rhythm(&projected), [0, 675, 0, 0]);
 
         let mut wb = WellbeingConfig::default();
-        wb.category_overrides.insert("c:\\games\\custom.exe".into(), AppCategory::CodeDev);
-        wb.context_overrides.insert("custom-docs.example".into(), AppCategory::AiResearch);
+        wb.category_overrides
+            .insert("c:\\games\\custom.exe".into(), AppCategory::CodeDev);
+        wb.context_overrides
+            .insert("custom-docs.example".into(), AppCategory::AiResearch);
         let apps = vec![
             tsdb::AppFocusRow {
                 key: r"C:\Apps\brave.exe".into(),
@@ -517,10 +649,18 @@ mod tests {
             },
         ];
         let smart_cats = aggregate_smart_categories(&apps, &contexts, &wb);
-        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::CodeDev && *secs == 350));
-        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::Entertainment && *secs == 200));
-        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::AiResearch && *secs == 40));
-        assert!(smart_cats.iter().any(|(c, secs, _)| *c == AppCategory::Browsers && *secs == 60));
+        assert!(smart_cats
+            .iter()
+            .any(|(c, secs, _)| *c == AppCategory::CodeDev && *secs == 350));
+        assert!(smart_cats
+            .iter()
+            .any(|(c, secs, _)| *c == AppCategory::Entertainment && *secs == 200));
+        assert!(smart_cats
+            .iter()
+            .any(|(c, secs, _)| *c == AppCategory::AiResearch && *secs == 40));
+        assert!(smart_cats
+            .iter()
+            .any(|(c, secs, _)| *c == AppCategory::Browsers && *secs == 60));
 
         let (score, deep, collab, leisure) = compute_focus_score(&smart_cats).unwrap();
         assert_eq!((deep, collab, leisure), (390, 60, 200));
@@ -589,5 +729,25 @@ mod tests {
         assert_eq!(app_groups[0].total_secs, 340);
         assert_eq!(app_groups[0].items.len(), 4);
         assert_eq!(app_groups[0].items[0].context, "YouTube");
+
+        let mut wb_custom = WellbeingConfig::default();
+        wb_custom
+            .custom_app_categories
+            .insert(r"c:\games\custom.exe".into(), "Side Hustle".into());
+        wb_custom
+            .custom_context_categories
+            .insert("github".into(), "Open Source".into());
+        let custom_rows = aggregate_display_categories(&apps, &contexts, &wb_custom);
+        assert!(custom_rows
+            .iter()
+            .any(|r| r.label == "Side Hustle" && r.built_in.is_none() && r.secs == 250));
+        assert!(custom_rows
+            .iter()
+            .any(|r| r.label == "Open Source" && r.built_in.is_none() && r.secs == 100));
+        assert!(custom_rows
+            .iter()
+            .any(|r| r.label == AppCategory::Entertainment.label()
+                && r.built_in == Some(AppCategory::Entertainment)
+                && r.secs == 200));
     }
 }

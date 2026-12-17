@@ -2,29 +2,25 @@
 //! Eliminates config.json mtime polling races between Agent and Studio.
 
 use crate::instance_suffix;
-use crate::locking::SddlAttributes;
+use crate::locking::sddl_for_current_user;
 use crate::shm::StudioPage;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use windows::core::HSTRING;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-    HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
-use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
-};
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 
 const MAX_CONTROL_FRAME_BYTES: usize = 32 * 1024;
 
@@ -36,7 +32,9 @@ pub fn pipe_name() -> String {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
     Ping,
-    ReloadConfig { history_changed: bool },
+    ReloadConfig {
+        history_changed: bool,
+    },
     HistoryImported,
     ClearHistory {
         titles_only: bool,
@@ -53,9 +51,12 @@ pub enum ControlCommand {
     ToggleOsd,
     ForceAdapterRefresh,
     TestAlert,
-    StartFocus { minutes: u32 },
+    StartFocus {
+        minutes: u32,
+    },
     StopFocus,
     ToggleScreenTracking,
+    TogglePrivacyPause,
     QuitAll,
 }
 
@@ -106,12 +107,7 @@ pub fn request_studio(page: StudioPage) -> Result<ControlReply, String> {
 pub fn request_studio_target(req: &StudioNavRequest) -> Result<ControlReply, String> {
     send_to(
         &format!("{}.Studio", pipe_name()),
-        &open_studio_target_cmd(
-            req.page,
-            false,
-            req.filter_pid,
-            req.section.as_deref(),
-        ),
+        &open_studio_target_cmd(req.page, false, req.filter_pid, req.section.as_deref()),
     )
 }
 
@@ -122,7 +118,10 @@ fn request_studio_named(
     filter_pid: Option<u32>,
     section: Option<&str>,
 ) -> Result<ControlReply, String> {
-    send_to(pipe, &open_studio_target_cmd(page, false, filter_pid, section))
+    send_to(
+        pipe,
+        &open_studio_target_cmd(page, false, filter_pid, section),
+    )
 }
 
 fn send_to(pipe: &str, cmd: &ControlCommand) -> Result<ControlReply, String> {
@@ -175,6 +174,9 @@ fn send_to(pipe: &str, cmd: &ControlCommand) -> Result<ControlReply, String> {
 
     let mut payload = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
     payload.push(b'\n');
+    if payload.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err("control payload exceeds frame limit".into());
+    }
     if !overlapped_write(handle, event, &payload, 3_000) {
         return Err("pipe write failed or timed out".into());
     }
@@ -255,8 +257,7 @@ fn overlapped_write(pipe: HANDLE, event: HANDLE, bytes: &[u8], timeout_ms: u32) 
         };
         let mut written = 0u32;
         if WriteFile(pipe, Some(bytes), Some(&mut written), Some(&mut ov)).is_ok() {
-            let _ = FlushFileBuffers(pipe);
-            return true;
+            return written as usize == bytes.len();
         }
         if GetLastError() != ERROR_IO_PENDING {
             return false;
@@ -266,100 +267,65 @@ fn overlapped_write(pipe: HANDLE, event: HANDLE, bytes: &[u8], timeout_ms: u32) 
             let _ = GetOverlappedResult(pipe, &ov, &mut written, true);
             return false;
         }
-        if GetOverlappedResult(pipe, &ov, &mut written, false).is_ok() {
-            let _ = FlushFileBuffers(pipe);
-            true
-        } else {
-            false
-        }
+        GetOverlappedResult(pipe, &ov, &mut written, false).is_ok()
+            && written as usize == bytes.len()
     }
 }
 
 fn overlapped_read_line(pipe: HANDLE, event: HANDLE, timeout_ms: u32) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(512);
     let mut chunk = [0u8; 2048];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
     loop {
-        let rem = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .map(|d| d.as_millis().min(u128::from(u32::MAX)) as u32)
-            .unwrap_or(0);
-        if rem == 0 && !out.is_empty() {
-            break;
-        }
-        let Some(n) = overlapped_read(pipe, event, &mut chunk, rem.max(1)) else {
-            return if out.is_empty() { None } else { Some(out) };
-        };
+        let rem_dur = deadline.checked_duration_since(std::time::Instant::now())?;
+        let rem = rem_dur.as_millis().min(u128::from(u32::MAX)) as u32;
+        let n = overlapped_read(pipe, event, &mut chunk, rem.max(1))?;
         if n == 0 {
-            break;
+            return None;
         }
         let room = MAX_CONTROL_FRAME_BYTES.saturating_sub(out.len());
         let slice = &chunk[..n.min(room)];
         out.extend_from_slice(slice);
-        if out.contains(&b'\n') || out.len() >= MAX_CONTROL_FRAME_BYTES {
-            break;
+        if let Some(nl) = out.iter().position(|&b| b == b'\n') {
+            out.truncate(nl + 1);
+            return Some(out);
+        }
+        if out.len() >= MAX_CONTROL_FRAME_BYTES || n > room {
+            return None;
         }
     }
-    if out.is_empty() { None } else { Some(out) }
 }
 
-fn current_user_pipe_sddl() -> Option<SddlAttributes> {
-    let mut token = HANDLE::default();
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_ok();
-    let user_sid_str = if ok {
-        let mut needed = 0u32;
-        unsafe {
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        }
-        let sid_str = if needed > 0 {
-            let mut buf = vec![0u8; needed as usize];
-            if unsafe {
-                GetTokenInformation(
-                    token,
-                    TokenUser,
-                    Some(buf.as_mut_ptr().cast()),
-                    needed,
-                    &mut needed,
-                )
-            }
-            .is_ok()
-            {
-                let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-                let mut wide = PWSTR::null();
-                if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut wide) }.is_ok()
-                    && !wide.0.is_null()
-                {
-                    let s = unsafe { wide.to_string().ok() };
-                    unsafe {
-                        let _ = LocalFree(HLOCAL(wide.0.cast()));
-                    }
-                    s
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        unsafe {
-            let _ = CloseHandle(token);
-        }
-        sid_str
-    } else {
-        None
-    };
+fn current_user_pipe_sddl() -> Option<crate::locking::SddlAttributes> {
+    sddl_for_current_user("GRGW")
+}
 
-    if let Some(sid) = user_sid_str {
-        let sddl = HSTRING::from(format!(
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)(A;;GRGW;;;{sid})"
-        ));
-        if let Some(attrs) = SddlAttributes::from_sddl(PCWSTR(sddl.as_ptr())) {
-            return Some(attrs);
+fn serve_pipe_client(
+    pipe: HANDLE,
+    event: HANDLE,
+    handler: &(impl Fn(ControlCommand) -> ControlReply + ?Sized),
+) {
+    let reply = if let Some(buf) = overlapped_read_line(pipe, event, 2000) {
+        let line = std::str::from_utf8(&buf)
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('\u{feff}');
+        match serde_json::from_str::<ControlCommand>(line) {
+            Ok(cmd) => handler(cmd),
+            Err(e) => ControlReply::err(format!("bad command: {e}")),
+        }
+    } else {
+        ControlReply::err("read error or timeout")
+    };
+    if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+        bytes.push(b'\n');
+        if bytes.len() <= MAX_CONTROL_FRAME_BYTES && overlapped_write(pipe, event, &bytes, 2000) {
+            // Drain/wait briefly for client close so unread bytes aren't discarded without blocking hung clients.
+            let mut eof_buf = [0u8; 8];
+            let _ = overlapped_read(pipe, event, &mut eof_buf, 150);
         }
     }
-    SddlAttributes::from_sddl(w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)"))
 }
 
 fn spawn_named_server(
@@ -367,6 +333,8 @@ fn spawn_named_server(
     handler: impl Fn(ControlCommand) -> ControlReply + Send + Sync + 'static,
 ) {
     let name = HSTRING::from(pipe);
+    let handler = std::sync::Arc::new(handler);
+    let active_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("omnimeter-control-pipe".into())
         .spawn(move || {
@@ -383,7 +351,10 @@ fn spawn_named_server(
                         CreateNamedPipeW(
                             &name,
                             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_TYPE_BYTE
+                                | PIPE_READMODE_BYTE
+                                | PIPE_WAIT
+                                | PIPE_REJECT_REMOTE_CLIENTS,
                             8,
                             4096,
                             4096,
@@ -417,24 +388,58 @@ fn spawn_named_server(
                     }
                 };
                 if connected {
-                    let reply = if let Some(buf) = overlapped_read_line(pipe, event, 2000) {
-                        let line = std::str::from_utf8(&buf)
-                            .unwrap_or("")
-                            .trim()
-                            .trim_start_matches('\u{feff}');
-                        match serde_json::from_str::<ControlCommand>(line) {
-                            Ok(cmd) => handler(cmd),
-                            Err(e) => ControlReply::err(format!("bad command: {e}")),
+                    if active_workers.load(std::sync::atomic::Ordering::Acquire) < 8 {
+                        let client_pipe = pipe.0 as usize;
+                        pipe = INVALID_HANDLE_VALUE;
+                        let h = handler.clone();
+                        let active = active_workers.clone();
+                        active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let spawn_res = std::thread::Builder::new()
+                            .name("omnimeter-control-worker".into())
+                            .spawn(move || {
+                                struct WorkerCleanup {
+                                    pipe: HANDLE,
+                                    event: HANDLE,
+                                    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+                                }
+                                impl Drop for WorkerCleanup {
+                                    fn drop(&mut self) {
+                                        unsafe {
+                                            let _ = DisconnectNamedPipe(self.pipe);
+                                            let _ = CloseHandle(self.pipe);
+                                            if self.event != INVALID_HANDLE_VALUE {
+                                                let _ = CloseHandle(self.event);
+                                            }
+                                        }
+                                        self.active
+                                            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                                    }
+                                }
+                                let p = HANDLE(client_pipe as *mut core::ffi::c_void);
+                                let ev = unsafe { CreateEventW(None, true, false, None) }
+                                    .unwrap_or(INVALID_HANDLE_VALUE);
+                                let _cleanup = WorkerCleanup {
+                                    pipe: p,
+                                    event: ev,
+                                    active,
+                                };
+                                if ev != INVALID_HANDLE_VALUE {
+                                    serve_pipe_client(p, ev, &*h);
+                                }
+                            });
+                        if spawn_res.is_err() {
+                            active_workers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            let p = HANDLE(client_pipe as *mut core::ffi::c_void);
+                            unsafe {
+                                let _ = DisconnectNamedPipe(p);
+                                let _ = CloseHandle(p);
+                            }
                         }
                     } else {
-                        ControlReply::err("read error or timeout")
-                    };
-                    if let Ok(mut bytes) = serde_json::to_vec(&reply) {
-                        bytes.push(b'\n');
-                        let _ = overlapped_write(pipe, event, &bytes, 2000);
-                    }
-                    unsafe {
-                        let _ = DisconnectNamedPipe(pipe);
+                        serve_pipe_client(pipe, event, &*handler);
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                        }
                     }
                 } else {
                     unsafe {
@@ -501,7 +506,9 @@ mod tests {
         });
         let mut reply = None;
         for _ in 0..20 {
-            if let Ok(value) = request_studio_named(&pipe, StudioPage::Designer, Some(4242), Some("themes")) {
+            if let Ok(value) =
+                request_studio_named(&pipe, StudioPage::Designer, Some(4242), Some("themes"))
+            {
                 reply = Some(value);
                 break;
             }
@@ -518,5 +525,46 @@ mod tests {
                 section: Some("themes".into()),
             }
         );
+    }
+
+    #[test]
+    fn unterminated_pipe_frame_does_not_succeed_and_concurrent_clients_do_not_stall() {
+        let pipe = format!(r"\\.\pipe\OmniMeter.Test.Concurrent.{}", std::process::id());
+        spawn_named_server(pipe.clone(), |cmd| match cmd {
+            ControlCommand::Ping => ControlReply::ok("fast-pong"),
+            _ => ControlReply::err("unsupported"),
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        // Open a client pipe handle that writes partial bytes without newline (stalled/incomplete).
+        let stalled_name = HSTRING::from(pipe.clone());
+        let stalled = unsafe {
+            CreateFileW(
+                &stalled_name,
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        }
+        .expect("connect stalled handle");
+        let ev = unsafe { CreateEventW(None, true, false, None) }.unwrap();
+        let _ = overlapped_write(stalled, ev, b"{\"cmd\":\"ping\"", 500);
+
+        // Even while the incomplete client hasn't finished or closed, a second client succeeds immediately.
+        let reply = send_to(&pipe, &ControlCommand::Ping).expect("second client pong");
+        assert!(reply.ok && reply.message == "fast-pong");
+
+        // The stalled client receives an explicit error reply after read timeout rather than accepting truncated JSON.
+        let raw = overlapped_read_line(stalled, ev, 3_500).expect("error line on stalled pipe");
+        let parsed: ControlReply =
+            serde_json::from_str(std::str::from_utf8(&raw).unwrap().trim()).unwrap();
+        assert!(!parsed.ok);
+        unsafe {
+            let _ = CloseHandle(ev);
+            let _ = CloseHandle(stalled);
+        }
     }
 }

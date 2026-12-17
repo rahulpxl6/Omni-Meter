@@ -10,25 +10,20 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::plot::label::{TEXT_GAP, TEXT_SIZE, Text, measure_text_width};
+use gpui_kit::component::plot::label::{measure_text_width, Text, TEXT_GAP, TEXT_SIZE};
 use gpui_kit::component::plot::scale::{Scale, ScaleBand, ScaleLinear, ScalePoint};
 use gpui_kit::component::plot::shape::{Bar, BarAlignment};
 use gpui_kit::component::plot::tooltip::{CrossLine, Dot, PlotHover, Tooltip, TooltipState};
 use gpui_kit::component::plot::{
-    AxisText, Grid, Plot, PlotAxis, PlotElement, PlotLabel, axis_gutter,
+    axis_gutter, AxisText, Grid, Plot, PlotAxis, PlotElement, PlotLabel,
 };
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 
 /// Builds a Fritsch–Carlson monotone cubic Bezier path through `pts`, clamping control
 /// points inside `[min_y, max_y]` so flat baselines transitioning into sharp telemetry
 /// spikes never overshoot below the zero baseline or above chart bounds.
-fn build_monotone_curve(
-    pts: &[Point<Pixels>],
-    min_y: f32,
-    max_y: f32,
-    builder: &mut PathBuilder,
-) {
+fn build_monotone_curve(pts: &[Point<Pixels>], min_y: f32, max_y: f32, builder: &mut PathBuilder) {
     let n = pts.len();
     if n == 0 {
         return;
@@ -83,7 +78,11 @@ fn build_monotone_curve(
         let dx3 = (x1 - x0) / 3.0;
         let c1y = (y0 + m[i] * dx3).clamp(min_y, max_y);
         let c2y = (y1 - m[i + 1] * dx3).clamp(min_y, max_y);
-        builder.cubic_bezier_to(pts[i + 1], point(px(x0 + dx3), px(c1y)), point(px(x1 - dx3), px(c2y)));
+        builder.cubic_bezier_to(
+            pts[i + 1],
+            point(px(x0 + dx3), px(c1y)),
+            point(px(x1 - dx3), px(c2y)),
+        );
     }
 }
 
@@ -253,10 +252,7 @@ impl<T: 'static> TelemetryAreaChart<T> {
         self
     }
 
-    pub fn track_layout(
-        mut self,
-        out: ChartLayoutOut,
-    ) -> Self {
+    pub fn track_layout(mut self, out: ChartLayoutOut) -> Self {
         self.bounds_out = Some(out);
         self
     }
@@ -390,7 +386,12 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
         Some(self.id.clone())
     }
 
-    fn prepaint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App) -> Vec<AnyElement> {
+    fn prepaint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Vec<AnyElement> {
         let h = (bounds.size.height.as_f32() - chart_axis_gap()).max(16.0);
         let top_pad = 8.0_f32.min(h * 0.12);
         let (lo, hi) = self.value_bounds();
@@ -423,7 +424,11 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
 
         // Horizontal gridlines aligned with domain tick values (excluding bottom baseline)
         let ticks = self.y_ticks(extent);
-        let grid_ys: Vec<f32> = ticks.iter().take(ticks.len().saturating_sub(1)).map(|&(_, y)| y).collect();
+        let grid_ys: Vec<f32> = ticks
+            .iter()
+            .take(ticks.len().saturating_sub(1))
+            .map(|&(_, y)| y)
+            .collect();
         Grid::new()
             .y(grid_ys)
             .stroke(cx.theme().chart_grid)
@@ -460,8 +465,8 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                 }
             } else {
                 for k in 0..target_ticks {
-                    let ix = (k as f32 * (n - 1) as f32 / (target_ticks - 1).max(1) as f32)
-                        .round() as usize;
+                    let ix = (k as f32 * (n - 1) as f32 / (target_ticks - 1).max(1) as f32).round()
+                        as usize;
                     if let Some(tx) = x_scale.tick_at(ix) {
                         let align = if ix == 0 {
                             TextAlign::Left
@@ -509,16 +514,62 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
             for (i, d) in data_ref.iter().enumerate() {
                 let value = (series.y)(d);
                 let screen = x_scale.tick_at(i).zip(y_scale.tick(&value));
-                if let Some((x, y)) = screen.filter(|(_,y)| value.is_finite() && y.is_finite()) {
+                if let Some((x, y)) = screen.filter(|(_, y)| value.is_finite() && y.is_finite()) {
                     segment.push(bounds.origin + point(px(x), px(y)));
                 } else if !segment.is_empty() {
                     segments.push((series, std::mem::take(&mut segment)));
                 }
             }
-            if !segment.is_empty() { segments.push((series, segment)); }
+            if !segment.is_empty() {
+                segments.push((series, segment));
+            }
         }
 
         window.with_content_mask(Some(mask), |window| {
+            // Paint hatched "No Agent Data / Offline" spans wherever every series in a contiguous slice is non-finite.
+            if n >= 2 {
+                let mut span_start: Option<usize> = None;
+                for (i, is_gap) in data_ref
+                    .iter()
+                    .map(|d| series_refs.iter().all(|s| !(s.y)(d).is_finite()))
+                    .chain(std::iter::once(false))
+                    .enumerate()
+                {
+                    if is_gap {
+                        if span_start.is_none() {
+                            span_start = Some(i);
+                        }
+                    } else if let Some(s_ix) = span_start.take() {
+                        let e_ix = i - 1;
+                        if let (Some(x0), Some(x1)) = (x_scale.tick_at(s_ix), x_scale.tick_at(e_ix))
+                        {
+                            let gx0 = bounds.left() + px(x0.min(x1));
+                            let gw = (x1 - x0).abs().max(4.0);
+                            let gy0 = px(min_y_px);
+                            let gh = px((base_y_px - min_y_px).max(1.0));
+                            window.paint_quad(fill(
+                                Bounds::new(point(gx0, gy0), size(px(gw), gh)),
+                                cx.theme().muted.opacity(0.26),
+                            ));
+                            let mut hatch = PathBuilder::stroke(px(1.0));
+                            let mut hx = x0.min(x1) - (base_y_px - min_y_px);
+                            let x_end = x0.max(x1) + 4.0;
+                            while hx < x_end {
+                                hatch.move_to(point(bounds.left() + px(hx), px(base_y_px)));
+                                hatch.line_to(point(
+                                    bounds.left() + px(hx + (base_y_px - min_y_px)),
+                                    px(min_y_px),
+                                ));
+                                hx += 10.0;
+                            }
+                            if let Ok(hp) = hatch.build() {
+                                window.paint_path(hp, cx.theme().muted_foreground.opacity(0.11));
+                            }
+                        }
+                    }
+                }
+            }
+
             // Paint translucent gradient fills back-to-front (secondary first so primary sits crisp on top)
             for (s, pts) in segments.iter().rev() {
                 if pts.len() < 2 {
@@ -542,7 +593,10 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
             // Paint thick crisp monotone Bezier strokes on top
             for (s, pts) in segments.iter().rev() {
                 if pts.len() == 1 {
-                    window.paint_quad(fill(Bounds::new(pts[0] - point(px(1.5), px(1.5)), size(px(3.),px(3.))), s.stroke));
+                    window.paint_quad(fill(
+                        Bounds::new(pts[0] - point(px(1.5), px(1.5)), size(px(3.), px(3.))),
+                        s.stroke,
+                    ));
                     continue;
                 }
                 let mut stroke_builder = PathBuilder::stroke(px(s.stroke_width));
@@ -561,7 +615,10 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                         let x0 = bounds.left() + px(xa.min(xb));
                         let w = (xb - xa).abs().max(2.0);
                         window.paint_quad(fill(
-                            Bounds::new(point(x0, px(min_y_px)), size(px(w), px((base_y_px - min_y_px).max(1.0)))),
+                            Bounds::new(
+                                point(x0, px(min_y_px)),
+                                size(px(w), px((base_y_px - min_y_px).max(1.0))),
+                            ),
                             cx.theme().primary.opacity(0.14),
                         ));
                         for edge_x in [x0, x0 + px(w)] {
@@ -596,7 +653,10 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                                 let center = bounds.origin + point(px(tx), px(py));
                                 window.paint_quad(
                                     fill(
-                                        Bounds::new(center - point(px(5.0), px(5.0)), size(px(10.0), px(10.0))),
+                                        Bounds::new(
+                                            center - point(px(5.0), px(5.0)),
+                                            size(px(10.0), px(10.0)),
+                                        ),
                                         gpui_kit::transparent_black(),
                                     )
                                     .border_widths(Edges::all(px(1.5)))
@@ -610,7 +670,10 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
             }
 
             // Paint synchronized hover crosshair hairline + dots
-            if let Some(cx_ix) = self.crosshair_index.filter(|&i| i < data_ref.len() && self.pinned_index != Some(i)) {
+            if let Some(cx_ix) = self
+                .crosshair_index
+                .filter(|&i| i < data_ref.len() && self.pinned_index != Some(i))
+            {
                 if let Some(tx) = x_scale.tick_at(cx_ix) {
                     let ch_x = bounds.left() + px(tx);
                     let mut line_b = PathBuilder::stroke(px(1.0));
@@ -626,8 +689,14 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                             if let Some(py) = y_scale.tick(&v) {
                                 let center = bounds.origin + point(px(tx), px(py));
                                 window.paint_quad(
-                                    fill(Bounds::new(center - point(px(3.2), px(3.2)), size(px(6.4), px(6.4))), s.stroke.opacity(0.85))
-                                        .corner_radii(Corners::all(px(3.2))),
+                                    fill(
+                                        Bounds::new(
+                                            center - point(px(3.2), px(3.2)),
+                                            size(px(6.4), px(6.4)),
+                                        ),
+                                        s.stroke.opacity(0.85),
+                                    )
+                                    .corner_radii(Corners::all(px(3.2))),
                                 );
                             }
                         }
@@ -652,8 +721,14 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
                             if let Some(py) = y_scale.tick(&v) {
                                 let center = bounds.origin + point(px(tx), px(py));
                                 window.paint_quad(
-                                    fill(Bounds::new(center - point(px(4.), px(4.)), size(px(8.), px(8.))), s.stroke)
-                                        .corner_radii(Corners::all(px(4.))),
+                                    fill(
+                                        Bounds::new(
+                                            center - point(px(4.), px(4.)),
+                                            size(px(8.), px(8.)),
+                                        ),
+                                        s.stroke,
+                                    )
+                                    .corner_radii(Corners::all(px(4.))),
                                 );
                             }
                         }
@@ -669,14 +744,22 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
             .map(|(val, y)| {
                 let txt = (self.y_tick_format)(val);
                 let top = (y - TEXT_SIZE / 2.0).clamp(0.0, (height - TEXT_SIZE).max(0.0));
-                Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color).align(TextAlign::Right)
+                Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color)
+                    .align(TextAlign::Right)
             })
             .collect();
         PlotLabel::new(y_labels).paint(&bounds, window, cx);
     }
 
-    fn tooltip_state(&self, position: Point<Pixels>, bounds: Bounds<Pixels>, _cx: &App) -> Option<TooltipState> {
-        if !self.interactive { return None; }
+    fn tooltip_state(
+        &self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _cx: &App,
+    ) -> Option<TooltipState> {
+        if !self.interactive {
+            return None;
+        }
         let (x_scale, y_scale, _) = self.scales(bounds)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
         if position.y.as_f32() > height || position.x.as_f32() < self.y_label_gap {
@@ -702,7 +785,9 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        if !self.interactive { return None; }
+        if !self.interactive {
+            return None;
+        }
         let d = self.data.get(state.index)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
         let tip_cursor = constrained_tooltip_cursor(cursor, bounds.size, 185.0, 88.0, 8.0);
@@ -712,7 +797,9 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
             .dots(state.dots.iter().enumerate().map(|(i, p)| {
                 let color = self
                     .series
-                    .iter().filter(|s| (s.y)(d).is_finite()).nth(i)
+                    .iter()
+                    .filter(|s| (s.y)(d).is_finite())
+                    .nth(i)
                     .map(|s| s.stroke)
                     .unwrap_or(cx.theme().primary);
                 Dot::new(*p)
@@ -725,7 +812,9 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
 
         for (i, s) in self.series.iter().enumerate() {
             let v = (s.y)(d);
-            let txt = if !v.is_finite() { "No sample".into() } else if let Some(fmt) = &self.tooltip_value {
+            let txt = if !v.is_finite() {
+                "No sample".into()
+            } else if let Some(fmt) = &self.tooltip_value {
                 fmt(d, i, v)
             } else {
                 (self.y_tick_format)(v)
@@ -757,7 +846,13 @@ impl BandHitTest {
         let total_w = self.bounds.size.width.as_f32();
         let height = self.bounds.size.height.as_f32() - chart_axis_gap();
         let w = total_w - self.y_label_gap;
-        if w < 12.0 || height < 12.0 || local_x < self.y_label_gap || local_x > total_w || local_y < 0.0 || local_y > height {
+        if w < 12.0
+            || height < 12.0
+            || local_x < self.y_label_gap
+            || local_x > total_w
+            || local_y < 0.0
+            || local_y > height
+        {
             return None;
         }
         let band_scale = ScaleBand::new(0..self.count, [self.y_label_gap, self.y_label_gap + w])
@@ -899,9 +994,17 @@ impl<T: 'static> StackedTrafficChart<T> {
             let raw2 = (self.tx)(d);
             let first = if raw1.is_finite() { raw1.max(0.0) } else { 0.0 };
             let second = if raw2.is_finite() { raw2.max(0.0) } else { 0.0 };
-            mx = mx.max(if self.stacked { first + second } else { first.max(second) });
+            mx = mx.max(if self.stacked {
+                first + second
+            } else {
+                first.max(second)
+            });
         }
-        (mx * 1.12).max(if !self.custom_axis && self.stacked { 1024.0 } else { 60.0 })
+        (mx * 1.12).max(if !self.custom_axis && self.stacked {
+            1024.0
+        } else {
+            60.0
+        })
     }
 
     fn scales(&self, bounds: Bounds<Pixels>) -> Option<BandChartScales> {
@@ -913,9 +1016,10 @@ impl<T: 'static> StackedTrafficChart<T> {
         if w < 12.0 || h < 12.0 {
             return None;
         }
-        let band_scale = ScaleBand::new(0..self.data.len(), [self.y_label_gap, self.y_label_gap + w])
-            .padding_inner(0.32)
-            .padding_outer(0.18);
+        let band_scale =
+            ScaleBand::new(0..self.data.len(), [self.y_label_gap, self.y_label_gap + w])
+                .padding_inner(0.32)
+                .padding_outer(0.18);
         let hi = self.max_total();
         let top_pad = 8.0_f32.min(h * 0.12);
         let y_scale = ScaleLinear::new([0.0, hi], [h, top_pad]);
@@ -936,7 +1040,12 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         Some(self.id.clone())
     }
 
-    fn prepaint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App) -> Vec<AnyElement> {
+    fn prepaint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Vec<AnyElement> {
         let _h = (bounds.size.height.as_f32() - chart_axis_gap()).max(16.0);
         let hi = self.max_total();
         let mut max_w = MIN_VALUE_AXIS_GAP;
@@ -1054,7 +1163,53 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         }
         let rx_fn = &self.rx;
         let tx_fn = &self.tx;
+        let has_val_fn = &self.has_values;
+        // Paint subtle hatched columns for intervals with no agent telemetry.
+        let gap_mask = ContentMask {
+            bounds: Bounds::from_corners(
+                bounds.origin + point(px(left), px(top_pad)),
+                gpui_kit::point(bounds.right(), bounds.top() + px(height)),
+            ),
+        };
+        window.with_content_mask(Some(gap_mask), |window| {
+            for (i, d) in self.data.iter().enumerate() {
+                if !has_val_fn(d) {
+                    if let Some(bx) = band_scale.tick(&i) {
+                        let gx = bx + (band_scale.band_width() - bw) * 0.5;
+                        let gh = (height - top_pad).max(0.0);
+                        window.paint_quad(gpui_kit::fill(
+                            Bounds {
+                                origin: bounds.origin + point(px(gx), px(top_pad)),
+                                size: size(px(bw), px(gh)),
+                            },
+                            cx.theme().muted.opacity(0.24),
+                        ));
+                        let mut hatch = PathBuilder::stroke(px(1.0));
+                        let mut sy = top_pad;
+                        while sy < height + bw {
+                            hatch.move_to(bounds.origin + point(px(gx), px(sy)));
+                            hatch.line_to(bounds.origin + point(px(gx + bw), px(sy - bw)));
+                            sy += 8.0;
+                        }
+                        if let Ok(hp) = hatch.build() {
+                            window.paint_path(hp, cx.theme().muted_foreground.opacity(0.14));
+                        }
+                    }
+                }
+            }
+        });
         let hover_ix = self.hover_index.or(self.pinned_index);
+        if let Some(hx) = self.hover_index {
+            if let Some(bx) = band_scale.tick(&hx) {
+                let cx_line = bounds.origin.x + px(bx + band_scale.band_width() * 0.5);
+                let mut ch = PathBuilder::stroke(px(1.0));
+                ch.move_to(point(cx_line, bounds.origin.y + px(top_pad)));
+                ch.line_to(point(cx_line, bounds.origin.y + px(height)));
+                if let Ok(cp) = ch.build() {
+                    window.paint_path(cp, cx.theme().muted_foreground.opacity(0.38));
+                }
+            }
+        }
         let hover_focus = if self.hover_index.is_some() {
             self.hover_focus
         } else if self.pinned_index.is_some() {
@@ -1118,7 +1273,11 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
             .band_width(bar_width)
             .cross({
                 let bs = band_scale.clone();
-                move |(i, _)| bs.tick(i).map(|x| x + (bs.band_width() - bw) * 0.5 + if paired { bw - bar_width } else { 0.0 })
+                move |(i, _)| {
+                    bs.tick(i).map(|x| {
+                        x + (bs.band_width() - bw) * 0.5 + if paired { bw - bar_width } else { 0.0 }
+                    })
+                }
             })
             .base({
                 let ys = y_scale.clone();
@@ -1126,7 +1285,11 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                 move |(_, d)| {
                     let raw = rx_fn(d);
                     let r = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
-                    if stacked { ys.tick(&r).unwrap_or(height) } else { height }
+                    if stacked {
+                        ys.tick(&r).unwrap_or(height)
+                    } else {
+                        height
+                    }
                 }
             })
             .value({
@@ -1136,8 +1299,16 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                 move |(_, d)| {
                     let r_raw = rx_fn(d);
                     let u_raw = tx_fn(d);
-                    let r = if r_raw.is_finite() { r_raw.max(0.0) } else { 0.0 };
-                    let u = if u_raw.is_finite() { u_raw.max(0.0) } else { 0.0 };
+                    let r = if r_raw.is_finite() {
+                        r_raw.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let u = if u_raw.is_finite() {
+                        u_raw.max(0.0)
+                    } else {
+                        0.0
+                    };
                     if u <= 0.0 {
                         return None;
                     }
@@ -1167,14 +1338,22 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
                     format_axis_bytes_with_unit(val.max(0.0), self.decimal_gb)
                 };
                 let top = (y - TEXT_SIZE / 2.0).clamp(0.0, (height - TEXT_SIZE).max(0.0));
-                Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color).align(TextAlign::Right)
+                Text::new(txt, point(left - TEXT_GAP * 2.5, top), label_color)
+                    .align(TextAlign::Right)
             })
             .collect();
         PlotLabel::new(y_labels).paint(&bounds, window, cx);
     }
 
-    fn tooltip_state(&self, position: Point<Pixels>, bounds: Bounds<Pixels>, _cx: &App) -> Option<TooltipState> {
-        if !self.interactive { return None; }
+    fn tooltip_state(
+        &self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _cx: &App,
+    ) -> Option<TooltipState> {
+        if !self.interactive {
+            return None;
+        }
         let (band_scale, _, _) = self.scales(bounds)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
         if position.y.as_f32() > height || position.x.as_f32() < self.y_label_gap {
@@ -1193,7 +1372,9 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        if !self.interactive { return None; }
+        if !self.interactive {
+            return None;
+        }
         let (band_scale, _, _) = self.scales(bounds)?;
         let d = self.data.get(state.index)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
@@ -1211,7 +1392,10 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
             )
             .title((self.title)(d));
         if !(self.has_values)(d) {
-            return Some(tip.into_any_element());
+            return Some(
+                tip.plain_row("Agent Status", "Offline / No Sample")
+                    .into_any_element(),
+            );
         }
         let tip = tip.row(
             cx.theme().primary,
@@ -1220,8 +1404,14 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         );
         let tip = if let Some(second) = self.series_labels.1 {
             tip.row(cx.theme().chart_2, second, (self.format_bytes)(tx_v))
-        } else { tip };
-        let tip = if self.stacked { tip.plain_row("Total", (self.format_bytes)(total_v)) } else { tip };
+        } else {
+            tip
+        };
+        let tip = if self.stacked {
+            tip.plain_row("Total", (self.format_bytes)(total_v))
+        } else {
+            tip
+        };
 
         Some(tip.into_any_element())
     }
@@ -1349,33 +1539,35 @@ pub fn smooth_sparkline(
             let min_y_px = bounds.top().as_f32();
             let max_y_px = base_y - 0.5;
 
-            for run in pts.split(|p| !p.y.as_f32().is_finite()).filter(|s| !s.is_empty()) {
+            for run in pts
+                .split(|p| !p.y.as_f32().is_finite())
+                .filter(|s| !s.is_empty())
+            {
                 if run.len() == 1 {
                     window.paint_quad(fill(Bounds::new(run[0], size(px(2.), px(2.))), stroke));
                     continue;
                 }
-            if fill_alpha > 0.005 {
-                let mut area_builder = PathBuilder::fill();
-                build_monotone_curve(run, min_y_px, max_y_px, &mut area_builder);
-                area_builder.line_to(point(run[run.len() - 1].x, px(base_y)));
-                area_builder.line_to(point(run[0].x, px(base_y)));
-                area_builder.close();
-                if let Ok(path) = area_builder.build() {
-                    let grad = linear_gradient(
-                        0.0,
-                        linear_color_stop(stroke.opacity(fill_alpha * 0.12), 0.0),
-                        linear_color_stop(stroke.opacity(fill_alpha), 1.0),
-                    );
-                    window.paint_path(path, grad);
+                if fill_alpha > 0.005 {
+                    let mut area_builder = PathBuilder::fill();
+                    build_monotone_curve(run, min_y_px, max_y_px, &mut area_builder);
+                    area_builder.line_to(point(run[run.len() - 1].x, px(base_y)));
+                    area_builder.line_to(point(run[0].x, px(base_y)));
+                    area_builder.close();
+                    if let Ok(path) = area_builder.build() {
+                        let grad = linear_gradient(
+                            0.0,
+                            linear_color_stop(stroke.opacity(fill_alpha * 0.12), 0.0),
+                            linear_color_stop(stroke.opacity(fill_alpha), 1.0),
+                        );
+                        window.paint_path(path, grad);
+                    }
                 }
-            }
 
-            let mut stroke_builder = PathBuilder::stroke(px(stroke_width));
-            build_monotone_curve(run, min_y_px, max_y_px, &mut stroke_builder);
-            if let Ok(path) = stroke_builder.build() {
-                window.paint_path(path, stroke);
-            }
-
+                let mut stroke_builder = PathBuilder::stroke(px(stroke_width));
+                build_monotone_curve(run, min_y_px, max_y_px, &mut stroke_builder);
+                if let Ok(path) = stroke_builder.build() {
+                    window.paint_path(path, stroke);
+                }
             }
             if show_end_dot {
                 if let Some(last) = pts.last().filter(|p| p.y.as_f32().is_finite()) {
@@ -1411,7 +1603,7 @@ pub fn smooth_sparkline(
 
 #[cfg(test)]
 mod tests {
-    use super::{TelemetryAreaChart, format_axis_bytes_with_unit};
+    use super::{format_axis_bytes_with_unit, TelemetryAreaChart};
 
     #[test]
     fn history_axis_ticks_avoid_integer_collisions() {
@@ -1432,8 +1624,15 @@ mod tests {
 
     #[test]
     fn historical_peaks_have_independent_axes_and_baselines() {
-        let chart = super::StackedTrafficChart::new("test", [(100.0, 70.0)], |_| "".into(), |r| r.0, |r| r.1, |v| v.to_string().into())
-            .independent_series("CPU", Some("GPU"), Some(100.0));
+        let chart = super::StackedTrafficChart::new(
+            "test",
+            [(100.0, 70.0)],
+            |_| "".into(),
+            |r| r.0,
+            |r| r.1,
+            |v| v.to_string().into(),
+        )
+        .independent_series("CPU", Some("GPU"), Some(100.0));
         assert_eq!(chart.max_total(), 100.0);
         assert!(!chart.stacked);
         let chart = chart.independent_series("Download", Some("Upload"), None);
@@ -1460,8 +1659,8 @@ mod tests {
         assert_eq!(aligned.min_y_label_gap, 50.0);
         assert_eq!(aligned.y_label_gap, 50.0);
 
-        let clamped = TelemetryAreaChart::new("t", vec![0.0_f64, 50.0], |_| "".into())
-            .min_y_label_gap(10.0);
+        let clamped =
+            TelemetryAreaChart::new("t", vec![0.0_f64, 50.0], |_| "".into()).min_y_label_gap(10.0);
         assert_eq!(clamped.min_y_label_gap, super::MIN_VALUE_AXIS_GAP);
         assert_eq!(clamped.y_label_gap, super::MIN_VALUE_AXIS_GAP);
 
@@ -1475,7 +1674,7 @@ mod tests {
     #[test]
     fn band_hit_test_maps_bars_and_ignores_gutters() {
         use super::BandHitTest;
-        use gpui_kit::{Bounds, point, px, size};
+        use gpui_kit::{point, px, size, Bounds};
         let hit = BandHitTest {
             bounds: Bounds::new(point(px(100.0), px(200.0)), size(px(340.0), px(200.0))),
             y_label_gap: 40.0,

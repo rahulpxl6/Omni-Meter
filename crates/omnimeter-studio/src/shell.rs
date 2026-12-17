@@ -1,14 +1,13 @@
 use crate::app_icons::AppIconCache;
 use crate::brand::tabular_nums;
-use crate::hud::{
-    build_palette_panel, CloseHud, PaletteInspect, PalettePanelData,
-    TogglePalette,
-};
+use crate::hud::{build_palette_panel, CloseHud, PaletteInspect, PalettePanelData, TogglePalette};
 use crate::ui::{accent_icon, sidebar_rail_layout, studio_sidebar_width};
 use crate::{
     config_file_mtime, hairline_panel, page_spacing, pages, shader_fx, shutdown_all_processes,
-    smooth_scroll, theme_engine, ActivityTabMode, ActivityTable, FocusSearch, HistScale, HistoryMetric, OmniStudio, OpenGuide, QuitStudio, SocketFilter, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4,
-    SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9, STUDIO_CONTENT_MAX, STUDIO_NAVIGATION,
+    smooth_scroll, theme_engine, ActivityTabMode, ActivityTable, FocusSearch, HistScale,
+    HistoryMetric, OmniStudio, OpenGuide, QuitStudio, SocketFilter, SwitchTab1, SwitchTab2,
+    SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9,
+    STUDIO_CONTENT_MAX, STUDIO_NAVIGATION,
 };
 use chrono::Local;
 use gpui_kit::assets::IconName;
@@ -24,17 +23,15 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    canvas, div, px, size, App, Bounds, Context,
-    Entity, Focusable, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels, Point,
-    Render, Role, ScrollEvent, Styled, Window, WindowBounds, WindowVisibility,
+    canvas, div, px, size, App, Bounds, Context, Entity, Focusable, IntoElement, KeyDownEvent,
+    Keystroke, ParentElement, Pixels, Point, Render, Role, ScrollEvent, Styled, Window,
+    WindowBounds, WindowVisibility,
 };
 use omnimeter_core::config::{self};
 use omnimeter_core::format;
 use omnimeter_ipc::control::StudioNavRequest;
 use omnimeter_ipc::shm::{BusReader, BusSnapshot, StudioPage};
-use omnimeter_sensors::processes::{
-    self, OmniSelfCost, ProcessMonitor, ServiceEntry,
-};
+use omnimeter_sensors::processes::{self, OmniSelfCost, ProcessMonitor, ServiceEntry};
 use omnimeter_storage::{self as tsdb};
 use smol::Timer;
 use std::cell::{Cell, RefCell};
@@ -43,12 +40,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    SW_RESTORE,
+    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
 impl OmniStudio {
-    pub(crate) fn new(initial_req: StudioNavRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        initial_req: StudioNavRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_page = initial_req.page;
         let cfg = config::load();
         let cfg_mtime = config_file_mtime();
@@ -82,7 +82,9 @@ impl OmniStudio {
             let became_visible = now_visible && !this.window_visible;
             this.window_visible = now_visible;
             if became_visible {
-                this.studio_hwnd = window_hwnd(window).map(|h| h.0 as isize).or(this.studio_hwnd);
+                this.studio_hwnd = window_hwnd(window)
+                    .map(|h| h.0 as isize)
+                    .or(this.studio_hwnd);
                 this.refresh_on_wake(cx);
             }
         })
@@ -91,7 +93,11 @@ impl OmniStudio {
             let is_narrow = f32::from(window.viewport_size().width) < 860.0;
             if is_narrow != this.prev_narrow {
                 this.prev_narrow = is_narrow;
-                this.sidebar_collapsed = if is_narrow { true } else { this.cfg.studio_sidebar_collapsed };
+                this.sidebar_collapsed = if is_narrow {
+                    true
+                } else {
+                    this.cfg.studio_sidebar_collapsed
+                };
                 this.kick_sidebar_anim(window, cx);
                 cx.notify();
             }
@@ -134,7 +140,8 @@ impl OmniStudio {
             st
         });
         let trace_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("Host / domain (e.g. one.one.one.one)");
+            let mut st =
+                InputState::new(window, cx).placeholder("Host / domain (e.g. one.one.one.one)");
             st.set_value(ping_initial, window, cx);
             st
         });
@@ -143,78 +150,198 @@ impl OmniStudio {
                 .placeholder("Executable or domain (e.g. unigetui.exe or reddit.com)")
                 .clean_on_escape()
         });
+        let pill_rule_app_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Executable (e.g. Code.exe, cs2.exe)")
+                .clean_on_escape()
+        });
+        let st_custom_cat_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("New custom category (e.g. Side Hustle)")
+                .clean_on_escape()
+        });
+        let privacy_rule_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Exclude app (keepass.exe) or domain (bank.com)")
+                .clean_on_escape()
+        });
+        let net_quota_ssid_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Wi-Fi SSID or interface (e.g. Pixel Hotspot)")
+                .clean_on_escape()
+        });
+        let net_quota_gb_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Daily cap (e.g. 2.5)")
+                .clean_on_escape()
+        });
+        let lan_cidr_initial = cfg.custom_lan_cidrs.clone();
+        let lan_cidr_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Optional extra LAN CIDRs (e.g. 198.18.0.0/15)");
+            st.set_value(lan_cidr_initial, window, cx);
+            st
+        });
         let repo_initial = cfg.maintenance.update_repo.clone();
         let update_repo_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("owner/repo (e.g. rahulpxl6/Omni-Meter)");
+            let mut st =
+                InputState::new(window, cx).placeholder("owner/repo (e.g. rahulpxl6/Omni-Meter)");
             st.set_value(repo_initial, window, cx);
             st
         });
+        let settings_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search settings (e.g. backup, CGNAT, 12h, privacy, OSD)")
+        });
+        let backup_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Passphrase (blank = Windows DPAPI)")
+                .masked(true)
+        });
         let palette_cmd = cx.new(|cx| CommandState::new(window, cx));
 
-        let sub_act = cx.subscribe_in(&activity_search, window, |this, inp, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let q = inp.read(cx).value().to_string();
-                this.activity_table.update(cx, |t, cx| {
-                    if t.delegate_mut().set_filter(q) {
-                        t.refresh(cx);
-                    } else {
-                        cx.notify();
-                    }
-                });
-            }
-        });
-        let sub_sock = cx.subscribe_in(&socket_search, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let _ = &this.socket_search;
-                cx.notify();
-            }
-        });
-        let sub_ping = cx.subscribe_in(&ping_input, window, |this, inp, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                let target = inp.read(cx).value().to_string();
-                this.apply_ping_target(&target, window, cx);
-            }
-        });
-        let sub_trace = cx.subscribe_in(&trace_input, window, |this, inp, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                let host = inp.read(cx).value().to_string();
-                this.run_traceroute_async(host, cx);
-            }
-        });
-        let sub_rule_in = cx.subscribe_in(&st_rule_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.add_wellbeing_rule_from_input(window, cx);
-            }
-        });
-        let sub_repo_in = cx.subscribe_in(&update_repo_input, window, |this, inp, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                let raw = inp.read(cx).value().to_string();
-                match omnimeter_core::updater::normalize_github_repo(&raw) {
-                    Ok(slug) if slug != this.cfg.maintenance.update_repo => {
-                        this.cfg.maintenance.update_repo = slug.clone();
-                        inp.update(cx, |s, cx| s.set_value(slug, window, cx));
+        let sub_act = cx.subscribe_in(
+            &activity_search,
+            window,
+            |this, inp, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let q = inp.read(cx).value().to_string();
+                    this.activity_table.update(cx, |t, cx| {
+                        if t.delegate_mut().set_filter(q) {
+                            t.refresh(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        );
+        let sub_sock =
+            cx.subscribe_in(&socket_search, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let _ = &this.socket_search;
+                    cx.notify();
+                }
+            });
+        let sub_ping = cx.subscribe_in(
+            &ping_input,
+            window,
+            |this, inp, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let target = inp.read(cx).value().to_string();
+                    this.apply_ping_target(&target, window, cx);
+                }
+            },
+        );
+        let sub_trace =
+            cx.subscribe_in(&trace_input, window, |this, inp, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let host = inp.read(cx).value().to_string();
+                    this.run_traceroute_async(host, cx);
+                }
+            });
+        let sub_rule_in = cx.subscribe_in(
+            &st_rule_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_wellbeing_rule_from_input(window, cx);
+                }
+            },
+        );
+        let sub_pill_rule_in = cx.subscribe_in(
+            &pill_rule_app_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_pill_app_rule_from_input(window, cx);
+                }
+            },
+        );
+        let sub_custom_cat_in = cx.subscribe_in(
+            &st_custom_cat_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_custom_category_from_input(window, cx);
+                }
+            },
+        );
+        let sub_privacy_in = cx.subscribe_in(
+            &privacy_rule_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_privacy_exclusion_from_input(window, cx);
+                }
+            },
+        );
+        let sub_net_quota_in = cx.subscribe_in(
+            &net_quota_gb_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_network_quota_from_inputs(window, cx);
+                }
+            },
+        );
+        let sub_lan_cidr_in = cx.subscribe_in(
+            &lan_cidr_input,
+            window,
+            |this, inp, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = inp.read(cx).value().trim().to_string();
+                    if raw != this.cfg.custom_lan_cidrs {
+                        this.cfg.custom_lan_cidrs = raw;
                         this.save_and_apply(window, cx);
                     }
-                    Ok(slug) => {
-                        if raw.trim() != slug {
+                }
+            },
+        );
+        let sub_settings_search = cx.subscribe_in(
+            &settings_search_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_repo_in = cx.subscribe_in(
+            &update_repo_input,
+            window,
+            |this, inp, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = inp.read(cx).value().to_string();
+                    match omnimeter_core::updater::normalize_github_repo(&raw) {
+                        Ok(slug) if slug != this.cfg.maintenance.update_repo => {
+                            this.cfg.maintenance.update_repo = slug.clone();
                             inp.update(cx, |s, cx| s.set_value(slug, window, cx));
+                            this.save_and_apply(window, cx);
+                        }
+                        Ok(slug) => {
+                            if raw.trim() != slug {
+                                inp.update(cx, |s, cx| s.set_value(slug, window, cx));
+                            }
+                        }
+                        Err(_) if matches!(ev, InputEvent::Blur) => {
+                            let back = this.cfg.maintenance.update_repo.clone();
+                            inp.update(cx, |s, cx| s.set_value(back, window, cx));
+                        }
+                        Err(msg) => {
+                            this.status_is_err = true;
+                            this.status_toast = Some(msg.into());
+                            cx.notify();
                         }
                     }
-                    Err(_) if matches!(ev, InputEvent::Blur) => {
-                        let back = this.cfg.maintenance.update_repo.clone();
-                        inp.update(cx, |s, cx| s.set_value(back, window, cx));
-                    }
-                    Err(msg) => {
-                        this.status_is_err = true;
-                        this.status_toast = Some(msg.into());
-                        cx.notify();
-                    }
                 }
-            }
-        });
+            },
+        );
 
-        let sub_table = cx.subscribe_in(&activity_table, window, |this, tbl, ev: &TableEvent, window, cx| {
-            match ev {
+        let sub_table = cx.subscribe_in(
+            &activity_table,
+            window,
+            |this, tbl, ev: &TableEvent, window, cx| match ev {
                 TableEvent::SelectRow(ix) => {
                     let ix = *ix;
                     this.pending_kill = None;
@@ -282,19 +409,32 @@ impl OmniStudio {
                         Some(DoubleTarget::Insp(insp)) => this.open_palette_with(Some(insp), cx),
                         Some(DoubleTarget::Svc(s)) => {
                             let sname = s.name.clone();
-                            this.open_palette_with(Some(PaletteInspect::Service { entry: s, binary_path: None }), cx);
+                            this.open_palette_with(
+                                Some(PaletteInspect::Service {
+                                    entry: s,
+                                    binary_path: None,
+                                }),
+                                cx,
+                            );
                             cx.spawn(async move |view, cx| {
                                 let expect = sname.clone();
-                                let bin = cx.background_spawn(async move { processes::query_service_binary(&sname) }).await;
+                                let bin = cx
+                                    .background_spawn(async move {
+                                        processes::query_service_binary(&sname)
+                                    })
+                                    .await;
                                 let _ = view.update(cx, |this, cx| {
-                                    if let Some(PaletteInspect::Service { entry, binary_path }) = &mut this.palette_inspect {
+                                    if let Some(PaletteInspect::Service { entry, binary_path }) =
+                                        &mut this.palette_inspect
+                                    {
                                         if entry.name == expect {
                                             *binary_path = bin;
                                             cx.notify();
                                         }
                                     }
                                 });
-                            }).detach();
+                            })
+                            .detach();
                         }
                         None => {}
                     }
@@ -316,8 +456,8 @@ impl OmniStudio {
                     cx.notify();
                 }
                 _ => {}
-            }
-        });
+            },
+        );
 
         let (svc_installed, svc_running) = (false, false);
         let last_system_dark = omnimeter_core::sys::apps_are_dark();
@@ -325,19 +465,29 @@ impl OmniStudio {
             .theme
             .is_dark_with(last_system_dark, cfg.custom_theme.dark);
         let applied_pill_radius = cfg.pill_appearance.radius;
-        let pill_radius_slider = cx.new(|_| SliderState::new().min(0.).max(25.).step(1.)
-            .default_value(f32::from(applied_pill_radius)));
-        let sub_radius = cx.subscribe_in(&pill_radius_slider, window, |this, _, event: &SliderEvent, window, cx| {
-            if matches!(event, SliderEvent::Change(_)) {
-                cx.notify();
-            }
-            if let SliderEvent::Release(SliderValue::Single(radius)) = *event {
-                this.cfg.pill_appearance.radius = radius.round() as u8;
-                this.save_and_apply(window, cx);
-                let saved_radius = f32::from(this.cfg.pill_appearance.radius);
-                this.pill_radius_slider.update(cx, |slider, cx| slider.set_value(saved_radius, window, cx));
-            }
+        let pill_radius_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(25.)
+                .step(1.)
+                .default_value(f32::from(applied_pill_radius))
         });
+        let sub_radius = cx.subscribe_in(
+            &pill_radius_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                if matches!(event, SliderEvent::Change(_)) {
+                    cx.notify();
+                }
+                if let SliderEvent::Release(SliderValue::Single(radius)) = *event {
+                    this.cfg.pill_appearance.radius = radius.round() as u8;
+                    this.save_and_apply(window, cx);
+                    let saved_radius = f32::from(this.cfg.pill_appearance.radius);
+                    this.pill_radius_slider
+                        .update(cx, |slider, cx| slider.set_value(saved_radius, window, cx));
+                }
+            },
+        );
 
         let applied_custom_theme = cfg.custom_theme.sanitized();
         let (acc_h, _, _) = config::CustomTheme::rgb_to_hsl(applied_custom_theme.accent_rgb);
@@ -369,11 +519,23 @@ impl OmniStudio {
 
         let hue_to_vivid_rgb = |current_rgb: u32, hue: f32, dark: bool| -> u32 {
             let (_, cur_s, cur_l) = config::CustomTheme::rgb_to_hsl(current_rgb);
-            let s = if cur_s < 0.22 { 0.82 } else { cur_s.clamp(0.60, 0.94) };
-            let l = if dark {
-                if cur_s < 0.22 { 0.62 } else { cur_l.clamp(0.45, 0.72) }
+            let s = if cur_s < 0.22 {
+                0.82
             } else {
-                if cur_s < 0.22 { 0.44 } else { cur_l.clamp(0.32, 0.56) }
+                cur_s.clamp(0.60, 0.94)
+            };
+            let l = if dark {
+                if cur_s < 0.22 {
+                    0.62
+                } else {
+                    cur_l.clamp(0.45, 0.72)
+                }
+            } else {
+                if cur_s < 0.22 {
+                    0.44
+                } else {
+                    cur_l.clamp(0.32, 0.56)
+                }
             };
             config::CustomTheme::hsl_to_rgb(hue, s, l)
         };
@@ -412,49 +574,63 @@ impl OmniStudio {
             },
         );
         #[derive(Clone, Copy)]
-        enum HexField { Accent, Secondary, Surface }
-        let subscribe_hex = |entity: &Entity<InputState>, field: HexField, window: &mut Window, cx: &mut Context<Self>| {
-            cx.subscribe_in(entity, window, move |this, inp, ev: &InputEvent, window, cx| {
-                let raw = inp.read(cx).value().to_string();
-                let current_field_rgb = |c: config::CustomTheme| match field {
-                    HexField::Accent => c.accent_rgb,
-                    HexField::Secondary => c.secondary_rgb,
-                    HexField::Surface => c.surface_rgb,
-                };
-                let set_field_rgb = |c: &mut config::CustomTheme, rgb: u32| match field {
-                    HexField::Accent => c.accent_rgb = rgb,
-                    HexField::Secondary => c.secondary_rgb = rgb,
-                    HexField::Surface => c.surface_rgb = rgb,
-                };
-                match ev {
-                    InputEvent::Change => {
-                        let clean = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-                        if clean.len() == 6 {
-                            if let Some(rgb) = config::CustomTheme::parse_hex(clean) {
-                                let mut next = this.cfg.custom_theme.sanitized();
-                                if current_field_rgb(next) != rgb {
-                                    set_field_rgb(&mut next, rgb);
-                                    this.preview_custom_theme_live(next, false, window, cx);
+        enum HexField {
+            Accent,
+            Secondary,
+            Surface,
+        }
+        let subscribe_hex = |entity: &Entity<InputState>,
+                             field: HexField,
+                             window: &mut Window,
+                             cx: &mut Context<Self>| {
+            cx.subscribe_in(
+                entity,
+                window,
+                move |this, inp, ev: &InputEvent, window, cx| {
+                    let raw = inp.read(cx).value().to_string();
+                    let current_field_rgb = |c: config::CustomTheme| match field {
+                        HexField::Accent => c.accent_rgb,
+                        HexField::Secondary => c.secondary_rgb,
+                        HexField::Surface => c.surface_rgb,
+                    };
+                    let set_field_rgb = |c: &mut config::CustomTheme, rgb: u32| match field {
+                        HexField::Accent => c.accent_rgb = rgb,
+                        HexField::Secondary => c.secondary_rgb = rgb,
+                        HexField::Surface => c.surface_rgb = rgb,
+                    };
+                    match ev {
+                        InputEvent::Change => {
+                            let clean = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+                            if clean.len() == 6 {
+                                if let Some(rgb) = config::CustomTheme::parse_hex(clean) {
+                                    let mut next = this.cfg.custom_theme.sanitized();
+                                    if current_field_rgb(next) != rgb {
+                                        set_field_rgb(&mut next, rgb);
+                                        this.preview_custom_theme_live(next, false, window, cx);
+                                    }
                                 }
                             }
                         }
-                    }
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                        if let Some(rgb) = config::CustomTheme::parse_hex(&raw) {
-                            let mut next = this.cfg.custom_theme.sanitized();
-                            set_field_rgb(&mut next, rgb);
-                            this.preview_custom_theme_live(next, true, window, cx);
-                        } else {
-                            let fallback = config::CustomTheme::format_hex(current_field_rgb(this.cfg.custom_theme));
-                            inp.update(cx, |st, cx| st.set_value(fallback, window, cx));
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                            if let Some(rgb) = config::CustomTheme::parse_hex(&raw) {
+                                let mut next = this.cfg.custom_theme.sanitized();
+                                set_field_rgb(&mut next, rgb);
+                                this.preview_custom_theme_live(next, true, window, cx);
+                            } else {
+                                let fallback = config::CustomTheme::format_hex(current_field_rgb(
+                                    this.cfg.custom_theme,
+                                ));
+                                inp.update(cx, |st, cx| st.set_value(fallback, window, cx));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            })
+                },
+            )
         };
         let sub_custom_acc_hex = subscribe_hex(&custom_accent_hex, HexField::Accent, window, cx);
-        let sub_custom_sec_hex = subscribe_hex(&custom_secondary_hex, HexField::Secondary, window, cx);
+        let sub_custom_sec_hex =
+            subscribe_hex(&custom_secondary_hex, HexField::Secondary, window, cx);
         let sub_custom_surf_hex = subscribe_hex(&custom_surface_hex, HexField::Surface, window, cx);
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
@@ -551,6 +727,15 @@ impl OmniStudio {
             history_loaded_period: None,
             screen_trend_loading: false,
             screen_loaded_period: None,
+            history_db_error: None,
+            st_db_error: None,
+            hist_prev_comparison: None,
+            battery_history: Vec::new(),
+            battery_sleep_sessions: Vec::new(),
+            srum_rows: Vec::new(),
+            srum_totals: (0, 0),
+            srum_busy: false,
+            db_stats: tsdb::DbStats::default(),
             hist_category_filter: None,
             captured_period_bytes: 0,
             st_scale: HistScale::Day,
@@ -570,6 +755,8 @@ impl OmniStudio {
             st_today_apps: Vec::new(),
             st_today_contexts: Vec::new(),
             st_day_total: tsdb::FocusDayTotals::default(),
+            st_weekly_digest: tsdb::FocusWeeklyDigest::default(),
+            st_weekly_digest_loaded: false,
             st_db_today: (String::new(), 0, 0, 0, 0),
             st_refreshed_at: Instant::now() - Duration::from_secs(60),
             st_busy: false,
@@ -577,6 +764,7 @@ impl OmniStudio {
             st_state_filter: 0,
             st_apps_tab: 0,
             st_category_filter: None,
+            st_custom_category_filter: None,
             st_ctx_group_mode: 0,
             st_ctx_app_filter: None,
             st_ctx_collapsed: std::collections::HashSet::new(),
@@ -584,7 +772,14 @@ impl OmniStudio {
             st_show_rules: false,
             st_rule_is_site: false,
             st_rule_cat: config::AppCategory::Utilities,
+            st_rule_custom_cat: None,
             st_rule_input,
+            st_custom_cat_input,
+            privacy_rule_input,
+            privacy_rule_is_domain: false,
+            net_quota_ssid_input,
+            net_quota_gb_input,
+            lan_cidr_input,
             update_repo_input,
             update_release_url: None,
             auto_backup_status: None,
@@ -594,6 +789,12 @@ impl OmniStudio {
             show_all_adapters: false,
             sockets: Vec::new(),
             pid_names: HashMap::new(),
+            speedtest_busy: false,
+            speedtest_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            speedtest_result: None,
+            speedtest_error: None,
+            net_breakdown: Vec::new(),
+            recent_outages: Vec::new(),
             svc_installed,
             svc_running,
             service_busy: false,
@@ -663,6 +864,8 @@ impl OmniStudio {
             pill_backdrop_dark: true,
             pill_preview_zoom: 1.0,
             pill_studio_tab: 0,
+            pill_rule_preset: omnimeter_core::config::PillProfilePreset::DevWorkstation,
+            pill_rule_app_input,
             chip_move_handles: [
                 omnimeter_core::config::MetricChip::Net,
                 omnimeter_core::config::MetricChip::Ping,
@@ -714,12 +917,37 @@ impl OmniStudio {
             status_is_err: false,
             toast_seen_msg: None,
             toast_expires_at: None,
+            settings_search_input,
+            backup_pass_input,
+            overview_customizing: false,
+            hist_zoom_slice: 0,
+            hist_compare_open: false,
+            hist_cmp_a: (
+                chrono::Local::now().date_naive() - chrono::Duration::days(6),
+                chrono::Local::now().date_naive(),
+            ),
+            hist_cmp_b: (
+                chrono::Local::now().date_naive() - chrono::Duration::days(13),
+                chrono::Local::now().date_naive() - chrono::Duration::days(7),
+            ),
+            hist_cmp_result: None,
+            hist_cmp_busy: false,
+            custom_db_dir: config::custom_db_dir_override(),
+            export_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            export_busy: false,
+            export_progress_label: None,
             _subs: vec![
+                sub_settings_search,
                 sub_act,
                 sub_sock,
                 sub_ping,
                 sub_trace,
                 sub_rule_in,
+                sub_pill_rule_in,
+                sub_custom_cat_in,
+                sub_privacy_in,
+                sub_net_quota_in,
+                sub_lan_cidr_in,
                 sub_repo_in,
                 sub_table,
                 sub_radius,
@@ -753,7 +981,9 @@ impl OmniStudio {
         if studio.cfg.auto_update && !config::is_isolated_instance() {
             studio.check_version_status_async(true, cx);
         }
-        if initial_page == StudioPage::Settings && studio.settings_section == pages::SettingsSection::Maintenance {
+        if initial_page == StudioPage::Settings
+            && studio.settings_section == pages::SettingsSection::Maintenance
+        {
             studio.refresh_maintenance_meta_async(cx);
         }
         if initial_page == StudioPage::Diagnostics {
@@ -806,7 +1036,9 @@ impl OmniStudio {
                     this.poll_bus(cx);
                     if matches!(this.page, StudioPage::History | StudioPage::ScreenTime)
                         && (!this.hist_apps.is_empty() || !this.st_apps.is_empty())
-                        && this.history_icons_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
+                        && this
+                            .history_icons_checked
+                            .is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
                     {
                         this.history_icons_checked = Some(Instant::now());
                         this.refresh_history_icons(cx);
@@ -828,7 +1060,9 @@ impl OmniStudio {
                     }
                     if ticks.is_multiple_of(6)
                         && this.cfg.limits.any()
-                        && this.quota_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                        && this
+                            .quota_checked
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                     {
                         this.refresh_quota_usage(cx);
                     }
@@ -856,7 +1090,9 @@ impl Render for OmniStudio {
         let radius = self.cfg.pill_appearance.radius;
         if self.applied_pill_radius != radius {
             self.applied_pill_radius = radius;
-            self.pill_radius_slider.update(cx, |slider, cx| slider.set_value(f32::from(radius), window, cx));
+            self.pill_radius_slider.update(cx, |slider, cx| {
+                slider.set_value(f32::from(radius), window, cx)
+            });
         }
         let synced_custom = self.cfg.custom_theme.sanitized();
         if self.applied_custom_theme != synced_custom {
@@ -882,13 +1118,15 @@ impl Render for OmniStudio {
             if self.page == StudioPage::Diagnostics {
                 self.socket_filter = SocketFilter::All;
                 self.selected_socket = None;
-                self.socket_search.update(cx, |s, cx| s.set_value(pid_text, window, cx));
+                self.socket_search
+                    .update(cx, |s, cx| s.set_value(pid_text, window, cx));
             } else {
                 self.activity_mode = ActivityTabMode::AllProcesses;
                 self.selected_pid = Some(pid);
                 self.selected_service = None;
                 self.selected_app_group = None;
-                self.activity_search.update(cx, |s, cx| s.set_value(pid_text.clone(), window, cx));
+                self.activity_search
+                    .update(cx, |s, cx| s.set_value(pid_text.clone(), window, cx));
                 self.activity_table.update(cx, |t, cx| {
                     t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
                     t.delegate_mut().set_filter(pid_text);
@@ -900,17 +1138,20 @@ impl Render for OmniStudio {
         if self.pending_ping_sync {
             self.pending_ping_sync = false;
             let next_t = self.cfg.ping_target.clone();
-            self.ping_input.update(cx, |s, cx| s.set_value(next_t, window, cx));
+            self.ping_input
+                .update(cx, |s, cx| s.set_value(next_t, window, cx));
         }
         if self.pending_repo_sync {
             self.pending_repo_sync = false;
             let next_r = self.cfg.maintenance.update_repo.clone();
-            self.update_repo_input.update(cx, |s, cx| s.set_value(next_r, window, cx));
+            self.update_repo_input
+                .update(cx, |s, cx| s.set_value(next_r, window, cx));
         }
         if self.pending_trace_sync {
             self.pending_trace_sync = false;
             let next_tr = self.cfg.ping_target.clone();
-            self.trace_input.update(cx, |s, cx| s.set_value(next_tr, window, cx));
+            self.trace_input
+                .update(cx, |s, cx| s.set_value(next_tr, window, cx));
         }
         if std::mem::take(&mut self.capture_palette_origin) && self.palette_open {
             self.palette_origin = window.focused(cx).map(|handle| (self.page, handle));
@@ -932,8 +1173,13 @@ impl Render for OmniStudio {
             if self.tour_open && !self.palette_open {
                 window.focus(&self.tour_focus, cx);
             } else {
-                let origin = if self.palette_open { None } else { self.palette_origin.take() };
-                let target = origin.as_ref()
+                let origin = if self.palette_open {
+                    None
+                } else {
+                    self.palette_origin.take()
+                };
+                let target = origin
+                    .as_ref()
                     .filter(|(page, handle)| *page == self.page && handle.is_rendered(window))
                     .map(|(_, handle)| handle)
                     .unwrap_or(&self.root_focus);
@@ -945,6 +1191,9 @@ impl Render for OmniStudio {
                 StudioPage::Diagnostics => {
                     window.focus(&self.socket_search.focus_handle(cx), cx);
                 }
+                StudioPage::Settings => {
+                    window.focus(&self.settings_search_input.focus_handle(cx), cx);
+                }
                 _ => {
                     window.focus(&self.activity_search.focus_handle(cx), cx);
                 }
@@ -954,7 +1203,8 @@ impl Render for OmniStudio {
         let render_started = Instant::now();
         let latest_for_ease = self.snap.latest().unwrap_or_default();
         let ram_target = if latest_for_ease.memory_valid() && latest_for_ease.ram_total_bytes > 0 {
-            (latest_for_ease.ram_used_bytes as f64 / latest_for_ease.ram_total_bytes as f64 * 100.0) as f32
+            (latest_for_ease.ram_used_bytes as f64 / latest_for_ease.ram_total_bytes as f64 * 100.0)
+                as f32
         } else {
             f32::NAN
         };
@@ -983,15 +1233,92 @@ impl Render for OmniStudio {
                 }
             }
         };
-        ease_step(&mut self.display_cpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_CPU) != 0 { latest_for_ease.cpu_pct } else { f32::NAN }, ease_overview, &mut anim_needs_frame);
-        ease_step(&mut self.display_ram, ram_target, ease_overview, &mut anim_needs_frame);
-        ease_step(&mut self.display_gpu, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_GPU) != 0 { latest_for_ease.gpu_pct } else { f32::NAN }, ease_overview, &mut anim_needs_frame);
-        ease_step(&mut self.display_cpu_temp, if latest_for_ease.cpu_temp_c > 0.0 { latest_for_ease.cpu_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
-        ease_step(&mut self.display_gpu_temp, if latest_for_ease.gpu_temp_c > 0.0 { latest_for_ease.gpu_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
-        ease_step(&mut self.display_soc_temp, if latest_for_ease.soc_temp_c > 0.0 { latest_for_ease.soc_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
-        ease_step(&mut self.display_board_temp, if latest_for_ease.board_temp_c > 0.0 { latest_for_ease.board_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
-        ease_step(&mut self.display_bat_temp, if latest_for_ease.battery_temp_c > 0.0 { latest_for_ease.battery_temp_c } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
-        ease_step(&mut self.display_bat_health, if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0 { latest_for_ease.battery_health_pct } else { 0.0 }, ease_hardware, &mut anim_needs_frame);
+        ease_step(
+            &mut self.display_cpu,
+            if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_CPU) != 0 {
+                latest_for_ease.cpu_pct
+            } else {
+                f32::NAN
+            },
+            ease_overview,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_ram,
+            ram_target,
+            ease_overview,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_gpu,
+            if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_GPU) != 0 {
+                latest_for_ease.gpu_pct
+            } else {
+                f32::NAN
+            },
+            ease_overview,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_cpu_temp,
+            if latest_for_ease.cpu_temp_c > 0.0 {
+                latest_for_ease.cpu_temp_c
+            } else {
+                0.0
+            },
+            ease_hardware,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_gpu_temp,
+            if latest_for_ease.gpu_temp_c > 0.0 {
+                latest_for_ease.gpu_temp_c
+            } else {
+                0.0
+            },
+            ease_hardware,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_soc_temp,
+            if latest_for_ease.soc_temp_c > 0.0 {
+                latest_for_ease.soc_temp_c
+            } else {
+                0.0
+            },
+            ease_hardware,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_board_temp,
+            if latest_for_ease.board_temp_c > 0.0 {
+                latest_for_ease.board_temp_c
+            } else {
+                0.0
+            },
+            ease_hardware,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_bat_temp,
+            if latest_for_ease.battery_temp_c > 0.0 {
+                latest_for_ease.battery_temp_c
+            } else {
+                0.0
+            },
+            ease_hardware,
+            &mut anim_needs_frame,
+        );
+        ease_step(
+            &mut self.display_bat_health,
+            if (latest_for_ease.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_HEALTH) != 0 {
+                latest_for_ease.battery_health_pct
+            } else {
+                0.0
+            },
+            ease_hardware,
+            &mut anim_needs_frame,
+        );
         if anim_needs_frame && !self.metric_animating {
             self.metric_animating = true;
             let view = cx.entity().clone();
@@ -1007,7 +1334,10 @@ impl Render for OmniStudio {
         self.kick_sidebar_anim(window, cx);
         let animate_motion = self.should_animate();
         let now = Instant::now();
-        let dt = now.duration_since(self.motion_at).as_secs_f32().clamp(0.001, 0.05);
+        let dt = now
+            .duration_since(self.motion_at)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
         self.motion_at = now;
         let (subtab, metric) = match self.page {
             StudioPage::Activity => (self.activity_mode as usize, 0),
@@ -1019,23 +1349,36 @@ impl Render for OmniStudio {
             _ => (0, 0),
         };
         let panel = (self.page as u8, subtab, metric);
-        if self.motion_panel.replace(panel).is_some_and(|previous| previous != panel) {
+        if self
+            .motion_panel
+            .replace(panel)
+            .is_some_and(|previous| previous != panel)
+        {
             self.panel_entered = now;
         }
         let panel_progress = if animate_motion {
             (now.duration_since(self.panel_entered).as_secs_f32() / 0.17).min(1.0)
-        } else { 1.0 };
-        let panel_opacity = 1.0 - 0.38 * (1.0 - panel_progress).powi(3);
-        let toast_target = if let Some(msg) = self.status_toast.as_ref().filter(|_| !self.palette_open) {
-            self.visible_toast = Some((msg.clone(), self.status_is_err));
+        } else {
             1.0
-        } else { 0.0 };
+        };
+        let panel_opacity = 1.0 - 0.38 * (1.0 - panel_progress).powi(3);
+        let toast_target =
+            if let Some(msg) = self.status_toast.as_ref().filter(|_| !self.palette_open) {
+                self.visible_toast = Some((msg.clone(), self.status_is_err));
+                1.0
+            } else {
+                0.0
+            };
         if animate_motion {
             self.toast_reveal += (toast_target - self.toast_reveal) * (1.0 - (-dt / 0.046).exp());
         }
         let toast_moving = animate_motion && (toast_target - self.toast_reveal).abs() > 0.012;
-        if !toast_moving { self.toast_reveal = toast_target; }
-        if self.toast_reveal == 0.0 { self.visible_toast = None; }
+        if !toast_moving {
+            self.toast_reveal = toast_target;
+        }
+        if self.toast_reveal == 0.0 {
+            self.visible_toast = None;
+        }
         if toast_moving || panel_progress < 1.0 {
             let view = cx.entity().clone();
             window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
@@ -1058,25 +1401,59 @@ impl Render for OmniStudio {
         let dither = self.dither_tex.clone();
         let ambient_accent = cx.theme().primary;
         let latest = self.snap.latest().unwrap_or_default();
-        let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds).filter(|_| self.snap.is_fresh());
-        let rate = |i: usize| rates.map(|r| format::speed_with_base(r[i] as f64, self.cfg.unit, self.cfg.decimals, self.cfg.limits.decimal_gb).to_string()).unwrap_or_else(|| "—".into());
+        let rates = latest
+            .net_speeds(self.cfg.exclude_lan_from_live_speeds)
+            .filter(|_| self.snap.is_fresh());
+        let rate = |i: usize| {
+            rates
+                .map(|r| {
+                    format::speed_with_base(
+                        r[i] as f64,
+                        self.cfg.unit,
+                        self.cfg.decimals,
+                        self.cfg.limits.decimal_gb,
+                    )
+                    .to_string()
+                })
+                .unwrap_or_else(|| "—".into())
+        };
         let fresh = self.snap.is_fresh();
         let view_pal = cx.entity().clone();
         let view_close = cx.entity().clone();
 
-        let telemetry_nav = [
+        let telemetry_nav: Vec<_> = [
             (StudioPage::Overview, "Live Monitor", IconName::Activity),
             (StudioPage::Activity, "Apps & Processes", IconName::Layers),
             (StudioPage::Hardware, "System & Health", IconName::Cpu),
             (StudioPage::History, "Usage History", IconName::CalendarDays),
             (StudioPage::ScreenTime, "Screen Time", IconName::Monitor),
             (StudioPage::Diagnostics, "Network & Ping", IconName::Network),
-        ];
-        let studio_nav = [
+        ]
+        .into_iter()
+        .filter(|(pg, _, _)| {
+            !self.cfg.studio_basic_mode
+                || matches!(
+                    pg,
+                    StudioPage::Overview
+                        | StudioPage::Activity
+                        | StudioPage::History
+                        | StudioPage::ScreenTime
+                )
+                || self.page == *pg
+        })
+        .collect();
+        let studio_nav: Vec<_> = [
             (StudioPage::Designer, "Pill Studio", IconName::Palette),
             (StudioPage::Settings, "Preferences", IconName::Settings),
             (StudioPage::Guide, "Visual Guide", IconName::FileText),
-        ];
+        ]
+        .into_iter()
+        .filter(|(pg, _, _)| {
+            !self.cfg.studio_basic_mode
+                || matches!(pg, StudioPage::Settings | StudioPage::Guide)
+                || self.page == *pg
+        })
+        .collect();
 
         let page_title = match self.page {
             StudioPage::Overview => "Live Monitor",
@@ -1090,9 +1467,17 @@ impl Render for OmniStudio {
             StudioPage::Guide => "Visual Guide & Docs",
         };
         let status_label = if self.snap.iface_name.is_empty() || vw < 680.0 {
-            if fresh { "Live".into() } else { "Standby".into() }
+            if fresh {
+                "Live".into()
+            } else {
+                "Standby".into()
+            }
         } else {
-            format!("{} · {}", if fresh { "Live" } else { "Standby" }, self.snap.iface_name)
+            format!(
+                "{} · {}",
+                if fresh { "Live" } else { "Standby" },
+                self.snap.iface_name
+            )
         };
         let hdr_quota = self
             .quota_usage
@@ -1280,13 +1665,19 @@ impl Render for OmniStudio {
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {
                 if this.palette_open { this.close_palette(cx); }
-                if this.page == StudioPage::Diagnostics {
-                    this.pending_search_focus = Some(StudioPage::Diagnostics);
-                } else {
-                    if this.page != StudioPage::Activity {
-                        this.navigate_to_page(StudioPage::Activity, cx);
+                match this.page {
+                    StudioPage::Diagnostics => {
+                        this.pending_search_focus = Some(StudioPage::Diagnostics);
                     }
-                    this.pending_search_focus = Some(StudioPage::Activity);
+                    StudioPage::Settings => {
+                        this.pending_search_focus = Some(StudioPage::Settings);
+                    }
+                    _ => {
+                        if this.page != StudioPage::Activity {
+                            this.navigate_to_page(StudioPage::Activity, cx);
+                        }
+                        this.pending_search_focus = Some(StudioPage::Activity);
+                    }
                 }
                 cx.notify();
             }))
@@ -1407,6 +1798,14 @@ impl Render for OmniStudio {
                                 bar.child(
                                     h_flex()
                                         .id("hdr-net-status")
+                                        .role(Role::Button)
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .focus_visible({
+                                            let ring = cx.theme().ring;
+                                            move |s| s.border_color(ring)
+                                        })
+                                        .aria_label(format!("{status_label}. Open Network & Ping"))
                                         .flex_shrink_0()
                                         .h(px(20.))
                                         .px_2()
@@ -1428,6 +1827,13 @@ impl Render for OmniStudio {
                                             window.prevent_default();
                                             cx.stop_propagation();
                                         })
+                                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                this.navigate_to_page(StudioPage::Diagnostics, cx);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
+                                        }))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.navigate_to_page(StudioPage::Diagnostics, cx);
                                             cx.notify();
@@ -1493,6 +1899,14 @@ impl Render for OmniStudio {
                                     bar = bar.child(
                                         h_flex()
                                             .id("hdr-today-pill")
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible({
+                                                let ring = cx.theme().ring;
+                                                move |s| s.border_color(ring)
+                                            })
+                                            .aria_label(format!("Today {today}. Open Usage History"))
                                             .h(px(22.))
                                             .px_2()
                                             .items_center()
@@ -1506,6 +1920,13 @@ impl Render for OmniStudio {
                                                 Tooltip::new("Today's cumulative transfer · Click for Usage History")
                                                     .build(window, cx)
                                             })
+                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                    this.navigate_to_page(StudioPage::History, cx);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.navigate_to_page(StudioPage::History, cx);
                                                 cx.notify();
@@ -1578,6 +1999,21 @@ impl Render for OmniStudio {
                                     );
                                 }
                                 bar
+                            })
+                            .when(vw >= 720.0, |bar| {
+                                let is_basic = self.cfg.studio_basic_mode;
+                                bar.child(
+                                    Button::new("hdr-density-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if is_basic { "Basic View" } else { "Advanced" })
+                                        .accessibility_label("Toggle Basic or Advanced Studio view")
+                                        .tooltip("Switch between Basic consumer view and Advanced diagnostics")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cfg.studio_basic_mode = !this.cfg.studio_basic_mode;
+                                            this.save_and_apply(window, cx);
+                                        })),
+                                )
                             })
                             .child(
                                 Button::new("hdr-guide")
@@ -2393,11 +2829,12 @@ impl Render for OmniStudio {
     }
 }
 
-
 pub(crate) fn window_hwnd(window: &Window) -> Option<HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
     Some(HWND(handle.hwnd.get() as *mut _))
 }
 
@@ -2445,18 +2882,15 @@ pub(crate) fn clamp_rect_to_displays(
     let sy2 = sy.saturating_add(sh);
     let cx = sx + sw / 2;
     let cy = sy + sh / 2;
-    let target = displays
-        .iter()
-        .copied()
-        .max_by_key(|&(dx, dy, dw, dh)| {
-            let ix = (sx2.min(dx + dw) - sx.max(dx)).max(0) as i64;
-            let iy = (sy2.min(dy + dh) - sy.max(dy)).max(0) as i64;
-            let area = ix * iy;
-            let dcx = (cx - (dx + dw / 2)) as i64;
-            let dcy = (cy - (dy + dh / 2)) as i64;
-            let dist_sq = dcx * dcx + dcy * dcy;
-            (area > 0, area, -dist_sq)
-        })?;
+    let target = displays.iter().copied().max_by_key(|&(dx, dy, dw, dh)| {
+        let ix = (sx2.min(dx + dw) - sx.max(dx)).max(0) as i64;
+        let iy = (sy2.min(dy + dh) - sy.max(dy)).max(0) as i64;
+        let area = ix * iy;
+        let dcx = (cx - (dx + dw / 2)) as i64;
+        let dcy = (cy - (dy + dh / 2)) as i64;
+        let dist_sq = dcx * dcx + dcy * dcy;
+        (area > 0, area, -dist_sq)
+    })?;
     let (vx, vy, vw, vh) = target;
     let min_w = vw.min(640);
     let min_h = vh.min(520);
@@ -2467,7 +2901,10 @@ pub(crate) fn clamp_rect_to_displays(
     Some((x, y, w, h))
 }
 
-pub(crate) fn restored_studio_bounds(saved: Option<(i32, i32, i32, i32)>, cx: &App) -> WindowBounds {
+pub(crate) fn restored_studio_bounds(
+    saved: Option<(i32, i32, i32, i32)>,
+    cx: &App,
+) -> WindowBounds {
     if let Some(rect) = saved {
         let displays: Vec<(i32, i32, i32, i32)> = cx
             .displays()
@@ -2499,21 +2936,38 @@ pub(crate) fn set_windows_icon(window: &Window) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::WindowsAndMessaging::{
-        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
-        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
-    let Some(hwnd) = window_hwnd(window) else { return };
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
     unsafe {
-        let Ok(module) = GetModuleHandleW(None) else { return };
+        let Ok(module) = GetModuleHandleW(None) else {
+            return;
+        };
         let dpi = GetDpiForWindow(hwnd).max(96);
-        for (slot, x, y) in [(ICON_SMALL, SM_CXSMICON, SM_CYSMICON), (ICON_BIG, SM_CXICON, SM_CYICON)] {
+        for (slot, x, y) in [
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+        ] {
             // Integer resource ID 1 is the shared icon embedded in all OmniMeter executables.
             let resource = PCWSTR(std::ptr::without_provenance(1));
-            if let Ok(icon) = LoadImageW(module, resource, IMAGE_ICON,
-                GetSystemMetricsForDpi(x, dpi), GetSystemMetricsForDpi(y, dpi), LR_SHARED)
-            {
-                SendMessageW(hwnd, WM_SETICON, WPARAM(slot as usize), LPARAM(icon.0 as isize));
+            if let Ok(icon) = LoadImageW(
+                module,
+                resource,
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(x, dpi),
+                GetSystemMetricsForDpi(y, dpi),
+                LR_SHARED,
+            ) {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(slot as usize),
+                    LPARAM(icon.0 as isize),
+                );
             }
         }
     }

@@ -28,9 +28,14 @@ impl OmniStudio {
             ActivityTabMode::Services => "Service name, ID, or PID",
             ActivityTabMode::Startup => "Startup name, command, or scope",
             ActivityTabMode::ByApp => "App name or path",
-            ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive => "Process name, path, or PID",
+            ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive => {
+                "Process name, path, or PID"
+            }
         };
-        let q_tokens: Vec<String> = q_text.split_whitespace().map(|s| s.to_ascii_lowercase()).collect();
+        let q_tokens: Vec<String> = q_text
+            .split_whitespace()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
         let startup_filtered: Vec<&processes::StartupEntry> = self
             .startup_items
             .iter()
@@ -48,12 +53,34 @@ impl OmniStudio {
             self.activity_table.read(cx).delegate().rows_count(cx)
         };
         let total_procs = self.proc_snapshot.len();
-        let net_procs = self.proc_snapshot.iter().filter(|p| p.down_bps + p.up_bps > 1.0).count();
+        let net_procs = self
+            .proc_snapshot
+            .iter()
+            .filter(|p| p.down_bps + p.up_bps > 1.0)
+            .count();
         let total_ram: u64 = self.proc_snapshot.iter().map(|p| p.ram_bytes).sum();
-        let running_svcs = self.svc_snapshot.iter().filter(|s| s.state == ServiceState::Running).count();
+        let running_svcs = self
+            .svc_snapshot
+            .iter()
+            .filter(|s| s.state == ServiceState::Running)
+            .count();
         let latest = self.snap.latest().unwrap_or_default();
-        let rates = latest.net_speeds(self.cfg.exclude_lan_from_live_speeds).filter(|_| self.snap.is_fresh());
-        let rate = |i: usize| rates.map(|r| format::speed_with_base(r[i] as f64, self.cfg.unit, self.cfg.decimals, self.cfg.limits.decimal_gb).to_string()).unwrap_or_else(|| "—".into());
+        let rates = latest
+            .net_speeds(self.cfg.exclude_lan_from_live_speeds)
+            .filter(|_| self.snap.is_fresh());
+        let rate = |i: usize| {
+            rates
+                .map(|r| {
+                    format::speed_with_base(
+                        r[i] as f64,
+                        self.cfg.unit,
+                        self.cfg.decimals,
+                        self.cfg.limits.decimal_gb,
+                    )
+                    .to_string()
+                })
+                .unwrap_or_else(|| "—".into())
+        };
         let mode_ix = match self.activity_mode {
             ActivityTabMode::AllProcesses => 0,
             ActivityTabMode::NetworkActive => 1,
@@ -61,7 +88,10 @@ impl OmniStudio {
             ActivityTabMode::Services => 3,
             ActivityTabMode::Startup => 4,
         };
-        let proc_selection = if matches!(self.activity_mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp) {
+        let proc_selection = if matches!(
+            self.activity_mode,
+            ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive | ActivityTabMode::ByApp
+        ) {
             self.selected_pid.and_then(|pid| {
                 let live = self.proc_snapshot.iter().find(|p| {
                     p.pid == pid
@@ -87,7 +117,11 @@ impl OmniStudio {
         };
         let has_selection = proc_selection.is_some()
             || (self.activity_mode == ActivityTabMode::Services && self.selected_service.is_some());
-        let table_h = (vh - if has_selection { 408.0 } else { 286.0 }).max(if vh < 620.0 { 175.0 } else { 260.0 });
+        let table_h = (vh - if has_selection { 408.0 } else { 286.0 }).max(if vh < 620.0 {
+            175.0
+        } else {
+            260.0
+        });
         let selected_svc = if self.activity_mode == ActivityTabMode::Services {
             self.selected_service
                 .as_ref()
@@ -98,7 +132,8 @@ impl OmniStudio {
         };
 
         use omnimeter_ipc::shm::AppsServiceState;
-        let capture_live = self.snap.is_fresh() && self.snap.apps_state == AppsServiceState::Counting
+        let capture_live = self.snap.is_fresh()
+            && self.snap.apps_state == AppsServiceState::Counting
             && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds;
         let capture_status = if capture_live && self.snap.etw_events_lost > 0 {
             "Capture active · events dropped"
@@ -118,7 +153,11 @@ impl OmniStudio {
         let proc_cell = self.kpi_cell(
             "RUNNING PROCESSES",
             format!("{total_procs}"),
-            if capture_live { format!("{net_procs} active this second") } else { "App rates unavailable".into() },
+            if capture_live {
+                format!("{net_procs} active this second")
+            } else {
+                "App rates unavailable".into()
+            },
             cx.theme().primary,
             IconName::Layers,
             cx,
@@ -132,7 +171,11 @@ impl OmniStudio {
             cx,
         );
         let net_cell = self.kpi_cell(
-            if self.cfg.exclude_lan_from_live_speeds { "INTERNET TRAFFIC" } else { "INTERFACE TRAFFIC" },
+            if self.cfg.exclude_lan_from_live_speeds {
+                "INTERNET TRAFFIC"
+            } else {
+                "INTERFACE TRAFFIC"
+            },
             format!("↓ {}", rate(0)),
             format!("↑ {}", rate(1)),
             cx.theme().chart_1,
@@ -395,6 +438,9 @@ impl OmniStudio {
                                                             r.child(div().flex_shrink_0().child(meta_chip(&format!("PID {pid} · {} threads · {}", p.threads, format::bytes_with_unit(p.ram_bytes, self.cfg.limits.decimal_gb)), None, cx)))
                                                         })
                                                         .child(div().flex_shrink_0().child(meta_chip(app_cat.label(), None, cx)))
+                                                        .when(p.est_battery_mw >= 50.0, |r| {
+                                                            r.child(div().flex_shrink_0().child(meta_chip(&format!("~{:.2} W est.", p.est_battery_mw / 1000.0), Some(cx.theme().chart_4), cx)))
+                                                        })
                                                         .when(today_focus > 0, |r| {
                                                             r.child(div().flex_shrink_0().child(meta_chip(&format!("Screen {}", format::duration_secs(today_focus)), Some(cx.theme().primary), cx)))
                                                         })

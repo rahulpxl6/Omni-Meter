@@ -31,7 +31,11 @@ pub struct Speed {
 
 impl std::fmt::Display for Speed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.unit.is_empty() { f.write_str(&self.value) } else { write!(f, "{} {}", self.value, self.unit) }
+        if self.unit.is_empty() {
+            f.write_str(&self.value)
+        } else {
+            write!(f, "{} {}", self.value, self.unit)
+        }
     }
 }
 
@@ -55,11 +59,23 @@ pub fn speed(bytes_per_sec: f64, mode: UnitMode, decimals: Decimals) -> Speed {
     speed_with_base(bytes_per_sec, mode, decimals, true)
 }
 
-pub fn speed_with_base(bytes_per_sec: f64, mode: UnitMode, decimals: Decimals, decimal_gb: bool) -> Speed {
+pub fn speed_with_base(
+    bytes_per_sec: f64,
+    mode: UnitMode,
+    decimals: Decimals,
+    decimal_gb: bool,
+) -> Speed {
     if !bytes_per_sec.is_finite() {
-        return Speed { value: "—".into(), unit: "" };
+        return Speed {
+            value: "—".into(),
+            unit: "",
+        };
     }
-    let bps = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 { bytes_per_sec } else { 0.0 };
+    let bps = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+        bytes_per_sec
+    } else {
+        0.0
+    };
     let (mut v, base, units) = match mode {
         UnitMode::Bytes if decimal_gb => (bps / 1000.0, 1000.0, &DECIMAL_BYTE_UNITS),
         UnitMode::Bytes => (bps / 1024.0, 1024.0, &BYTE_UNITS),
@@ -140,20 +156,36 @@ pub fn bytes_decimal(n: u64) -> String {
 }
 
 pub fn bytes_with_unit(n: u64, decimal_gb: bool) -> String {
-    if decimal_gb { bytes_decimal(n) } else { bytes_binary(n) }
+    if decimal_gb {
+        bytes_decimal(n)
+    } else {
+        bytes_binary(n)
+    }
 }
 
 pub fn sensor_bytes_with_unit(n: u64, decimal_gb: bool) -> String {
-    if n == u64::MAX { "—".into() } else { bytes_with_unit(n, decimal_gb) }
+    if n == u64::MAX {
+        "—".into()
+    } else {
+        bytes_with_unit(n, decimal_gb)
+    }
 }
 
 pub fn gigabytes_value(bytes: u64, decimal_gb: bool) -> f64 {
-    let base = if decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
+    let base = if decimal_gb {
+        1_000_000_000.0
+    } else {
+        1_073_741_824.0
+    };
     bytes as f64 / base
 }
 
 pub fn gigabytes_unit(decimal_gb: bool) -> &'static str {
-    if decimal_gb { "GB" } else { "GiB" }
+    if decimal_gb {
+        "GB"
+    } else {
+        "GiB"
+    }
 }
 
 pub fn ram_pair_text(used_bytes: u64, total_bytes: u64, decimal_gb: bool) -> String {
@@ -168,7 +200,11 @@ pub fn ram_summary_with_unit(summary: &str, decimal_gb: bool) -> String {
     if !decimal_gb || summary.is_empty() {
         return summary.to_owned();
     }
-    for (suffix, mult) in [(" TiB ", 1024.0_f64.powi(4)), (" GiB ", 1024.0_f64.powi(3)), (" MiB ", 1024.0_f64.powi(2))] {
+    for (suffix, mult) in [
+        (" TiB ", 1024.0_f64.powi(4)),
+        (" GiB ", 1024.0_f64.powi(3)),
+        (" MiB ", 1024.0_f64.powi(2)),
+    ] {
         if let Some((num, rest)) = summary.split_once(suffix) {
             if let Ok(val) = num.trim().parse::<f64>() {
                 let raw = (val * mult).round() as u64;
@@ -185,19 +221,33 @@ pub fn speed_short(bytes_per_sec: f64, mode: UnitMode) -> String {
 
 pub fn speed_short_with_base(bytes_per_sec: f64, mode: UnitMode, decimal_gb: bool) -> String {
     let s = speed_with_base(bytes_per_sec, mode, Decimals::Auto, decimal_gb);
-    let Ok(v) = s.value.parse::<f64>() else { return s.value; };
-    let value = if v >= 10.0 || v == v.trunc() { format!("{v:.0}") } else { format!("{v:.1}") };
+    let Ok(v) = s.value.parse::<f64>() else {
+        return s.value;
+    };
+    let value = if v >= 10.0 || v == v.trunc() {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    };
     format!("{value} {}", s.unit)
 }
 
 /// Windows ICMP reports round-trip time at whole-millisecond resolution.
 pub fn percent(value: f32) -> String {
-    if value.is_finite() { format!("{value:.0}%") } else { "—".into() }
+    if value.is_finite() {
+        format!("{value:.0}%")
+    } else {
+        "—".into()
+    }
 }
 
 pub fn latency(ms: f32) -> String {
-    if !ms.is_finite() || ms < 0.0 { return "—".into(); }
-    if ms < 1.0 { return "<1 ms".into(); }
+    if !ms.is_finite() || ms < 0.0 {
+        return "—".into();
+    }
+    if ms < 1.0 {
+        return "<1 ms".into();
+    }
     format!("{ms:.0} ms")
 }
 
@@ -220,7 +270,11 @@ pub fn temp_c(c: f32) -> String {
 }
 
 pub fn battery_cycles(count: u32) -> String {
-    if count == 0 { "Cycles unavailable".into() } else { format!("{count} cycles") }
+    if count == 0 {
+        "Cycles unavailable".into()
+    } else {
+        format!("{count} cycles")
+    }
 }
 
 pub fn duration_secs(secs: u64) -> String {
@@ -348,19 +402,43 @@ mod tests {
 
     #[test]
     fn formats_speeds_and_hardware() {
-        assert_eq!(speed(12_500_000.0, UnitMode::Bits, Decimals::Auto).to_string(), "100 Mbps");
-        assert_eq!(speed(1_000_000.0, UnitMode::Bytes, Decimals::Auto).to_string(), "1.00 MB/s");
-        assert_eq!(speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, false).to_string(), "977 KiB/s");
-        assert_eq!(speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, true).to_string(), "1.00 MB/s");
+        assert_eq!(
+            speed(12_500_000.0, UnitMode::Bits, Decimals::Auto).to_string(),
+            "100 Mbps"
+        );
+        assert_eq!(
+            speed(1_000_000.0, UnitMode::Bytes, Decimals::Auto).to_string(),
+            "1.00 MB/s"
+        );
+        assert_eq!(
+            speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, false).to_string(),
+            "977 KiB/s"
+        );
+        assert_eq!(
+            speed_with_base(1_000_000.0, UnitMode::Bytes, Decimals::Auto, true).to_string(),
+            "1.00 MB/s"
+        );
         assert_eq!(units(UnitMode::Bytes), ["KB/s", "MB/s", "GB/s"]);
-        assert_eq!(units_with_base(UnitMode::Bytes, false), ["KiB/s", "MiB/s", "GiB/s"]);
+        assert_eq!(
+            units_with_base(UnitMode::Bytes, false),
+            ["KiB/s", "MiB/s", "GiB/s"]
+        );
         assert_eq!(bytes(4_520_000_000), "4.52 GB");
         assert_eq!(bytes_binary(4_520_000_000), "4.21 GiB");
         assert_eq!(bytes_decimal(4_520_000_000), "4.52 GB");
         assert_eq!(bytes_with_unit(100_000_000_000, true), "100.0 GB");
-        assert_eq!(ram_pair_text(8_589_934_592, 17_179_869_184, false), "8.0 / 16.0 GiB");
-        assert_eq!(ram_pair_text(8_589_934_592, 17_179_869_184, true), "8.6 / 17.2 GB");
-        assert_eq!(ram_summary_with_unit("16.00 GiB DDR4-3200 SODIMM · 2/2 slots", true), "17.18 GB DDR4-3200 SODIMM · 2/2 slots");
+        assert_eq!(
+            ram_pair_text(8_589_934_592, 17_179_869_184, false),
+            "8.0 / 16.0 GiB"
+        );
+        assert_eq!(
+            ram_pair_text(8_589_934_592, 17_179_869_184, true),
+            "8.6 / 17.2 GB"
+        );
+        assert_eq!(
+            ram_summary_with_unit("16.00 GiB DDR4-3200 SODIMM · 2/2 slots", true),
+            "17.18 GB DDR4-3200 SODIMM · 2/2 slots"
+        );
         assert_eq!(ghz(4850.0), "4.85 GHz");
         assert_eq!(temp_c(62.4), "62°C");
         assert_eq!(duration_secs(0), "0m");

@@ -1,5 +1,6 @@
 //! Lock-free decoupled ETW session (`OmniMeter-KernelTelemetry`) covering
-//! Kernel-Network, Kernel-Process, and Kernel-DiskIo.
+//! Kernel-Network, Kernel-Process, and DXGI Present timing events.
+//! Note: Per-process I/O counters are read from Windows Process I/O counters in `omnimeter.exe`.
 
 use super::counters::RawEvent;
 use std::cell::RefCell;
@@ -63,7 +64,10 @@ impl Shared {
     }
 
     pub fn error(&self) -> String {
-        self.last_error.lock().map(|g| g.clone()).unwrap_or_default()
+        self.last_error
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     fn send(&self, ev: RawEvent) {
@@ -103,7 +107,10 @@ fn check(e: WIN32_ERROR, what: &str) -> Result<(), (u32, String)> {
     } else {
         Err((
             e.0,
-            format!("{what} failed: {}", windows::core::Error::from(e.to_hresult()).message()),
+            format!(
+                "{what} failed: {}",
+                windows::core::Error::from(e.to_hresult()).message()
+            ),
         ))
     }
 }
@@ -136,14 +143,41 @@ impl Session {
             let level = TRACE_LEVEL_INFORMATION as u8;
             let enable = EVENT_CONTROL_CODE_ENABLE_PROVIDER.0;
             check(
-                EnableTraceEx2(s.handle, &NETWORK, enable, level, NETWORK_KEYWORDS, 0, 0, None),
+                EnableTraceEx2(
+                    s.handle,
+                    &NETWORK,
+                    enable,
+                    level,
+                    NETWORK_KEYWORDS,
+                    0,
+                    0,
+                    None,
+                ),
                 "Enabling network events",
             )?;
             check(
-                EnableTraceEx2(s.handle, &PROCESS, enable, level, PROCESS_KEYWORDS, 0, 0, None),
+                EnableTraceEx2(
+                    s.handle,
+                    &PROCESS,
+                    enable,
+                    level,
+                    PROCESS_KEYWORDS,
+                    0,
+                    0,
+                    None,
+                ),
                 "Enabling process events",
             )?;
-            let _ = EnableTraceEx2(s.handle, &DXGI, enable, level, DXGI_EVENTS_KEYWORD, 0, 0, None);
+            let _ = EnableTraceEx2(
+                s.handle,
+                &DXGI,
+                enable,
+                level,
+                DXGI_EVENTS_KEYWORD,
+                0,
+                0,
+                None,
+            );
             Ok(s)
         }
     }
@@ -177,7 +211,12 @@ impl Session {
     pub fn stop(&mut self) {
         unsafe {
             let mut props = properties();
-            let _ = ControlTraceW(self.handle, PCWSTR::null(), props.as_mut_ptr() as *mut _, EVENT_TRACE_CONTROL_STOP);
+            let _ = ControlTraceW(
+                self.handle,
+                PCWSTR::null(),
+                props.as_mut_ptr() as *mut _,
+                EVENT_TRACE_CONTROL_STOP,
+            );
         }
     }
 }
@@ -189,18 +228,25 @@ impl Drop for Session {
 }
 
 pub fn consume(shared: &'static Shared) -> Result<(), String> {
-    let mut name: Vec<u16> = SESSION_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut name: Vec<u16> = SESSION_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut log = EVENT_TRACE_LOGFILEW {
         LoggerName: PWSTR(name.as_mut_ptr()),
         ..Default::default()
     };
-    log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    log.Anonymous1.ProcessTraceMode =
+        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     log.Anonymous2.EventRecordCallback = Some(on_event);
     log.Context = shared as *const Shared as *mut _;
     unsafe {
         let h = OpenTraceW(&mut log);
         if h.Value == u64::MAX {
-            return Err(format!("OpenTraceW failed: {}", windows::core::Error::from_win32().message()));
+            return Err(format!(
+                "OpenTraceW failed: {}",
+                windows::core::Error::from_win32().message()
+            ));
         }
         shared.active.store(true, Ordering::Release);
         let r = ProcessTrace(&[h], None, None);
@@ -215,7 +261,9 @@ pub fn consume(shared: &'static Shared) -> Result<(), String> {
 
 unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     let rec = &*rec;
-    let Some(shared) = (rec.UserContext as *const Shared).as_ref() else { return };
+    let Some(shared) = (rec.UserContext as *const Shared).as_ref() else {
+        return;
+    };
     let provider = rec.EventHeader.ProviderId;
     if provider == NETWORK {
         network_event(shared, rec);
@@ -241,7 +289,8 @@ unsafe fn payload(rec: &EVENT_RECORD) -> &[u8] {
 }
 
 fn read_u32(data: &[u8], at: usize) -> Option<u32> {
-    data.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    data.get(at..at + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
 unsafe fn network_event(shared: &Shared, rec: &EVENT_RECORD) {
@@ -259,9 +308,15 @@ unsafe fn network_event(shared: &Shared, rec: &EVENT_RECORD) {
     });
     let Some(l) = layout else { return };
     let data = payload(rec);
-    let (Some(pid), Some(size)) = (read_u32(data, l.pid), read_u32(data, l.size)) else { return };
-    let Some(local) = data.get(l.local.0..l.local.0 + l.local.1) else { return };
-    let Some(remote) = data.get(l.remote.0..l.remote.0 + l.remote.1) else { return };
+    let (Some(pid), Some(size)) = (read_u32(data, l.pid), read_u32(data, l.size)) else {
+        return;
+    };
+    let Some(local) = data.get(l.local.0..l.local.0 + l.local.1) else {
+        return;
+    };
+    let Some(remote) = data.get(l.remote.0..l.remote.0 + l.remote.1) else {
+        return;
+    };
     let mut local_arr = [0u8; 16];
     let mut remote_arr = [0u8; 16];
     if local.len() > 16 || remote.len() > 16 {
@@ -300,11 +355,13 @@ unsafe fn network_layout(rec: &EVENT_RECORD) -> Option<NetLayout> {
     let base = info.as_ptr() as *const u8;
     let ti = &*(base as *const TRACE_EVENT_INFO);
     let received = direction(rec.EventHeader.EventDescriptor.Opcode)?;
-    let pointer = if rec.EventHeader.Flags as u32 & EVENT_HEADER_FLAG_64_BIT_HEADER != 0 { 8 } else { 4 };
+    let pointer = if rec.EventHeader.Flags as u32 & EVENT_HEADER_FLAG_64_BIT_HEADER != 0 {
+        8
+    } else {
+        4
+    };
     let array_off = ti.EventPropertyInfoArray.as_ptr() as usize - base as usize;
-    let max_props = byte_len
-        .saturating_sub(array_off)
-        / std::mem::size_of::<EVENT_PROPERTY_INFO>();
+    let max_props = byte_len.saturating_sub(array_off) / std::mem::size_of::<EVENT_PROPERTY_INFO>();
     let prop_count = (ti.TopLevelPropertyCount as usize).min(max_props);
     let props = std::slice::from_raw_parts(ti.EventPropertyInfoArray.as_ptr(), prop_count);
     let (mut pid, mut size, mut saddr, mut daddr) = (None, None, None, None);
@@ -353,7 +410,12 @@ unsafe fn event_info(rec: &EVENT_RECORD) -> Option<Vec<u64>> {
         return None;
     }
     let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-    (TdhGetEventInformation(rec, None, Some(buf.as_mut_ptr() as *mut TRACE_EVENT_INFO), &mut size) == 0)
+    (TdhGetEventInformation(
+        rec,
+        None,
+        Some(buf.as_mut_ptr() as *mut TRACE_EVENT_INFO),
+        &mut size,
+    ) == 0)
         .then_some(buf)
 }
 
@@ -387,11 +449,17 @@ unsafe fn property(rec: &EVENT_RECORD, name: PCWSTR) -> Option<Vec<u8>> {
 }
 
 unsafe fn property_u32(rec: &EVENT_RECORD, name: PCWSTR) -> Option<u32> {
-    property(rec, name).and_then(|b| b.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())))
+    property(rec, name).and_then(|b| {
+        b.get(..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    })
 }
 
 unsafe fn property_u64(rec: &EVENT_RECORD, name: PCWSTR) -> Option<u64> {
-    property(rec, name).and_then(|b| b.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap())))
+    property(rec, name).and_then(|b| {
+        b.get(..8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    })
 }
 
 unsafe fn property_text(rec: &EVENT_RECORD, name: PCWSTR) -> Option<String> {
@@ -408,13 +476,17 @@ unsafe fn property_text(rec: &EVENT_RECORD, name: PCWSTR) -> Option<String> {
 
 unsafe fn process_event(shared: &Shared, rec: &EVENT_RECORD) {
     let d = &rec.EventHeader.EventDescriptor;
-    let Some(pid) = property_u32(rec, w!("ProcessID")) else { return };
+    let Some(pid) = property_u32(rec, w!("ProcessID")) else {
+        return;
+    };
     let created = property_u64(rec, w!("CreateTime")).unwrap_or(0);
     if d.Opcode == 2 {
         shared.send(RawEvent::ProcEnd { pid, created });
         return;
     }
-    let Some(image) = property_text(rec, w!("ImageName")) else { return };
+    let Some(image) = property_text(rec, w!("ImageName")) else {
+        return;
+    };
     let session = property_u32(rec, w!("SessionID")).unwrap_or(u32::MAX);
     shared.send(RawEvent::ProcSeen {
         pid,

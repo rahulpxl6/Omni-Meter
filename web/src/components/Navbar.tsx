@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { ArrowDownToLine, Command, Menu, X } from "lucide-react";
 import { useState } from "react";
 import { LATEST_RELEASE } from "@/data/release";
+import { useViewDensity } from "@/components/ViewDensityProvider";
 
 const NAV_LINKS = [
   { href: "/#pill-sandbox", label: "Pill Sandbox" },
@@ -18,6 +19,7 @@ const NAV_LINKS = [
 export function Navbar() {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
+  const { density, setDensity } = useViewDensity();
 
   const openCommandPalette = () => {
     window.dispatchEvent(new CustomEvent("omnimeter:open-palette"));
@@ -68,6 +70,35 @@ export function Navbar() {
         </div>
 
         <div className="flex items-center gap-2">
+          <div
+            className="hidden items-center rounded-lg border border-white/[0.1] bg-[#111216] p-0.5 font-mono text-[10px] lg:inline-flex"
+            role="group"
+            aria-label="Specification detail density"
+          >
+            <button
+              type="button"
+              onClick={() => setDensity("simple")}
+              className={`rounded-md px-2 py-1 transition ${
+                density === "simple"
+                  ? "bg-[#34d399]/20 text-[#34d399] font-semibold"
+                  : "text-[#98a0ad] hover:text-white"
+              }`}
+            >
+              Simple
+            </button>
+            <button
+              type="button"
+              onClick={() => setDensity("technical")}
+              className={`rounded-md px-2 py-1 transition ${
+                density === "technical"
+                  ? "bg-white/[0.1] text-white font-semibold"
+                  : "text-[#98a0ad] hover:text-white"
+              }`}
+            >
+              Technical
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={openCommandPalette}
@@ -127,6 +158,29 @@ export function Navbar() {
               </span>
               <span className="font-mono text-[10px]">Ctrl K</span>
             </button>
+            <div className="mt-1 flex items-center justify-between rounded-lg border border-white/10 bg-[#111216] px-3 py-2 text-xs text-[#98a0ad]">
+              <span>Detail Density</span>
+              <div className="inline-flex gap-1 font-mono text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setDensity("simple")}
+                  className={`rounded px-2 py-0.5 ${
+                    density === "simple" ? "bg-[#34d399]/20 text-[#34d399]" : "text-[#98a0ad]"
+                  }`}
+                >
+                  Simple
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDensity("technical")}
+                  className={`rounded px-2 py-0.5 ${
+                    density === "technical" ? "bg-white/15 text-white" : "text-[#98a0ad]"
+                  }`}
+                >
+                  Technical
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

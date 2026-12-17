@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use windows::core::{w, HSTRING, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, FreeLibrary, HWND, LPARAM, MAX_PATH};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, BOOL, HWND, LPARAM, MAX_PATH};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY,
@@ -14,8 +14,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_RESTORE,
+    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 pub const APP_USER_MODEL_ID: &str = "OmniMeter.Desktop.1";
@@ -145,7 +145,11 @@ pub fn windows_text_scale_factor() -> f32 {
             }
         }
     }
-    let pct = reg_dword(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor")).unwrap_or(100);
+    let pct = reg_dword(
+        w!("Software\\Microsoft\\Accessibility"),
+        w!("TextScaleFactor"),
+    )
+    .unwrap_or(100);
     normalize_text_scale_pct(pct)
 }
 
@@ -182,7 +186,11 @@ pub fn register_aumid() {
         return;
     }
     reg_set_sz(AUMID_KEY, w!("DisplayName"), "OmniMeter");
-    reg_set_sz(AUMID_KEY, w!("IconUri"), &agent_exe_path().display().to_string());
+    reg_set_sz(
+        AUMID_KEY,
+        w!("IconUri"),
+        &agent_exe_path().display().to_string(),
+    );
 }
 
 pub fn autostart_value() -> Option<String> {
@@ -220,7 +228,9 @@ pub fn set_autostart(enable: bool) {
 
 pub fn set_menu_theme(dark: bool) {
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(lib) = LoadLibraryW(w!("uxtheme.dll")) else {
+            return;
+        };
         if let Some(f) = GetProcAddress(lib, PCSTR(135 as *const u8)) {
             let set_preferred_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
             set_preferred_app_mode(if dark { 2 } else { 3 });
@@ -246,7 +256,9 @@ fn process_exe(pid: u32) -> Option<PathBuf> {
         );
         let _ = CloseHandle(h);
         ok.ok()?;
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
     }
 }
 
@@ -275,7 +287,8 @@ pub fn find_own_window(title: &str) -> Option<HWND> {
         match process_exe(pid) {
             Some(p)
                 if p == s.exe
-                    || (!crate::config::is_isolated_instance() && p.file_name() == s.exe.file_name()) =>
+                    || (!crate::config::is_isolated_instance()
+                        && p.file_name() == s.exe.file_name()) =>
             {
                 s.found = Some(hwnd);
                 false.into()
@@ -342,15 +355,27 @@ pub fn log(msg: &str) {
     static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = crate::config::log_path();
-    if std::fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 1024 * 1024)
+        .unwrap_or(false)
+    {
         let rotated = path.with_extension("log.1");
         let _ = std::fs::remove_file(&rotated);
         if std::fs::rename(&path, &rotated).is_err() {
             let _ = std::fs::remove_file(&path);
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "[{}] {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            f,
+            "[{}] {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            msg
+        );
     }
 }
 
@@ -370,7 +395,10 @@ fn collect_dos_drives() -> Vec<(String, String)> {
 
 /// Translates an NT kernel device path (e.g. `\Device\HarddiskVolume3\Windows\...`) to a Win32 drive path (`C:\Windows\...`).
 pub fn dos_device_path(path: &str) -> Option<String> {
-    if !path.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\")) {
+    if !path
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\"))
+    {
         return None;
     }
     struct DriveCache {
@@ -400,7 +428,8 @@ pub fn dos_device_path(path: &str) -> Option<String> {
 pub fn translate_device_path(path: &str, drives: &[(String, String)]) -> Option<String> {
     drives.iter().find_map(|(device, drive)| {
         let (prefix, suffix) = path.split_at_checked(device.len())?;
-        (prefix.eq_ignore_ascii_case(device) && suffix.starts_with('\\')).then(|| format!("{drive}{suffix}"))
+        (prefix.eq_ignore_ascii_case(device) && suffix.starts_with('\\'))
+            .then(|| format!("{drive}{suffix}"))
     })
 }
 
@@ -456,7 +485,15 @@ fn split_camel_words(s: &str) -> String {
 
 fn clean_pe_display_string(raw: &str) -> Option<String> {
     let mut s = raw.replace(['®', '™'], "").trim().to_string();
-    for suffix in [" Application", " (64-bit)", " (32-bit)", " 64-bit", " 32-bit", ".exe", ".EXE"] {
+    for suffix in [
+        " Application",
+        " (64-bit)",
+        " (32-bit)",
+        " 64-bit",
+        " 32-bit",
+        ".exe",
+        ".EXE",
+    ] {
         if let Some(stripped) = s.strip_suffix(suffix) {
             s = stripped.trim().to_string();
         }
@@ -530,7 +567,14 @@ fn read_pe_version_string(path: &std::path::Path) -> Option<String> {
     }
     let mut buf = vec![0u8; size as usize];
     unsafe {
-        if GetFileVersionInfoW(PCWSTR(wide_path.as_ptr()), handle, size, buf.as_mut_ptr().cast()).is_err() {
+        if GetFileVersionInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            handle,
+            size,
+            buf.as_mut_ptr().cast(),
+        )
+        .is_err()
+        {
             return None;
         }
     }
@@ -561,7 +605,13 @@ fn read_pe_version_string(path: &std::path::Path) -> Option<String> {
     let mut tptr: *mut std::ffi::c_void = ptr::null_mut();
     let mut tlen = 0u32;
     let tok = unsafe {
-        VerQueryValueW(buf.as_ptr().cast(), PCWSTR(tq.as_ptr()), &mut tptr, &mut tlen).as_bool()
+        VerQueryValueW(
+            buf.as_ptr().cast(),
+            PCWSTR(tq.as_ptr()),
+            &mut tptr,
+            &mut tlen,
+        )
+        .as_bool()
     };
     if tok && !tptr.is_null() && tlen >= 4 {
         let pairs = tlen as usize / 4;
@@ -579,7 +629,9 @@ fn read_pe_version_string(path: &std::path::Path) -> Option<String> {
         }
     }
     for (lang, cp) in &codepages {
-        if let Some(desc) = query_str(&format!(r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription")) {
+        if let Some(desc) = query_str(&format!(
+            r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription"
+        )) {
             return Some(desc);
         }
     }
@@ -592,20 +644,30 @@ pub fn pe_friendly_app_name(raw_path: &str) -> Option<String> {
         return None;
     }
     let key = canonical_app_key(raw_path);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<String>>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(64)));
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    let cache =
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(64)));
     if let Ok(guard) = cache.lock() {
         if let Some(hit) = guard.get(&key) {
             return hit.clone();
         }
     }
 
-    let resolved_str = dos_device_path(raw_path.trim())
-        .unwrap_or_else(|| raw_path.trim().strip_prefix(r"\??\").unwrap_or(raw_path.trim()).to_string());
+    let resolved_str = dos_device_path(raw_path.trim()).unwrap_or_else(|| {
+        raw_path
+            .trim()
+            .strip_prefix(r"\??\")
+            .unwrap_or(raw_path.trim())
+            .to_string()
+    });
     let path = std::path::Path::new(&resolved_str);
-    let discovered = uwp_package_display_name(&resolved_str)
-        .or_else(|| (path.is_absolute() && path.is_file()).then(|| read_pe_version_string(path)).flatten());
+    let discovered = uwp_package_display_name(&resolved_str).or_else(|| {
+        (path.is_absolute() && path.is_file())
+            .then(|| read_pe_version_string(path))
+            .flatten()
+    });
 
     if let Ok(mut guard) = cache.lock() {
         if guard.len() > 1024 {
@@ -638,7 +700,9 @@ pub fn humanize_exe_stem(exe_or_path: &str) -> String {
             let mut cs = w.chars();
             match cs.next() {
                 None => String::new(),
-                Some(_) if w.chars().all(|c| !c.is_ascii_lowercase()) && w.len() <= 5 => w.to_string(),
+                Some(_) if w.chars().all(|c| !c.is_ascii_lowercase()) && w.len() <= 5 => {
+                    w.to_string()
+                }
                 Some(first) => format!("{}{}", first.to_ascii_uppercase(), cs.as_str()),
             }
         })
@@ -657,7 +721,11 @@ mod tests {
             (r"\Device\HarddiskVolume30".to_string(), "D:".to_string()),
         ];
         assert_eq!(
-            translate_device_path(r"\device\harddiskvolume3\Program Files\Brave\brave.exe", &drives).as_deref(),
+            translate_device_path(
+                r"\device\harddiskvolume3\Program Files\Brave\brave.exe",
+                &drives
+            )
+            .as_deref(),
             Some(r"C:\Program Files\Brave\brave.exe")
         );
         assert_eq!(
@@ -668,7 +736,10 @@ mod tests {
             translate_device_path(r"\Device\HarddiskVolume31\foo.exe", &drives),
             None
         );
-        assert_eq!(canonical_app_key(r"\??\C:\Tools\App.EXE"), r"c:\tools\app.exe");
+        assert_eq!(
+            canonical_app_key(r"\??\C:\Tools\App.EXE"),
+            r"c:\tools\app.exe"
+        );
     }
 
     #[test]
@@ -695,9 +766,18 @@ mod tests {
             uwp_package_display_name(r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.24.0_x64__cv1g1gvanyjgm\WhatsApp.Root.exe").as_deref(),
             Some("WhatsApp")
         );
-        assert_eq!(clean_pe_display_string("Microsoft® Windows® Operating System"), None);
-        assert_eq!(clean_pe_display_string("OBS Studio (64-bit)").as_deref(), Some("OBS Studio"));
-        assert_eq!(humanize_exe_stem(r"C:\Tools\lenovo-vantage.exe"), "Lenovo Vantage");
+        assert_eq!(
+            clean_pe_display_string("Microsoft® Windows® Operating System"),
+            None
+        );
+        assert_eq!(
+            clean_pe_display_string("OBS Studio (64-bit)").as_deref(),
+            Some("OBS Studio")
+        );
+        assert_eq!(
+            humanize_exe_stem(r"C:\Tools\lenovo-vantage.exe"),
+            "Lenovo Vantage"
+        );
     }
 
     #[test]

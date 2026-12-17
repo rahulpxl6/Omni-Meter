@@ -11,13 +11,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
@@ -39,8 +41,11 @@ impl IconWorker {
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 }
                 while let Ok((cache_key, hint_path)) = req_rx.recv() {
-                    let resolved = executable_path(&hint_path)
-                        .or_else(|| (!hint_path.contains(['\\', '/'])).then(|| installed_path(&hint_path.to_ascii_lowercase())).flatten());
+                    let resolved = executable_path(&hint_path).or_else(|| {
+                        (!hint_path.contains(['\\', '/']))
+                            .then(|| installed_path(&hint_path.to_ascii_lowercase()))
+                            .flatten()
+                    });
                     let img = resolved.and_then(|p| extract_exe_icon(&p));
                     if res_tx.send((cache_key, img)).is_err() {
                         break;
@@ -99,13 +104,22 @@ impl AppIconCache {
 
     pub fn set_running_paths(&mut self, paths: impl IntoIterator<Item = String>) {
         self.running_paths.clear();
-        self.entries.retain(|k, v| v.is_some() || k.contains('\\') || k.contains('/'));
+        self.entries
+            .retain(|k, v| v.is_some() || k.contains('\\') || k.contains('/'));
         for path in paths {
-            if !Path::new(&path).is_absolute() { continue; }
-            let Some(name) = Path::new(&path).file_name().and_then(|name| name.to_str()) else { continue };
-            self.running_paths.entry(name.to_ascii_lowercase())
+            if !Path::new(&path).is_absolute() {
+                continue;
+            }
+            let Some(name) = Path::new(&path).file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            self.running_paths
+                .entry(name.to_ascii_lowercase())
                 .and_modify(|saved| {
-                    if saved.as_ref().is_some_and(|prior| !prior.eq_ignore_ascii_case(&path)) {
+                    if saved
+                        .as_ref()
+                        .is_some_and(|prior| !prior.eq_ignore_ascii_case(&path))
+                    {
                         *saved = None;
                     }
                 })
@@ -124,7 +138,11 @@ impl AppIconCache {
             .and_then(|p| p.to_str())
             .unwrap_or(&raw_lookup)
             .to_ascii_lowercase();
-        let hint_path = if Path::new(&raw_lookup).is_absolute() || raw_lookup.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\Device\")) {
+        let hint_path = if Path::new(&raw_lookup).is_absolute()
+            || raw_lookup
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"\Device\"))
+        {
             raw_lookup.clone()
         } else if let Some(Some(running)) = self.running_paths.get(&exe_name) {
             running.clone()
@@ -148,30 +166,46 @@ impl AppIconCache {
 pub(crate) use omnimeter_core::sys::dos_device_path;
 
 fn executable_path(path: &str) -> Option<String> {
-    if existing_executable(Path::new(path)) { return Some(path.to_owned()); }
+    if existing_executable(Path::new(path)) {
+        return Some(path.to_owned());
+    }
     let translated = dos_device_path(path)?;
     existing_executable(Path::new(&translated)).then_some(translated)
 }
 
 fn existing_executable(path: &Path) -> bool {
-    path.is_absolute() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    path.is_absolute()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
         && path.is_file()
 }
 
 fn installed_path(name: &str) -> Option<String> {
-    let key = HSTRING::from(format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}"));
+    let key = HSTRING::from(format!(
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}"
+    ));
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         let mut buffer = [0u16; 1024];
         let mut bytes = std::mem::size_of_val(&buffer) as u32;
         let result = unsafe {
-            RegGetValueW(root, &key, PCWSTR::null(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None,
-                Some(buffer.as_mut_ptr().cast()), Some(&mut bytes))
+            RegGetValueW(
+                root,
+                &key,
+                PCWSTR::null(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
         };
         if result.is_ok() {
             let value = omnimeter_core::sys::from_wide(&buffer);
             let path = Path::new(value.trim().trim_matches('"'));
             if existing_executable(path)
-                && path.file_name().is_some_and(|filename| filename.eq_ignore_ascii_case(name))
+                && path
+                    .file_name()
+                    .is_some_and(|filename| filename.eq_ignore_ascii_case(name))
             {
                 return Some(path.to_string_lossy().into_owned());
             }
@@ -180,7 +214,9 @@ fn installed_path(name: &str) -> Option<String> {
 
     let windows = PathBuf::from(std::env::var_os("SystemRoot")?);
     let directory = match name {
-        "svchost.exe" | "taskhostw.exe" | "dwm.exe" | "services.exe" | "lsass.exe" => windows.join("System32"),
+        "svchost.exe" | "taskhostw.exe" | "dwm.exe" | "services.exe" | "lsass.exe" => {
+            windows.join("System32")
+        }
         "systemsettings.exe" => windows.join("ImmersiveControlPanel"),
         "explorer.exe" => windows,
         _ => return None,
@@ -212,7 +248,11 @@ fn extract_exe_icon(path: &str) -> Option<Arc<RenderImage>> {
 
         let mut bmp = BITMAP::default();
         let valid_color = !ii.hbmColor.is_invalid()
-            && GetObjectW(ii.hbmColor, std::mem::size_of::<BITMAP>() as i32, Some(&mut bmp as *mut _ as *mut _)) > 0;
+            && GetObjectW(
+                ii.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut _),
+            ) > 0;
 
         let out = if valid_color && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
             let w = bmp.bmWidth.clamp(8, 64) as usize;
@@ -231,7 +271,15 @@ fn extract_exe_icon(path: &str) -> Option<Arc<RenderImage>> {
                 ..Default::default()
             };
             let mut bgra = vec![0u8; w * h * 4];
-            let got = GetDIBits(hdc, ii.hbmColor, 0, h as u32, Some(bgra.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+            let got = GetDIBits(
+                hdc,
+                ii.hbmColor,
+                0,
+                h as u32,
+                Some(bgra.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
             let _ = DeleteDC(hdc);
             if got > 0 {
                 // gpui-fast's RenderImage expects premultiplied BGRA8 frames in `ImageBuffer<Rgba<u8>>`.
@@ -242,7 +290,13 @@ fn extract_exe_icon(path: &str) -> Option<Arc<RenderImage>> {
                     let b = bgra[i];
                     let g = bgra[i + 1];
                     let r = bgra[i + 2];
-                    let a = if any_alpha { bgra[i + 3] } else if r > 0 || g > 0 || b > 0 { 255 } else { 0 };
+                    let a = if any_alpha {
+                        bgra[i + 3]
+                    } else if r > 0 || g > 0 || b > 0 {
+                        255
+                    } else {
+                        0
+                    };
                     let a16 = u16::from(a);
                     let pb = ((u16::from(b) * a16 + 127) / 255) as u8;
                     let pg = ((u16::from(g) * a16 + 127) / 255) as u8;
@@ -274,11 +328,17 @@ mod tests {
     fn maps_historical_device_paths_without_matching_partial_volume_names() {
         let drives = [(r"\Device\HarddiskVolume3".into(), "C:".into())];
         assert_eq!(
-            omnimeter_core::sys::translate_device_path(r"\device\harddiskvolume3\windows\svchost.exe", &drives),
+            omnimeter_core::sys::translate_device_path(
+                r"\device\harddiskvolume3\windows\svchost.exe",
+                &drives
+            ),
             Some(r"C:\windows\svchost.exe".into())
         );
         assert_eq!(
-            omnimeter_core::sys::translate_device_path(r"\device\harddiskvolume30\windows\svchost.exe", &drives),
+            omnimeter_core::sys::translate_device_path(
+                r"\device\harddiskvolume30\windows\svchost.exe",
+                &drives
+            ),
             None
         );
     }

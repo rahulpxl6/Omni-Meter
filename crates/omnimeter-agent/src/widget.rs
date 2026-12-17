@@ -51,7 +51,9 @@ fn post(hwnd: HWND, ev: usize) {
 }
 
 fn cancel_click(hwnd: HWND) -> bool {
-    unsafe { let _ = KillTimer(hwnd, CLICK_TIMER); }
+    unsafe {
+        let _ = KillTimer(hwnd, CLICK_TIMER);
+    }
     PENDING_CLICK.with(|pending| pending.borrow_mut().remove(&(hwnd.0 as isize)))
 }
 
@@ -65,7 +67,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let mut cursor = POINT::default();
                     if GetCursorPos(&mut cursor).is_ok()
                         && (cursor.x.abs_diff(start.x) >= GetSystemMetrics(SM_CXDRAG).max(1) as u32
-                            || cursor.y.abs_diff(start.y) >= GetSystemMetrics(SM_CYDRAG).max(1) as u32)
+                            || cursor.y.abs_diff(start.y)
+                                >= GetSystemMetrics(SM_CYDRAG).max(1) as u32)
                     {
                         PRESSED.set(None);
                         DRAGGING.set(true);
@@ -74,19 +77,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let mut before = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut before);
                         let _ = ReleaseCapture();
-                        let coordinates = (cursor.x as u16 as u32) | ((cursor.y as u16 as u32) << 16);
-                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(coordinates as isize));
+                        let coordinates =
+                            (cursor.x as u16 as u32) | ((cursor.y as u16 as u32) << 16);
+                        SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(coordinates as isize),
+                        );
                         DRAGGING.set(false);
                         DRAGGING_HWND.set(0);
                         let mut after = RECT::default();
-                        if GetWindowRect(hwnd, &mut after).is_ok() && (after.left, after.top) != (before.left, before.top) {
+                        if GetWindowRect(hwnd, &mut after).is_ok()
+                            && (after.left, after.top) != (before.left, before.top)
+                        {
                             post(hwnd, EV_MOVED);
                         }
                         return LRESULT(0);
                     }
                 }
             }
-            if DRAGGING.get() || PRESSED.get().is_some() { return LRESULT(0); }
+            if DRAGGING.get() || PRESSED.get().is_some() {
+                return LRESULT(0);
+            }
             let need_track = TRACKING.with(|s| s.borrow_mut().insert(key));
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
@@ -159,7 +172,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == CLICK_TIMER => {
-            if cancel_click(hwnd) { post(hwnd, EV_SINGLE_CLICK); }
+            if cancel_click(hwnd) {
+                post(hwnd, EV_SINGLE_CLICK);
+            }
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
@@ -170,7 +185,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_RBUTTONUP => post(hwnd, EV_RIGHT_CLICK),
         WM_DESTROY => {
             cancel_click(hwnd);
-            if PRESSED.get().is_some_and(|(owner, _)| owner == key) { PRESSED.set(None); }
+            if PRESSED.get().is_some_and(|(owner, _)| owner == key) {
+                PRESSED.set(None);
+            }
             TRACKING.with(|s| {
                 s.borrow_mut().remove(&key);
             });
@@ -235,7 +252,11 @@ impl Widget {
                 0,
                 1,
                 1,
-                if floating { HWND::default() } else { taskbar.unwrap_or_default() },
+                if floating {
+                    HWND::default()
+                } else {
+                    taskbar.unwrap_or_default()
+                },
                 None,
                 hinst,
                 None,
@@ -289,13 +310,24 @@ impl Widget {
         if self.rect == Some(r) {
             unsafe {
                 if GetWindow(self.parent, GW_CHILD).ok() != Some(self.hwnd) {
-                    let _ = SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                 }
             }
             return;
         }
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let mut p = [POINT { x: r.left, y: r.top }];
+        let mut p = [POINT {
+            x: r.left,
+            y: r.top,
+        }];
         unsafe { MapWindowPoints(None, self.parent, &mut p) };
         if unsafe {
             SetWindowPos(
@@ -311,6 +343,24 @@ impl Widget {
         .is_ok()
         {
             self.rect = Some(r);
+        }
+    }
+
+    /// Ensures a newly created floating widget lands on its target monitor's DPI before its first draw/present.
+    pub fn preposition_for_dpi(&self, x: i32, y: i32) {
+        if !self.floating || self.rect.is_some() || self.is_dragging() {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 
@@ -336,7 +386,12 @@ impl Widget {
             Some(area) => Self::clamp_rect_to_work(x, y, w, h, area),
             None => Self::clamp_to_work_area(x, y, w, h),
         };
-        let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let r = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
         let vis_now = unsafe { IsWindowVisible(self.hwnd).as_bool() };
         // Explorer and other window managers can change the native stacking state.
         let native_topmost =
@@ -353,7 +408,11 @@ impl Widget {
         if !stacking_changed {
             flags |= SWP_NOZORDER;
         }
-        let z_order = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let z_order = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
         if unsafe { SetWindowPos(self.hwnd, z_order, x, y, w, h, flags) }.is_ok() {
             self.rect = Some(r);
             self.topmost = topmost;
@@ -390,7 +449,10 @@ impl Widget {
 
     /// Returns the work area (`rcWork`) of the monitor closest to `(x, y)`.
     pub fn work_area_for(x: i32, y: i32, w: i32, h: i32) -> Option<RECT> {
-        let pt = POINT { x: x + w / 2, y: y + h / 2 };
+        let pt = POINT {
+            x: x + w / 2,
+            y: y + h / 2,
+        };
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -442,7 +504,10 @@ impl Widget {
     /// Clamps floating coordinates cleanly inside the nearest connected monitor's work area (`rcWork`)
     /// so monitor disconnects or resolution switches never strand the pill off-screen.
     fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
-        let pt = POINT { x: x + w / 2, y: y + h / 2 };
+        let pt = POINT {
+            x: x + w / 2,
+            y: y + h / 2,
+        };
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -504,8 +569,16 @@ mod tests {
 
     #[test]
     fn clamps_floating_coords_inside_work_area() {
-        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
-        assert_eq!(Widget::clamp_rect_to_work(2500, 1200, 140, 32, work), (1780, 1000));
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        assert_eq!(
+            Widget::clamp_rect_to_work(2500, 1200, 140, 32, work),
+            (1780, 1000)
+        );
         assert_eq!(Widget::clamp_rect_to_work(-200, -50, 140, 32, work), (0, 0));
     }
 }

@@ -1,18 +1,18 @@
 # Contributing to OmniMeter
 
-Thanks for helping make **OmniMeter** faster, cleaner, and more accurate on Windows 11/10!
+Thanks for helping make **OmniMeter** faster, cleaner, and more accurate on Windows 11 & Windows 10 (1809+ x64)!
 
 ## Workspace Overview
 
 | Crate / Folder | Purpose |
 | :--- | :--- |
-| `crates/omnimeter-ipc` | Pure `#[repr(C)]` lock-free shared-memory ring (`Local\OmniMeter.Bus.v9`), service flow table (`Global\OmniMeter.Service.v1`), and named-pipe control channel |
-| `crates/omnimeter-core` | Atomic `config.json`, 12-category app/site taxonomy, unit/clock formatters, OS DPI text-scale sync, and HTTPS updater |
-| `crates/omnimeter-sensors` | RAPL Energy Meter watts, AMD SMU / PawnIO MSR, WDDM/DXGI GPU metrics, NVMe SMART temps, SMBIOS Type 3 chassis & ACPI BMS battery detection, ICMP/DNS probes |
-| `crates/omnimeter-storage` | 16-table SQLite TSDB v2 (`telemetry.db`), WAL rollups, `.pending/` crash journal, rotating backups, and CSV/JSON exports |
-| `crates/omnimeter-service` | Optional `OmniMeterTelemetry` Windows `LocalService` for elevated ETW L4 traffic attribution & Standby RAM trim |
-| `crates/omnimeter-agent` | Always-on 1 Hz collector, Win32/Direct2D Taskbar Pill (`Docked`, `Floating`, `Separate`), Gaming OSD v2, WinRT notifications & hotkeys |
-| `crates/omnimeter-studio` | Hardware-accelerated GPUI (DX11) multi-view desktop studio + `Ctrl+Alt+Space` global Command HUD |
+| `crates/omnimeter-ipc` | Pure `#[repr(C)]` POD seqlock shared-memory ring (`Local\OmniMeter.Bus.v14`), session-isolated service flow table (`Global\OmniMeter.Service.v4.S<session>`), and bounded overlapped named-pipe control channel |
+| `crates/omnimeter-core` | Atomic `config.json`, deterministic health/bottleneck analyzer, Windows SRUM CSV parser, 12-category app/site taxonomy, unit/clock formatters, OS DPI text-scale sync, and HTTPS updater |
+| `crates/omnimeter-sensors` | RAPL Energy Meter watts, AMD SMU / PawnIO MSR, WDDM/DXGI GPU + RTD3 awareness, NVMe SMART temps, SMBIOS Type 3 chassis & ACPI BMS battery detection, multi-endpoint WASAPI audio & ICMP/DNS probes |
+| `crates/omnimeter-storage` | 21-table SQLite TSDB (Schema v5, `telemetry.db`), WAL rollups + checkpointing, `.pending/` crash journal, rotating & AES-256-GCM/DPAPI encrypted `.ombak` backups, pre-restore snapshots, SRUM baseline & battery wear tables, custom folder relocation, and cancellable formula-safe CSV/JSON exports |
+| `crates/omnimeter-service` | Hardened `OmniMeterTelemetry` Windows `LocalService` (`Program Files\OmniMeter`) with PE/WinVerifyTrust binary verification, session-isolated ETW L4 traffic attribution & per-process `EmptyWorkingSet` trimming |
+| `crates/omnimeter-agent` | Always-on adaptive collector (`Eco`/`Balanced`/`Performance`/`Diagnostic`), Win32/Direct2D Taskbar Pill (`Docked`, `Floating`, `Separate`) with hover flyout & per-app profile switching, Gaming OSD v2 (1% Low FPS & bottleneck badge), WinRT notifications & global hotkeys |
+| `crates/omnimeter-studio` | Hardware-accelerated GPUI (DX11) multi-view desktop studio (customizable Overview widgets, Range A vs B comparisons & Zoom, Searchable Preferences `Ctrl+F`, Global Privacy Pause) + `Ctrl+Alt+Space` global Command HUD |
 | `web/` | Next.js 16 + Tailwind showcase website, interactive Pill Sandbox, `/docs`, `/changelog`, and release feeds |
 
 ## Local Development Setup (Windows 11/10 x64)

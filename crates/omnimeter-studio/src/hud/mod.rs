@@ -41,7 +41,6 @@ pub(crate) const HUD_WINDOW_TITLE: &str = "OmniMeter Command HUD";
 actions!(omnimeter_hud, [CloseHud]);
 actions!(omnimeter_studio, [TogglePalette]);
 
-
 /// Standalone floating global Command HUD (`omnimeter-studio.exe --hud`, configurable global shortcut).
 pub struct RaycastHud {
     focus_handle: FocusHandle,
@@ -89,7 +88,9 @@ impl RaycastHud {
             cmd_state,
             snap,
             cfg,
-            cfg_mtime: std::fs::metadata(config::config_path()).and_then(|m|m.modified()).ok(),
+            cfg_mtime: std::fs::metadata(config::config_path())
+                .and_then(|m| m.modified())
+                .ok(),
             last_system_dark: omnimeter_core::sys::apps_are_dark(),
             pending_theme_window_sync: false,
             proc_mon: None,
@@ -117,12 +118,14 @@ impl RaycastHud {
     pub(crate) fn load_initial_results(&mut self, cx: &mut Context<Self>) {
         let apps = self.snap.apps.clone();
         cx.spawn(async move |view, cx| {
-            let (monitor, procs, services) = cx.background_spawn(async move {
-                let mut monitor = ProcessMonitor::default();
-                let mut procs = monitor.sample(&apps);
-                sort_hud_procs(&mut procs);
-                (monitor, procs, processes::list_services())
-            }).await;
+            let (monitor, procs, services) = cx
+                .background_spawn(async move {
+                    let mut monitor = ProcessMonitor::default();
+                    let mut procs = monitor.sample(&apps);
+                    sort_hud_procs(&mut procs);
+                    (monitor, procs, processes::list_services())
+                })
+                .await;
             let _ = view.update(cx, |this, cx| {
                 this.proc_mon = Some(monitor);
                 this.app_groups = build_app_groups(&procs);
@@ -130,19 +133,24 @@ impl RaycastHud {
                 this.svcs = services;
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     pub fn refresh_lists_async(&mut self, include_services: bool, cx: &mut Context<Self>) {
-        let Some(mut monitor) = self.proc_mon.take() else { return };
+        let Some(mut monitor) = self.proc_mon.take() else {
+            return;
+        };
         let apps = self.snap.apps.clone();
         cx.spawn(async move |view, cx| {
-            let (monitor, procs, svcs) = cx.background_spawn(async move {
-                let mut procs = monitor.sample(&apps);
-                sort_hud_procs(&mut procs);
-                let svcs = include_services.then(processes::list_services);
-                (monitor, procs, svcs)
-            }).await;
+            let (monitor, procs, svcs) = cx
+                .background_spawn(async move {
+                    let mut procs = monitor.sample(&apps);
+                    sort_hud_procs(&mut procs);
+                    let svcs = include_services.then(processes::list_services);
+                    (monitor, procs, svcs)
+                })
+                .await;
             let _ = view.update(cx, |this, cx| {
                 this.proc_mon = Some(monitor);
                 this.app_groups = build_app_groups(&procs);
@@ -152,8 +160,12 @@ impl RaycastHud {
                 }
                 if let Some(pk) = &this.pending_kill {
                     let alive = match pk {
-                        PendingKill::Process { pid, .. } => this.procs.iter().any(|p| p.pid == *pid),
-                        PendingKill::AllByName(name) => this.procs.iter().any(|p| p.name.eq_ignore_ascii_case(name)),
+                        PendingKill::Process { pid, .. } => {
+                            this.procs.iter().any(|p| p.pid == *pid)
+                        }
+                        PendingKill::AllByName(name) => {
+                            this.procs.iter().any(|p| p.name.eq_ignore_ascii_case(name))
+                        }
                     };
                     if !alive {
                         this.pending_kill = None;
@@ -161,11 +173,14 @@ impl RaycastHud {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     pub fn update_snapshot(&mut self, snap: BusSnapshot, cx: &mut Context<Self>) {
-        let modified = std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
+        let modified = std::fs::metadata(config::config_path())
+            .and_then(|m| m.modified())
+            .ok();
         let sys_dark = omnimeter_core::sys::apps_are_dark();
         let sys_changed = sys_dark != self.last_system_dark;
         self.last_system_dark = sys_dark;
@@ -196,14 +211,20 @@ impl RaycastHud {
         }
         self.pending_kill = None;
         self.closing = true;
-        if !self.cfg.animations { window.remove_window(); return; }
+        if !self.cfg.animations {
+            window.remove_window();
+            return;
+        }
         self.kick_anim(window, cx);
         cx.notify();
     }
 
     fn kick_anim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = if self.closing { 0.0 } else { 1.0 };
-        if !self.cfg.animations { self.anim_t = target; return; }
+        if !self.cfg.animations {
+            self.anim_t = target;
+            return;
+        }
         if self.animating || (target - self.anim_t).abs() <= 0.01 {
             if self.closing && self.anim_t <= 0.01 {
                 window.remove_window();
@@ -227,8 +248,11 @@ impl RaycastHud {
                 this.anim_last = now;
                 let target = if this.closing { 0.0 } else { 1.0 };
                 let duration = if this.closing { 0.12 } else { 0.16 };
-                this.anim_t = if this.closing { (this.anim_t - dt / duration).max(0.0) }
-                    else { (this.anim_t + dt / duration).min(1.0) };
+                this.anim_t = if this.closing {
+                    (this.anim_t - dt / duration).max(0.0)
+                } else {
+                    (this.anim_t + dt / duration).min(1.0)
+                };
                 this.animating = this.anim_t != target;
                 keep_going = this.animating;
                 if this.closing && !keep_going {
@@ -274,13 +298,21 @@ impl RaycastHud {
         }
         match act {
             PaletteAction::Error(m) => {
-                self.status_msg=Some(m);
-                self.status_is_err=true;
+                self.status_msg = Some(m);
+                self.status_is_err = true;
             }
             PaletteAction::Message(cmd_id)
                 if matches!(
                     cmd_id.as_str(),
-                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data" | "start_focus" | "stop_focus" | "toggle_tracking" | "toggle_site_ctx"
+                    "trim_ram"
+                        | "toggle_osd"
+                        | "refresh_net"
+                        | "open_data"
+                        | "start_focus"
+                        | "stop_focus"
+                        | "toggle_tracking"
+                        | "toggle_privacy_pause"
+                        | "toggle_site_ctx"
                 ) =>
             {
                 let quick = PaletteAction::Message(cmd_id);
@@ -290,8 +322,9 @@ impl RaycastHud {
                         .await;
                     let _ = view.update(cx, |this, cx| {
                         this.cfg = config::load();
-                        this.cfg_mtime =
-                            std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
+                        this.cfg_mtime = std::fs::metadata(config::config_path())
+                            .and_then(|m| m.modified())
+                            .ok();
                         match res {
                             Some(PaletteAction::Message(m)) => {
                                 this.status_msg = Some(m);
@@ -311,14 +344,20 @@ impl RaycastHud {
             }
             PaletteAction::Message(m) => {
                 self.cfg = config::load();
-                self.cfg_mtime = std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
+                self.cfg_mtime = std::fs::metadata(config::config_path())
+                    .and_then(|m| m.modified())
+                    .ok();
                 self.status_msg = Some(m);
                 self.status_is_err = false;
             }
             PaletteAction::Navigate(page) => {
-                if !control::send_command(&control::open_studio_cmd(page, false)).is_ok_and(|r| r.ok) {
+                if !control::send_command(&control::open_studio_cmd(page, false))
+                    .is_ok_and(|r| r.ok)
+                {
                     let launch = std::env::current_exe().and_then(|exe| {
-                        std::process::Command::new(exe).args(["--page", page.as_str()]).spawn()
+                        std::process::Command::new(exe)
+                            .args(["--page", page.as_str()])
+                            .spawn()
                     });
                     if let Err(e) = launch {
                         self.status_msg = Some(format!("Could not open Studio: {e}"));
@@ -349,7 +388,12 @@ impl RaycastHud {
                 return;
             }
             PaletteAction::PinPeak => {
-                let cmd = control::open_studio_target_cmd(StudioPage::Overview, false, None, Some("pin_peak"));
+                let cmd = control::open_studio_target_cmd(
+                    StudioPage::Overview,
+                    false,
+                    None,
+                    Some("pin_peak"),
+                );
                 if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
                     if let Ok(exe) = std::env::current_exe() {
                         let _ = std::process::Command::new(exe)
@@ -361,7 +405,8 @@ impl RaycastHud {
                 return;
             }
             PaletteAction::StartTour => {
-                let cmd = control::open_studio_target_cmd(StudioPage::Guide, false, None, Some("tour"));
+                let cmd =
+                    control::open_studio_target_cmd(StudioPage::Guide, false, None, Some("tour"));
                 if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
                     if let Ok(exe) = std::env::current_exe() {
                         let _ = std::process::Command::new(exe)
@@ -376,20 +421,23 @@ impl RaycastHud {
                 self.status_is_err = false;
                 self.status_msg = Some("Exporting history CSV...".into());
                 cx.spawn(async move |view, cx| {
-                    let res = cx.background_spawn(async {
-                        omnimeter_storage::open_readonly(&config::db_path())
-                            .map_err(|e| e.to_string())
-                            .and_then(|db| {
-                                let out = config::data_dir().join("omnimeter-export.csv");
-                                omnimeter_storage::export_days_csv(&db, &out)
-                                    .map(|n| (n, out))
-                                    .map_err(|e| e.to_string())
-                            })
-                    }).await;
+                    let res = cx
+                        .background_spawn(async {
+                            omnimeter_storage::open_readonly(&config::db_path())
+                                .map_err(|e| e.to_string())
+                                .and_then(|db| {
+                                    let out = config::data_dir().join("omnimeter-export.csv");
+                                    omnimeter_storage::export_days_csv(&db, &out)
+                                        .map(|n| (n, out))
+                                        .map_err(|e| e.to_string())
+                                })
+                        })
+                        .await;
                     let _ = view.update(cx, |this, cx| {
                         match res {
                             Ok((n, out)) => {
-                                this.status_msg = Some(format!("Exported {n} rows to {}", out.display()));
+                                this.status_msg =
+                                    Some(format!("Exported {n} rows to {}", out.display()));
                                 this.status_is_err = false;
                             }
                             Err(e) => {
@@ -399,7 +447,8 @@ impl RaycastHud {
                         }
                         cx.notify();
                     });
-                }).detach();
+                })
+                .detach();
             }
             PaletteAction::ExportDiagnosticsJson => {
                 let ping_target = self.cfg.ping_target.clone();
@@ -463,7 +512,10 @@ impl RaycastHud {
                         self.cfg = merged;
                         self.status_msg = Some(msg.into());
                         self.status_is_err = false;
-                        self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
+                        self.reload_agent_async(
+                            "Settings saved. The agent will apply them when available.",
+                            cx,
+                        );
                     }
                     Err(error) => {
                         self.status_msg = Some(format!("Settings were not saved: {error}"));
@@ -477,20 +529,24 @@ impl RaycastHud {
                 }
                 self.elevated_action_active = true;
                 cx.spawn(async move |view, cx| {
-                    let res = cx.background_spawn(async move {
-                        let (installed, running) = crate::is_telemetry_service_running();
-                        if !installed {
-                            crate::manage_service_elevated(true).map(|()| "Telemetry Service installed")
-                        } else if running {
-                            processes::control_service(
-                                omnimeter_ipc::service_table::SERVICE_NAME_STR,
-                                ServiceAction::Stop,
-                            )
-                            .map(|_| "Telemetry Service stopped")
-                        } else {
-                            crate::start_service_elevated().map(|()| "Telemetry Service started")
-                        }
-                    }).await;
+                    let res = cx
+                        .background_spawn(async move {
+                            let (installed, running) = crate::is_telemetry_service_running();
+                            if !installed {
+                                crate::manage_service_elevated(true)
+                                    .map(|()| "Telemetry Service installed")
+                            } else if running {
+                                processes::control_service(
+                                    omnimeter_ipc::service_table::SERVICE_NAME_STR,
+                                    ServiceAction::Stop,
+                                )
+                                .map(|_| "Telemetry Service stopped")
+                            } else {
+                                crate::start_service_elevated()
+                                    .map(|()| "Telemetry Service started")
+                            }
+                        })
+                        .await;
                     let _ = view.update(cx, |this, cx| {
                         this.elevated_action_active = false;
                         match res {
@@ -506,18 +562,19 @@ impl RaycastHud {
                         }
                         cx.notify();
                     });
-                }).detach();
+                })
+                .detach();
                 return;
             }
             PaletteAction::CycleTheme => {
                 let mut cfg = omnimeter_core::config::load();
-                let original=cfg.clone();
+                let original = cfg.clone();
                 cfg.theme = next_theme_preset(cfg.theme);
-                let cfg=match config::save_changes(&original,&cfg) {
-                    Ok(merged)=>merged,
-                    Err(error)=>{
-                        self.status_msg=Some(format!("Settings were not saved: {error}"));
-                        self.status_is_err=true;
+                let cfg = match config::save_changes(&original, &cfg) {
+                    Ok(merged) => merged,
+                    Err(error) => {
+                        self.status_msg = Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err = true;
                         cx.notify();
                         return;
                     }
@@ -527,20 +584,23 @@ impl RaycastHud {
                 let theme_name = theme_engine::theme_swatch_for(cfg.theme, cfg.custom_theme).name;
                 self.status_msg = Some(format!("Theme switched to {theme_name}"));
                 self.status_is_err = false;
-                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
+                self.reload_agent_async(
+                    "Settings saved. The agent will apply them when available.",
+                    cx,
+                );
             }
             PaletteAction::ToggleUnits => {
                 let mut cfg = omnimeter_core::config::load();
-                let original=cfg.clone();
+                let original = cfg.clone();
                 cfg.unit = match cfg.unit {
                     UnitMode::Bytes => UnitMode::Bits,
                     UnitMode::Bits => UnitMode::Bytes,
                 };
-                let cfg=match config::save_changes(&original,&cfg) {
-                    Ok(merged)=>merged,
-                    Err(error)=>{
-                        self.status_msg=Some(format!("Settings were not saved: {error}"));
-                        self.status_is_err=true;
+                let cfg = match config::save_changes(&original, &cfg) {
+                    Ok(merged) => merged,
+                    Err(error) => {
+                        self.status_msg = Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err = true;
                         cx.notify();
                         return;
                     }
@@ -548,10 +608,17 @@ impl RaycastHud {
                 self.cfg = cfg.clone();
                 self.status_msg = Some(format!(
                     "Speed units set to {}",
-                    if cfg.unit == UnitMode::Bits { "Bits/s" } else { "Bytes/s" }
+                    if cfg.unit == UnitMode::Bits {
+                        "Bits/s"
+                    } else {
+                        "Bytes/s"
+                    }
                 ));
                 self.status_is_err = false;
-                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
+                self.reload_agent_async(
+                    "Settings saved. The agent will apply them when available.",
+                    cx,
+                );
             }
             PaletteAction::CyclePaletteSize => {
                 let mut cfg = omnimeter_core::config::load();
@@ -570,7 +637,9 @@ impl RaycastHud {
                 let (w, h) = cfg.palette_dimensions(false);
                 self.last_palette_dims = (w.round() as u32, h.round() as u32);
                 window.resize(gpui_kit::size(px(w), px(h)));
-                let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
+                let _ = control::send_command(&ControlCommand::ReloadConfig {
+                    history_changed: false,
+                });
                 self.status_msg = Some(format!(
                     "Command Palette size: {} ({:.0}×{:.0})",
                     cfg.palette_size.label(),
@@ -581,16 +650,20 @@ impl RaycastHud {
             }
             PaletteAction::ToggleStacked => {
                 let mut cfg = omnimeter_core::config::load();
-                let original=cfg.clone();
+                let original = cfg.clone();
                 cfg.layout = match cfg.layout {
-                    omnimeter_core::config::MeterLayout::Stacked => omnimeter_core::config::MeterLayout::Inline,
-                    omnimeter_core::config::MeterLayout::Inline => omnimeter_core::config::MeterLayout::Stacked,
+                    omnimeter_core::config::MeterLayout::Stacked => {
+                        omnimeter_core::config::MeterLayout::Inline
+                    }
+                    omnimeter_core::config::MeterLayout::Inline => {
+                        omnimeter_core::config::MeterLayout::Stacked
+                    }
                 };
-                let cfg=match config::save_changes(&original,&cfg) {
-                    Ok(merged)=>merged,
-                    Err(error)=>{
-                        self.status_msg=Some(format!("Settings were not saved: {error}"));
-                        self.status_is_err=true;
+                let cfg = match config::save_changes(&original, &cfg) {
+                    Ok(merged) => merged,
+                    Err(error) => {
+                        self.status_msg = Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err = true;
                         cx.notify();
                         return;
                     }
@@ -598,23 +671,34 @@ impl RaycastHud {
                 self.cfg = cfg.clone();
                 self.status_msg = Some(format!(
                     "Pill layout set to {}",
-                    if cfg.layout == omnimeter_core::config::MeterLayout::Stacked { "Stacked" } else { "Inline" }
+                    if cfg.layout == omnimeter_core::config::MeterLayout::Stacked {
+                        "Stacked"
+                    } else {
+                        "Inline"
+                    }
                 ));
                 self.status_is_err = false;
-                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
+                self.reload_agent_async(
+                    "Settings saved. The agent will apply them when available.",
+                    cx,
+                );
             }
             PaletteAction::ToggleGrouping => {
                 let mut cfg = omnimeter_core::config::load();
-                let original=cfg.clone();
+                let original = cfg.clone();
                 cfg.pill_grouping = match cfg.pill_grouping {
-                    omnimeter_core::config::PillGrouping::Unified => omnimeter_core::config::PillGrouping::Separate,
-                    omnimeter_core::config::PillGrouping::Separate => omnimeter_core::config::PillGrouping::Unified,
+                    omnimeter_core::config::PillGrouping::Unified => {
+                        omnimeter_core::config::PillGrouping::Separate
+                    }
+                    omnimeter_core::config::PillGrouping::Separate => {
+                        omnimeter_core::config::PillGrouping::Unified
+                    }
                 };
-                let cfg=match config::save_changes(&original,&cfg) {
-                    Ok(merged)=>merged,
-                    Err(error)=>{
-                        self.status_msg=Some(format!("Settings were not saved: {error}"));
-                        self.status_is_err=true;
+                let cfg = match config::save_changes(&original, &cfg) {
+                    Ok(merged) => merged,
+                    Err(error) => {
+                        self.status_msg = Some(format!("Settings were not saved: {error}"));
+                        self.status_is_err = true;
                         cx.notify();
                         return;
                     }
@@ -627,12 +711,17 @@ impl RaycastHud {
                 };
                 self.status_msg = Some(format!("Pill grouping set to {label}"));
                 self.status_is_err = false;
-                self.reload_agent_async("Settings saved. The agent will apply them when available.", cx);
+                self.reload_agent_async(
+                    "Settings saved. The agent will apply them when available.",
+                    cx,
+                );
             }
             PaletteAction::QuitAll => {
-                if let PaletteAction::Error(error)=command_feedback(control::send_command(&ControlCommand::QuitAll)) {
-                    self.status_msg=Some(error);
-                    self.status_is_err=true;
+                if let PaletteAction::Error(error) =
+                    command_feedback(control::send_command(&ControlCommand::QuitAll))
+                {
+                    self.status_msg = Some(error);
+                    self.status_is_err = true;
                     cx.notify();
                     return;
                 }
@@ -642,7 +731,8 @@ impl RaycastHud {
             }
             PaletteAction::FindTaskToEnd => {
                 self.status_is_err = false;
-                self.status_msg = Some("Type an app name after end, then choose the matching task.".into());
+                self.status_msg =
+                    Some("Type an app name after end, then choose the matching task.".into());
                 self.cmd_state.update(cx, |state, cx| {
                     state.set_query("end ", window, cx);
                     state.focus(window, cx);
@@ -675,18 +765,21 @@ impl RaycastHud {
                 let svc_name = s.name.clone();
                 let expect_name = s.name;
                 cx.spawn(async move |view, cx| {
-                    let bin = cx.background_spawn(async move {
-                        processes::query_service_binary(&svc_name)
-                    }).await;
+                    let bin = cx
+                        .background_spawn(async move { processes::query_service_binary(&svc_name) })
+                        .await;
                     let _ = view.update(cx, |this, cx| {
-                        if let Some(PaletteInspect::Service { entry, binary_path }) = &mut this.inspect {
+                        if let Some(PaletteInspect::Service { entry, binary_path }) =
+                            &mut this.inspect
+                        {
                             if entry.name == expect_name {
                                 *binary_path = bin;
                                 cx.notify();
                             }
                         }
                     });
-                }).detach();
+                })
+                .detach();
             }
         }
         cx.notify();
@@ -704,7 +797,9 @@ impl RaycastHud {
                 .background_spawn(async move {
                     match target {
                         PendingKill::AllByName(name) => processes::terminate_all_by_name(&name),
-                        PendingKill::Process { pid, tree } => processes::terminate_process(pid, tree),
+                        PendingKill::Process { pid, tree } => {
+                            processes::terminate_process(pid, tree)
+                        }
                     }
                 })
                 .await;
@@ -729,7 +824,12 @@ impl RaycastHud {
         .detach();
     }
 
-    fn handle_inspect_cmd(&mut self, cmd: PaletteInspectCmd, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_inspect_cmd(
+        &mut self,
+        cmd: PaletteInspectCmd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match cmd {
             PaletteInspectCmd::Back => {
                 self.inspect = None;
@@ -759,7 +859,8 @@ impl RaycastHud {
                 self.status_is_err = false;
             }
             PaletteInspectCmd::FilterInActivity(pid) => {
-                let cmd = control::open_studio_target_cmd(StudioPage::Activity, false, Some(pid), None);
+                let cmd =
+                    control::open_studio_target_cmd(StudioPage::Activity, false, Some(pid), None);
                 if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
                     if let Ok(exe) = std::env::current_exe() {
                         let _ = std::process::Command::new(exe)
@@ -773,19 +874,23 @@ impl RaycastHud {
             PaletteInspectCmd::ControlService { name, action } => {
                 let expect = name.clone();
                 cx.spawn(async move |view, cx| {
-                    let (res, svcs, bin) = cx.background_spawn(async move {
-                        let res = processes::control_service(&name, action);
-                        let svcs = processes::list_services();
-                        let bin = processes::query_service_binary(&name);
-                        (res, svcs, bin)
-                    }).await;
+                    let (res, svcs, bin) = cx
+                        .background_spawn(async move {
+                            let res = processes::control_service(&name, action);
+                            let svcs = processes::list_services();
+                            let bin = processes::query_service_binary(&name);
+                            (res, svcs, bin)
+                        })
+                        .await;
                     let _ = view.update(cx, |this, cx| {
                         this.svcs = svcs;
                         match res {
                             Ok(msg) => {
                                 this.status_msg = Some(msg);
                                 this.status_is_err = false;
-                                if let Some(updated) = this.svcs.iter().find(|s| s.name == expect).cloned() {
+                                if let Some(updated) =
+                                    this.svcs.iter().find(|s| s.name == expect).cloned()
+                                {
                                     this.inspect = Some(PaletteInspect::Service {
                                         entry: updated,
                                         binary_path: bin,
@@ -799,7 +904,8 @@ impl RaycastHud {
                         }
                         cx.notify();
                     });
-                }).detach();
+                })
+                .detach();
             }
         }
         cx.notify();
@@ -818,7 +924,9 @@ impl Render for RaycastHud {
             if self.status_msg.is_some() && !self.status_is_err {
                 let gen_id = self.status_gen;
                 cx.spawn(async move |view, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(4))
+                        .await;
                     let _ = view.update(cx, |this, cx| {
                         if this.status_gen == gen_id {
                             this.status_msg = None;
@@ -980,4 +1088,3 @@ fn sort_hud_procs(procs: &mut [ProcessEntry]) {
             .then_with(|| b.ram_bytes.cmp(&a.ram_bytes))
     });
 }
-

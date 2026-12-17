@@ -17,6 +17,7 @@ import {
   Zap,
 } from "lucide-react";
 import { SpotlightCard } from "@/components/SpotlightCard";
+import { useViewDensity } from "@/components/ViewDensityProvider";
 import { BorderBeam } from "@/components/shaders/BorderBeam";
 import { DitherMatrixField } from "@/components/shaders/DitherMatrixField";
 
@@ -44,13 +45,13 @@ const NODE_SPECS: Record<NodeId, NodeSpec> = {
     rgb: "56, 189, 248",
     fx: 0.5,
     fy: 0.16,
-    primitive: "Global\\OmniMeter.Service.v1 (4,096 flows) · \\\\.\\pipe\\OmniMeter.Control.v1",
-    guarantee: "Separates external WAN traffic from LAN/SMB; cleanly falls back to IP Helper if uninstalled.",
+    primitive: "Global\\OmniMeter.Service.v4.S<sid> (4,096 flows) · \\\\.\\pipe\\OmniMeter.Control.v1",
+    guarantee: "SID-isolated shared tables track WAN vs. LAN traffic cleanly with per-user access control.",
   },
   agent: {
     id: "agent",
     title: "omnimeter.exe",
-    badge: "ALWAYS-ON AGENT · ~18 MB RAM · 1 HZ",
+    badge: "ALWAYS-ON AGENT · ~23 MB PRIVATE · 1 HZ",
     accent: "#f87171",
     rgb: "248, 113, 113",
     fx: 0.5,
@@ -66,19 +67,19 @@ const NODE_SPECS: Record<NodeId, NodeSpec> = {
     rgb: "251, 191, 36",
     fx: 0.24,
     fy: 0.84,
-    primitive: "Local\\OmniMeter.Bus.v9 (3,600-sample POD Ring Buffer)",
+    primitive: "Local\\OmniMeter.Bus.v14 (3,600-sample POD Ring Buffer)",
     guarantee: "Generation + monotonic head dirty-check lets Studio render up to 120 FPS with zero redundant copies.",
   },
   db: {
     id: "db",
-    title: "telemetry.db (SQLite TSDB v2)",
+    title: "telemetry.db (SQLite TSDB v5)",
     badge: "LOCAL TIME-SERIES STORE · WAL MODE",
     accent: "#34d399",
     rgb: "52, 211, 153",
     fx: 0.76,
     fy: 0.84,
-    primitive: "16 Tables inside %LOCALAPPDATA% · Batched Non-Blocking Writer",
-    guarantee: "DST-safe minute/hourly rollups, crash-safe WAL journal, automated backups & CSV/JSON exports.",
+    primitive: "21 Tables inside custom DB folder or %LOCALAPPDATA% · WAL Writer",
+    guarantee: "DST-safe rollups, Windows SRUM baseline, encrypted .ombak backups (AES-256-GCM/DPAPI) & formula-safe exports.",
   },
 };
 
@@ -91,13 +92,13 @@ const FLOW_MODES: {
   {
     id: "steady",
     label: "1 Hz Shared Ring",
-    summary: "Agent publishes CPU/GPU/Net/Battery frames lock-free into Local\\OmniMeter.Bus.v9 for Pill & Studio.",
+    summary: "Agent publishes CPU/GPU/Net/Battery frames via seqlock into Local\\OmniMeter.Bus.v14 for Pill & Studio.",
     focusNode: "agent",
   },
   {
     id: "trim",
-    label: "Standby Trim RPC",
-    summary: "Control request travels over \\\\.\\pipe\\OmniMeter.Control.v1 to flush cached standby pages safely.",
+    label: "Working-Set Trim RPC",
+    summary: "Control request travels over \\\\.\\pipe\\OmniMeter.Control.v1 to trim idle process working sets safely.",
     focusNode: "service",
   },
   {
@@ -127,8 +128,8 @@ const ARCH_CARDS = [
     icon: Zap,
     accent: "#fbbf24",
     tag: "SEQLOCK SHM",
-    title: "Lock-Free 3,600-Sample Ring Bus",
-    body: "Local\\OmniMeter.Bus.v9 uses pure #[repr(C)] POD fields, seqlock crash recovery, and generation dirty-checks so 120 FPS readers never re-copy stale ticks.",
+    title: "Seqlock 3,600-Sample Ring Bus",
+    body: "Local\\OmniMeter.Bus.v14 uses pure #[repr(C)] POD fields, writer-serialized seqlock crash recovery, and generation dirty-checks so 120 FPS readers never re-copy stale ticks.",
   },
   {
     icon: Laptop,
@@ -147,9 +148,9 @@ const ARCH_CARDS = [
   {
     icon: Database,
     accent: "#34d399",
-    tag: "SQLITE TSDB",
-    title: "16-Table Local Time-Series Store",
-    body: "DST-safe minute & hourly rollups, crash-safe journal replay, scheduled SQLite backups, and automated CSV/JSON exports stay completely inside %LOCALAPPDATA%.",
+    tag: "SQLITE TSDB v5",
+    title: "21-Table Local Time-Series Store",
+    body: "DST-safe minute & hourly rollups, crash-safe journal replay, Windows SRUM & battery wear history, AES-256-GCM / DPAPI encrypted .ombak backups, and formula-safe exports.",
   },
   {
     icon: Radio,
@@ -169,12 +170,13 @@ const ARCH_CARDS = [
     icon: Lock,
     accent: "#38bdf8",
     tag: "PRIVACY FIRST",
-    title: "No Telemetry Cloud. Ever.",
-    body: "Zero tracking servers. Even website & IDE workspace context tracking runs a 100% local parser you can flip off for exe-only recording.",
+    title: "Privacy First & Instant Pause",
+    body: "Zero cloud servers. Toggle Global Privacy Pause anytime, set per-app exclusions, redact InPrivate browser titles automatically, and encrypt backups locally.",
   },
 ];
 
 export function AsciiArchitecture() {
+  const { isSimple } = useViewDensity();
   const [selectedNode, setSelectedNode] = useState<NodeId>("agent");
   const [flowMode, setFlowMode] = useState<FlowRegime>("steady");
 
@@ -210,10 +212,20 @@ export function AsciiArchitecture() {
               Built Like a Flight Recorder, Not an Electron Tab
             </h2>
             <p className="max-w-2xl text-sm text-[#98a0ad] sm:text-base">
-              Lock-free shared memory bus (
-              <code className="font-mono text-white">Local\OmniMeter.Bus.v9</code>) decouples
-              collection from rendering so the desktop pill keeps ticking smoothly at 1 Hz even when
-              Studio is closed.
+              {isSimple ? (
+                <>
+                  A tiny background collector keeps the taskbar meter, gaming overlay, and history
+                  database running independently — so closing the main dashboard drops GPU overhead
+                  to near zero without losing a second of data.
+                </>
+              ) : (
+                <>
+                  Seqlock shared memory bus (
+                  <code className="font-mono text-white">Local\OmniMeter.Bus.v14</code>) decouples
+                  collection from rendering so the desktop pill keeps ticking smoothly at 1 Hz even
+                  when Studio is closed.
+                </>
+              )}
             </p>
           </div>
           <div className="font-mono text-[11px] text-[#98a0ad]">
@@ -295,7 +307,7 @@ export function AsciiArchitecture() {
                   </span>
                 </div>
                 <p className="mt-1.5 font-mono text-[11px] text-[#98a0ad]">
-                  Kernel ETW L4 Internet Attribution (4,096 flows) + Working-Set / Standby Trim
+                  Kernel ETW L4 Internet Attribution (4,096 flows) + Working-Set Trim (EmptyWorkingSet)
                 </p>
               </button>
             </div>
@@ -373,7 +385,7 @@ export function AsciiArchitecture() {
                         {NODE_SPECS.agent.title}
                       </span>
                       <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9.5px] text-[#cbd5e1]">
-                        ~18 MB RAM
+                        ~23 MB Private
                       </span>
                     </div>
                     <span className="rounded-full border border-[#f87171]/35 bg-[#f87171]/12 px-2 py-0.5 font-mono text-[9.5px] text-[#fca5a5]">
@@ -473,7 +485,7 @@ export function AsciiArchitecture() {
                       : "border-white/10 bg-[#0a0b0f]/95 text-[#98a0ad]"
                   }`}
                 >
-                  Local\OmniMeter.Bus.v9 (Lock-Free Ring)
+                  {isSimple ? "Live Memory Feed (Zero Lag)" : "Local\\OmniMeter.Bus.v14 (Seqlock Ring)"}
                 </span>
                 <span
                   className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${
@@ -610,7 +622,7 @@ export function AsciiArchitecture() {
                   </span>
                 </div>
                 <p className="mt-1.5 font-mono text-[11px] text-[#98a0ad]">
-                  16 Tables · DST Rollups · Backups · CSV / JSON Export
+                  21 Tables (v5) · DST Rollups · Encrypted .ombak · Formula-Safe Export
                 </p>
               </button>
             </div>

@@ -10,13 +10,22 @@ use omnimeter_core::config::Connection;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
+use windows::core::Interface;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GetBestInterfaceEx, GetIfEntry2, GAA_FLAG_INCLUDE_GATEWAYS,
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
 };
+use windows::Win32::Networking::NetworkListManager::{
+    INetworkConnectionCost, INetworkCostManager, INetworkListManager, NetworkListManager,
+    NLM_CONNECTION_COST_APPROACHINGDATALIMIT, NLM_CONNECTION_COST_FIXED,
+    NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING, NLM_CONNECTION_COST_VARIABLE,
+};
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -68,12 +77,84 @@ fn looks_virtual(desc: &str) -> bool {
     .any(|k| d.contains(k))
 }
 
+/// Pure helper checking whether a `NLM_CONNECTION_COST` bitmask indicates a metered network.
+pub fn is_cost_metered(cost: u32) -> bool {
+    let metered_bits = (NLM_CONNECTION_COST_FIXED.0
+        | NLM_CONNECTION_COST_VARIABLE.0
+        | NLM_CONNECTION_COST_OVERDATALIMIT.0
+        | NLM_CONNECTION_COST_ROAMING.0
+        | NLM_CONNECTION_COST_APPROACHINGDATALIMIT.0) as u32;
+    (cost & metered_bits) != 0
+}
+
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Queries Windows `INetworkListManager` / `INetworkCostManager` to detect if the active
+/// internet connection is marked Metered by Windows or is over/approaching its carrier data plan.
+pub fn is_connection_metered() -> bool {
+    let _com = ComGuard::init();
+    let Ok(mgr) = (unsafe {
+        CoCreateInstance::<_, INetworkListManager>(&NetworkListManager, None, CLSCTX_ALL)
+    }) else {
+        return false;
+    };
+    if let Ok(cost_mgr) = mgr.cast::<INetworkCostManager>() {
+        let mut cost = 0u32;
+        if unsafe { cost_mgr.GetCost(&mut cost, std::ptr::null()) }.is_ok() && is_cost_metered(cost)
+        {
+            return true;
+        }
+    }
+    let Ok(conns) = (unsafe { mgr.GetNetworkConnections() }) else {
+        return false;
+    };
+    loop {
+        let mut batch = [None];
+        let mut fetched = 0u32;
+        if unsafe { conns.Next(&mut batch, Some(&mut fetched)) }.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(conn) = batch[0].take() else { break };
+        if unsafe { conn.IsConnectedToInternet() }.is_ok_and(|v| v.as_bool()) {
+            if let Ok(cost_iface) = conn.cast::<INetworkConnectionCost>() {
+                if let Ok(cost) = unsafe { cost_iface.GetCost() } {
+                    if is_cost_metered(cost) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Filters NDIS unknown/unconnected sentinel link speeds (such as `u64::MAX`) and inactive links.
 pub fn normalized_link_speed(up: bool, rx_bps: u64, tx_bps: u64) -> u64 {
     if !up {
         return 0;
     }
-    let valid = |bps: u64| if bps > 0 && bps < 1_000_000_000_000_000 { bps } else { 0 };
+    let valid = |bps: u64| {
+        if bps > 0 && bps < 1_000_000_000_000_000 {
+            bps
+        } else {
+            0
+        }
+    };
     valid(rx_bps).max(valid(tx_bps))
 }
 
@@ -221,7 +302,8 @@ fn best_ipv4_interface() -> Option<u32> {
     };
     addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
     let mut index = 0u32;
-    let r = unsafe { GetBestInterfaceEx(&addr as *const SOCKADDR_IN as *const SOCKADDR, &mut index) };
+    let r =
+        unsafe { GetBestInterfaceEx(&addr as *const SOCKADDR_IN as *const SOCKADDR, &mut index) };
     (r == NO_ERROR.0).then_some(index)
 }
 
@@ -232,10 +314,12 @@ fn best_ipv6_interface() -> Option<u32> {
     };
     // 2606:4700:4700::1111 (Cloudflare public IPv6 DNS)
     addr.sin6_addr.u.Byte = [
-        0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11,
+        0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
+        0x11,
     ];
     let mut index = 0u32;
-    let r = unsafe { GetBestInterfaceEx(&addr as *const SOCKADDR_IN6 as *const SOCKADDR, &mut index) };
+    let r =
+        unsafe { GetBestInterfaceEx(&addr as *const SOCKADDR_IN6 as *const SOCKADDR, &mut index) };
     (r == NO_ERROR.0).then_some(index)
 }
 
@@ -290,6 +374,14 @@ impl NetSampler {
         &self.active
     }
 
+    pub fn vpn_tunnel_luids(&self) -> Vec<u64> {
+        self.adapters
+            .iter()
+            .filter(|a| a.up && a.kind == AdapterKind::VpnTunnel)
+            .map(|a| a.luid)
+            .collect()
+    }
+
     pub fn force_refresh(&mut self) {
         self.refreshed = None;
     }
@@ -308,10 +400,12 @@ impl NetSampler {
                 // Exclude Virtual & VpnTunnel adapters so encrypted tunnel traffic isn't double-counted with the underlying NIC.
                 self.adapters
                     .iter()
-                    .filter(|a| a.up && !matches!(a.kind, AdapterKind::Virtual | AdapterKind::VpnTunnel))
+                    .filter(|a| {
+                        a.up && !matches!(a.kind, AdapterKind::Virtual | AdapterKind::VpnTunnel)
+                    })
                     .map(|a| a.luid)
                     .collect()
-            },
+            }
             Connection::Adapter { id, .. } => self
                 .adapters
                 .iter()
@@ -340,7 +434,10 @@ impl NetSampler {
         let busiest = |physical_only: bool| {
             self.adapters
                 .iter()
-                .filter(|a| a.up && (!physical_only || matches!(a.kind, AdapterKind::Ethernet | AdapterKind::WiFi)))
+                .filter(|a| {
+                    a.up && (!physical_only
+                        || matches!(a.kind, AdapterKind::Ethernet | AdapterKind::WiFi))
+                })
                 .filter_map(|a| counters(a.luid).map(|(r, t)| (a.luid, r + t)))
                 .max_by_key(|(_, total)| *total)
                 .map(|(l, _)| l)
@@ -359,7 +456,10 @@ impl NetSampler {
         let mut reading = NetReading::default();
         let mut observed = 0;
         for &luid in &self.active {
-            let Some((r, t)) = counters(luid) else { self.prev.remove(&luid); continue };
+            let Some((r, t)) = counters(luid) else {
+                self.prev.remove(&luid);
+                continue;
+            };
             if let Some(&(pr, pt, prev_at)) = self.prev.get(&luid) {
                 let adapter_dt = now.duration_since(prev_at).as_secs_f64();
                 if adapter_dt < 0.05 {
@@ -423,7 +523,8 @@ mod live_counter_tests {
             ..Default::default()
         };
         legacy_dns.sin6_addr.u.Byte = [
-            0xfe, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0xfe, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01,
         ];
         assert_eq!(
             sockaddr_ip(&legacy_dns as *const SOCKADDR_IN6 as *const SOCKADDR, false),
@@ -435,7 +536,8 @@ mod live_counter_tests {
             ..Default::default()
         };
         real_v6.sin6_addr.u.Byte = [
-            0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11,
+            0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x11, 0x11,
         ];
         assert_eq!(
             sockaddr_ip(&real_v6 as *const SOCKADDR_IN6 as *const SOCKADDR, false),
@@ -445,10 +547,19 @@ mod live_counter_tests {
 
     #[test]
     fn filters_ndis_sentinel_link_speeds() {
-        assert_eq!(normalized_link_speed(false, 1_000_000_000, 1_000_000_000), 0);
+        assert_eq!(
+            normalized_link_speed(false, 1_000_000_000, 1_000_000_000),
+            0
+        );
         assert_eq!(normalized_link_speed(true, u64::MAX, u64::MAX), 0);
-        assert_eq!(normalized_link_speed(true, 866_000_000, u64::MAX), 866_000_000);
-        assert_eq!(normalized_link_speed(true, 425_000_000, 425_000_000), 425_000_000);
+        assert_eq!(
+            normalized_link_speed(true, 866_000_000, u64::MAX),
+            866_000_000
+        );
+        assert_eq!(
+            normalized_link_speed(true, 425_000_000, 425_000_000),
+            425_000_000
+        );
     }
 
     #[test]
@@ -463,6 +574,27 @@ mod live_counter_tests {
 
         sampler.reset_baselines();
         assert!(sampler.prev.is_empty());
+    }
+
+    #[test]
+    fn cost_bitmask_detects_metered_connections() {
+        use windows::Win32::Networking::NetworkListManager::{
+            NLM_CONNECTION_COST_APPROACHINGDATALIMIT, NLM_CONNECTION_COST_FIXED,
+            NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING,
+            NLM_CONNECTION_COST_UNKNOWN, NLM_CONNECTION_COST_UNRESTRICTED,
+            NLM_CONNECTION_COST_VARIABLE,
+        };
+        assert!(!is_cost_metered(NLM_CONNECTION_COST_UNKNOWN.0 as u32));
+        assert!(!is_cost_metered(NLM_CONNECTION_COST_UNRESTRICTED.0 as u32));
+        assert!(is_cost_metered(NLM_CONNECTION_COST_FIXED.0 as u32));
+        assert!(is_cost_metered(NLM_CONNECTION_COST_VARIABLE.0 as u32));
+        assert!(is_cost_metered(
+            (NLM_CONNECTION_COST_UNRESTRICTED.0 | NLM_CONNECTION_COST_ROAMING.0) as u32
+        ));
+        assert!(is_cost_metered(NLM_CONNECTION_COST_OVERDATALIMIT.0 as u32));
+        assert!(is_cost_metered(
+            NLM_CONNECTION_COST_APPROACHINGDATALIMIT.0 as u32
+        ));
     }
 
     #[test]

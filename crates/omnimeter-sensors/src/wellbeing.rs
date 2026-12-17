@@ -4,6 +4,7 @@
 use omnimeter_core::{config, sys};
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -13,20 +14,26 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionEnumerator,
-    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSClientProtocolType, WTSFreeMemory, WTSQuerySessionInformationW, WTS_CURRENT_SERVER_HANDLE,
+    WTS_CURRENT_SESSION,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    IsZoomed, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_MINIMIZE, WS_CAPTION, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, IsZoomed, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SM_REMOTESESSION, SW_MINIMIZE,
+    WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -41,6 +48,8 @@ pub struct ForegroundSample {
     pub is_fullscreen: bool,
     pub media_playing: bool,
     pub is_shell_idle: bool,
+    pub virtual_desktop: u8,
+    pub is_remote_session: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,12 +64,15 @@ pub struct DesktopWindowSample {
     pub is_minimized: bool,
     pub is_visible_split: bool,
     pub has_active_audio: bool,
+    pub virtual_desktop: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopActivitySnapshot {
     pub foreground: ForegroundSample,
     pub windows: Vec<DesktopWindowSample>,
+    pub active_virtual_desktop: u8,
+    pub is_remote_session: bool,
 }
 
 fn process_image_path(pid: u32) -> Option<String> {
@@ -107,7 +119,11 @@ fn unwrap_uwp_child_pid(frame_hwnd: HWND, host_pid: u32) -> Option<u32> {
         found_pid: None,
     };
     unsafe {
-        let _ = EnumChildWindows(frame_hwnd, Some(cb), LPARAM(&mut state as *mut Search as isize));
+        let _ = EnumChildWindows(
+            frame_hwnd,
+            Some(cb),
+            LPARAM(&mut state as *mut Search as isize),
+        );
     }
     state.found_pid
 }
@@ -196,7 +212,9 @@ fn strip_leading_badge(mut s: &str) -> &str {
                     let inside = rest[..idx].trim();
                     if !inside.is_empty()
                         && inside.len() <= 6
-                        && inside.chars().all(|c| c.is_ascii_digit() || c == '+' || c == '*')
+                        && inside
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == '+' || c == '*')
                     {
                         s = rest[idx + 1..].trim_start();
                     }
@@ -294,7 +312,10 @@ fn match_known_site(title: &str) -> Option<&'static str> {
         (&["grok"], "Grok"),
         (&["notebooklm"], "NotebookLM"),
         (&["hugging face", "huggingface"], "Hugging Face"),
-        (&["v0.app", "v0 by vercel", "build full-stack web apps"], "v0.app"),
+        (
+            &["v0.app", "v0 by vercel", "build full-stack web apps"],
+            "v0.app",
+        ),
         (&["bolt.new"], "Bolt.new"),
         (&["lovable"], "Lovable"),
         (&["vercel"], "Vercel"),
@@ -316,7 +337,10 @@ fn match_known_site(title: &str) -> Option<&'static str> {
         (&["slack"], "Slack"),
         (&["telegram"], "Telegram"),
         (&["gmail", "mail.google.com"], "Gmail"),
-        (&["outlook", "outlook.live.com", "outlook.office"], "Outlook"),
+        (
+            &["outlook", "outlook.live.com", "outlook.office"],
+            "Outlook",
+        ),
     ];
     for (needles, canonical) in SITES {
         if needles.iter().any(|n| low.contains(n)) {
@@ -351,15 +375,17 @@ fn match_known_site(title: &str) -> Option<&'static str> {
 
 fn extract_domain_token(s: &str) -> Option<String> {
     const VALID_TLDS: &[&str] = &[
-        "com", "org", "net", "io", "dev", "app", "ai", "co", "tv", "pm", "me", "gg", "rs",
-        "to", "cc", "sh", "so", "ly", "ch", "fm", "uk", "in", "de", "jp", "fr", "ca", "au",
-        "us", "edu", "gov", "xyz", "site", "online", "live", "pro", "tech", "wiki", "club",
-        "zone", "lol", "fun", "moe", "sx", "vc", "watch", "stream", "anime", "video", "music",
-        "cloud", "space", "store", "shop", "news", "blog", "page", "work", "systems", "studio",
-        "design", "bz", "gs", "ms", "la", "ws", "ag", "ac", "nu", "is", "it", "es", "nl", "pl",
-        "br", "kr", "cn", "tw", "hk", "sg", "id", "my", "ph", "th", "vn", "eu", "info",
+        "com", "org", "net", "io", "dev", "app", "ai", "co", "tv", "pm", "me", "gg", "rs", "to",
+        "cc", "sh", "so", "ly", "ch", "fm", "uk", "in", "de", "jp", "fr", "ca", "au", "us", "edu",
+        "gov", "xyz", "site", "online", "live", "pro", "tech", "wiki", "club", "zone", "lol",
+        "fun", "moe", "sx", "vc", "watch", "stream", "anime", "video", "music", "cloud", "space",
+        "store", "shop", "news", "blog", "page", "work", "systems", "studio", "design", "bz", "gs",
+        "ms", "la", "ws", "ag", "ac", "nu", "is", "it", "es", "nl", "pl", "br", "kr", "cn", "tw",
+        "hk", "sg", "id", "my", "ph", "th", "vn", "eu", "info",
     ];
-    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, '/' | '|' | '(' | ')' | '[' | ']' | ':' | ',')) {
+    for tok in s.split(|c: char| {
+        c.is_whitespace() || matches!(c, '/' | '|' | '(' | ')' | '[' | ']' | ':' | ',')
+    }) {
         let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
         if clean.len() >= 4
             && clean.len() <= 40
@@ -371,7 +397,12 @@ fn extract_domain_token(s: &str) -> Option<String> {
             if let Some((_, tld)) = clean.rsplit_once('.') {
                 let tld_low = tld.to_ascii_lowercase();
                 if VALID_TLDS.contains(&tld_low.as_str()) {
-                    return Some(clean.strip_prefix("www.").unwrap_or(clean).to_ascii_lowercase());
+                    return Some(
+                        clean
+                            .strip_prefix("www.")
+                            .unwrap_or(clean)
+                            .to_ascii_lowercase(),
+                    );
                 }
             }
         }
@@ -379,8 +410,33 @@ fn extract_domain_token(s: &str) -> Option<String> {
     None
 }
 
+/// Returns true when the browser title indicates InPrivate, Incognito, or Private Browsing.
+pub fn is_private_browser_title(raw_title: &str) -> bool {
+    let low = raw_title.to_ascii_lowercase();
+    low.contains(" - inprivate")
+        || low.contains(" - incognito")
+        || low.contains("(incognito)")
+        || low.contains(" - private browsing")
+        || low.contains(" — private browsing")
+        || low.contains("new inprivate tab")
+        || low.contains("new incognito tab")
+        || low.contains("new private tab")
+        || low.ends_with("inprivate")
+        || low.ends_with("incognito")
+}
+
 /// Extracts a concise website, workspace, or window context from an application's title bar.
 pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) -> String {
+    extract_window_context_with_opts(app_key, app_name, raw_title, true, false)
+}
+
+pub fn extract_window_context_with_opts(
+    app_key: &str,
+    app_name: &str,
+    raw_title: &str,
+    suppress_private_browsing: bool,
+    domain_only_browser: bool,
+) -> String {
     let exe = app_key
         .rsplit(['\\', '/'])
         .next()
@@ -392,6 +448,9 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
     }
 
     if is_browser_exe(&exe) {
+        if suppress_private_browsing && is_private_browser_title(title) {
+            return String::new();
+        }
         let mut core = title;
         for suffix in [
             " - Google Chrome",
@@ -413,15 +472,27 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
         }
         if matches!(
             core.to_ascii_lowercase().as_str(),
-            "new tab" | "new incognito tab" | "new inprivate tab" | "new private tab" | "start page"
+            "new tab"
+                | "new incognito tab"
+                | "new inprivate tab"
+                | "new private tab"
+                | "start page"
         ) {
-            return "New Tab".into();
+            return if domain_only_browser {
+                String::new()
+            } else {
+                "New Tab".into()
+            };
         }
         if matches!(
             core.to_ascii_lowercase().as_str(),
             "settings" | "extensions" | "downloads" | "history" | "bookmarks" | "flags"
         ) {
-            return "Browser Settings".into();
+            return if domain_only_browser {
+                String::new()
+            } else {
+                "Browser Settings".into()
+            };
         }
         if let Some(site) = match_known_site(core) {
             return config::canonical_context_name(site);
@@ -429,10 +500,14 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
         if let Some(dom) = extract_domain_token(core) {
             return config::canonical_context_name(&dom);
         }
+        if domain_only_browser {
+            return String::new();
+        }
         for sep in [" | ", " · ", " — ", " - "] {
             if let Some((_, right)) = core.rsplit_once(sep) {
                 let candidate = right.trim();
-                if (2..=30).contains(&candidate.len()) && candidate.split_whitespace().count() <= 4 {
+                if (2..=30).contains(&candidate.len()) && candidate.split_whitespace().count() <= 4
+                {
                     return config::canonical_context_name(&truncate_clean(candidate, 30));
                 }
             }
@@ -447,15 +522,20 @@ pub fn extract_window_context(app_key: &str, app_name: &str, raw_title: &str) ->
                 return truncate_clean(trimmed, 32);
             }
         }
-        let parts: Vec<&str> = title
-            .split(['-', '—'])
-            .filter(|_| false)
-            .collect();
+        let parts: Vec<&str> = title.split(['-', '—']).filter(|_| false).collect();
         let _ = parts;
         let segs: Vec<&str> = if title.contains(" - ") {
-            title.split(" - ").map(str::trim).filter(|p| !p.is_empty()).collect()
+            title
+                .split(" - ")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect()
         } else {
-            title.split(" — ").map(str::trim).filter(|p| !p.is_empty()).collect()
+            title
+                .split(" — ")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect()
         };
         if segs.len() >= 3 {
             return truncate_clean(segs[segs.len() - 2], 32);
@@ -522,7 +602,45 @@ fn ensure_com_init() {
     });
 }
 
-/// Returns PIDs currently producing audible sound via WASAPI per-session enumeration.
+unsafe fn collect_device_audio_pids(dev: &IMMDevice, out: &mut HashSet<u32>) {
+    let Ok(mgr): Result<IAudioSessionManager2, _> = dev.Activate(CLSCTX_ALL, None) else {
+        return;
+    };
+    let Ok(sessions): Result<IAudioSessionEnumerator, _> = mgr.GetSessionEnumerator() else {
+        return;
+    };
+    let Ok(count) = sessions.GetCount() else {
+        return;
+    };
+    for i in 0..count {
+        let Ok(ctrl) = sessions.GetSession(i) else {
+            continue;
+        };
+        let Ok(state) = ctrl.GetState() else {
+            continue;
+        };
+        if state != AudioSessionStateActive {
+            continue;
+        }
+        let audible = ctrl
+            .cast::<IAudioMeterInformation>()
+            .ok()
+            .and_then(|m| m.GetPeakValue().ok())
+            .is_none_or(|peak| peak > 0.001);
+        if !audible {
+            continue;
+        }
+        if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+            if let Ok(pid) = ctrl2.GetProcessId() {
+                if pid > 4 {
+                    out.insert(pid);
+                }
+            }
+        }
+    }
+}
+
+/// Returns PIDs currently producing audible sound across all active WASAPI render endpoints (headphones, HDMI, Bluetooth, DACs).
 pub fn active_audio_pids() -> HashSet<u32> {
     let mut out = HashSet::new();
     ensure_com_init();
@@ -532,43 +650,18 @@ pub fn active_audio_pids() -> HashSet<u32> {
         else {
             return out;
         };
-        let Ok(dev) = enum_dev.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return out;
-        };
-        let Ok(mgr): Result<IAudioSessionManager2, _> = dev.Activate(CLSCTX_ALL, None) else {
-            return out;
-        };
-        let Ok(sessions): Result<IAudioSessionEnumerator, _> = mgr.GetSessionEnumerator() else {
-            return out;
-        };
-        let Ok(count) = sessions.GetCount() else {
-            return out;
-        };
-        for i in 0..count {
-            let Ok(ctrl) = sessions.GetSession(i) else {
-                continue;
-            };
-            let Ok(state) = ctrl.GetState() else {
-                continue;
-            };
-            if state != AudioSessionStateActive {
-                continue;
-            }
-            let audible = ctrl
-                .cast::<IAudioMeterInformation>()
-                .ok()
-                .and_then(|m| m.GetPeakValue().ok())
-                .is_none_or(|peak| peak > 0.001);
-            if !audible {
-                continue;
-            }
-            if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
-                if let Ok(pid) = ctrl2.GetProcessId() {
-                    if pid > 4 {
-                        out.insert(pid);
+        if let Ok(col) = enum_dev.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            if let Ok(n) = col.GetCount() {
+                for idx in 0..n {
+                    if let Ok(dev) = col.Item(idx) {
+                        collect_device_audio_pids(&dev, &mut out);
                     }
                 }
+                return out;
             }
+        }
+        if let Ok(dev) = enum_dev.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+            collect_device_audio_pids(&dev, &mut out);
         }
     }
     out
@@ -582,6 +675,21 @@ pub fn is_audio_output_active() -> bool {
         else {
             return false;
         };
+        if let Ok(col) = enum_dev.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            if let Ok(n) = col.GetCount() {
+                for idx in 0..n {
+                    if let Ok(dev) = col.Item(idx) {
+                        if let Ok(meter) = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+                        {
+                            if meter.GetPeakValue().is_ok_and(|peak| peak > 0.002) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
         let Ok(dev) = enum_dev.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
             return false;
         };
@@ -631,7 +739,7 @@ fn is_shell_class(class_name: &str) -> bool {
     )
 }
 
-fn is_cloaked_window(hwnd: HWND) -> bool {
+fn window_cloaked_flags(hwnd: HWND) -> u32 {
     unsafe {
         let mut cloaked: u32 = 0;
         let hr = DwmGetWindowAttribute(
@@ -640,8 +748,75 @@ fn is_cloaked_window(hwnd: HWND) -> bool {
             (&mut cloaked as *mut u32).cast(),
             std::mem::size_of::<u32>() as u32,
         );
-        hr.is_ok() && cloaked != 0
+        if hr.is_ok() {
+            cloaked
+        } else {
+            0
+        }
     }
+}
+
+pub(crate) fn protocol_type_is_remote(proto: u16) -> bool {
+    // WTSClientProtocolType: 0 = console, 1 = legacy ICA, 2 = RDP.
+    proto == 2
+}
+
+/// Returns `true` when the active session is a Remote Desktop (RDP) session.
+pub fn is_remote_desktop_session() -> bool {
+    unsafe {
+        if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+            return true;
+        }
+        let mut ptr: PWSTR = PWSTR::null();
+        let mut bytes: u32 = 0;
+        let ok = WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSClientProtocolType,
+            &mut ptr,
+            &mut bytes,
+        );
+        if ok.is_ok() && !ptr.0.is_null() {
+            let remote = bytes >= 2 && protocol_type_is_remote(*ptr.0);
+            WTSFreeMemory(ptr.0.cast());
+            return remote;
+        }
+        false
+    }
+}
+
+static VIRTUAL_DESKTOP_IDS: OnceLock<Mutex<Vec<u128>>> = OnceLock::new();
+
+pub(crate) fn register_desktop_guid(raw: u128) -> u8 {
+    if raw == 0 {
+        return 0;
+    }
+    let lock = VIRTUAL_DESKTOP_IDS.get_or_init(|| Mutex::new(Vec::new()));
+    let Ok(mut ids) = lock.lock() else {
+        return 0;
+    };
+    if let Some(pos) = ids.iter().position(|&id| id == raw) {
+        return (pos + 1).min(255) as u8;
+    }
+    if ids.len() >= 255 {
+        return 255;
+    }
+    ids.push(raw);
+    ids.len() as u8
+}
+
+fn window_desktop_info(vdm: Option<&IVirtualDesktopManager>, hwnd: HWND) -> (bool, u8) {
+    let Some(mgr) = vdm else {
+        return (true, 0);
+    };
+    let on_current = unsafe { mgr.IsWindowOnCurrentVirtualDesktop(hwnd) }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let vd_idx = unsafe { mgr.GetWindowDesktopId(hwnd) }
+        .ok()
+        .map(|g| register_desktop_guid(g.to_u128()))
+        .unwrap_or(0);
+    (on_current, vd_idx)
 }
 
 fn rect_area(r: RECT) -> i64 {
@@ -679,7 +854,10 @@ fn mostly_occluded(target: RECT, above: &[RECT]) -> bool {
         let px = target.left + (w * (2 * gx + 1)) / 16;
         for gy in 0..8 {
             let py = target.top + (h * (2 * gy + 1)) / 16;
-            if above.iter().any(|r| px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
+            if above
+                .iter()
+                .any(|r| px >= r.left && px < r.right && py >= r.top && py < r.bottom)
+            {
                 covered += 1;
             }
         }
@@ -696,13 +874,33 @@ pub fn sample_desktop_snapshot(
     check_media: bool,
     filter_os_overlays: bool,
 ) -> DesktopActivitySnapshot {
+    sample_desktop_snapshot_with_opts(
+        track_window_context,
+        check_media,
+        filter_os_overlays,
+        true,
+        false,
+    )
+}
+
+pub fn sample_desktop_snapshot_with_opts(
+    track_window_context: bool,
+    check_media: bool,
+    filter_os_overlays: bool,
+    suppress_private_browsing: bool,
+    domain_only_browser: bool,
+) -> DesktopActivitySnapshot {
     let idle_secs = user_idle_secs();
+    let is_remote_session = is_remote_desktop_session();
     let audio_pids = active_audio_pids();
     let audio_app_keys: HashSet<_> = audio_pids
         .iter()
         .filter_map(|&pid| process_image_path(pid))
         .map(|path| sys::canonical_app_key(&path))
         .collect();
+    ensure_com_init();
+    let vdm: Option<IVirtualDesktopManager> =
+        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok();
 
     unsafe {
         let fg = GetForegroundWindow();
@@ -710,6 +908,7 @@ pub fn sample_desktop_snapshot(
             ForegroundSample {
                 idle_secs,
                 is_shell_idle: true,
+                is_remote_session,
                 ..Default::default()
             }
         } else {
@@ -720,21 +919,28 @@ pub fn sample_desktop_snapshot(
             } else {
                 String::new()
             };
+            let (_, fg_vd) = window_desktop_info(vdm.as_ref(), fg);
             if is_shell_class(&cls_name) {
                 ForegroundSample {
                     hwnd_raw: fg.0 as isize,
                     idle_secs,
                     is_shell_idle: true,
+                    virtual_desktop: fg_vd,
+                    is_remote_session,
                     ..Default::default()
                 }
             } else {
                 let (pid, raw_path) = resolve_window_process(fg);
-                if raw_path.is_empty() || (filter_os_overlays && config::is_system_overlay_exe(&raw_path)) {
+                if raw_path.is_empty()
+                    || (filter_os_overlays && config::is_system_overlay_exe(&raw_path))
+                {
                     ForegroundSample {
                         hwnd_raw: fg.0 as isize,
                         pid,
                         idle_secs,
                         is_shell_idle: true,
+                        virtual_desktop: fg_vd,
+                        is_remote_session,
                         ..Default::default()
                     }
                 } else {
@@ -746,7 +952,13 @@ pub fn sample_desktop_snapshot(
                         let tlen = GetWindowTextW(fg, &mut title_buf);
                         if tlen > 0 {
                             let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
-                            extract_window_context(&app_key, &app_name, &title)
+                            extract_window_context_with_opts(
+                                &app_key,
+                                &app_name,
+                                &title,
+                                suppress_private_browsing,
+                                domain_only_browser,
+                            )
                         } else {
                             String::new()
                         }
@@ -767,21 +979,27 @@ pub fn sample_desktop_snapshot(
                         is_fullscreen,
                         media_playing,
                         is_shell_idle: false,
+                        virtual_desktop: fg_vd,
+                        is_remote_session,
                     }
                 }
             }
         };
 
-        struct EnumCtx {
+        struct EnumCtx<'a> {
             fg_hwnd: isize,
             track_ctx: bool,
+            suppress_private: bool,
+            domain_only: bool,
             filter_os: bool,
+            vdm: Option<&'a IVirtualDesktopManager>,
             audio_pids: HashSet<u32>,
             above_rects: Vec<RECT>,
             windows: Vec<DesktopWindowSample>,
+            current_desktop_idx: u8,
         }
         unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
-            let ctx = &mut *(lp.0 as *mut EnumCtx);
+            let ctx = &mut *(lp.0 as *mut EnumCtx<'_>);
             if !IsWindowVisible(hwnd).as_bool() {
                 return true.into();
             }
@@ -789,8 +1007,16 @@ pub fn sample_desktop_snapshot(
             if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
                 return true.into();
             }
-            if is_cloaked_window(hwnd) {
+            let cloaked = window_cloaked_flags(hwnd);
+            if (cloaked & 0b011) != 0 {
                 return true.into();
+            }
+            let (on_current, virtual_desktop) = window_desktop_info(ctx.vdm, hwnd);
+            if cloaked != 0 && (on_current || virtual_desktop == 0) {
+                return true.into();
+            }
+            if on_current && virtual_desktop > 0 && ctx.current_desktop_idx == 0 {
+                ctx.current_desktop_idx = virtual_desktop;
             }
             let mut cls = [0u16; 64];
             let cls_len = GetClassNameW(hwnd, &mut cls);
@@ -820,8 +1046,8 @@ pub fn sample_desktop_snapshot(
             let app_key = sys::canonical_app_key(&raw_path);
             let app_file = sys::dos_device_path(&raw_path).unwrap_or(raw_path);
             let app_name = friendly_app_name(&app_file);
-            let is_foreground = hwnd.0 as isize == ctx.fg_hwnd;
-            let is_visible_split = if is_minimized {
+            let is_foreground = on_current && hwnd.0 as isize == ctx.fg_hwnd;
+            let is_visible_split = if is_minimized || !on_current {
                 false
             } else {
                 let vis = is_foreground || !mostly_occluded(rect, &ctx.above_rects);
@@ -830,7 +1056,13 @@ pub fn sample_desktop_snapshot(
             };
             let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
             let context = if ctx.track_ctx {
-                extract_window_context(&app_key, &app_name, &title)
+                extract_window_context_with_opts(
+                    &app_key,
+                    &app_name,
+                    &title,
+                    ctx.suppress_private,
+                    ctx.domain_only,
+                )
             } else {
                 String::new()
             };
@@ -847,6 +1079,7 @@ pub fn sample_desktop_snapshot(
                 is_minimized,
                 is_visible_split,
                 has_active_audio,
+                virtual_desktop,
             };
             ctx.windows.push(cand);
             true.into()
@@ -855,15 +1088,23 @@ pub fn sample_desktop_snapshot(
         let mut enum_ctx = EnumCtx {
             fg_hwnd: foreground.hwnd_raw,
             track_ctx: track_window_context,
+            suppress_private: suppress_private_browsing,
+            domain_only: domain_only_browser,
             filter_os: filter_os_overlays,
+            vdm: vdm.as_ref(),
             audio_pids,
             above_rects: Vec::with_capacity(16),
             windows: Vec::with_capacity(16),
+            current_desktop_idx: foreground.virtual_desktop,
         };
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut enum_ctx as *mut EnumCtx as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut enum_ctx as *mut EnumCtx<'_> as isize),
+        );
 
         // Browser audio often runs inside a helper utility PID rather than the visible browser window PID.
         // Assign it directly when there is one window, or to the foreground / first visible window of that app if none matched by PID.
+        let active_virtual_desktop = enum_ctx.current_desktop_idx.max(foreground.virtual_desktop);
         let mut windows = enum_ctx.windows;
         let mut has_direct_audio_app: HashSet<String> = HashSet::new();
         for w in &windows {
@@ -880,7 +1121,12 @@ pub fn sample_desktop_snapshot(
                 has_direct_audio_app.insert(w.app_key.clone());
             }
         }
-        DesktopActivitySnapshot { foreground, windows }
+        DesktopActivitySnapshot {
+            foreground,
+            windows,
+            active_virtual_desktop,
+            is_remote_session,
+        }
     }
 }
 
@@ -1009,14 +1255,84 @@ mod tests {
             ),
             "Reading about everything.more…"
         );
+        // Private / Incognito titles must be suppressed before suffix stripping.
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files (x86)\microsoft\edge\application\msedge.exe",
+                "Microsoft Edge",
+                "Bank Login - InPrivate - Microsoft Edge"
+            ),
+            ""
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Google Chrome",
+                "Secret Docs - Google Chrome (Incognito)"
+            ),
+            ""
+        );
+        // Domain-only mode keeps known site/domain tokens while omitting arbitrary article titles.
+        assert_eq!(
+            extract_window_context_with_opts(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Google Chrome",
+                "Private Pull Request · GitHub - Google Chrome",
+                true,
+                true
+            ),
+            "GitHub"
+        );
+        assert_eq!(
+            extract_window_context_with_opts(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Google Chrome",
+                "Arbitrary Page Title Without Domain - Google Chrome",
+                true,
+                true
+            ),
+            ""
+        );
     }
 
     #[test]
     fn occlusion_detects_covered_vs_split_windows() {
-        let left_half = RECT { left: 0, top: 0, right: 960, bottom: 1040 };
-        let right_half = RECT { left: 960, top: 0, right: 1920, bottom: 1040 };
-        let maximized = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let left_half = RECT {
+            left: 0,
+            top: 0,
+            right: 960,
+            bottom: 1040,
+        };
+        let right_half = RECT {
+            left: 960,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let maximized = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
         assert!(!mostly_occluded(right_half, &[left_half]));
         assert!(mostly_occluded(left_half, &[maximized]));
+    }
+
+    #[test]
+    fn rdp_protocol_and_virtual_desktop_registry_work() {
+        assert!(!protocol_type_is_remote(0));
+        assert!(!protocol_type_is_remote(1));
+        assert!(protocol_type_is_remote(2));
+        assert_eq!(register_desktop_guid(0), 0);
+        let first = register_desktop_guid(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let second = register_desktop_guid(0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0001);
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+        assert_eq!(
+            register_desktop_guid(0x1111_2222_3333_4444_5555_6666_7777_8888),
+            first
+        );
     }
 }

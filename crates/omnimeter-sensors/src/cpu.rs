@@ -5,17 +5,19 @@
 //! per-logical-core idle/kernel/user tick deltas and `GetLogicalProcessorInformationEx`
 //! to identify hybrid efficiency classes.
 
+use omnimeter_ipc::shm::{CPU_THROTTLE_POWER_LIMIT, MAX_CORES};
 use std::sync::OnceLock;
 use windows::core::{s, w};
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
 };
 use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
 use windows::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    GetLogicalProcessorInformationEx, RelationProcessorCore,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
 #[repr(C)]
@@ -40,7 +42,8 @@ struct ProcessorPowerInformation {
     current_idle_state: u32,
 }
 
-type NtQuerySystemInfoFn = unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> NTSTATUS;
+type NtQuerySystemInfoFn =
+    unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> NTSTATUS;
 
 fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
     static FN: OnceLock<Option<NtQuerySystemInfoFn>> = OnceLock::new();
@@ -55,8 +58,12 @@ fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
 pub struct CpuReading {
     pub total_pct: f32,
     pub per_core_pct: Vec<f32>,
+    pub per_core_mhz: Vec<f32>,
+    pub per_core_kind: Vec<u8>,
     pub current_mhz: f32,
     pub max_mhz: f32,
+    pub mhz_limit: f32,
+    pub throttle_flags: u32,
     pub p_cores: u32,
     pub e_cores: u32,
 }
@@ -65,6 +72,7 @@ pub struct CpuSampler {
     prev: Vec<SystemProcessorPerformanceInformation>,
     p_cores: u32,
     e_cores: u32,
+    per_core_kind: Vec<u8>,
     perf_query: isize,
     perf_counter: isize,
 }
@@ -86,20 +94,21 @@ impl Drop for CpuSampler {
 }
 
 pub(crate) fn logical_processor_count() -> u32 {
-    use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
     unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
 }
 
 impl CpuSampler {
     pub fn new() -> Self {
-        let (p_cores, e_cores) = detect_core_topology();
+        let count = logical_processor_count().max(1) as usize;
+        let (p_cores, e_cores, per_core_kind) = detect_core_topology(count);
         let mut perf_query = 0isize;
         let mut perf_counter = 0isize;
         unsafe {
             if PdhOpenQueryW(None, 0, &mut perf_query) == 0 {
                 let _ = PdhAddEnglishCounterW(
                     perf_query,
-                    w!(r"\Processor Information(_Total)\% Processor Performance"),
+                    w!(r"\Processor Information(*)\% Processor Performance"),
                     0,
                     &mut perf_counter,
                 );
@@ -110,6 +119,7 @@ impl CpuSampler {
             prev: Vec::new(),
             p_cores,
             e_cores,
+            per_core_kind,
             perf_query,
             perf_counter,
         };
@@ -117,22 +127,61 @@ impl CpuSampler {
         s
     }
 
-    fn effective_perf_pct(&self) -> Option<f32> {
+    fn effective_perf_pcts(&self, logical_count: usize) -> (Option<f32>, Vec<Option<f32>>) {
         if self.perf_query == 0 || self.perf_counter == 0 {
-            return None;
+            return (None, Vec::new());
         }
         unsafe {
             if PdhCollectQueryData(self.perf_query) != 0 {
-                return None;
+                return (None, Vec::new());
             }
-            let mut val = PDH_FMT_COUNTERVALUE::default();
-            if PdhGetFormattedCounterValue(self.perf_counter, PDH_FMT_DOUBLE, None, &mut val) != 0
-                || val.CStatus > 1
-            {
-                return None;
+            let mut buf_sz = 0u32;
+            let mut item_count = 0u32;
+            let _ = PdhGetFormattedCounterArrayW(
+                self.perf_counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_sz,
+                &mut item_count,
+                None,
+            );
+            if buf_sz == 0 || item_count == 0 {
+                return (None, Vec::new());
             }
-            let pct = val.Anonymous.doubleValue as f32;
-            (pct.is_finite() && pct > 1.0 && pct < 1000.0).then_some(pct)
+            let mut raw = vec![0u8; buf_sz as usize];
+            let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            let st = PdhGetFormattedCounterArrayW(
+                self.perf_counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_sz,
+                &mut item_count,
+                Some(items_ptr),
+            );
+            if st != 0 {
+                return (None, Vec::new());
+            }
+            let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
+            let mut total_pct: Option<f32> = None;
+            let mut per_core = vec![None; logical_count.min(MAX_CORES)];
+            for item in items {
+                if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+                    continue;
+                }
+                let pct = item.FmtValue.Anonymous.doubleValue as f32;
+                if !pct.is_finite() || pct <= 1.0 || pct >= 1000.0 {
+                    continue;
+                }
+                let name = item.szName.to_string().unwrap_or_default();
+                if name.eq_ignore_ascii_case("_Total") || name.ends_with(",_Total") {
+                    if total_pct.is_none() {
+                        total_pct = Some(pct);
+                    }
+                } else if let Some(core_idx) = parse_pdh_core_index(&name) {
+                    if core_idx < per_core.len() {
+                        per_core[core_idx] = Some(pct);
+                    }
+                }
+            }
+            (total_pct, per_core)
         }
     }
 
@@ -141,13 +190,18 @@ impl CpuSampler {
         let mut cur = vec![SystemProcessorPerformanceInformation::default(); count];
         let mut ret_len = 0u32;
         let ok = nt_query_system_info().is_some_and(|f| unsafe {
-            let bytes = (cur.len() * std::mem::size_of::<SystemProcessorPerformanceInformation>()) as u32;
+            let bytes =
+                (cur.len() * std::mem::size_of::<SystemProcessorPerformanceInformation>()) as u32;
             f(8, cur.as_mut_ptr() as *mut _, bytes, &mut ret_len).is_ok()
         });
         if !ok {
-            return CpuReading { total_pct: f32::NAN, ..Default::default() };
+            return CpuReading {
+                total_pct: f32::NAN,
+                ..Default::default()
+            };
         }
-        let actual = (ret_len as usize) / std::mem::size_of::<SystemProcessorPerformanceInformation>();
+        let actual =
+            (ret_len as usize) / std::mem::size_of::<SystemProcessorPerformanceInformation>();
         cur.truncate(actual);
 
         let mut per_core = Vec::with_capacity(cur.len());
@@ -178,26 +232,78 @@ impl CpuSampler {
         } else {
             f32::NAN
         };
-        let (mut current_mhz, max_mhz) = query_cpu_clocks(actual.max(1));
-        if let Some(perf_pct) = self.effective_perf_pct() {
+        let core_clocks = query_cpu_clocks(actual.max(1));
+        let mut current_mhz = core_clocks.avg_cur_mhz;
+        let max_mhz = core_clocks.max_mhz;
+        let mhz_limit = core_clocks.min_limit_mhz;
+        let (perf_total_pct, perf_cores) = self.effective_perf_pcts(actual.max(1));
+        if let Some(perf_pct) = perf_total_pct {
             let base = if max_mhz > 0.0 { max_mhz } else { current_mhz };
             if base > 0.0 {
                 current_mhz = base * (perf_pct / 100.0);
             }
         }
 
+        let n_out = per_core.len();
+        let mut per_core_mhz = Vec::with_capacity(n_out);
+        for idx in 0..n_out {
+            let (raw_cur, raw_max) = core_clocks
+                .per_core
+                .get(idx)
+                .copied()
+                .unwrap_or((current_mhz, max_mhz));
+            let base = if raw_max > 0.0 { raw_max } else { max_mhz };
+            let mhz = if let Some(Some(pct)) = perf_cores.get(idx).copied() {
+                if base > 0.0 {
+                    base * (pct / 100.0)
+                } else {
+                    raw_cur
+                }
+            } else if let Some(pct) = perf_total_pct {
+                if base > 0.0 {
+                    base * (pct / 100.0)
+                } else {
+                    raw_cur
+                }
+            } else {
+                raw_cur
+            };
+            per_core_mhz.push(if mhz.is_finite() && mhz > 0.0 {
+                mhz
+            } else {
+                0.0
+            });
+        }
+
+        let mut throttle_flags = 0u32;
+        if max_mhz > 0.0 && mhz_limit > 0.0 && mhz_limit + 50.0 < max_mhz {
+            throttle_flags |= CPU_THROTTLE_POWER_LIMIT;
+        }
+
         CpuReading {
             total_pct,
             per_core_pct: per_core,
+            per_core_mhz,
+            per_core_kind: self.per_core_kind.iter().copied().take(n_out).collect(),
             current_mhz,
             max_mhz,
+            mhz_limit,
+            throttle_flags,
             p_cores: self.p_cores,
             e_cores: self.e_cores,
         }
     }
 }
 
-fn query_cpu_clocks(logical_count: usize) -> (f32, f32) {
+#[derive(Clone, Debug, Default)]
+struct CoreClockSummary {
+    avg_cur_mhz: f32,
+    max_mhz: f32,
+    min_limit_mhz: f32,
+    per_core: Vec<(f32, f32)>,
+}
+
+fn query_cpu_clocks(logical_count: usize) -> CoreClockSummary {
     let mut info = vec![ProcessorPowerInformation::default(); logical_count];
     let bytes = (info.len() * std::mem::size_of::<ProcessorPowerInformation>()) as u32;
     let st = unsafe {
@@ -210,20 +316,48 @@ fn query_cpu_clocks(logical_count: usize) -> (f32, f32) {
         )
     };
     if !st.is_ok() || info.is_empty() {
-        return (0.0, 0.0);
+        return CoreClockSummary::default();
     }
-    let avg_cur = info.iter().map(|i| i.current_mhz as f32).sum::<f32>() / info.len() as f32;
+    let avg_cur_mhz = info.iter().map(|i| i.current_mhz as f32).sum::<f32>() / info.len() as f32;
     let max_mhz = info.iter().map(|i| i.max_mhz).max().unwrap_or(0) as f32;
-    (avg_cur, max_mhz)
+    let min_limit_mhz = info
+        .iter()
+        .filter(|i| i.mhz_limit > 0)
+        .map(|i| i.mhz_limit)
+        .min()
+        .unwrap_or(0) as f32;
+    let mut per_core = vec![(avg_cur_mhz, max_mhz); logical_count];
+    for item in &info {
+        let idx = item.number as usize;
+        if idx < per_core.len() {
+            per_core[idx] = (item.current_mhz as f32, item.max_mhz as f32);
+        }
+    }
+    CoreClockSummary {
+        avg_cur_mhz,
+        max_mhz,
+        min_limit_mhz,
+        per_core,
+    }
 }
 
-fn detect_core_topology() -> (u32, u32) {
+fn parse_pdh_core_index(instance: &str) -> Option<usize> {
+    let trimmed = instance.trim();
+    if let Some((grp_s, idx_s)) = trimmed.split_once(',') {
+        let grp: usize = grp_s.trim().parse().ok()?;
+        let idx: usize = idx_s.trim().parse().ok()?;
+        return grp.checked_mul(64)?.checked_add(idx);
+    }
+    trimmed.parse().ok()
+}
+
+fn detect_core_topology(logical_count: usize) -> (u32, u32, Vec<u8>) {
     let mut len = 0u32;
     unsafe {
         let _ = GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut len);
     }
     if len == 0 {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
     let mut buf = vec![0u8; len as usize];
     let ok = unsafe {
@@ -235,29 +369,51 @@ fn detect_core_topology() -> (u32, u32) {
         .is_ok()
     };
     if !ok {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
-    let mut classes = Vec::new();
+    let mut core_entries: Vec<(u8, u16, usize)> = Vec::new();
     let mut offset = 0usize;
     while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= len as usize {
-        let entry = unsafe { &*(buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
+        let entry = unsafe {
+            &*(buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+        };
         if entry.Size == 0 {
             break;
         }
         unsafe {
-            classes.push(entry.Anonymous.Processor.EfficiencyClass);
+            let proc_rel = &entry.Anonymous.Processor;
+            let grp = proc_rel.GroupMask[0].Group;
+            let mask = proc_rel.GroupMask[0].Mask;
+            core_entries.push((proc_rel.EfficiencyClass, grp, mask));
         }
         offset += entry.Size as usize;
     }
-    let max_class = classes.iter().copied().max().unwrap_or(0);
-    let min_class = classes.iter().copied().min().unwrap_or(0);
+    assign_core_kinds(logical_count, &core_entries)
+}
+
+fn assign_core_kinds(logical_count: usize, cores: &[(u8, u16, usize)]) -> (u32, u32, Vec<u8>) {
+    let max_class = cores.iter().map(|c| c.0).max().unwrap_or(0);
+    let min_class = cores.iter().map(|c| c.0).min().unwrap_or(0);
+    let n = logical_count.min(MAX_CORES);
+    let mut kinds = vec![0u8; n];
     if max_class == min_class {
-        (classes.len() as u32, 0)
-    } else {
-        let p = classes.iter().filter(|&&c| c == max_class).count() as u32;
-        let e = classes.len() as u32 - p;
-        (p, e)
+        return (cores.len() as u32, 0, kinds);
     }
+    let p = cores.iter().filter(|c| c.0 == max_class).count() as u32;
+    let e = cores.len() as u32 - p;
+    for &(eff, grp, mask) in cores {
+        let tag = if eff == max_class { 2u8 } else { 1u8 };
+        let base = (grp as usize).saturating_mul(64);
+        for bit in 0..usize::BITS as usize {
+            if (mask & (1usize << bit)) != 0 {
+                let idx = base + bit;
+                if idx < kinds.len() {
+                    kinds[idx] = tag;
+                }
+            }
+        }
+    }
+    (p, e, kinds)
 }
 
 fn core_usage_delta(
@@ -287,7 +443,7 @@ fn core_usage_delta(
 
 #[cfg(test)]
 mod tests {
-    use super::core_usage_delta;
+    use super::{assign_core_kinds, core_usage_delta, parse_pdh_core_index};
 
     #[test]
     fn zero_or_negative_raw_delta_reports_none_never_hundred_pct() {
@@ -295,5 +451,25 @@ mod tests {
         assert_eq!(core_usage_delta(100, 200, 50, 100, 195, 52), None);
         let (_, _, pct) = core_usage_delta(100, 200, 50, 150, 300, 50).unwrap();
         assert!((pct - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_pdh_processor_instances_and_assigns_hybrid_pe_tags() {
+        assert_eq!(parse_pdh_core_index("0,0"), Some(0));
+        assert_eq!(parse_pdh_core_index("0,11"), Some(11));
+        assert_eq!(parse_pdh_core_index("1,2"), Some(66));
+        assert_eq!(parse_pdh_core_index("0,_Total"), None);
+
+        let (p, e, kinds) = assign_core_kinds(
+            6,
+            &[
+                (1, 0, 0b00_0011),
+                (1, 0, 0b00_1100),
+                (0, 0, 0b01_0000),
+                (0, 0, 0b10_0000),
+            ],
+        );
+        assert_eq!((p, e), (2, 2));
+        assert_eq!(kinds, vec![2, 2, 2, 2, 1, 1]);
     }
 }

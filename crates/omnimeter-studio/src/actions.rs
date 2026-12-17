@@ -1,14 +1,10 @@
 use crate::brand::{self, tabular_nums};
 use crate::loaders::query_hour_apps;
-use crate::shell::{
-    hwnd_is_hidden_or_minimized,
-    window_restore_rect,
-};
+use crate::shell::{hwnd_is_hidden_or_minimized, window_restore_rect};
 use crate::{
     config_file_mtime, hairline_panel, is_telemetry_service_running, manage_service_elevated,
     meta_chip, page_spacing, pages, start_service_elevated, theme_engine, ActivityTabMode,
-    AppSortCol, HistScale, NavReturn, OmniStudio,
-    PinnedSpike, SocketFilter, STUDIO_CONTENT_MAX,
+    AppSortCol, HistScale, NavReturn, OmniStudio, PinnedSpike, SocketFilter, STUDIO_CONTENT_MAX,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
@@ -18,7 +14,8 @@ use gpui_kit::component::table::ColumnSort;
 use gpui_kit::component::{h_flex, ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, AnyElement, App, ClipboardItem, Context, Focusable, IntoElement, ParentElement, Styled, Window,
+    div, px, AnyElement, App, ClipboardItem, Context, Focusable, IntoElement, ParentElement,
+    Styled, Window,
 };
 use omnimeter_core::config::{self, Config, MB};
 use omnimeter_core::format;
@@ -33,8 +30,7 @@ use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 impl OmniStudio {
@@ -109,7 +105,9 @@ impl OmniStudio {
     }
 
     pub(crate) fn sync_config_from_disk(&mut self, cx: &mut Context<Self>) {
-        let Some(disk_mtime) = config_file_mtime() else { return };
+        let Some(disk_mtime) = config_file_mtime() else {
+            return;
+        };
         if self.cfg_mtime == Some(disk_mtime) {
             return;
         }
@@ -119,10 +117,10 @@ impl OmniStudio {
             next.theme != self.cfg.theme || next.custom_theme != self.cfg.custom_theme;
         let ping_changed = next.ping_target != self.cfg.ping_target;
         let repo_changed = next.maintenance.update_repo != self.cfg.maintenance.update_repo;
-        let previous=self.cfg.clone();
+        let previous = self.cfg.clone();
         self.saved_cfg = next.clone();
         self.cfg = next;
-        self.refresh_config_dependents(&previous,cx);
+        self.refresh_config_dependents(&previous, cx);
         if theme_changed {
             self.last_system_dark = omnimeter_core::sys::apps_are_dark();
             self.designer_preview_dark = self
@@ -142,7 +140,8 @@ impl OmniStudio {
     }
 
     pub(crate) fn scan_battery_env(&mut self) {
-        self.battery_env = omnimeter_sensors::battery_advisor::probe_battery_environment(&self.snap.specs);
+        self.battery_env =
+            omnimeter_sensors::battery_advisor::probe_battery_environment(&self.snap.specs);
     }
 
     pub(crate) fn scan_battery_env_async(&self, cx: &mut Context<Self>) {
@@ -179,7 +178,9 @@ impl OmniStudio {
         }
         self.svc_check_busy = true;
         cx.spawn(async move |this, cx| {
-            let (inst, run) = cx.background_spawn(async { is_telemetry_service_running() }).await;
+            let (inst, run) = cx
+                .background_spawn(async { is_telemetry_service_running() })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.svc_check_busy = false;
                 this.svc_installed = inst;
@@ -193,25 +194,32 @@ impl OmniStudio {
     pub(crate) fn refresh_config_dependents(&mut self, previous: &Config, cx: &mut Context<Self>) {
         if previous.limits != self.cfg.limits {
             self.quota_checked = None;
-            if self.settings_section == pages::SettingsSection::Quotas { self.refresh_quota_usage(cx); }
+            if self.settings_section == pages::SettingsSection::Quotas {
+                self.refresh_quota_usage(cx);
+            }
         }
-        let scope_changed = previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
+        let scope_changed =
+            previous.exclude_lan_from_live_speeds != self.cfg.exclude_lan_from_live_speeds;
         if scope_changed || previous.clock_format != self.cfg.clock_format {
             self.rebuild_live_points();
         }
-        if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history { self.reload_history(); }
-        if previous.theme != self.cfg.theme || previous.custom_theme != self.cfg.custom_theme {
-            self.designer_preview_dark = self
-                .cfg
-                .theme
-                .is_dark_with(omnimeter_core::sys::apps_are_dark(), self.cfg.custom_theme.dark);
+        if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history {
+            self.reload_history();
         }
-        self.activity_table.update(cx, |table,cx| {
-            let data=table.delegate_mut();
-            data.unit=self.cfg.unit;
-            data.decimals=self.cfg.decimals;
-            data.decimal_gb=self.cfg.limits.decimal_gb;
-            if scope_changed { data.measured_pids.clear(); }
+        if previous.theme != self.cfg.theme || previous.custom_theme != self.cfg.custom_theme {
+            self.designer_preview_dark = self.cfg.theme.is_dark_with(
+                omnimeter_core::sys::apps_are_dark(),
+                self.cfg.custom_theme.dark,
+            );
+        }
+        self.activity_table.update(cx, |table, cx| {
+            let data = table.delegate_mut();
+            data.unit = self.cfg.unit;
+            data.decimals = self.cfg.decimals;
+            data.decimal_gb = self.cfg.limits.decimal_gb;
+            if scope_changed {
+                data.measured_pids.clear();
+            }
             cx.notify();
         });
     }
@@ -226,21 +234,30 @@ impl OmniStudio {
         self.applied_custom_theme = custom;
         let (acc_h, _, _) = config::CustomTheme::rgb_to_hsl(custom.accent_rgb);
         let (sec_h, _, _) = config::CustomTheme::rgb_to_hsl(custom.secondary_rgb);
-        self.custom_accent_hue_slider
-            .update(cx, |s, cx| s.set_value(acc_h.round().clamp(0., 359.), window, cx));
-        self.custom_secondary_hue_slider
-            .update(cx, |s, cx| s.set_value(sec_h.round().clamp(0., 359.), window, cx));
+        self.custom_accent_hue_slider.update(cx, |s, cx| {
+            s.set_value(acc_h.round().clamp(0., 359.), window, cx)
+        });
+        self.custom_secondary_hue_slider.update(cx, |s, cx| {
+            s.set_value(sec_h.round().clamp(0., 359.), window, cx)
+        });
         if !self.custom_accent_hex.focus_handle(cx).is_focused(window) {
             let hex = config::CustomTheme::format_hex(custom.accent_rgb);
-            self.custom_accent_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+            self.custom_accent_hex
+                .update(cx, |s, cx| s.set_value(hex, window, cx));
         }
-        if !self.custom_secondary_hex.focus_handle(cx).is_focused(window) {
+        if !self
+            .custom_secondary_hex
+            .focus_handle(cx)
+            .is_focused(window)
+        {
             let hex = config::CustomTheme::format_hex(custom.secondary_rgb);
-            self.custom_secondary_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+            self.custom_secondary_hex
+                .update(cx, |s, cx| s.set_value(hex, window, cx));
         }
         if !self.custom_surface_hex.focus_handle(cx).is_focused(window) {
             let hex = config::CustomTheme::format_hex(custom.surface_rgb);
-            self.custom_surface_hex.update(cx, |s, cx| s.set_value(hex, window, cx));
+            self.custom_surface_hex
+                .update(cx, |s, cx| s.set_value(hex, window, cx));
         }
     }
 
@@ -265,13 +282,13 @@ impl OmniStudio {
     }
 
     pub(crate) fn save_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match config::save_changes(&self.saved_cfg,&self.cfg) {
+        match config::save_changes(&self.saved_cfg, &self.cfg) {
             Ok(merged) => {
-                let previous=self.saved_cfg.clone();
-                self.cfg=merged;
-                self.saved_cfg=self.cfg.clone();
-                self.cfg_mtime=config_file_mtime();
-                self.refresh_config_dependents(&previous,cx);
+                let previous = self.saved_cfg.clone();
+                self.cfg = merged;
+                self.saved_cfg = self.cfg.clone();
+                self.cfg_mtime = config_file_mtime();
+                self.refresh_config_dependents(&previous, cx);
                 if self.cfg.start_with_windows != previous.start_with_windows {
                     omnimeter_core::sys::set_autostart(self.cfg.start_with_windows);
                 }
@@ -300,12 +317,12 @@ impl OmniStudio {
                 .detach();
             }
             Err(e) => {
-                let edited=self.cfg.clone();
-                self.cfg=self.saved_cfg.clone();
-                self.refresh_config_dependents(&edited,cx);
+                let edited = self.cfg.clone();
+                self.cfg = self.saved_cfg.clone();
+                self.refresh_config_dependents(&edited, cx);
                 theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
-                self.status_is_err=true;
-                self.status_toast=Some(format!("Settings were not saved: {e}"));
+                self.status_is_err = true;
+                self.status_toast = Some(format!("Settings were not saved: {e}"));
             }
         }
         cx.notify();
@@ -415,8 +432,10 @@ impl OmniStudio {
                         let ts = tsdb::get_meta(&db, &format!("{prefix}_last_ms"))
                             .and_then(|s| s.parse::<i64>().ok())
                             .unwrap_or(0);
-                        let path = tsdb::get_meta(&db, &format!("{prefix}_last_path")).unwrap_or_default();
-                        let err = tsdb::get_meta(&db, &format!("{prefix}_last_err")).unwrap_or_default();
+                        let path =
+                            tsdb::get_meta(&db, &format!("{prefix}_last_path")).unwrap_or_default();
+                        let err =
+                            tsdb::get_meta(&db, &format!("{prefix}_last_err")).unwrap_or_default();
                         (ts > 0 || !path.is_empty() || !err.is_empty()).then_some((ts, path, err))
                     };
                     (parse("auto_backup"), parse("auto_export"))
@@ -438,14 +457,19 @@ impl OmniStudio {
         self.maintenance_busy = true;
         let dir = self.cfg.resolved_backup_dir();
         let keep = self.cfg.maintenance.auto_backup_keep as usize;
+        let encrypt = self.cfg.maintenance.encrypt_auto_backups;
         self.status_is_err = false;
-        self.status_toast = Some("Running automatic SQLite backup…".into());
+        self.status_toast = Some(if encrypt {
+            "Running encrypted SQLite backup (.ombak)…".into()
+        } else {
+            "Running automatic SQLite backup…".into()
+        });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
                     let db_path = config::db_path();
-                    let out = tsdb::run_scheduled_backup(&db_path, &dir, keep)
+                    let out = tsdb::run_scheduled_backup_with_opts(&db_path, &dir, keep, encrypt)
                         .map_err(|e| e.to_string())?;
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let p_str = out.to_string_lossy().into_owned();
@@ -475,7 +499,10 @@ impl OmniStudio {
                 this.alert_events_loaded = false;
                 match res {
                     Ok((out, _folder)) => {
-                        this.set_toast_folder(format!("Automatic backup saved to {}", out.display()), out);
+                        this.set_toast_folder(
+                            format!("Automatic backup saved to {}", out.display()),
+                            out,
+                        );
                         this.refresh_maintenance_meta_async(cx);
                     }
                     Err(e) => {
@@ -490,13 +517,18 @@ impl OmniStudio {
     }
 
     pub(crate) fn run_scheduled_export_now(&mut self, cx: &mut Context<Self>) {
-        if self.maintenance_busy {
+        if self.maintenance_busy || self.export_busy {
             return;
         }
         self.maintenance_busy = true;
+        self.export_busy = true;
         let dir = self.cfg.resolved_export_dir();
         let format = self.cfg.maintenance.auto_export_format;
         let keep = self.cfg.maintenance.auto_export_keep as usize;
+        self.export_progress_label = Some(format!("Exporting {} snapshot…", format.label()));
+        self.export_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        let cancel = std::sync::Arc::clone(&self.export_cancel);
         self.status_is_err = false;
         self.status_toast = Some("Running scheduled export…".into());
         cx.notify();
@@ -504,8 +536,21 @@ impl OmniStudio {
             let res = cx
                 .background_spawn(async move {
                     let db_path = config::db_path();
-                    let out = tsdb::run_scheduled_export(&db_path, &dir, format, keep)
-                        .map_err(|e| e.to_string())?;
+                    let out = tsdb::run_scheduled_export_with_cancel(
+                        &db_path,
+                        &dir,
+                        format,
+                        keep,
+                        &cancel,
+                        &mut |_, _, _| {},
+                    )
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            "Cancelled".to_string()
+                        } else {
+                            e.to_string()
+                        }
+                    })?;
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let p_str = out.to_string_lossy().into_owned();
                     if let Ok(w) = tsdb::open_writer(&db_path) {
@@ -531,6 +576,8 @@ impl OmniStudio {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.maintenance_busy = false;
+                this.export_busy = false;
+                this.export_progress_label = None;
                 this.alert_events_loaded = false;
                 match res {
                     Ok(out) => {
@@ -539,6 +586,10 @@ impl OmniStudio {
                             out,
                         );
                         this.refresh_maintenance_meta_async(cx);
+                    }
+                    Err(e) if e == "Cancelled" => {
+                        this.status_is_err = false;
+                        this.status_toast = Some("Scheduled export cancelled.".into());
                     }
                     Err(e) => {
                         this.status_is_err = true;
@@ -551,8 +602,45 @@ impl OmniStudio {
         .detach();
     }
 
-    pub(crate) fn add_wellbeing_rule_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.st_rule_input.read(cx).value().trim().to_ascii_lowercase();
+    pub(crate) fn add_custom_category_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.st_custom_cat_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.status_is_err = true;
+            self.status_toast =
+                Some("Enter a custom category name first (e.g. Side Hustle).".into());
+            cx.notify();
+            return;
+        }
+        let Some(label) = self.cfg.wellbeing.add_custom_category(&raw) else {
+            self.status_is_err = true;
+            self.status_toast =
+                Some("Choose a name that differs from built-in category labels.".into());
+            cx.notify();
+            return;
+        };
+        self.st_custom_cat_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.st_rule_custom_cat = Some(label.clone());
+        self.status_is_err = false;
+        self.status_toast = Some(format!("Added custom category '{label}'"));
+        self.save_and_apply(window, cx);
+    }
+
+    pub(crate) fn add_wellbeing_rule_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .st_rule_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         if raw.is_empty() {
             self.status_is_err = true;
             self.status_toast = Some(if self.st_rule_is_site {
@@ -563,15 +651,42 @@ impl OmniStudio {
             cx.notify();
             return;
         }
-        let cat = self.st_rule_cat;
-        if self.st_rule_is_site {
-            self.cfg.wellbeing.context_overrides.insert(raw.clone(), cat);
+        let assigned_label = if let Some(custom_lbl) = self.st_rule_custom_cat.clone() {
+            if self.st_rule_is_site {
+                self.cfg.wellbeing.context_overrides.remove(&raw);
+                self.cfg
+                    .wellbeing
+                    .custom_context_categories
+                    .insert(raw.clone(), custom_lbl.clone());
+            } else {
+                self.cfg.wellbeing.category_overrides.remove(&raw);
+                self.cfg
+                    .wellbeing
+                    .custom_app_categories
+                    .insert(raw.clone(), custom_lbl.clone());
+            }
+            custom_lbl
         } else {
-            self.cfg.wellbeing.category_overrides.insert(raw.clone(), cat);
-        }
-        self.st_rule_input.update(cx, |st, cx| st.set_value("", window, cx));
+            let cat = self.st_rule_cat;
+            if self.st_rule_is_site {
+                self.cfg.wellbeing.custom_context_categories.remove(&raw);
+                self.cfg
+                    .wellbeing
+                    .context_overrides
+                    .insert(raw.clone(), cat);
+            } else {
+                self.cfg.wellbeing.custom_app_categories.remove(&raw);
+                self.cfg
+                    .wellbeing
+                    .category_overrides
+                    .insert(raw.clone(), cat);
+            }
+            cat.label().to_string()
+        };
+        self.st_rule_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
         self.status_is_err = false;
-        self.status_toast = Some(format!("Categorized '{raw}' as {}", cat.label()));
+        self.status_toast = Some(format!("Categorized '{raw}' as {assigned_label}"));
         self.save_and_apply(window, cx);
     }
 
@@ -603,12 +718,18 @@ impl OmniStudio {
         }
     }
 
-    pub(crate) fn apply_ping_target(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_ping_target(
+        &mut self,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match Self::validate_probe_host(target) {
             Ok(valid) => {
                 self.ping_error = None;
                 self.cfg.ping_target = valid.clone();
-                self.ping_input.update(cx, |s, cx| s.set_value(valid, window, cx));
+                self.ping_input
+                    .update(cx, |s, cx| s.set_value(valid, window, cx));
                 self.save_and_apply(window, cx);
             }
             Err(msg) => {
@@ -680,7 +801,9 @@ impl OmniStudio {
         cx.spawn(async move |this, cx| {
             let host_res = host.clone();
             let res = cx
-                .background_spawn(async move { omnimeter_sensors::sockets::dns_lookup_timed(&host) })
+                .background_spawn(
+                    async move { omnimeter_sensors::sockets::dns_lookup_timed(&host) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.dns_busy = false;
@@ -700,67 +823,137 @@ impl OmniStudio {
     }
 
     pub(crate) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
-        if self.diagnostics_busy { return; }
+        if self.diagnostics_busy {
+            return;
+        }
         self.diagnostics_busy = true;
         let apps = self.snap.apps.clone();
         cx.spawn(async move |this, cx| {
-            let (sockets, adapters, names) = cx.background_spawn(async move {
-                let sockets = sockets::list_all_sockets();
-                let adapters = network::list_adapters();
-                let mut names = HashMap::new();
-                for a in &apps {
-                    let base = a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key);
-                    if !base.is_empty() {
-                        names.insert(a.pid, base.to_string());
+            let (sockets, adapters, names, breakdown, outages) = cx
+                .background_spawn(async move {
+                    let sockets = sockets::list_all_sockets();
+                    let adapters = network::list_adapters();
+                    let mut names = HashMap::new();
+                    for a in &apps {
+                        let base = a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key);
+                        if !base.is_empty() {
+                            names.insert(a.pid, base.to_string());
+                        }
                     }
-                }
-                for s in &sockets {
-                    if names.contains_key(&s.pid) {
-                        continue;
-                    }
-                    if s.pid == 0 {
-                        names.insert(0, "No process owner".into());
-                        continue;
-                    }
-                    if s.pid == 4 {
-                        names.insert(4, "System".into());
-                        continue;
-                    }
-                    unsafe {
-                        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, s.pid) {
-                            let mut buf = [0u16; 260];
-                            let mut len = buf.len() as u32;
-                            let ok = QueryFullProcessImageNameW(
-                                h,
-                                PROCESS_NAME_WIN32,
-                                PWSTR(buf.as_mut_ptr()),
-                                &mut len,
-                            )
-                            .is_ok();
-                            let _ = CloseHandle(h);
-                            if ok && len > 0 {
-                                let full = String::from_utf16_lossy(&buf[..len as usize]);
-                                let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-                                if !base.is_empty() {
-                                    names.insert(s.pid, base.to_string());
+                    for s in &sockets {
+                        if names.contains_key(&s.pid) {
+                            continue;
+                        }
+                        if s.pid == 0 {
+                            names.insert(0, "No process owner".into());
+                            continue;
+                        }
+                        if s.pid == 4 {
+                            names.insert(4, "System".into());
+                            continue;
+                        }
+                        unsafe {
+                            if let Ok(h) =
+                                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, s.pid)
+                            {
+                                let mut buf = [0u16; 260];
+                                let mut len = buf.len() as u32;
+                                let ok = QueryFullProcessImageNameW(
+                                    h,
+                                    PROCESS_NAME_WIN32,
+                                    PWSTR(buf.as_mut_ptr()),
+                                    &mut len,
+                                )
+                                .is_ok();
+                                let _ = CloseHandle(h);
+                                if ok && len > 0 {
+                                    let full = String::from_utf16_lossy(&buf[..len as usize]);
+                                    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+                                    if !base.is_empty() {
+                                        names.insert(s.pid, base.to_string());
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                (sockets, adapters, names)
-            }).await;
-            let _ = this.update(cx, |this,cx| {
+                    let (breakdown, outages) =
+                        if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
+                            let today = chrono::Local::now().date_naive();
+                            let from_k = tsdb::day_key(today - chrono::Duration::days(29));
+                            let to_k = tsdb::day_key(today);
+                            (
+                                tsdb::network_breakdown_for_range(&db, &from_k, &to_k, 16),
+                                tsdb::recent_outages(&db, 16),
+                            )
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                    (sockets, adapters, names, breakdown, outages)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
                 this.sockets = sockets;
                 this.adapters = adapters;
                 this.pid_names = names;
+                this.net_breakdown = breakdown;
+                this.recent_outages = outages;
                 this.diagnostics_busy = false;
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
-    pub(crate) fn jump_to_activity_app(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_speedtest_opt_in_async(&mut self, cx: &mut Context<Self>) {
+        if self.speedtest_busy {
+            return;
+        }
+        self.speedtest_busy = true;
+        self.speedtest_error = None;
+        self.speedtest_result = None;
+        self.speedtest_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        let cancel = self.speedtest_cancel.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    omnimeter_core::updater::measure_https_download_throughput(
+                        10 * 1024 * 1024,
+                        env!("CARGO_PKG_VERSION"),
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.speedtest_busy = false;
+                match res {
+                    Ok(stats) => {
+                        this.speedtest_result = Some(stats);
+                        this.speedtest_error = None;
+                    }
+                    Err(e) => {
+                        this.speedtest_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_speedtest(&mut self, cx: &mut Context<Self>) {
+        self.speedtest_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        cx.notify();
+    }
+
+    pub(crate) fn jump_to_activity_app(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let from_label = match self.page {
             StudioPage::History => "Usage History",
             StudioPage::ScreenTime => "Screen Time",
@@ -773,7 +966,8 @@ impl OmniStudio {
         self.selected_pid = None;
         self.selected_service = None;
         self.selected_app_group = None;
-        self.activity_search.update(cx, |inp, cx| inp.set_value(q.clone(), window, cx));
+        self.activity_search
+            .update(cx, |inp, cx| inp.set_value(q.clone(), window, cx));
         self.activity_table.update(cx, |t, cx| {
             t.clear_selection(cx);
             t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
@@ -784,11 +978,17 @@ impl OmniStudio {
         cx.notify();
     }
 
-    pub(crate) fn jump_to_diagnostics_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn jump_to_diagnostics_pid(
+        &mut self,
+        pid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.push_nav_return("Apps & Processes", cx);
         self.socket_filter = SocketFilter::All;
         self.selected_socket = None;
-        self.socket_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
+        self.socket_search
+            .update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
         self.navigate_to_page(StudioPage::Diagnostics, cx);
         cx.notify();
     }
@@ -922,7 +1122,12 @@ impl OmniStudio {
         }
     }
 
-    pub(crate) fn load_hour_apps_async(&mut self, day: NaiveDate, hour: u32, cx: &mut Context<Self>) {
+    pub(crate) fn load_hour_apps_async(
+        &mut self,
+        day: NaiveDate,
+        hour: u32,
+        cx: &mut Context<Self>,
+    ) {
         let exclude_lan = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
             let apps = cx
@@ -941,18 +1146,25 @@ impl OmniStudio {
         .detach();
     }
 
-    pub(crate) fn load_app_history_async(&mut self, app_key: String, app_name: String, cx: &mut Context<Self>) {
+    pub(crate) fn load_app_history_async(
+        &mut self,
+        app_key: String,
+        app_name: String,
+        cx: &mut Context<Self>,
+    ) {
         self.history_trend_loading = true;
         self.hist_selected_app = Some((app_key.clone(), app_name));
         self.hist_app_series.clear();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let requested_key = app_key.clone();
-            let series = cx.background_spawn(async move {
-                tsdb::open_readonly(&config::db_path())
-                    .map(|db| tsdb::app_history_series(&db, &app_key, 30))
-                    .unwrap_or_default()
-            }).await;
+            let series = cx
+                .background_spawn(async move {
+                    tsdb::open_readonly(&config::db_path())
+                        .map(|db| tsdb::app_history_series(&db, &app_key, 30))
+                        .unwrap_or_default()
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this
                     .hist_selected_app
@@ -964,27 +1176,35 @@ impl OmniStudio {
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
-    pub(crate) fn export_history_hour_csv(&mut self, out: std::path::PathBuf, cx: &mut Context<Self>) {
-        let Some(hr) = self.hist_pinned_hour.filter(|_| self.hist_scale == HistScale::Day) else {
+    pub(crate) fn export_history_hour_csv(
+        &mut self,
+        out: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hr) = self
+            .hist_pinned_hour
+            .filter(|_| self.hist_scale == HistScale::Day)
+        else {
             self.status_is_err = true;
-            self.status_toast = Some("Select an hour bar in Day view before exporting an hourly breakdown.".into());
+            self.status_toast =
+                Some("Select an hour bar in Day view before exporting an hourly breakdown.".into());
             cx.notify();
             return;
         };
         let mut csv = String::from("Hour,App,Key,Download Bytes,Upload Bytes,Total Bytes,WAN Download Bytes,WAN Upload Bytes,Disk Read Bytes,Disk Write Bytes\n");
-        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let hr_lbl = format::clock_hour_range(hr, self.cfg.use_24h_clock());
         for a in &self.hist_hour_apps {
             use std::fmt::Write as _;
             let _ = writeln!(
                 csv,
                 "{},{},{},{},{},{},{},{},{},{}",
-                esc(&hr_lbl),
-                esc(&a.name),
-                esc(&a.key),
+                tsdb::csv_cell(&hr_lbl),
+                tsdb::csv_cell(&a.name),
+                tsdb::csv_cell(&a.key),
                 a.rx,
                 a.tx,
                 a.rx.saturating_add(a.tx),
@@ -994,7 +1214,7 @@ impl OmniStudio {
                 a.disk_write,
             );
         }
-        match std::fs::write(&out, csv) {
+        match config::write_atomic(&out, &csv) {
             Ok(()) => {
                 self.status_is_err = false;
                 self.status_toast = Some(format!(
@@ -1065,7 +1285,7 @@ impl OmniStudio {
         });
         match serde_json::to_string_pretty(&payload)
             .map_err(std::io::Error::other)
-            .and_then(|s| std::fs::write(&out, s))
+            .and_then(|s| config::write_atomic(&out, &s))
         {
             Ok(()) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(out.to_string_lossy().to_string()));
@@ -1080,32 +1300,84 @@ impl OmniStudio {
         cx.notify();
     }
 
-    pub(crate) fn export_scoped_csv_async(&mut self, out: std::path::PathBuf, apps_report: bool, cx: &mut Context<Self>) {
+    pub(crate) fn export_scoped_csv_async(
+        &mut self,
+        out: std::path::PathBuf,
+        apps_report: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.export_busy {
+            return;
+        }
+        self.export_busy = true;
+        self.export_progress_label = Some(if apps_report {
+            "Exporting per-app CSV…".into()
+        } else {
+            "Exporting period CSV…".into()
+        });
+        self.export_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        let cancel = std::sync::Arc::clone(&self.export_cancel);
         let (from, to) = match self.hist_scale {
             HistScale::Day => {
                 let k = tsdb::day_key(self.hist_anchor);
                 (k.clone(), k)
             }
-            HistScale::Month => tsdb::month_bounds(self.hist_anchor.year(), self.hist_anchor.month()),
-            HistScale::Year => (format!("{:04}-01-01", self.hist_anchor.year()), format!("{:04}-12-31", self.hist_anchor.year())),
+            HistScale::Month => {
+                tsdb::month_bounds(self.hist_anchor.year(), self.hist_anchor.month())
+            }
+            HistScale::Year => (
+                format!("{:04}-01-01", self.hist_anchor.year()),
+                format!("{:04}-12-31", self.hist_anchor.year()),
+            ),
             HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
         };
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_spawn(async move {
-                let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
-                let count = if apps_report {
-                    tsdb::export_apps_csv(&db, &out, &from, &to)
-                } else {
-                    tsdb::export_range_csv(&db, &out, &from, &to)
-                }
-                .map_err(|e| e.to_string())?;
-                Ok::<(usize, std::path::PathBuf), String>((count, out))
-            }).await;
+            let res = cx
+                .background_spawn(async move {
+                    let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
+                    let count = if apps_report {
+                        tsdb::export_apps_csv_with_cancel(
+                            &db,
+                            &out,
+                            &from,
+                            &to,
+                            &cancel,
+                            &mut |_, _| {},
+                        )
+                    } else {
+                        tsdb::export_range_csv_with_cancel(
+                            &db,
+                            &out,
+                            &from,
+                            &to,
+                            &cancel,
+                            &mut |_, _| {},
+                        )
+                    }
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            "Cancelled".to_string()
+                        } else {
+                            e.to_string()
+                        }
+                    })?;
+                    Ok::<(usize, std::path::PathBuf), String>((count, out))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
+                this.export_busy = false;
+                this.export_progress_label = None;
                 match res {
                     Ok((n, p)) => {
                         this.status_is_err = false;
-                        this.status_toast = Some(format!("Exported {n} CSV rows to {}", p.display()));
+                        this.status_toast =
+                            Some(format!("Exported {n} CSV rows to {}", p.display()));
+                    }
+                    Err(e) if e == "Cancelled" => {
+                        this.status_is_err = false;
+                        this.status_toast = Some("CSV export cancelled.".into());
                     }
                     Err(e) => {
                         this.status_is_err = true;
@@ -1114,7 +1386,21 @@ impl OmniStudio {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
+    }
+
+    pub(crate) fn live_quota_rate_bps(&self) -> f64 {
+        if !self.snap.is_fresh() {
+            return 0.0;
+        }
+        let s = self.snap.latest().unwrap_or_default();
+        let sp = s.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+        if self.cfg.limits.download_only {
+            f64::from(sp[0].max(0.0))
+        } else {
+            f64::from(sp[0].max(0.0) + sp[1].max(0.0))
+        }
     }
 
     pub(crate) fn quota_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1125,6 +1411,24 @@ impl OmniStudio {
         let pct = (tightest.fraction() as f32 * 100.0).clamp(0.0, 100.0);
         let accent = brand::usage_accent(pct, cx);
         let decimal = self.cfg.limits.decimal_gb;
+        let eta_label = omnimeter_core::limits::quota_eta_secs(
+            tightest.used,
+            tightest.limit,
+            self.live_quota_rate_bps(),
+        )
+        .map(omnimeter_core::limits::format_eta);
+        let net_profile_match = self
+            .cfg
+            .limits
+            .active_network_quota(&self.snap.wifi_ssid, &self.snap.iface_name)
+            .is_some();
+        let active_net_name = if !self.snap.network_key.is_empty() {
+            Some(self.snap.network_key.clone())
+        } else if !self.snap.wifi_ssid.is_empty() {
+            Some(self.snap.wifi_ssid.clone())
+        } else {
+            None
+        };
         let mut sorted = self.quota_usage.clone();
         sorted.sort_by(|a, b| b.fraction().total_cmp(&a.fraction()));
         let others: Vec<_> = sorted.into_iter().skip(1).collect();
@@ -1159,7 +1463,22 @@ impl OmniStudio {
                                 .gap_2()
                                 .items_center()
                                 .flex_wrap()
-                                .child(meta_chip(&format!("{} Quota", tightest.period.name()), Some(accent), cx))
+                                .child(meta_chip(
+                                    &format!("{} Quota", tightest.period.name()),
+                                    Some(accent),
+                                    cx,
+                                ))
+                                .when(net_profile_match, |row| {
+                                    let lbl = active_net_name.as_deref().unwrap_or("Network");
+                                    row.child(meta_chip(
+                                        &format!("Net: {lbl}"),
+                                        Some(cx.theme().primary),
+                                        cx,
+                                    ))
+                                })
+                                .when(self.snap.network_metered, |row| {
+                                    row.child(meta_chip("Metered", Some(cx.theme().yellow), cx))
+                                })
                                 .child(
                                     div()
                                         .text_xs()
@@ -1168,7 +1487,15 @@ impl OmniStudio {
                                         .text_color(cx.theme().foreground)
                                         .child(tightest.summary_with_unit(decimal)),
                                 )
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tightest.resets_text())),
+                                .when_some(eta_label, |row, eta| {
+                                    row.child(meta_chip(&eta, Some(cx.theme().chart_2), cx))
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tightest.resets_text()),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -1176,7 +1503,11 @@ impl OmniStudio {
                                 .items_center()
                                 .flex_wrap()
                                 .children(others.into_iter().map(|u| {
-                                    meta_chip(&format!("{}: {}%", u.period.name(), u.percent()), None, cx)
+                                    meta_chip(
+                                        &format!("{}: {}%", u.period.name(), u.percent()),
+                                        None,
+                                        cx,
+                                    )
                                 }))
                                 .child(
                                     Button::new("quota-banner-manage")
@@ -1191,7 +1522,12 @@ impl OmniStudio {
                                 ),
                         ),
                 )
-                .child(Progress::new("live-quota-banner-bar").xsmall().color(accent).value(pct))
+                .child(
+                    Progress::new("live-quota-banner-bar")
+                        .xsmall()
+                        .color(accent)
+                        .value(pct),
+                )
                 .into_any_element(),
         )
     }
@@ -1215,7 +1551,10 @@ impl OmniStudio {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok((n, out)) => {
-                        this.set_toast_folder(format!("Exported {n} rows to {}", out.display()), out);
+                        this.set_toast_folder(
+                            format!("Exported {n} rows to {}", out.display()),
+                            out,
+                        );
                     }
                     Err(e) => {
                         this.status_is_err = true;
@@ -1274,14 +1613,17 @@ impl OmniStudio {
                     });
                     serde_json::to_string_pretty(&payload)
                         .map_err(|e| e.to_string())
-                        .and_then(|s| std::fs::write(&out, s).map_err(|e| e.to_string()))
+                        .and_then(|s| config::write_atomic(&out, &s).map_err(|e| e.to_string()))
                         .map(|()| out)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(out) => {
-                        this.set_toast_folder(format!("Exported diagnostics to {}", out.display()), out);
+                        this.set_toast_folder(
+                            format!("Exported diagnostics to {}", out.display()),
+                            out,
+                        );
                     }
                     Err(e) => {
                         this.status_is_err = true;
@@ -1300,7 +1642,8 @@ impl OmniStudio {
         self.activity_mode = ActivityTabMode::AllProcesses;
         self.selected_service = None;
         self.selected_app_group = None;
-        self.activity_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
+        self.activity_search
+            .update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
         self.activity_table.update(cx, |t, cx| {
             t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
             t.delegate_mut().set_filter(pid.to_string());
@@ -1314,7 +1657,12 @@ impl OmniStudio {
     }
 
     pub(crate) fn resolve_socket_host(&mut self, ip: String, cx: &mut Context<Self>) {
-        if ip == "*" || ip == "0.0.0.0" || ip == "::" || self.rdns_cache.contains_key(&ip) || !self.rdns_pending.insert(ip.clone()) {
+        if ip == "*"
+            || ip == "0.0.0.0"
+            || ip == "::"
+            || self.rdns_cache.contains_key(&ip)
+            || !self.rdns_pending.insert(ip.clone())
+        {
             return;
         }
         self.rdns_busy = !self.rdns_pending.is_empty();
@@ -1360,7 +1708,9 @@ impl OmniStudio {
     }
 
     pub(crate) fn pin_chart_index(&mut self, ix: usize) {
-        let Some(pt) = self.points.get(ix) else { return };
+        let Some(pt) = self.points.get(ix) else {
+            return;
+        };
         let scope = if self.cfg.exclude_lan_from_live_speeds {
             "Internet traffic"
         } else {
@@ -1452,7 +1802,12 @@ impl OmniStudio {
                 )
                 .is_empty();
                 (
-                    if any_probe { "No recent reply" } else { "Waiting for probes" }.into(),
+                    if any_probe {
+                        "No recent reply"
+                    } else {
+                        "Waiting for probes"
+                    }
+                    .into(),
                     false,
                 )
             }
@@ -1463,7 +1818,9 @@ impl OmniStudio {
         if hwnd_is_hidden_or_minimized(self.studio_hwnd) || window.is_maximized() {
             return false;
         }
-        let Some(rect) = window_restore_rect(window) else { return false };
+        let Some(rect) = window_restore_rect(window) else {
+            return false;
+        };
         if self.cfg.studio_bounds == Some(rect) {
             return false;
         }
@@ -1486,7 +1843,9 @@ impl OmniStudio {
     }
 
     pub(crate) fn apply_nav_section(&mut self, req: &StudioNavRequest) {
-        let Some(sec) = req.section.as_deref() else { return };
+        let Some(sec) = req.section.as_deref() else {
+            return;
+        };
         let key = sec.trim().to_ascii_lowercase();
         match req.page {
             StudioPage::Overview => {
@@ -1501,7 +1860,9 @@ impl OmniStudio {
             StudioPage::Settings => {
                 self.settings_section = match key.as_str() {
                     "monitoring" | "alerts" => pages::SettingsSection::Monitoring,
-                    "wellbeing" | "screen_time" | "screentime" | "focus" => pages::SettingsSection::Wellbeing,
+                    "wellbeing" | "screen_time" | "screentime" | "focus" => {
+                        pages::SettingsSection::Wellbeing
+                    }
                     "quotas" | "limits" | "data_limits" => pages::SettingsSection::Quotas,
                     "maintenance" | "service" => pages::SettingsSection::Maintenance,
                     _ => pages::SettingsSection::General,
@@ -1602,7 +1963,8 @@ impl OmniStudio {
         self.selected_service = ret.selected_service;
         self.selected_app_group = ret.selected_app_group;
         let filter = ret.activity_filter;
-        self.activity_search.update(cx, |s, cx| s.set_value(filter.clone(), window, cx));
+        self.activity_search
+            .update(cx, |s, cx| s.set_value(filter.clone(), window, cx));
         self.activity_table.update(cx, |t, cx| {
             t.delegate_mut().set_mode(ret.activity_mode);
             t.delegate_mut().set_filter(filter);
@@ -1614,8 +1976,15 @@ impl OmniStudio {
         cx.notify();
     }
 
-    pub(crate) fn nav_return_banner(&self, content_width: f32, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
-        let ret = self.nav_return.as_ref().filter(|r| r.from_page != self.page)?;
+    pub(crate) fn nav_return_banner(
+        &self,
+        content_width: f32,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let ret = self
+            .nav_return
+            .as_ref()
+            .filter(|r| r.from_page != self.page)?;
         let (pad, _) = page_spacing(content_width);
         Some(
             h_flex()
@@ -1662,8 +2031,13 @@ impl OmniStudio {
 
     pub(crate) fn navigate_to_page(&mut self, page: StudioPage, cx: &mut Context<Self>) {
         if page != self.page {
-            self.page_scroll.insert(self.page as u8, self.scroll.handle.offset().y);
-            let offset = self.page_scroll.get(&(page as u8)).copied().unwrap_or(px(0.));
+            self.page_scroll
+                .insert(self.page as u8, self.scroll.handle.offset().y);
+            let offset = self
+                .page_scroll
+                .get(&(page as u8))
+                .copied()
+                .unwrap_or(px(0.));
             self.scroll.restore_y(offset);
         }
         self.page = page;
@@ -1693,10 +2067,13 @@ impl OmniStudio {
             self.reload_screentime_async(cx);
         } else if page == StudioPage::Diagnostics {
             self.refresh_diagnostics(cx);
+        } else if page == StudioPage::Hardware {
+            self.reload_history_async(cx);
         } else if page == StudioPage::Activity {
             self.refresh_activity_snapshot(cx);
         } else if matches!(page, StudioPage::Overview | StudioPage::Designer)
-            || (page == StudioPage::Settings && self.settings_section == pages::SettingsSection::Quotas)
+            || (page == StudioPage::Settings
+                && self.settings_section == pages::SettingsSection::Quotas)
         {
             self.refresh_quota_usage(cx);
         }
@@ -1723,7 +2100,10 @@ impl OmniStudio {
             };
         } else if self.status_is_err {
             self.toast_expires_at = None;
-        } else if self.toast_expires_at.is_some_and(|exp| Instant::now() >= exp) {
+        } else if self
+            .toast_expires_at
+            .is_some_and(|exp| Instant::now() >= exp)
+        {
             self.status_toast = None;
             self.toast_open_folder = None;
             self.toast_folder_msg = None;
@@ -1757,4 +2137,397 @@ impl OmniStudio {
         cx.notify();
     }
 
+    pub(crate) fn add_privacy_exclusion_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .privacy_rule_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        if raw.is_empty() {
+            self.status_is_err = true;
+            self.status_toast = Some(if self.privacy_rule_is_domain {
+                "Enter a website domain or keyword to exclude (e.g. bank.com).".into()
+            } else {
+                "Enter an executable or app name to exclude (e.g. keepass.exe).".into()
+            });
+            cx.notify();
+            return;
+        }
+        if self.privacy_rule_is_domain {
+            if !self
+                .cfg
+                .wellbeing
+                .excluded_domains
+                .iter()
+                .any(|r| r == &raw)
+            {
+                self.cfg.wellbeing.excluded_domains.push(raw.clone());
+            }
+        } else if !self.cfg.wellbeing.excluded_apps.iter().any(|r| r == &raw) {
+            self.cfg.wellbeing.excluded_apps.push(raw.clone());
+        }
+        self.privacy_rule_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.status_is_err = false;
+        self.status_toast = Some(format!("Added '{raw}' to Screen Time privacy exclusions"));
+        self.save_and_apply(window, cx);
+    }
+
+    pub(crate) fn add_network_quota_from_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self
+            .net_quota_ssid_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let gb_raw = self.net_quota_gb_input.read(cx).value().trim().to_string();
+        if key.is_empty() {
+            self.status_is_err = true;
+            self.status_toast = Some("Enter a Wi-Fi SSID or interface name first.".into());
+            cx.notify();
+            return;
+        }
+        let daily_gb = if gb_raw.is_empty() {
+            2.0
+        } else {
+            gb_raw.parse::<f64>().unwrap_or(0.0).clamp(0.1, 10_000.0)
+        };
+        let entry = self
+            .cfg
+            .limits
+            .per_network_quotas
+            .entry(key.clone())
+            .or_default();
+        entry.daily_gb = daily_gb;
+        self.net_quota_ssid_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.net_quota_gb_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.status_is_err = false;
+        self.status_toast = Some(format!("Saved {daily_gb:.1} daily cap for network '{key}'"));
+        self.save_and_apply(window, cx);
+    }
+
+    pub(crate) fn apply_service_lan_policy_async(&mut self, cx: &mut Context<Self>) {
+        let cgnat = self.cfg.treat_cgnat_as_lan;
+        let cidrs = self.cfg.custom_lan_cidrs.clone();
+        self.service_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    crate::service::configure_lan_policy_elevated(cgnat, &cidrs)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.service_busy = false;
+                match res {
+                    Ok(()) => {
+                        this.status_is_err = false;
+                        this.status_toast =
+                            Some("Applied telemetry LAN/CGNAT policy to Windows service".into());
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_srum_from_csv_async(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.srum_busy {
+            return;
+        }
+        self.srum_busy = true;
+        self.status_is_err = false;
+        self.status_toast = Some(format!("Importing Windows SRUM CSV {}…", path.display()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let content = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+                    let records = omnimeter_core::srum::parse_srumutil_csv(&content)
+                        .map_err(|e| format!("Invalid SRUM CSV: {e}"))?;
+                    let mut db =
+                        tsdb::open_writer(&config::db_path()).map_err(|e| e.to_string())?;
+                    let imported =
+                        tsdb::upsert_srum_records(&mut db, &records).map_err(|e| e.to_string())?;
+                    Ok::<usize, String>(imported)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.srum_busy = false;
+                match res {
+                    Ok(n) => {
+                        this.cfg.srum_last_imported_ms =
+                            Some(chrono::Utc::now().timestamp_millis());
+                        let _ = config::save_changes(&this.saved_cfg, &this.cfg).map(|saved| {
+                            this.saved_cfg = saved.clone();
+                            this.cfg = saved;
+                        });
+                        this.status_is_err = false;
+                        this.status_toast =
+                            Some(format!("Imported {n} Windows SRUM app-day baseline rows"));
+                        this.reload_history_async(cx);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn capture_srum_elevated_async(&mut self, cx: &mut Context<Self>) {
+        if self.srum_busy {
+            return;
+        }
+        self.srum_busy = true;
+        self.status_is_err = false;
+        self.status_toast =
+            Some("Requesting Windows SRUM baseline export (powercfg /srumutil)…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let temp_csv = config::data_dir().join("srumutil-import.tmp.csv");
+                    let _ = std::fs::remove_file(&temp_csv);
+                    let cap = crate::service::run_srumutil_elevated(&temp_csv);
+                    if let Err(err) = cap {
+                        let _ = std::fs::remove_file(&temp_csv);
+                        return Err(err);
+                    }
+                    let text = std::fs::read_to_string(&temp_csv)
+                        .map_err(|e| format!("Could not read SRUM report: {e}"));
+                    let _ = std::fs::remove_file(&temp_csv);
+                    let content = text?;
+                    let records = omnimeter_core::srum::parse_srumutil_csv(&content)
+                        .map_err(|e| format!("Could not parse SRUM report: {e}"))?;
+                    let mut db =
+                        tsdb::open_writer(&config::db_path()).map_err(|e| e.to_string())?;
+                    tsdb::upsert_srum_records(&mut db, &records).map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.srum_busy = false;
+                match res {
+                    Ok(n) => {
+                        this.cfg.srum_last_imported_ms =
+                            Some(chrono::Utc::now().timestamp_millis());
+                        let _ = config::save_changes(&this.saved_cfg, &this.cfg).map(|saved| {
+                            this.saved_cfg = saved.clone();
+                            this.cfg = saved;
+                        });
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!(
+                            "Imported {n} Windows SRUM baseline rows via powercfg"
+                        ));
+                        this.reload_history_async(cx);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_srum_history_async(&mut self, cx: &mut Context<Self>) {
+        if self.srum_busy {
+            return;
+        }
+        self.srum_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async {
+                    let db = tsdb::open_writer(&config::db_path()).map_err(|e| e.to_string())?;
+                    tsdb::clear_srum_history(&db).map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.srum_busy = false;
+                match res {
+                    Ok(()) => {
+                        this.srum_rows.clear();
+                        this.srum_totals = (0, 0);
+                        this.status_is_err = false;
+                        this.status_toast = Some("Cleared imported OS SRUM baseline rows".into());
+                        this.reload_history_async(cx);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Could not clear SRUM baseline: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_active_export(&mut self, cx: &mut Context<Self>) {
+        if !self.export_busy {
+            return;
+        }
+        self.export_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.status_is_err = false;
+        self.status_toast = Some("Cancelling export…".into());
+        cx.notify();
+    }
+
+    pub(crate) fn run_encrypted_backup(
+        &mut self,
+        path: std::path::PathBuf,
+        passphrase: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.maintenance_busy {
+            return;
+        }
+        self.maintenance_busy = true;
+        self.status_is_err = false;
+        self.status_toast = Some(if passphrase.is_some() {
+            "Saving AES-256-GCM passphrase-encrypted backup (.ombak)…".into()
+        } else {
+            "Saving Windows DPAPI-encrypted backup (.ombak)…".into()
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db = config::db_path();
+                    tsdb::backup_encrypted_to_path(&db, &path, passphrase.as_deref())
+                        .map(|()| format!("Encrypted backup saved to {}", path.display()))
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.maintenance_busy = false;
+                this.status_is_err = res.is_err();
+                this.status_toast =
+                    Some(res.unwrap_or_else(|e| format!("Encrypted backup failed: {e}")));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn migrate_db_folder_async(
+        &mut self,
+        next_dir: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.maintenance_busy {
+            return;
+        }
+        self.maintenance_busy = true;
+        self.status_is_err = false;
+        self.status_toast = Some("Copying verified telemetry database to destination…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let old_db = config::db_path();
+                    let target_dir = next_dir.clone().unwrap_or_else(config::data_dir);
+                    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+                    let new_db = target_dir.join("telemetry.db");
+                    let same = old_db == new_db
+                        || (old_db.exists()
+                            && new_db.exists()
+                            && std::fs::canonicalize(&old_db).ok()
+                                == std::fs::canonicalize(&new_db).ok());
+                    if !same && old_db.exists() {
+                        tsdb::backup_to_path(&old_db, &new_db).map_err(|e| e.to_string())?;
+                    }
+                    config::set_custom_db_dir_override(next_dir.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    Ok::<std::path::PathBuf, String>(new_db)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.maintenance_busy = false;
+                match res {
+                    Ok(new_db) => {
+                        this.custom_db_dir = config::custom_db_dir_override();
+                        this.status_is_err = false;
+                        this.status_toast = Some(format!(
+                            "Database target set to {} — restart Agent/Studio for live writes to switch files.",
+                            new_db.display()
+                        ));
+                        this.reload_history_async(cx);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Database move failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_history_compare_async(&mut self, cx: &mut Context<Self>) {
+        if self.hist_cmp_busy {
+            return;
+        }
+        self.hist_cmp_busy = true;
+        let (a0, a1) = self.hist_cmp_a;
+        let (b0, b1) = self.hist_cmp_b;
+        let af = tsdb::day_key(a0.min(a1));
+        let at = tsdb::day_key(a0.max(a1));
+        let bf = tsdb::day_key(b0.min(b1));
+        let bt = tsdb::day_key(b0.max(b1));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
+                    Ok::<tsdb::RangeComparison, String>(tsdb::compare_ranges_summary(
+                        &db, &af, &at, &bf, &bt,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.hist_cmp_busy = false;
+                match res {
+                    Ok(cmp) => {
+                        this.hist_cmp_result = Some(cmp);
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Range comparison failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }

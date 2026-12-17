@@ -111,8 +111,14 @@ pub struct PillAppearance {
 
 impl Default for PillAppearance {
     fn default() -> Self {
-        Self { shape: PillShape::Rounded, radius: 9, spacing: PillSpacing::Balanced,
-            opacity: 100, border: true, shadow: PillShadow::Subtle }
+        Self {
+            shape: PillShape::Rounded,
+            radius: 9,
+            spacing: PillSpacing::Balanced,
+            opacity: 100,
+            border: true,
+            shadow: PillShadow::Subtle,
+        }
     }
 }
 
@@ -182,7 +188,8 @@ impl OsdShortcut {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PillProfilePreset {
     MinimalNet,
     DevWorkstation,
@@ -227,7 +234,12 @@ impl PillProfilePreset {
                 c.show_osd = false;
             }
             Self::DevWorkstation => {
-                c.chips = vec![MetricChip::Net, MetricChip::Cpu, MetricChip::Ram, MetricChip::Disk];
+                c.chips = vec![
+                    MetricChip::Net,
+                    MetricChip::Cpu,
+                    MetricChip::Ram,
+                    MetricChip::Disk,
+                ];
                 c.layout = MeterLayout::Stacked;
                 c.pill_grouping = PillGrouping::Unified;
                 c.theme = ThemePreset::ObsidianDither;
@@ -296,3 +308,87 @@ impl MetricChip {
     }
 }
 
+/// Deterministic frame/compute bottleneck detector for Gaming OSD v2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BottleneckKind {
+    Balanced,
+    GpuBound,
+    CpuBound,
+    VramHigh,
+}
+
+impl BottleneckKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::GpuBound => "GPU Bound",
+            Self::CpuBound => "CPU Bound",
+            Self::VramHigh => "VRAM High",
+        }
+    }
+}
+
+/// Classifies the dominant compute/memory bottleneck from current GPU, CPU, and VRAM pressure.
+pub fn bottleneck_badge(
+    cpu_pct: f32,
+    gpu_pct: f32,
+    vram_used_bytes: u64,
+    vram_total_bytes: u64,
+) -> Option<BottleneckKind> {
+    if !cpu_pct.is_finite() && !gpu_pct.is_finite() {
+        return None;
+    }
+    let vram_pct = if vram_total_bytes > 0 {
+        (vram_used_bytes as f64 / vram_total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    if vram_pct >= 90.0 {
+        return Some(BottleneckKind::VramHigh);
+    }
+    let cpu = if cpu_pct.is_finite() { cpu_pct } else { 0.0 };
+    let gpu = if gpu_pct.is_finite() { gpu_pct } else { 0.0 };
+    if gpu >= 92.0 && cpu < 82.0 {
+        Some(BottleneckKind::GpuBound)
+    } else if cpu >= 85.0 && gpu < 85.0 {
+        Some(BottleneckKind::CpuBound)
+    } else {
+        Some(BottleneckKind::Balanced)
+    }
+}
+
+/// Hides idle/unavailable optional chips when Conditional Visibility is active while keeping at least one chip.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_conditional_chips(
+    chips: &[MetricChip],
+    cpu_pct: f32,
+    gpu_pct: f32,
+    disk_bps: f32,
+    ping_ms: Option<f32>,
+    has_battery: bool,
+    battery_pct: f32,
+    ac_online: bool,
+    focus_active: bool,
+) -> Vec<MetricChip> {
+    let mut out = Vec::with_capacity(chips.len());
+    for &chip in chips {
+        let keep = match chip {
+            MetricChip::Net | MetricChip::Ram => true,
+            MetricChip::Cpu => cpu_pct.is_finite() && cpu_pct >= 2.0,
+            MetricChip::Gpu => gpu_pct.is_finite() && gpu_pct >= 3.0,
+            MetricChip::Disk => disk_bps.is_finite() && disk_bps >= 512.0 * 1024.0,
+            MetricChip::Ping => ping_ms.is_some_and(|p| p.is_finite() && p >= 0.0),
+            MetricChip::Battery => {
+                has_battery && battery_pct.is_finite() && (!ac_online || battery_pct < 98.0)
+            }
+            MetricChip::Focus => focus_active,
+        };
+        if keep {
+            out.push(chip);
+        }
+    }
+    if out.is_empty() && !chips.is_empty() {
+        out.push(chips[0]);
+    }
+    out
+}

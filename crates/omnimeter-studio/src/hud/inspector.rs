@@ -9,7 +9,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandState};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, App, Div, Entity, Keystroke, ParentElement, Styled, Window};
 use omnimeter_core::config;
@@ -32,7 +34,12 @@ fn hud_stat_chip(label: &str, value: String, dot: Option<gpui_kit::Hsla>, cx: &A
         .when_some(dot, |row, c| {
             row.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(c))
         })
-        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label.to_string()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_string()),
+        )
         .child(
             div()
                 .text_xs()
@@ -55,7 +62,13 @@ fn info_cell(label: &str, value: impl Into<String>, mono: bool, cx: &App) -> Div
         .bg(cx.theme().muted)
         .border_1()
         .border_color(cx.theme().border.opacity(0.65))
-        .child(div().text_size(px(10.5)).font_medium().text_color(cx.theme().muted_foreground).child(label.to_string()))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_medium()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_string()),
+        )
         .child(
             div()
                 .text_xs()
@@ -99,7 +112,11 @@ fn render_inspector(
                     && current.name.eq_ignore_ascii_case(&p.name)
                     && (p.path.is_empty() || current.path.eq_ignore_ascii_case(&p.path))
             });
-            let path_disp = if has_path { p.path.clone() } else { "System / Protected Image".into() };
+            let path_disp = if has_path {
+                p.path.clone()
+            } else {
+                "System / Protected Image".into()
+            };
             let copy_text = format!("{} (PID {}) — {}", p.name, p.pid, path_disp);
             let cb_kill_all = on_cmd.clone();
             let cb_kill = on_cmd.clone();
@@ -393,13 +410,33 @@ fn render_inspector(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(Icon::new(IconName::Server).small().text_color(cx.theme().primary)),
+                                                .child(
+                                                    Icon::new(IconName::Server)
+                                                        .small()
+                                                        .text_color(cx.theme().primary),
+                                                ),
                                         )
                                         .child(
                                             v_flex()
                                                 .min_w_0()
-                                                .child(div().text_base().font_semibold().text_color(cx.theme().foreground).truncate().child(entry.display_name.clone()))
-                                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(entry.name.clone())),
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().foreground)
+                                                        .truncate()
+                                                        .child(entry.display_name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family(
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(entry.name.clone()),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -408,7 +445,9 @@ fn render_inspector(
                                         .small()
                                         .icon(IconName::ArrowLeft)
                                         .label("Back")
-                                        .on_click(move |_, w, cx| cb_back(PaletteInspectCmd::Back, w, cx)),
+                                        .on_click(move |_, w, cx| {
+                                            cb_back(PaletteInspectCmd::Back, w, cx)
+                                        }),
                                 ),
                         )
                         .child(
@@ -418,7 +457,11 @@ fn render_inspector(
                                 .child(info_cell("Service State", entry.state.label(), false, cx))
                                 .child(info_cell(
                                     "Host PID",
-                                    if entry.pid > 0 { format!("{}", entry.pid) } else { "—".into() },
+                                    if entry.pid > 0 {
+                                        format!("{}", entry.pid)
+                                    } else {
+                                        "—".into()
+                                    },
                                     true,
                                     cx,
                                 )),
@@ -428,7 +471,13 @@ fn render_inspector(
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Service Lifecycle Controls"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Service Lifecycle Controls"),
+                        )
                         .child(
                             h_flex()
                                 .flex_wrap()
@@ -495,7 +544,13 @@ fn render_inspector(
                                             .small()
                                             .icon(IconName::FolderOpen)
                                             .label("Open Binary Folder")
-                                            .on_click(move |_, w, cx| cb_open(PaletteInspectCmd::OpenPath(bin_open.clone()), w, cx)),
+                                            .on_click(move |_, w, cx| {
+                                                cb_open(
+                                                    PaletteInspectCmd::OpenPath(bin_open.clone()),
+                                                    w,
+                                                    cx,
+                                                )
+                                            }),
                                     )
                                 })
                                 .child(
@@ -504,7 +559,13 @@ fn render_inspector(
                                         .small()
                                         .icon(IconName::Copy)
                                         .label("Copy Details")
-                                        .on_click(move |_, w, cx| cb_copy(PaletteInspectCmd::CopyText(copy_text.clone()), w, cx)),
+                                        .on_click(move |_, w, cx| {
+                                            cb_copy(
+                                                PaletteInspectCmd::CopyText(copy_text.clone()),
+                                                w,
+                                                cx,
+                                            )
+                                        }),
                                 ),
                         ),
                 )
@@ -538,8 +599,22 @@ pub(crate) fn build_palette_panel(
     cx: &App,
 ) -> Div {
     let latest = data.snap.latest().unwrap_or_default();
-    let rates = latest.net_speeds(data.cfg.exclude_lan_from_live_speeds).filter(|_| data.snap.is_fresh());
-    let speed = |i: usize| rates.map(|r| format::speed_with_base(r[i] as f64, data.cfg.unit, data.cfg.decimals, data.cfg.limits.decimal_gb).to_string()).unwrap_or_else(|| "—".into());
+    let rates = latest
+        .net_speeds(data.cfg.exclude_lan_from_live_speeds)
+        .filter(|_| data.snap.is_fresh());
+    let speed = |i: usize| {
+        rates
+            .map(|r| {
+                format::speed_with_base(
+                    r[i] as f64,
+                    data.cfg.unit,
+                    data.cfg.decimals,
+                    data.cfg.limits.decimal_gb,
+                )
+                .to_string()
+            })
+            .unwrap_or_else(|| "—".into())
+    };
     let ram_gb = format::gigabytes_value(latest.ram_used_bytes, data.cfg.limits.decimal_gb);
     let ram_unit = format::gigabytes_unit(data.cfg.limits.decimal_gb);
     let fresh = data.snap.is_fresh();
@@ -548,7 +623,11 @@ pub(crate) fn build_palette_panel(
 
     let cur_query = data.cmd_state.read(cx).query(cx).to_string();
     let is_end_query = matches!(
-        cur_query.split_whitespace().next().map(|s| s.to_ascii_lowercase()).as_deref(),
+        cur_query
+            .split_whitespace()
+            .next()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("kill" | "end")
     );
     let clear_cmd = data.cmd_state.clone();
@@ -558,13 +637,19 @@ pub(crate) fn build_palette_panel(
         "Confirm end task"
     } else {
         match selected_ix.and_then(|ix| action_rows.get(ix.section).and_then(|s| s.get(ix.row))) {
-            Some(PaletteAction::Navigate(_)) | Some(PaletteAction::NavigateSection(_, _)) => "Open page",
-            Some(PaletteAction::InspectProcess(_)) | Some(PaletteAction::InspectService { .. }) => "Inspect details",
+            Some(PaletteAction::Navigate(_)) | Some(PaletteAction::NavigateSection(_, _)) => {
+                "Open page"
+            }
+            Some(PaletteAction::InspectProcess(_)) | Some(PaletteAction::InspectService { .. }) => {
+                "Inspect details"
+            }
             Some(PaletteAction::KillAllByName(_)) => "Select to end",
             Some(PaletteAction::FindTaskToEnd) => "Search task to end",
             Some(PaletteAction::PinPeak) => "Pin & inspect",
             Some(PaletteAction::StartTour) => "Launch tour",
-            Some(PaletteAction::ExportHistoryCsv) | Some(PaletteAction::ExportDiagnosticsJson) => "Export file",
+            Some(PaletteAction::ExportHistoryCsv) | Some(PaletteAction::ExportDiagnosticsJson) => {
+                "Export file"
+            }
             Some(_) => "Run command",
             None => "Open or run",
         }
@@ -573,7 +658,11 @@ pub(crate) fn build_palette_panel(
     let on_action_rc = Rc::new(on_action);
     let size_cb = on_action_rc.clone();
 
-    let status_fg = if data.status_is_err { cx.theme().red } else { cx.theme().green };
+    let status_fg = if data.status_is_err {
+        cx.theme().red
+    } else {
+        cx.theme().green
+    };
 
     let mut cmd_widget = Command::new(data.cmd_state)
         .bordered(false)
@@ -688,7 +777,10 @@ pub(crate) fn build_palette_panel(
                                         .xsmall()
                                         .icon(IconName::SlidersHorizontal)
                                         .label(data.cfg.palette_size.label())
-                                        .accessibility_label(format!("Change palette size. Current size {}", data.cfg.palette_size.label()))
+                                        .accessibility_label(format!(
+                                            "Change palette size. Current size {}",
+                                            data.cfg.palette_size.label()
+                                        ))
                                         .on_click(move |_, window, cx| {
                                             size_cb(PaletteAction::CyclePaletteSize, window, cx)
                                         }),
@@ -767,7 +859,9 @@ pub(crate) fn build_palette_panel(
                         ),
                 )
                 .when_some(
-                    data.pending_kill.filter(|_| data.inspect.is_none()).cloned(),
+                    data.pending_kill
+                        .filter(|_| data.inspect.is_none())
+                        .cloned(),
                     |panel, kill_target| {
                         let count = match &kill_target {
                             PendingKill::AllByName(name) => data
@@ -809,7 +903,9 @@ pub(crate) fn build_palette_panel(
                                                 .label("Confirm End")
                                                 .on_click(move |_, w, cx| {
                                                     cb_confirm(
-                                                        PaletteInspectCmd::ConfirmKill(kill_target.clone()),
+                                                        PaletteInspectCmd::ConfirmKill(
+                                                            kill_target.clone(),
+                                                        ),
                                                         w,
                                                         cx,
                                                     );
@@ -828,9 +924,20 @@ pub(crate) fn build_palette_panel(
                         )
                     },
                 )
-                .when_some(data.status_msg.map(str::to_string), |panel, msg| panel.child(
-                    gpui_kit::component::live_region::LiveRegion::new("palette-status-message", msg)
-                        .px_2().py_1().rounded_md().bg(status_fg.opacity(0.12)).text_xs().text_color(status_fg))),
+                .when_some(data.status_msg.map(str::to_string), |panel, msg| {
+                    panel.child(
+                        gpui_kit::component::live_region::LiveRegion::new(
+                            "palette-status-message",
+                            msg,
+                        )
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(status_fg.opacity(0.12))
+                        .text_xs()
+                        .text_color(status_fg),
+                    )
+                }),
         )
         .child(if let Some(target) = data.inspect {
             render_inspector(
@@ -869,7 +976,11 @@ pub(crate) fn build_palette_panel(
                         .min_w_0()
                         .gap_1p5()
                         .items_center()
-                        .child(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground))
+                        .child(
+                            Icon::new(IconName::Search)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
                         .child(
                             div()
                                 .min_w_0()
@@ -877,9 +988,18 @@ pub(crate) fn build_palette_panel(
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(if data.snap.iface_name.is_empty() {
-                                    format!("Ctrl+K toggle · {} apps · {} procs", data.app_groups.len(), data.procs.len())
+                                    format!(
+                                        "Ctrl+K toggle · {} apps · {} procs",
+                                        data.app_groups.len(),
+                                        data.procs.len()
+                                    )
                                 } else {
-                                    format!("{} · {} apps · {} svcs", data.snap.iface_name, data.app_groups.len(), data.svcs.len())
+                                    format!(
+                                        "{} · {} apps · {} svcs",
+                                        data.snap.iface_name,
+                                        data.app_groups.len(),
+                                        data.svcs.len()
+                                    )
                                 }),
                         ),
                 )
@@ -894,7 +1014,12 @@ pub(crate) fn build_palette_panel(
                                     .gap_1p5()
                                     .items_center()
                                     .child(Kbd::new(Keystroke::parse("enter").unwrap()))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(enter_hint)),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(enter_hint),
+                                    ),
                             )
                         })
                         .child(
@@ -902,7 +1027,16 @@ pub(crate) fn build_palette_panel(
                                 .gap_1p5()
                                 .items_center()
                                 .child(Kbd::new(Keystroke::parse("escape").unwrap()))
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if data.inspect.is_some() { "Back" } else { "Close" })),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if data.inspect.is_some() {
+                                            "Back"
+                                        } else {
+                                            "Close"
+                                        }),
+                                ),
                         ),
                 ),
         )

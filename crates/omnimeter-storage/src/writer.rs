@@ -1,18 +1,29 @@
-use crate::models::{io_error, AlertEventRow, AppMinute, FocusMinute, MinuteRecord, WriteMsg};
+use crate::models::{
+    io_error, AlertEventRow, AppMinute, BatterySample, BatterySleepSessionRow, FocusMinute,
+    MinuteRecord, OutageEventRow, WriteMsg,
+};
 use crate::queries::day_key;
 use crate::schema::open_writer;
 use chrono::Local;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 fn finite_non_neg_f64(v: f64) -> f64 {
-    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
 }
 
 fn finite_non_neg_f32(v: f32) -> f32 {
-    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
 }
 
 pub fn write_minute(c: &mut Connection, r: &MinuteRecord) -> rusqlite::Result<()> {
@@ -30,10 +41,12 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
     let max_temp_c = finite_non_neg_f32(r.max_temp_c);
     let ping_avg_ms = finite_non_neg_f32(r.ping_avg_ms);
     let ping_p95_ms = finite_non_neg_f32(r.ping_p95_ms);
+    let loss_pct = finite_non_neg_f32(r.loss_pct).min(100.0);
+    let dns_avg_ms = finite_non_neg_f32(r.dns_avg_ms);
     {
         let mut st_m = tx.prepare_cached(
-            "INSERT INTO minute(ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            "INSERT INTO minute(ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,coverage_secs,temp_samples,ping_samples,valid_mask,loss_pct,dns_avg_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(ts) DO UPDATE SET
                rx=rx+excluded.rx, tx=tx+excluded.tx,
                wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
@@ -41,7 +54,13 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
                cpu_peak=max(cpu_peak,excluded.cpu_peak),
                ram_peak_bytes=max(ram_peak_bytes,excluded.ram_peak_bytes),
                gpu_peak=max(gpu_peak,excluded.gpu_peak), max_temp_c=max(max_temp_c,excluded.max_temp_c),
-               ping_p95_ms=max(ping_p95_ms,excluded.ping_p95_ms)",
+               ping_p95_ms=max(ping_p95_ms,excluded.ping_p95_ms),
+               coverage_secs=coverage_secs+excluded.coverage_secs,
+               temp_samples=temp_samples+excluded.temp_samples,
+               ping_samples=ping_samples+excluded.ping_samples,
+               valid_mask=valid_mask|excluded.valid_mask,
+               loss_pct=max(loss_pct,excluded.loss_pct),
+               dns_avg_ms=CASE WHEN excluded.dns_avg_ms > 0 THEN excluded.dns_avg_ms ELSE dns_avg_ms END",
         )?;
         st_m.execute(params![
             r.ts,
@@ -58,6 +77,12 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
             max_temp_c,
             ping_avg_ms,
             ping_p95_ms,
+            r.sample_count as i64,
+            r.temp_sample_count as i64,
+            r.ping_sample_count as i64,
+            r.valid_mask as i64,
+            loss_pct,
+            dns_avg_ms,
         ])?;
 
         if r.sample_count > 0 {
@@ -135,6 +160,34 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
             gpu_peak,
             max_temp_c,
         ])?;
+
+        let net_key = r.network_key.trim();
+        if !net_key.is_empty() && (r.rx + r.tx > 0 || r.network_metered) {
+            let metered_secs = if r.network_metered {
+                i64::from(r.sample_count.max(1))
+            } else {
+                0
+            };
+            let mut st_nd = tx.prepare_cached(
+                "INSERT INTO network_day(day,network_key,is_wifi,rx,tx,wan_rx,wan_tx,metered_secs)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(day,network_key) DO UPDATE SET
+                   is_wifi=max(is_wifi,excluded.is_wifi),
+                   rx=rx+excluded.rx, tx=tx+excluded.tx,
+                   wan_rx=wan_rx+excluded.wan_rx, wan_tx=wan_tx+excluded.wan_tx,
+                   metered_secs=metered_secs+excluded.metered_secs",
+            )?;
+            st_nd.execute(params![
+                r.day,
+                net_key,
+                i32::from(r.network_is_wifi),
+                r.rx as i64,
+                r.tx as i64,
+                r.wan_rx as i64,
+                r.wan_tx as i64,
+                metered_secs,
+            ])?;
+        }
     }
     Ok(())
 }
@@ -231,12 +284,17 @@ pub fn write_focus(c: &mut Connection, f: &FocusMinute) -> rusqlite::Result<()> 
 }
 
 pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Result<()> {
-    if f.active_secs == 0 && f.idle_secs == 0 && f.switches == 0 && f.apps.is_empty() && f.contexts.is_empty() {
+    if f.active_secs == 0
+        && f.idle_secs == 0
+        && f.switches == 0
+        && f.apps.is_empty()
+        && f.contexts.is_empty()
+    {
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO focus_day(day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO focus_day(day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(day) DO UPDATE SET
            active_secs=active_secs+excluded.active_secs,
            visible_secs=visible_secs+excluded.visible_secs,
@@ -244,6 +302,7 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
            idle_secs=idle_secs+excluded.idle_secs,
            battery_secs=battery_secs+excluded.battery_secs,
            late_secs=late_secs+excluded.late_secs,
+           remote_secs=remote_secs+excluded.remote_secs,
            switches=switches+excluded.switches,
            longest_streak_secs=max(longest_streak_secs,excluded.longest_streak_secs)",
         params![
@@ -254,19 +313,26 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
             f.idle_secs as i64,
             f.battery_secs as i64,
             f.late_secs as i64,
+            f.remote_secs as i64,
             f.switches as i64,
             f.longest_streak_secs as i64,
         ],
     )?;
-    if f.active_secs > 0 || f.visible_secs > 0 || f.bg_work_secs > 0 || f.switches > 0 {
+    if f.active_secs > 0
+        || f.visible_secs > 0
+        || f.bg_work_secs > 0
+        || f.remote_secs > 0
+        || f.switches > 0
+    {
         tx.execute(
-            "INSERT INTO focus_hour(ts,day,active_secs,visible_secs,bg_work_secs,battery_secs,switches)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
+            "INSERT INTO focus_hour(ts,day,active_secs,visible_secs,bg_work_secs,battery_secs,remote_secs,switches)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(ts) DO UPDATE SET
                active_secs=active_secs+excluded.active_secs,
                visible_secs=visible_secs+excluded.visible_secs,
                bg_work_secs=bg_work_secs+excluded.bg_work_secs,
                battery_secs=battery_secs+excluded.battery_secs,
+               remote_secs=remote_secs+excluded.remote_secs,
                switches=switches+excluded.switches",
             params![
                 f.hour,
@@ -275,6 +341,7 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
                 f.visible_secs as i64,
                 f.bg_work_secs as i64,
                 f.battery_secs as i64,
+                f.remote_secs as i64,
                 f.switches as i64,
             ],
         )?;
@@ -284,16 +351,17 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
         let mut st_ins =
             tx.prepare_cached("INSERT OR IGNORE INTO app(key,name,file) VALUES(?1,?2,?3)")?;
         let mut st_afh = tx.prepare_cached(
-            "INSERT INTO app_focus_hour(ts,app,active_secs,visible_secs,bg_work_secs,minimized_secs) VALUES(?1,?2,?3,?4,?5,?6)
+            "INSERT INTO app_focus_hour(ts,app,active_secs,visible_secs,bg_work_secs,minimized_secs,remote_secs) VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(ts,app) DO UPDATE SET
                active_secs=active_secs+excluded.active_secs,
                visible_secs=visible_secs+excluded.visible_secs,
                bg_work_secs=bg_work_secs+excluded.bg_work_secs,
-               minimized_secs=minimized_secs+excluded.minimized_secs",
+               minimized_secs=minimized_secs+excluded.minimized_secs,
+               remote_secs=remote_secs+excluded.remote_secs",
         )?;
         let mut st_afd = tx.prepare_cached(
-            "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,switches,longest_streak_secs)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(day,app) DO UPDATE SET
                active_secs=active_secs+excluded.active_secs,
                visible_secs=visible_secs+excluded.visible_secs,
@@ -301,6 +369,7 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
                minimized_secs=minimized_secs+excluded.minimized_secs,
                battery_secs=battery_secs+excluded.battery_secs,
                late_secs=late_secs+excluded.late_secs,
+               remote_secs=remote_secs+excluded.remote_secs,
                switches=switches+excluded.switches,
                longest_streak_secs=max(longest_streak_secs,excluded.longest_streak_secs)",
         )?;
@@ -329,10 +398,15 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
                 || a.visible_secs > 0
                 || a.bg_work_secs > 0
                 || a.minimized_secs > 0
+                || a.remote_secs > 0
                 || a.switches > 0
         }) {
             let id = resolve_app_id(&mut st_find, &mut st_ins, &a.key, &a.name, &a.file)?;
-            if a.active_secs > 0 || a.visible_secs > 0 || a.bg_work_secs > 0 || a.minimized_secs > 0
+            if a.active_secs > 0
+                || a.visible_secs > 0
+                || a.bg_work_secs > 0
+                || a.minimized_secs > 0
+                || a.remote_secs > 0
             {
                 st_afh.execute(params![
                     f.hour,
@@ -341,6 +415,7 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
                     a.visible_secs as i64,
                     a.bg_work_secs as i64,
                     a.minimized_secs as i64,
+                    a.remote_secs as i64,
                 ])?;
             }
             st_afd.execute(params![
@@ -352,6 +427,7 @@ pub(crate) fn write_focus_rows(tx: &Connection, f: &FocusMinute) -> rusqlite::Re
                 a.minimized_secs as i64,
                 a.battery_secs as i64,
                 a.late_secs as i64,
+                a.remote_secs as i64,
                 a.switches as i64,
                 a.longest_streak_secs as i64,
             ])?;
@@ -417,24 +493,43 @@ fn prune_context_history_in(c: &Connection, keep_days: u32) -> rusqlite::Result<
     Ok(daily + hourly)
 }
 
-pub fn prune(c: &Connection, keep_days: u32, context_days: Option<u32>) -> rusqlite::Result<usize> {
-    let cutoff = Local::now().timestamp() - keep_days as i64 * 86_400;
-    let day_keep = keep_days.max(365).saturating_mul(3);
-    let cutoff_day = day_key(
-        Local::now().date_naive() - chrono::Duration::days(day_keep as i64),
-    );
+pub fn prune(
+    c: &Connection,
+    keep_days: u32,
+    hourly_days: u32,
+    context_days: Option<u32>,
+) -> rusqlite::Result<usize> {
+    let now = Local::now();
+    let cutoff = now.timestamp() - keep_days as i64 * 86_400;
+    let hourly_keep = hourly_days.max(keep_days);
+    let hourly_cutoff = now.timestamp() - hourly_keep as i64 * 86_400;
+    let day_keep = hourly_keep.max(365).saturating_mul(3);
+    let cutoff_day = day_key(now.date_naive() - chrono::Duration::days(day_keep as i64));
     let tx = c.unchecked_transaction()?;
     let mut removed = tx.execute(
         "DELETE FROM committed_bucket WHERE ts < ?1",
         params![cutoff],
     )?;
-    removed += tx.execute("DELETE FROM app_hour WHERE ts < ?1", params![cutoff])?;
-    removed += tx.execute("DELETE FROM alert_events WHERE ts < ?1", params![cutoff])?;
+    removed += tx.execute("DELETE FROM app_hour WHERE ts < ?1", params![hourly_cutoff])?;
+    removed += tx.execute(
+        "DELETE FROM alert_events WHERE ts < ?1",
+        params![hourly_cutoff],
+    )?;
     removed += tx.execute("DELETE FROM minute WHERE ts < ?1", params![cutoff])?;
     removed += tx.execute("DELETE FROM day WHERE day < ?1", params![cutoff_day])?;
     removed += tx.execute("DELETE FROM app_day WHERE day < ?1", params![cutoff_day])?;
-    removed += tx.execute("DELETE FROM focus_hour WHERE ts < ?1", params![cutoff])?;
-    removed += tx.execute("DELETE FROM app_focus_hour WHERE ts < ?1", params![cutoff])?;
+    removed += tx.execute(
+        "DELETE FROM srum_app_day WHERE day < ?1",
+        params![cutoff_day],
+    )?;
+    removed += tx.execute(
+        "DELETE FROM focus_hour WHERE ts < ?1",
+        params![hourly_cutoff],
+    )?;
+    removed += tx.execute(
+        "DELETE FROM app_focus_hour WHERE ts < ?1",
+        params![hourly_cutoff],
+    )?;
     removed += tx.execute("DELETE FROM focus_day WHERE day < ?1", params![cutoff_day])?;
     removed += tx.execute(
         "DELETE FROM focus_completion WHERE date(ts,'unixepoch','localtime') < ?1",
@@ -443,6 +538,22 @@ pub fn prune(c: &Connection, keep_days: u32, context_days: Option<u32>) -> rusql
     removed += tx.execute(
         "DELETE FROM app_focus_day WHERE day < ?1",
         params![cutoff_day],
+    )?;
+    removed += tx.execute(
+        "DELETE FROM battery_day WHERE day < ?1",
+        params![cutoff_day],
+    )?;
+    removed += tx.execute(
+        "DELETE FROM network_day WHERE day < ?1",
+        params![cutoff_day],
+    )?;
+    removed += tx.execute(
+        "DELETE FROM outage_events WHERE start_ts < ?1",
+        params![hourly_cutoff],
+    )?;
+    removed += tx.execute(
+        "DELETE FROM battery_sleep_sessions WHERE sleep_ts < ?1",
+        params![hourly_cutoff],
     )?;
     if let Some(context_days) = context_days {
         removed += prune_context_history_in(&tx, context_days)?;
@@ -455,7 +566,7 @@ pub fn prune(c: &Connection, keep_days: u32, context_days: Option<u32>) -> rusql
         )?;
         removed += tx.execute(
             "DELETE FROM context_focus_hour WHERE ts < ?1",
-            params![cutoff],
+            params![hourly_cutoff],
         )?;
     }
     tx.execute(
@@ -524,8 +635,80 @@ pub fn clear_history(c: &Connection) -> rusqlite::Result<()> {
          DELETE FROM app;
          DELETE FROM committed_bucket;
          DELETE FROM alert_events;
+         DELETE FROM srum_app_day;
+         DELETE FROM battery_day;
+         DELETE FROM network_day;
+         DELETE FROM outage_events;
+         DELETE FROM battery_sleep_sessions;
          COMMIT;",
     )
+}
+
+pub fn clear_srum_history(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM srum_app_day", [])?;
+    Ok(())
+}
+
+pub fn upsert_srum_records(
+    c: &mut Connection,
+    rows: &[omnimeter_core::srum::SrumAppDayRecord],
+) -> rusqlite::Result<usize> {
+    let tx = c.transaction()?;
+    let mut written = 0usize;
+    {
+        let mut st = tx.prepare_cached(
+            "INSERT INTO srum_app_day(day,app_key,app_name,rx_bytes,tx_bytes,screen_secs,energy_mwh)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(day,app_key) DO UPDATE SET
+               app_name=excluded.app_name,
+               rx_bytes=max(rx_bytes, excluded.rx_bytes),
+               tx_bytes=max(tx_bytes, excluded.tx_bytes),
+               screen_secs=max(screen_secs, excluded.screen_secs),
+               energy_mwh=max(energy_mwh, excluded.energy_mwh)",
+        )?;
+        for r in rows {
+            written += st.execute(params![
+                r.date,
+                r.app_key,
+                r.app_name,
+                r.rx_bytes as i64,
+                r.tx_bytes as i64,
+                r.screen_secs as i64,
+                r.energy_mwh as i64,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(written)
+}
+
+pub fn upsert_battery_day(c: &Connection, b: &BatterySample) -> rusqlite::Result<()> {
+    if b.day.trim().is_empty() || !b.health_pct.is_finite() || b.health_pct <= 0.0 {
+        return Ok(());
+    }
+    let discharge = finite_non_neg_f32(b.discharge_w) as f64;
+    let health = finite_non_neg_f32(b.health_pct) as f64;
+    c.execute(
+        "INSERT INTO battery_day(day,min_health_pct,avg_health_pct,full_mwh,design_mwh,max_cycles,avg_discharge_w,samples)
+         VALUES(?1,?2,?2,?3,?4,?5,?6,1)
+         ON CONFLICT(day) DO UPDATE SET
+           min_health_pct = min(min_health_pct, excluded.min_health_pct),
+           avg_health_pct = (avg_health_pct * samples + excluded.avg_health_pct) / (samples + 1),
+           full_mwh = CASE WHEN excluded.full_mwh > 0 THEN excluded.full_mwh ELSE full_mwh END,
+           design_mwh = CASE WHEN excluded.design_mwh > 0 THEN excluded.design_mwh ELSE design_mwh END,
+           max_cycles = max(max_cycles, excluded.max_cycles),
+           avg_discharge_w = CASE WHEN excluded.avg_discharge_w > 0 THEN (avg_discharge_w * samples + excluded.avg_discharge_w) / (samples + 1) ELSE avg_discharge_w END,
+           samples = samples + 1",
+        params![
+            b.day,
+            health,
+            b.full_mwh as i64,
+            b.design_mwh as i64,
+            b.cycles as i64,
+            discharge,
+        ],
+    )?;
+    Ok(())
 }
 
 /// The writer retains failed records on disk. The bounded RAM queue is used only
@@ -542,7 +725,10 @@ impl HistoryWriter {
     pub fn try_send(&self, msg: WriteMsg) {
         let _ = self.sender.try_send(msg);
     }
-    pub fn try_send_msg(&self, msg: WriteMsg) -> std::result::Result<(), Box<mpsc::TrySendError<WriteMsg>>> {
+    pub fn try_send_msg(
+        &self,
+        msg: WriteMsg,
+    ) -> std::result::Result<(), Box<mpsc::TrySendError<WriteMsg>>> {
         self.sender.try_send(msg).map_err(Box::new)
     }
     pub fn status(&self) -> u32 {
@@ -580,6 +766,7 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
         return Ok(0);
     }
     let mut damaged = 0;
+    let mut committed_paths: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(directory).map_err(io_error)? {
         let path = entry.map_err(io_error)?.path();
         if path.extension().is_some_and(|e| e == "invalid") {
@@ -615,10 +802,23 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
         let bucket: PendingBucket = match serde_json::from_reader(file) {
             Ok(bucket) => bucket,
             Err(error) => {
-                // Preserve the original bytes for recovery, and allow other records to commit.
-                let quarantine = path.with_extension("invalid");
+                // Preserve the original bytes for recovery; disambiguate if `.invalid` already exists so draining never stalls.
+                let mut quarantine = path.with_extension("invalid");
                 if quarantine.exists() {
-                    return Err(io_error("Recovery file already exists"));
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("bucket");
+                    let stamp = Local::now().timestamp_millis();
+                    let mut seq = 1u32;
+                    loop {
+                        let cand = directory.join(format!("{stem}.{stamp}.{seq}.invalid"));
+                        if !cand.exists() {
+                            quarantine = cand;
+                            break;
+                        }
+                        seq += 1;
+                    }
                 }
                 std::fs::rename(&path, &quarantine).map_err(io_error)?;
                 omnimeter_core::sys::log(&format!(
@@ -648,24 +848,34 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
             }
         }
         tx.commit()?;
-        // A crash before deletion is safe. The receipt prevents a second increment.
-        std::fs::remove_file(path).map_err(io_error)?;
+        committed_paths.push(path);
+    }
+    if !committed_paths.is_empty() {
+        // Flush WAL frames cleanly to disk before removing pending `.json` journals (`synchronous=NORMAL` durability guarantee).
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        for path in committed_paths {
+            std::fs::remove_file(path).map_err(io_error)?;
+        }
     }
     Ok(damaged)
 }
 
 pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
     use std::sync::atomic::{AtomicU32, Ordering};
-    let (tx, rx) = mpsc::sync_channel::<WriteMsg>(8);
+    let (tx, rx) = mpsc::sync_channel::<WriteMsg>(16);
     let status = std::sync::Arc::new(AtomicU32::new(0));
     let health = status.clone();
     std::thread::Builder::new()
         .name("omnimeter-tsdb".into())
         .spawn(move || {
+            const MAX_BACKLOG: usize = 1440;
             let directory = path.with_extension("pending");
             let mut conn = None;
             let mut unsaved = std::collections::VecDeque::new();
             let mut pending_focus = std::collections::VecDeque::new();
+            let mut pending_battery = std::collections::VecDeque::new();
+            let mut pending_sleep = std::collections::VecDeque::new();
+            let mut pending_outages = std::collections::VecDeque::new();
             let mut pending_alerts = std::collections::VecDeque::new();
             let mut pending_meta: Vec<(String, String)> = Vec::new();
             let mut retention = None;
@@ -675,14 +885,28 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             let mut disconnected = false;
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(WriteMsg::Bucket(minute, apps)) => unsaved.push_back((minute, apps)),
-                    Ok(WriteMsg::Focus(focus)) => pending_focus.push_back(focus),
+                    Ok(WriteMsg::Bucket(minute, apps)) => {
+                        if unsaved.len() >= MAX_BACKLOG {
+                            unsaved.pop_front();
+                        }
+                        unsaved.push_back((minute, apps));
+                    }
+                    Ok(WriteMsg::Focus(focus)) => {
+                        if pending_focus.len() >= MAX_BACKLOG {
+                            pending_focus.pop_front();
+                        }
+                        pending_focus.push_back(focus);
+                    }
+                    Ok(WriteMsg::Battery(b)) => pending_battery.push_back(b),
+                    Ok(WriteMsg::SleepDrain(s)) => pending_sleep.push_back(s),
+                    Ok(WriteMsg::Outage(o)) => pending_outages.push_back(o),
                     Ok(WriteMsg::Alert(ev)) => pending_alerts.push_back(ev),
                     Ok(WriteMsg::SetMeta(k, v)) => pending_meta.push((k, v)),
                     Ok(WriteMsg::Prune {
                         keep_days,
+                        hourly_days,
                         context_days,
-                    }) => retention = Some((keep_days, context_days)),
+                    }) => retention = Some((keep_days, hourly_days, context_days)),
                     Ok(WriteMsg::ClearHistory { titles_only, ack }) => {
                         history_clears.push((titles_only, ack))
                     }
@@ -694,105 +918,126 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                 }
                 while let Ok(extra) = rx.try_recv() {
                     match extra {
-                        WriteMsg::Bucket(minute, apps) => unsaved.push_back((minute, apps)),
-                        WriteMsg::Focus(focus) => pending_focus.push_back(focus),
+                        WriteMsg::Bucket(minute, apps) => {
+                            if unsaved.len() >= MAX_BACKLOG {
+                                unsaved.pop_front();
+                            }
+                            unsaved.push_back((minute, apps));
+                        }
+                        WriteMsg::Focus(focus) => {
+                            if pending_focus.len() >= MAX_BACKLOG {
+                                pending_focus.pop_front();
+                            }
+                            pending_focus.push_back(focus);
+                        }
+                        WriteMsg::Battery(b) => pending_battery.push_back(b),
+                        WriteMsg::SleepDrain(s) => pending_sleep.push_back(s),
+                        WriteMsg::Outage(o) => pending_outages.push_back(o),
                         WriteMsg::Alert(ev) => pending_alerts.push_back(ev),
                         WriteMsg::SetMeta(k, v) => pending_meta.push((k, v)),
                         WriteMsg::Prune {
                             keep_days,
+                            hourly_days,
                             context_days,
-                        } => retention = Some((keep_days, context_days)),
+                        } => retention = Some((keep_days, hourly_days, context_days)),
                         WriteMsg::ClearHistory { titles_only, ack } => {
                             history_clears.push((titles_only, ack))
                         }
                         WriteMsg::Flush(ack) => acknowledgements.push(ack),
                     }
                 }
-                loop {
-                    let result = (|| -> rusqlite::Result<usize> {
-                        while let Some((minute, apps)) = unsaved.front() {
-                            stage_bucket(
-                                &directory,
-                                &PendingBucket::Traffic(
-                                    std::borrow::Cow::Borrowed(minute),
-                                    std::borrow::Cow::Borrowed(apps),
-                                ),
-                            )?;
-                            unsaved.pop_front();
-                        }
-                        while let Some(focus) = pending_focus.front() {
-                            stage_bucket(
-                                &directory,
-                                &PendingBucket::Focus(std::borrow::Cow::Borrowed(focus)),
-                            )?;
-                            pending_focus.pop_front();
-                        }
-                        if conn.is_none() {
-                            conn = Some(open_writer(&path)?);
-                        }
-                        let db = conn.as_mut().expect("connection initialized");
-                        let damaged = drain_buckets(db, &directory)?;
-                        while let Some(ev) = pending_alerts.front() {
-                            insert_alert_event(db, ev)?;
-                            pending_alerts.pop_front();
-                        }
-                        while let Some((k, v)) = pending_meta.first().cloned() {
-                            crate::schema::set_meta(db, &k, &v)?;
-                            pending_meta.remove(0);
-                        }
-                        if let Some((days, context_days)) = retention {
-                            prune(db, days, context_days)?;
-                            retention = None;
-                            last_checkpoint = std::time::Instant::now();
-                        }
-                        for (titles_only, ack) in history_clears.drain(..) {
-                            let result = if titles_only {
-                                clear_context_history(db)
-                            } else {
-                                clear_history(db)
-                            };
-                            let _ = ack.send(result.map_err(|error| error.to_string()));
-                        }
-                        if disconnected || last_checkpoint.elapsed() >= Duration::from_secs(300) {
-                            let mode = if disconnected {
-                                "PRAGMA wal_checkpoint(TRUNCATE);"
-                            } else {
-                                "PRAGMA wal_checkpoint(PASSIVE);"
-                            };
-                            let _ = db.execute_batch(mode);
-                            last_checkpoint = std::time::Instant::now();
-                        }
-                        Ok(damaged)
-                    })();
-                    match result {
-                        Ok(damaged) => {
-                            health.store(if damaged == 0 { 0 } else { 3 }, Ordering::Release);
-                            for ack in acknowledgements.drain(..) {
-                                let _ = ack.send(());
-                            }
-                        }
-                        Err(err) => {
-                            for (_, ack) in history_clears.drain(..) {
-                                let _ = ack.send(Err(err.to_string()));
-                            }
-                            health.store(
-                                if unsaved.len() + pending_focus.len() >= 120 {
-                                    2
-                                } else {
-                                    1
-                                },
-                                Ordering::Release,
-                            );
-                            omnimeter_core::sys::log(&format!("History pending: {err}"));
-                            conn = None;
+                let result = (|| -> rusqlite::Result<usize> {
+                    while let Some((minute, apps)) = unsaved.front() {
+                        stage_bucket(
+                            &directory,
+                            &PendingBucket::Traffic(
+                                std::borrow::Cow::Borrowed(minute),
+                                std::borrow::Cow::Borrowed(apps),
+                            ),
+                        )?;
+                        unsaved.pop_front();
+                    }
+                    while let Some(focus) = pending_focus.front() {
+                        stage_bucket(
+                            &directory,
+                            &PendingBucket::Focus(std::borrow::Cow::Borrowed(focus)),
+                        )?;
+                        pending_focus.pop_front();
+                    }
+                    if conn.is_none() {
+                        conn = Some(open_writer(&path)?);
+                    }
+                    let db = conn.as_mut().expect("connection initialized");
+                    let damaged = drain_buckets(db, &directory)?;
+                    while let Some(bat) = pending_battery.front() {
+                        upsert_battery_day(db, bat)?;
+                        pending_battery.pop_front();
+                    }
+                    while let Some(sd) = pending_sleep.front() {
+                        insert_battery_sleep_session(db, sd)?;
+                        pending_sleep.pop_front();
+                    }
+                    while let Some(out) = pending_outages.front() {
+                        insert_outage_event(db, out)?;
+                        pending_outages.pop_front();
+                    }
+                    while let Some(ev) = pending_alerts.front() {
+                        insert_alert_event(db, ev)?;
+                        pending_alerts.pop_front();
+                    }
+                    while let Some((k, v)) = pending_meta.first().cloned() {
+                        crate::schema::set_meta(db, &k, &v)?;
+                        pending_meta.remove(0);
+                    }
+                    if let Some((days, hourly_days, context_days)) = retention {
+                        prune(db, days, hourly_days, context_days)?;
+                        retention = None;
+                        last_checkpoint = std::time::Instant::now();
+                    }
+                    for (titles_only, ack) in history_clears.drain(..) {
+                        let result = if titles_only {
+                            clear_context_history(db)
+                        } else {
+                            clear_history(db)
+                        };
+                        let _ = ack.send(result.map_err(|error| error.to_string()));
+                    }
+                    if disconnected || last_checkpoint.elapsed() >= Duration::from_secs(300) {
+                        let mode = if disconnected {
+                            "PRAGMA wal_checkpoint(TRUNCATE);"
+                        } else {
+                            "PRAGMA wal_checkpoint(PASSIVE);"
+                        };
+                        let _ = db.execute_batch(mode);
+                        last_checkpoint = std::time::Instant::now();
+                    }
+                    Ok(damaged)
+                })();
+                match result {
+                    Ok(damaged) => {
+                        health.store(if damaged == 0 { 0 } else { 3 }, Ordering::Release);
+                        for ack in acknowledgements.drain(..) {
+                            let _ = ack.send(());
                         }
                     }
-                    if disconnected || unsaved.len() + pending_focus.len() < 120 {
-                        break;
+                    Err(err) => {
+                        for (_, ack) in history_clears.drain(..) {
+                            let _ = ack.send(Err(err.to_string()));
+                        }
+                        for ack in acknowledgements.drain(..) {
+                            let _ = ack.send(());
+                        }
+                        health.store(
+                            if unsaved.len() + pending_focus.len() >= 120 {
+                                2
+                            } else {
+                                1
+                            },
+                            Ordering::Release,
+                        );
+                        omnimeter_core::sys::log(&format!("History pending: {err}"));
+                        conn = None;
                     }
-                    // Filesystem unavailable. Apply backpressure instead of dropping minutes or
-                    // allowing the in-memory backlog to grow without a bound.
-                    std::thread::sleep(Duration::from_secs(2));
                 }
                 if disconnected {
                     break;
@@ -823,3 +1068,41 @@ pub fn clear_alert_events(c: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub fn insert_outage_event(c: &Connection, o: &OutageEventRow) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO outage_events(start_ts,end_ts,target,kind,loss_pct,detail) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            o.start_ts,
+            o.end_ts,
+            &o.target,
+            &o.kind,
+            finite_non_neg_f32(o.loss_pct).min(100.0) as f64,
+            &o.detail,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn insert_battery_sleep_session(
+    c: &Connection,
+    s: &BatterySleepSessionRow,
+) -> rusqlite::Result<()> {
+    if s.wake_ts <= s.sleep_ts {
+        return Ok(());
+    }
+    c.execute(
+        "INSERT INTO battery_sleep_sessions(sleep_ts,wake_ts,duration_secs,start_mwh,end_mwh,start_pct,end_pct,avg_drain_w)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            s.sleep_ts,
+            s.wake_ts,
+            s.duration_secs as i64,
+            s.start_mwh as i64,
+            s.end_mwh as i64,
+            s.start_pct as f64,
+            s.end_pct as f64,
+            finite_non_neg_f32(s.avg_drain_w) as f64,
+        ],
+    )?;
+    Ok(())
+}

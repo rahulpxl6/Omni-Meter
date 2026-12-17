@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ArrowRight, Command, Cpu, Flame, MemoryStick, Search, Sparkles, Terminal } from "lucide-react";
 import { SpotlightCard } from "@/components/SpotlightCard";
+import { useViewDensity } from "@/components/ViewDensityProvider";
 
 interface DemoCmd {
   id: string;
@@ -17,11 +18,11 @@ interface DemoCmd {
 const DEMO_COMMANDS: DemoCmd[] = [
   {
     id: "trim",
-    label: "Trim Standby RAM",
+    label: "Trim Process Working Sets",
     category: "Action",
-    shortcut: "System Service",
-    outputTitle: "Standby Memory List Flushed",
-    outputDetail: "Reclaimed 4.28 GB cached pages via OmniMeterTelemetry · Active working set untouched.",
+    shortcut: "EmptyWorkingSet",
+    outputTitle: "Process Working Sets Trimmed",
+    outputDetail: "Moved 4.28 GB idle mapped pages out of active working sets via OmniMeterTelemetry · Running apps untouched.",
     accent: "#34d399",
   },
   {
@@ -44,16 +45,26 @@ const DEMO_COMMANDS: DemoCmd[] = [
   },
   {
     id: "ping",
-    label: "Run Traceroute to 1.1.1.1",
-    category: "Network",
+    label: "Run Traceroute & Gaming 1% Low OSD",
+    category: "Network / OSD",
     shortcut: "Ctrl+5",
-    outputTitle: "12 hops · Gateway 2 ms · Upstream 13 ms",
-    outputDetail: "ISP peer healthy · 0% packet loss across last 60 ICMP samples.",
+    outputTitle: "12 hops · Gateway 2 ms · 1% Low 131 FPS",
+    outputDetail: "ISP peer healthy · DXGI Present monitor active without DLL game injection.",
     accent: "#f87171",
+  },
+  {
+    id: "privacy",
+    label: "Toggle Global Privacy Pause & Export .ombak",
+    category: "Privacy",
+    shortcut: "Ctrl+9",
+    outputTitle: "Privacy Pause Armed · AES-256-GCM Ready",
+    outputDetail: "App/title logging paused globally; pre-restore snapshot protects existing history.",
+    accent: "#a78bfa",
   },
 ];
 
 export function CommandHudShowcase() {
+  const { isSimple } = useViewDensity();
   const [query, setQuery] = useState("");
   const [executed, setExecuted] = useState<DemoCmd>(DEMO_COMMANDS[0]);
 
@@ -167,9 +178,9 @@ export function CommandHudShowcase() {
                 Monitoring Should Never Starve Your PC
               </h2>
               <p className="text-sm leading-relaxed text-[#98a0ad]">
-                Many modern system utilities bundle Chromium and Node.js just to draw a tray meter.
-                OmniMeter runs pure native Rust, Direct2D, and GPU-accelerated GPUI with zero
-                JavaScript runtime overhead when closed to the taskbar.
+                {isSimple
+                  ? "Most modern desktop monitors embed an entire Chromium browser just to show a tray widget. OmniMeter is written directly for Windows so it stays out of your way while you game or work."
+                  : "Many modern system utilities bundle Chromium and Node.js just to draw a tray meter. OmniMeter runs pure native Rust, Direct2D, and GPU-accelerated GPUI with zero JavaScript runtime overhead when closed to the taskbar."}
               </p>
             </div>
 
@@ -180,13 +191,13 @@ export function CommandHudShowcase() {
                     <Cpu className="h-3.5 w-3.5 shrink-0 text-[#34d399]" />
                     OmniMeter Background Agent (`omnimeter.exe`)
                   </span>
-                  <span className="text-[#34d399] tnum">~18 MB RAM</span>
+                  <span className="text-[#34d399] tnum">23.5 MB Private</span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.06]">
                   <div className="h-full w-[7%] rounded-full bg-[#34d399]" />
                 </div>
                 <div className="text-[10.5px] text-[#98a0ad]">
-                  &lt; 0.2% CPU · Direct2D Pill + Gaming OSD v2 + SQLite WAL + 1 Hz Probes
+                  0.21% CPU · Direct2D Pill + Gaming OSD v2 + SQLite WAL + 1 Hz Probes
                 </div>
               </div>
 
@@ -196,7 +207,7 @@ export function CommandHudShowcase() {
                     <MemoryStick className="h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
                     OmniMeter Studio Open (`omnimeter-studio.exe`)
                   </span>
-                  <span className="text-[#fbbf24] tnum">~68 MB DX11</span>
+                  <span className="text-[#fbbf24] tnum">57 MB Private (712 ms launch)</span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.06]">
                   <div className="h-full w-[22%] rounded-full bg-[#fbbf24]" />

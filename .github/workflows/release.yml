@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-installer:
+    name: Build Windows x64 Installer & Checksums
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+
+      - name: Locate Windows SDK fxc.exe
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($fxc) {
+            "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Verify Formatting, Clippy, and Tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+          cargo test --locked --workspace
+
+      - name: Build Installer & Generate SHA-256
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -SkipChecks
+          Get-ChildItem installer\Output\*.exe, installer\Output\*.sha256 | Select-Object Name, Length
+
+      - name: Generate Release SBOM
+        shell: pwsh
+        run: |
+          cargo metadata --format-version 1 --locked > installer\Output\cargo-metadata.json
+          python -c "import json, datetime; meta=json.load(open('installer/Output/cargo-metadata.json', encoding='utf-8')); bom={'bomFormat':'CycloneDX','specVersion':'1.5','version':1,'metadata':{'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat()},'components':[{'type':'library','name':p['name'],'version':p['version']} for p in meta.get('packages',[])]}; json.dump(bom, open('installer/Output/sbom-rust.cdx.json','w', encoding='utf-8'), indent=2)"
+          Remove-Item installer\Output\cargo-metadata.json -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omnimeter-windows-installer
+          path: |
+            installer/Output/*.exe
+            installer/Output/*.sha256
+            installer/Output/*.cdx.json
+
+      - name: Attach Assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            installer/Output/*.exe
+            installer/Output/*.sha256
+            installer/Output/*.cdx.json

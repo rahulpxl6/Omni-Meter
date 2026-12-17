@@ -25,11 +25,9 @@ pub fn control_shadow(is_dark: bool) -> Vec<BoxShadow> {
                 .spread_radius(px(0.)),
         ]
     } else {
-        vec![
-            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.06))
-                .blur_radius(px(2.))
-                .spread_radius(px(0.)),
-        ]
+        vec![BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.06))
+            .blur_radius(px(2.))
+            .spread_radius(px(0.))]
     }
 }
 
@@ -46,28 +44,22 @@ pub fn hud_shadow(is_dark: bool) -> Vec<BoxShadow> {
                 .spread_radius(px(0.)),
         ]
     } else {
-        vec![
-            BoxShadow::new(px(0.), px(18.), hsla(0., 0., 0., 0.16))
-                .blur_radius(px(24.))
-                .spread_radius(px(-6.)),
-        ]
+        vec![BoxShadow::new(px(0.), px(18.), hsla(0., 0., 0., 0.16))
+            .blur_radius(px(24.))
+            .spread_radius(px(-6.))]
     }
 }
 
 /// Subtle upward elevation shadow for a z-layered bottom sidebar dock over scrolled items.
 pub fn dock_up_shadow(is_dark: bool) -> Vec<BoxShadow> {
     if is_dark {
-        vec![
-            BoxShadow::new(px(0.), px(-8.), hsla(0., 0., 0., 0.34))
-                .blur_radius(px(14.))
-                .spread_radius(px(-3.)),
-        ]
+        vec![BoxShadow::new(px(0.), px(-8.), hsla(0., 0., 0., 0.34))
+            .blur_radius(px(14.))
+            .spread_radius(px(-3.))]
     } else {
-        vec![
-            BoxShadow::new(px(0.), px(-6.), hsla(0., 0., 0., 0.08))
-                .blur_radius(px(12.))
-                .spread_radius(px(-2.)),
-        ]
+        vec![BoxShadow::new(px(0.), px(-6.), hsla(0., 0., 0., 0.08))
+            .blur_radius(px(12.))
+            .spread_radius(px(-2.))]
     }
 }
 
@@ -277,7 +269,11 @@ fn clamp_custom_studio_accent(rgb: u32, dark: bool) -> Hsla {
     let cr_for = |cand_l: f32| {
         let [r, g, b, _] = hsla_to_rgba(hsla(hue, sat, cand_l, 1.0));
         let lum = rel_luminance([r, g, b]);
-        let (hi, lo) = if lum >= ref_lum { (lum, ref_lum) } else { (ref_lum, lum) };
+        let (hi, lo) = if lum >= ref_lum {
+            (lum, ref_lum)
+        } else {
+            (ref_lum, lum)
+        };
         (hi + 0.05) / (lo + 0.05)
     };
     let mut adj_l = l;
@@ -290,7 +286,12 @@ fn clamp_custom_studio_accent(rgb: u32, dark: bool) -> Hsla {
             adj_l = (adj_l - 0.03).max(0.14);
         }
     }
-    hsla(hue, if (adj_l - l).abs() > 0.001 { sat } else { s }, adj_l, 1.0)
+    hsla(
+        hue,
+        if (adj_l - l).abs() > 0.001 { sat } else { s },
+        adj_l,
+        1.0,
+    )
 }
 
 fn apply_light_surfaces(
@@ -383,7 +384,14 @@ pub fn populate_theme_colors(
             // Obsidian Ember: warm carbon charcoal + Coral Rose accent (#FF6363)
             let coral = hsla(358. / 360., 0.88, 0.67, 1.0);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 245. / 360., 0.055, 0.046, coral, contrast_foreground(coral));
+            apply_dark_surfaces(
+                colors,
+                245. / 360.,
+                0.055,
+                0.046,
+                coral,
+                contrast_foreground(coral),
+            );
             colors.progress_bar = coral;
             colors.chart_1 = coral;
             colors.chart_2 = hsla(214. / 360., 0.84, 0.66, 1.0);
@@ -392,7 +400,14 @@ pub fn populate_theme_colors(
             // Midnight Amethyst: deep violet-slate + Iris accent
             let amethyst = hsla(262. / 360., 0.82, 0.70, 1.0);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 258. / 360., 0.075, 0.046, amethyst, contrast_foreground(amethyst));
+            apply_dark_surfaces(
+                colors,
+                258. / 360.,
+                0.075,
+                0.046,
+                amethyst,
+                contrast_foreground(amethyst),
+            );
             colors.chart_1 = amethyst;
             colors.chart_2 = hsla(196. / 360., 0.86, 0.64, 1.0);
             colors.progress_bar = amethyst;
@@ -401,7 +416,14 @@ pub fn populate_theme_colors(
             // Aurora Teal: nocturnal abyssal teal + Emerald mint flux
             let mint = hsla(160. / 360., 0.66, 0.52, 1.0);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 192. / 360., 0.14, 0.046, mint, contrast_foreground(mint));
+            apply_dark_surfaces(
+                colors,
+                192. / 360.,
+                0.14,
+                0.046,
+                mint,
+                contrast_foreground(mint),
+            );
             colors.chart_1 = mint;
             colors.chart_2 = hsla(190. / 360., 0.82, 0.60, 1.0);
             colors.progress_bar = mint;
@@ -410,7 +432,14 @@ pub fn populate_theme_colors(
             // Cobalt Dusk: deep indigo slate + Cerulean pulse & mint contrast
             let cobalt = hsla(214. / 360., 0.90, 0.65, 1.0);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 222. / 360., 0.16, 0.048, cobalt, contrast_foreground(cobalt));
+            apply_dark_surfaces(
+                colors,
+                222. / 360.,
+                0.16,
+                0.048,
+                cobalt,
+                contrast_foreground(cobalt),
+            );
             colors.chart_1 = cobalt;
             colors.chart_2 = hsla(164. / 360., 0.68, 0.54, 1.0);
             colors.progress_bar = cobalt;
@@ -419,7 +448,14 @@ pub fn populate_theme_colors(
             // Carbon Monolith: pure architectural graphite + Platinum crisp CTA
             let platinum = hsla(0., 0., 0.93, 1.0);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 240. / 360., 0.02, 0.045, platinum, contrast_foreground(platinum));
+            apply_dark_surfaces(
+                colors,
+                240. / 360.,
+                0.02,
+                0.045,
+                platinum,
+                contrast_foreground(platinum),
+            );
             colors.progress_bar = hsla(214. / 360., 0.82, 0.66, 1.0);
             colors.chart_1 = hsla(0., 0., 0.88, 1.0);
             colors.chart_2 = hsla(214. / 360., 0.78, 0.62, 1.0);
@@ -428,7 +464,14 @@ pub fn populate_theme_colors(
             // Solar Amber: obsidian warm charcoal + Molten Gold (#F5A623) + Sky Cyan
             let amber = hsla_from_rgb(0xF5A623);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 32. / 360., 0.14, 0.047, amber, contrast_foreground(amber));
+            apply_dark_surfaces(
+                colors,
+                32. / 360.,
+                0.14,
+                0.047,
+                amber,
+                contrast_foreground(amber),
+            );
             colors.chart_1 = amber;
             colors.chart_2 = hsla_from_rgb(0x38BDF8);
             colors.progress_bar = amber;
@@ -437,7 +480,14 @@ pub fn populate_theme_colors(
             // Crimson Noir: espresso obsidian + Electric Ruby (#FB3768) + Ice Azure
             let ruby = hsla_from_rgb(0xFB3768);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 345. / 360., 0.14, 0.047, ruby, contrast_foreground(ruby));
+            apply_dark_surfaces(
+                colors,
+                345. / 360.,
+                0.14,
+                0.047,
+                ruby,
+                contrast_foreground(ruby),
+            );
             colors.chart_1 = ruby;
             colors.chart_2 = hsla_from_rgb(0x60A5FA);
             colors.progress_bar = ruby;
@@ -446,7 +496,14 @@ pub fn populate_theme_colors(
             // Forest Moss: pine slate + Emerald Glow (#34D399) + Warm Marigold
             let emerald = hsla_from_rgb(0x34D399);
             apply_shared_semantic(colors, true);
-            apply_dark_surfaces(colors, 152. / 360., 0.16, 0.046, emerald, contrast_foreground(emerald));
+            apply_dark_surfaces(
+                colors,
+                152. / 360.,
+                0.16,
+                0.046,
+                emerald,
+                contrast_foreground(emerald),
+            );
             colors.chart_1 = emerald;
             colors.chart_2 = hsla_from_rgb(0xFBBF24);
             colors.progress_bar = emerald;
@@ -455,7 +512,14 @@ pub fn populate_theme_colors(
             // Glacier Mist: frosted cool slate + Royal Azure (#2563EB) + Jade Teal
             let azure = hsla_from_rgb(0x2563EB);
             apply_shared_semantic(colors, false);
-            apply_light_surfaces(colors, 216. / 360., 0.22, 0.945, azure, contrast_foreground(azure));
+            apply_light_surfaces(
+                colors,
+                216. / 360.,
+                0.22,
+                0.945,
+                azure,
+                contrast_foreground(azure),
+            );
             colors.chart_1 = azure;
             colors.chart_2 = hsla_from_rgb(0x0D9488);
         }
@@ -479,7 +543,14 @@ pub fn populate_theme_colors(
             // Nordic Daylight: architectural off-white + pure white elevated cards + Coral-Crimson
             let crimson = hsla(353. / 360., 0.71, 0.43, 1.0);
             apply_shared_semantic(colors, false);
-            apply_light_surfaces(colors, 240. / 360., 0.075, 0.955, crimson, contrast_foreground(crimson));
+            apply_light_surfaces(
+                colors,
+                240. / 360.,
+                0.075,
+                0.955,
+                crimson,
+                contrast_foreground(crimson),
+            );
             colors.chart_1 = crimson;
             colors.chart_2 = hsla(216. / 360., 0.78, 0.52, 1.0);
         }
@@ -643,7 +714,11 @@ pub fn light_and_custom_swatches(custom: CustomTheme) -> [ThemeSwatch; 4] {
         let (h, s, _) = CustomTheme::rgb_to_hsl(custom.surface_rgb);
         CustomTheme::hsl_to_rgb(
             h,
-            if custom.dark { s.min(0.28) } else { s.min(0.24) },
+            if custom.dark {
+                s.min(0.28)
+            } else {
+                s.min(0.24)
+            },
             if custom.dark { 0.065 } else { 0.945 },
         )
     };
@@ -772,18 +847,36 @@ mod tests {
                 ("sidebar", c.sidebar),
             ] {
                 let fg_cr = contrast(c.foreground, bg, canvas);
-                assert!(fg_cr >= 4.5, "{preset:?} {name} foreground contrast {fg_cr:.2}");
+                assert!(
+                    fg_cr >= 4.5,
+                    "{preset:?} {name} foreground contrast {fg_cr:.2}"
+                );
                 let mut_cr = contrast(c.muted_foreground, bg, canvas);
-                assert!(mut_cr >= 4.5, "{preset:?} {name} muted_foreground contrast {mut_cr:.2}");
+                assert!(
+                    mut_cr >= 4.5,
+                    "{preset:?} {name} muted_foreground contrast {mut_cr:.2}"
+                );
                 let ring_cr = contrast(c.ring, bg, canvas);
-                assert!(ring_cr >= 3.0, "{preset:?} {name} ring contrast {ring_cr:.2}");
+                assert!(
+                    ring_cr >= 3.0,
+                    "{preset:?} {name} ring contrast {ring_cr:.2}"
+                );
             }
             let tab_cr = contrast(c.tab_foreground, c.tab_bar_segmented, canvas);
-            assert!(tab_cr >= 4.5, "{preset:?} segmented tab contrast {tab_cr:.2}");
+            assert!(
+                tab_cr >= 4.5,
+                "{preset:?} segmented tab contrast {tab_cr:.2}"
+            );
             let tab_act_cr = contrast(c.tab_active_foreground, c.tab_active, canvas);
-            assert!(tab_act_cr >= 4.5, "{preset:?} active tab contrast {tab_act_cr:.2}");
+            assert!(
+                tab_act_cr >= 4.5,
+                "{preset:?} active tab contrast {tab_act_cr:.2}"
+            );
             let btn_cr = contrast(c.button_primary_foreground, c.button_primary, canvas);
-            assert!(btn_cr >= 4.5, "{preset:?} primary button contrast {btn_cr:.2}");
+            assert!(
+                btn_cr >= 4.5,
+                "{preset:?} primary button contrast {btn_cr:.2}"
+            );
             for (role, color) in [
                 ("chart_1", c.chart_1),
                 ("chart_2", c.chart_2),

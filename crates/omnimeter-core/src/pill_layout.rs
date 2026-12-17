@@ -2,7 +2,9 @@
 //! semantic chip formatting, and brand palette constants so Windows Agent Pills
 //! and Studio's Pill Designer preview render 1:1 identically.
 
-use crate::config::{Config, CustomTheme, MeterLayout, MetricChip, PillGrouping, PillShape, PillSpacing, ThemePreset};
+use crate::config::{
+    Config, CustomTheme, MeterLayout, MetricChip, PillGrouping, PillShape, PillSpacing, ThemePreset,
+};
 use crate::fonts::resolve_font_families;
 use crate::format;
 use crate::heat;
@@ -91,7 +93,12 @@ pub fn palette_for_config(cfg: &Config, dark: bool, hover: f32, floating: bool) 
 
 /// Returns harmonized surface, typography, and semantic accent colors for the Pill,
 /// synced with the selected Studio/HUD `ThemePreset` (in Floating mode and hover chrome).
-pub fn palette_for_theme(theme: ThemePreset, dark: bool, hover: f32, floating: bool) -> PillPalette {
+pub fn palette_for_theme(
+    theme: ThemePreset,
+    dark: bool,
+    hover: f32,
+    floating: bool,
+) -> PillPalette {
     palette_for_theme_with(theme, CustomTheme::default(), dark, hover, floating)
 }
 
@@ -205,7 +212,11 @@ pub fn palette_for_theme_with(
             let bg = clamp_custom_pill_surface(custom.surface_rgb, effective_dark);
             let a1 = clamp_custom_pill_accent(custom.accent_rgb, effective_dark);
             let a2 = clamp_custom_pill_accent(custom.secondary_rgb, effective_dark);
-            let a3 = if effective_dark { [245, 168, 54] } else { [194, 118, 8] };
+            let a3 = if effective_dark {
+                [245, 168, 54]
+            } else {
+                [194, 118, 8]
+            };
             (bg, a1, a1, a2, a1, a2, a3)
         }
         ThemePreset::FluentLight | ThemePreset::System => (
@@ -237,7 +248,11 @@ pub fn palette_for_theme_with(
             bg: if floating { float_bg } else { [255, 255, 255] },
             bg_alpha: if floating { 0.95 } else { 0.085 * smooth },
             border: [255, 255, 255],
-            border_alpha: if floating { 0.085 + 0.065 * smooth } else { 0.12 * smooth },
+            border_alpha: if floating {
+                0.085 + 0.065 * smooth
+            } else {
+                0.12 * smooth
+            },
             ink: [246, 246, 250],
             muted: [148, 152, 166],
             divider: [255, 255, 255],
@@ -260,7 +275,11 @@ pub fn palette_for_theme_with(
             bg: if floating { float_bg } else { [0, 0, 0] },
             bg_alpha: if floating { 0.96 } else { 0.06 * smooth },
             border: [0, 0, 0],
-            border_alpha: if floating { 0.075 + 0.055 * smooth } else { 0.09 * smooth },
+            border_alpha: if floating {
+                0.075 + 0.055 * smooth
+            } else {
+                0.09 * smooth
+            },
             ink: [20, 22, 26],
             muted: [92, 96, 110],
             divider: [0, 0, 0],
@@ -405,7 +424,11 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
     let fs = cfg.font_size.clamp(8.5, 16.0);
     let arrow_w = if cfg.show_arrows { 10.0 } else { 0.0 };
     let spark_w = if cfg.layout == MeterLayout::Inline {
-        if dense { 24.0 } else { 28.0 }
+        if dense {
+            24.0
+        } else {
+            28.0
+        }
     } else if dense {
         28.0
     } else {
@@ -446,10 +469,24 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
                     0.0
                 }
         }
-        MetricChip::Ping => if single_chip { fs * 3.90 } else if dense { fs * 3.75 } else { fs * 3.95 },
+        MetricChip::Ping => {
+            if single_chip {
+                fs * 3.90
+            } else if dense {
+                fs * 3.75
+            } else {
+                fs * 3.95
+            }
+        }
         MetricChip::Cpu | MetricChip::Gpu => {
             if cfg.show_temps_in_pill {
-                if single_chip { fs * 4.00 } else if dense { fs * 3.80 } else { fs * 4.05 }
+                if single_chip {
+                    fs * 4.00
+                } else if dense {
+                    fs * 3.80
+                } else {
+                    fs * 4.05
+                }
             } else if single_chip {
                 fs * 3.40
             } else if dense {
@@ -458,10 +495,42 @@ pub fn chip_width(cfg: &Config, chip: MetricChip, dense: bool, single_chip: bool
                 fs * 3.50
             }
         }
-        MetricChip::Ram => if single_chip { fs * 3.45 } else if dense { fs * 3.30 } else { fs * 3.55 },
-        MetricChip::Battery => if single_chip { fs * 3.45 } else if dense { fs * 3.25 } else { fs * 3.50 },
-        MetricChip::Disk => if single_chip { fs * 5.05 } else if dense { fs * 4.80 } else { fs * 5.05 },
-        MetricChip::Focus => if single_chip { fs * 4.05 } else if dense { fs * 3.85 } else { fs * 4.05 },
+        MetricChip::Ram => {
+            if single_chip {
+                fs * 3.45
+            } else if dense {
+                fs * 3.30
+            } else {
+                fs * 3.55
+            }
+        }
+        MetricChip::Battery => {
+            if single_chip {
+                fs * 3.45
+            } else if dense {
+                fs * 3.25
+            } else {
+                fs * 3.50
+            }
+        }
+        MetricChip::Disk => {
+            if single_chip {
+                fs * 5.05
+            } else if dense {
+                fs * 4.80
+            } else {
+                fs * 5.05
+            }
+        }
+        MetricChip::Focus => {
+            if single_chip {
+                fs * 4.05
+            } else if dense {
+                fs * 3.85
+            } else {
+                fs * 4.05
+            }
+        }
     }
 }
 
@@ -475,14 +544,23 @@ pub fn separate_pill_gap(cfg: &Config) -> f32 {
 
 impl PillMetrics {
     /// Computes complete 1:1 DIP geometry for any chip slice (`Unified` or `Separate` micro-pill).
-    pub fn compute(cfg: &Config, chips: &[MetricChip], floating: bool, explicit_h_dip: Option<f32>) -> Self {
+    pub fn compute(
+        cfg: &Config,
+        chips: &[MetricChip],
+        floating: bool,
+        explicit_h_dip: Option<f32>,
+    ) -> Self {
         let fs = if cfg.font_size.is_finite() {
             cfg.font_size.clamp(8.5, 16.0)
         } else {
             10.5
         };
         let inline = cfg.layout == MeterLayout::Inline;
-        let effective_chips: &[MetricChip] = if chips.is_empty() { &[MetricChip::Net] } else { chips };
+        let effective_chips: &[MetricChip] = if chips.is_empty() {
+            &[MetricChip::Net]
+        } else {
+            chips
+        };
         let n = effective_chips.len();
         let single_chip = n == 1;
         let dense = n >= 4;
@@ -490,7 +568,11 @@ impl PillMetrics {
 
         let pad_h = if inline {
             if single_chip {
-                if floating { 13.5 } else { 11.0 }
+                if floating {
+                    13.5
+                } else {
+                    11.0
+                }
             } else if dense {
                 12.0
             } else if floating {
@@ -499,7 +581,11 @@ impl PillMetrics {
                 12.0
             }
         } else if single_chip {
-            if floating { 14.0 } else { 11.0 }
+            if floating {
+                14.0
+            } else {
+                11.0
+            }
         } else if dense {
             12.0
         } else if floating {
@@ -516,10 +602,18 @@ impl PillMetrics {
         let pad_h = pad_h + spacing;
         let sep_w = if dense { 10.0 } else { 12.0 } + spacing;
         // Reserve room for the strongest shadow so a style change only repaints the surface.
-        let shadow_pad = if floating { f32::from(crate::config::PillShadow::Medium.style().0) } else { 0.0 };
+        let shadow_pad = if floating {
+            f32::from(crate::config::PillShadow::Medium.style().0)
+        } else {
+            0.0
+        };
         let arrow_w = if cfg.show_arrows { 10.0 } else { 0.0 };
         let spark_w = if inline {
-            if dense { 24.0 } else { 28.0 }
+            if dense {
+                24.0
+            } else {
+                28.0
+            }
         } else if dense {
             28.0
         } else {
@@ -531,10 +625,19 @@ impl PillMetrics {
         } else {
             (fs * 3.50).clamp(36.0, 50.0)
         };
-        let pad_v = if floating { if inline { 2.5 } else { 3.0 } } else { 3.0 };
+        let pad_v = if floating {
+            if inline {
+                2.5
+            } else {
+                3.0
+            }
+        } else {
+            3.0
+        };
         let default_h = base_capsule_h + if floating { pad_v * 2.0 } else { 4.0 };
         let height = explicit_h_dip.map_or(default_h + shadow_pad * 2.0, |h| h.max(22.0));
-        let capsule_h = base_capsule_h.min((height - shadow_pad * 2.0 - if floating { pad_v * 2.0 } else { 4.0 }).max(18.0));
+        let capsule_h = base_capsule_h
+            .min((height - shadow_pad * 2.0 - if floating { pad_v * 2.0 } else { 4.0 }).max(18.0));
         let capsule_y = ((height - capsule_h) * 0.5).max(1.0);
         let radius: f32 = match (cfg.pill_grouping, inline) {
             (PillGrouping::Unified, true) => 7.0,
@@ -680,9 +783,17 @@ pub fn chip_display(
             } else {
                 pal.ok_dot
             };
-            let sev = heat::severity(live.ping_ms, (cfg.alerts.high_ping_ms * 0.7).max(45.0), cfg.alerts.high_ping_ms);
+            let sev = heat::severity(
+                live.ping_ms,
+                (cfg.alerts.high_ping_ms * 0.7).max(45.0),
+                cfg.alerts.high_ping_ms,
+            );
             let val_col = heat::severity_color(sev, pal.ink, dark);
-            let value = if live.ping_ms.is_finite() && live.ping_ms >= 0.0 { format!("{:.0}ms", live.ping_ms) } else { "—".into() };
+            let value = if live.ping_ms.is_finite() && live.ping_ms >= 0.0 {
+                format!("{:.0}ms", live.ping_ms)
+            } else {
+                "—".into()
+            };
             ChipDisplay {
                 label: "PING",
                 inline_label: "RTT",
@@ -697,7 +808,11 @@ pub fn chip_display(
         }
         MetricChip::Cpu => {
             let load_sev = heat::severity(live.cpu_pct, 72.0, 88.0);
-            let temp_sev = heat::severity(live.cpu_temp_c, cfg.alerts.cpu_temp_c * 0.88, cfg.alerts.cpu_temp_c);
+            let temp_sev = heat::severity(
+                live.cpu_temp_c,
+                cfg.alerts.cpu_temp_c * 0.88,
+                cfg.alerts.cpu_temp_c,
+            );
             let sev = load_sev.max(temp_sev);
             let val_col = heat::severity_color(sev, pal.ink, dark);
             let bar_col = heat::severity_color(sev, pal.cpu_accent, dark);
@@ -705,11 +820,18 @@ pub fn chip_display(
             ChipDisplay {
                 label: "CPU",
                 inline_label: "CPU",
-                value: if live.cpu_pct.is_finite() { format!("{:.0}%",live.cpu_pct) } else { "—".into() },
+                value: if live.cpu_pct.is_finite() {
+                    format!("{:.0}%", live.cpu_pct)
+                } else {
+                    "—".into()
+                },
                 temp_text: show_temp.then(|| format!("{:.0}°", live.cpu_temp_c)),
                 value_rgb: val_col,
                 temp_rgb: show_temp.then(|| heat::temp_color(live.cpu_temp_c, dark)),
-                bar_fraction: live.cpu_pct.is_finite().then_some((live.cpu_pct / 100.0).clamp(0.0, 1.0)),
+                bar_fraction: live
+                    .cpu_pct
+                    .is_finite()
+                    .then_some((live.cpu_pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
             }
@@ -751,36 +873,72 @@ pub fn chip_display(
             }
         }
         MetricChip::Gpu => {
-            let temp_sev = heat::severity(live.gpu_temp_c, cfg.alerts.gpu_temp_c * 0.88, cfg.alerts.gpu_temp_c);
-            let load_sev = if live.gpu_pct >= 92.0 { heat::Severity::Warning } else { heat::Severity::Normal };
+            let valid_gpu = live.gpu_pct.is_finite() && live.gpu_pct >= 0.0;
+            let temp_sev = heat::severity(
+                live.gpu_temp_c,
+                cfg.alerts.gpu_temp_c * 0.88,
+                cfg.alerts.gpu_temp_c,
+            );
+            let load_sev = if valid_gpu && live.gpu_pct >= 92.0 {
+                heat::Severity::Warning
+            } else {
+                heat::Severity::Normal
+            };
             let sev = temp_sev.max(load_sev);
             let val_col = heat::severity_color(sev, pal.ink, dark);
             let bar_col = heat::severity_color(sev, pal.gpu_accent, dark);
-            let show_temp = cfg.show_temps_in_pill && live.gpu_temp_c > 0.0;
+            let show_temp =
+                cfg.show_temps_in_pill && live.gpu_temp_c.is_finite() && live.gpu_temp_c > 0.0;
             ChipDisplay {
                 label: "GPU",
                 inline_label: "GPU",
-                value: if live.gpu_pct.is_finite() { format!("{:.0}%", live.gpu_pct) } else { "—".into() },
+                value: if valid_gpu {
+                    format!("{:.0}%", live.gpu_pct)
+                } else {
+                    "—".into()
+                },
                 temp_text: show_temp.then(|| format!("{:.0}°", live.gpu_temp_c)),
                 value_rgb: val_col,
                 temp_rgb: show_temp.then(|| heat::temp_color(live.gpu_temp_c, dark)),
-                bar_fraction: live.gpu_pct.is_finite().then_some((live.gpu_pct / 100.0).clamp(0.0, 1.0)),
+                bar_fraction: valid_gpu.then_some((live.gpu_pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
             }
         }
         MetricChip::Disk => {
-            let sp = format::speed_with_base(live.disk_bps as f64, cfg.unit, cfg.decimals, cfg.limits.decimal_gb);
-            let unit_base = if cfg.limits.decimal_gb { 1000.0 * 1000.0 } else { 1024.0 * 1024.0 };
-            let frac = (live.disk_bps / (100.0 * unit_base)).clamp(0.0, 1.0);
+            let valid_disk = live.disk_bps.is_finite() && live.disk_bps >= 0.0;
+            let sp = format::speed_with_base(
+                if valid_disk {
+                    live.disk_bps as f64
+                } else {
+                    0.0
+                },
+                crate::format::UnitMode::Bytes,
+                cfg.decimals,
+                cfg.limits.decimal_gb,
+            );
+            let unit_base = if cfg.limits.decimal_gb {
+                1000.0 * 1000.0
+            } else {
+                1024.0 * 1024.0
+            };
+            let frac = if valid_disk {
+                (live.disk_bps / (100.0 * unit_base)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             ChipDisplay {
                 label: "DISK",
                 inline_label: "DSK",
-                value: format!("{}{}", sp.value, sp.unit),
+                value: if valid_disk {
+                    format!("{}{}", sp.value, sp.unit)
+                } else {
+                    "—".into()
+                },
                 temp_text: None,
                 value_rgb: pal.ink,
                 temp_rgb: None,
-                bar_fraction: (live.disk_bps > 1024.0).then_some(frac),
+                bar_fraction: (valid_disk && live.disk_bps > 1024.0).then_some(frac),
                 accent_rgb: pal.ram_accent,
                 status_dot_rgb: None,
             }
@@ -792,11 +950,18 @@ pub fn chip_display(
             ChipDisplay {
                 label: "BAT",
                 inline_label: "BAT",
-                value: if live.battery_pct.is_finite() { format!("{:.0}%", live.battery_pct) } else { "—".into() },
+                value: if live.battery_pct.is_finite() {
+                    format!("{:.0}%", live.battery_pct)
+                } else {
+                    "—".into()
+                },
                 temp_text: None,
                 value_rgb: val_col,
                 temp_rgb: None,
-                bar_fraction: live.battery_pct.is_finite().then_some((live.battery_pct / 100.0).clamp(0.0, 1.0)),
+                bar_fraction: live
+                    .battery_pct
+                    .is_finite()
+                    .then_some((live.battery_pct / 100.0).clamp(0.0, 1.0)),
                 accent_rgb: bar_col,
                 status_dot_rgb: None,
             }
@@ -804,7 +969,8 @@ pub fn chip_display(
         MetricChip::Focus => {
             if live.focus_active {
                 let frac = (live.focus_total_secs > 0).then(|| {
-                    (1.0 - live.focus_remaining_secs as f32 / live.focus_total_secs as f32).clamp(0.0, 1.0)
+                    (1.0 - live.focus_remaining_secs as f32 / live.focus_total_secs as f32)
+                        .clamp(0.0, 1.0)
                 });
                 ChipDisplay {
                     label: "FOCUS",
@@ -880,25 +1046,60 @@ pub struct SparkCurve {
 }
 
 /// Converts raw bytes/s telemetry samples into a smooth, bounded Catmull-Rom cubic Bezier curve.
+/// Bridges isolated 1–2s sample misses while resetting cleanly across sustained outages (`>= 3` invalid ticks).
 pub fn build_spark_curve(samples_bps: &[f32], sx: f32, sy: f32, sw: f32, sh: f32) -> SparkCurve {
     let baseline_y = sy + sh - 0.5;
     let take_n = samples_bps.len().min(SPARK_SAMPLE_COUNT);
-    let slice = &samples_bps[samples_bps.len().saturating_sub(take_n)..];
-    let valid_start = slice.iter().rposition(|v| !v.is_finite() || *v < 0.0).map_or(0, |i| i + 1);
-    let slice = &slice[valid_start..];
+    let raw_slice = &samples_bps[samples_bps.len().saturating_sub(take_n)..];
+    let is_valid = |v: f32| v.is_finite() && v >= 0.0;
+
+    // Only reset sparkline history after >= 3 consecutive missing samples (sleep/agent restart gap).
+    let mut run = 0usize;
+    let mut valid_start = 0usize;
+    for (idx, &v) in raw_slice.iter().enumerate() {
+        if !is_valid(v) {
+            run += 1;
+            if run >= 3 {
+                valid_start = idx + 1;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    let slice = &raw_slice[valid_start..];
+    // Bridge isolated 1–2 tick NaNs using previous valid sample (or 0.0 if leading) so sparkline stays continuous.
+    let mut bridged = Vec::with_capacity(slice.len());
+    for (i, &v) in slice.iter().enumerate() {
+        if is_valid(v) {
+            bridged.push(v);
+        } else {
+            let prev = bridged.last().copied().filter(|x| x.is_finite());
+            let next = slice[i + 1..].iter().copied().find(|&x| is_valid(x));
+            let fill = match (prev, next) {
+                (Some(a), Some(b)) => (a + b) * 0.5,
+                (Some(a), None) => a,
+                _ => 0.0,
+            };
+            bridged.push(fill);
+        }
+    }
+
     let step = sw / (SPARK_SAMPLE_COUNT - 1) as f32;
-    let sw = step * slice.len().saturating_sub(1) as f32;
-    let sx = sx + step * (SPARK_SAMPLE_COUNT - slice.len().max(1)) as f32;
-    let peak = slice
+    let sw = step * bridged.len().saturating_sub(1) as f32;
+    let sx = sx + step * (SPARK_SAMPLE_COUNT - bridged.len().max(1)) as f32;
+    let peak = bridged
         .iter()
         .copied()
         .filter(|v| v.is_finite() && *v > 0.0)
         .fold(0.0f32, f32::max);
 
-    if slice.len() < 2 || peak == 0.0 {
+    if bridged.len() < 2 || peak == 0.0 {
         return SparkCurve {
             idle: true,
-            start: SparkPoint { x: sx, y: baseline_y },
+            start: SparkPoint {
+                x: sx,
+                y: baseline_y,
+            },
             segments: Vec::new(),
             end_x: sx + sw,
             baseline_y,
@@ -907,11 +1108,15 @@ pub fn build_spark_curve(samples_bps: &[f32], sx: f32, sy: f32, sw: f32, sh: f32
 
     let max_v = peak.max(SPARK_MIN_PEAK_BPS);
     let usable_h = (sh - 1.5).max(2.0);
-    let pts: Vec<SparkPoint> = slice
+    let pts: Vec<SparkPoint> = bridged
         .iter()
         .enumerate()
         .map(|(i, &val)| {
-            let v = if val.is_finite() && val > 0.0 { val } else { 0.0 };
+            let v = if val.is_finite() && val > 0.0 {
+                val
+            } else {
+                0.0
+            };
             let frac = (v / max_v).clamp(0.0, 1.0);
             SparkPoint {
                 x: sx + i as f32 * step,
@@ -953,7 +1158,8 @@ mod tests {
     #[test]
     fn spacing_changes_width_but_shadow_keeps_pill_geometry_fixed() {
         let mut cfg = Config::default();
-        let measure = |cfg: &Config, floating| PillMetrics::compute(cfg, &cfg.chips, floating, None);
+        let measure =
+            |cfg: &Config, floating| PillMetrics::compute(cfg, &cfg.chips, floating, None);
         let balanced = measure(&cfg, false);
         cfg.pill_appearance.spacing = PillSpacing::Compact;
         let compact = measure(&cfg, false);
@@ -964,7 +1170,16 @@ mod tests {
         let shallow = PillMetrics::compute(&cfg, &cfg.chips, false, Some(22.0));
         assert_eq!(shallow.corner_radius, shallow.capsule_h / 2.0);
         let floating = measure(&cfg, true);
-        let geometry = |m: &PillMetrics| (m.width, m.height, m.capsule_x, m.capsule_y, m.capsule_w, m.capsule_h);
+        let geometry = |m: &PillMetrics| {
+            (
+                m.width,
+                m.height,
+                m.capsule_x,
+                m.capsule_y,
+                m.capsule_w,
+                m.capsule_h,
+            )
+        };
         use crate::config::PillShadow;
         for shadow in [PillShadow::Off, PillShadow::Subtle, PillShadow::Medium] {
             cfg.pill_appearance.shadow = shadow;
@@ -1015,7 +1230,11 @@ mod tests {
 
             if (fs - 10.5).abs() < 0.01 {
                 // Disk slot must have room for 5-6 char values before divider in dense mode.
-                assert!(sm.chips[5].width >= 43.0, "disk slot too narrow: {}", sm.chips[5].width);
+                assert!(
+                    sm.chips[5].width >= 43.0,
+                    "disk slot too narrow: {}",
+                    sm.chips[5].width
+                );
             }
         }
         let shallow = PillMetrics::compute(&cfg, &cfg.chips, false, Some(22.0));
@@ -1023,14 +1242,16 @@ mod tests {
         assert!(shallow_bar.bar_y + shallow_bar.bar_h <= shallow.capsule_h + 0.01);
 
         // Docked pills always match the Windows taskbar polarity transparently without an opposing box.
-        let docked_obsidian_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, false);
+        let docked_obsidian_on_light =
+            palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, false);
         assert_eq!(docked_obsidian_on_light.bg_alpha, 0.0);
         assert!(!docked_obsidian_on_light.effective_dark);
         let docked_light_on_dark = palette_for_theme(ThemePreset::FluentLight, true, 0.0, false);
         assert_eq!(docked_light_on_dark.bg_alpha, 0.0);
         assert!(docked_light_on_dark.effective_dark);
         // Floating pills always preserve the app theme's own polarity and translucent card surface.
-        let floating_obsidian_on_light = palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, true);
+        let floating_obsidian_on_light =
+            palette_for_theme(ThemePreset::ObsidianDither, false, 0.0, true);
         assert!(floating_obsidian_on_light.bg_alpha >= 0.90);
         assert!(floating_obsidian_on_light.effective_dark);
         let floating_light_on_dark = palette_for_theme(ThemePreset::FluentLight, true, 0.0, true);
@@ -1041,18 +1262,60 @@ mod tests {
         let docked_sys_on_dark = palette_for_theme(ThemePreset::System, true, 0.0, false);
         assert_eq!(docked_sys_on_dark.bg_alpha, 0.0);
 
-
         let idle = build_spark_curve(&[120.0, 240.0, 180.0], 0.0, 0.0, 34.0, 18.0);
         assert!(!idle.idle);
-        let gap = build_spark_curve(&[1024.0, f32::NAN, 0.0, 1024.0], 0.0, 0.0, 34.0, 18.0);
-        assert_eq!(gap.segments.len(), 1);
-        assert_eq!((gap.start.x, gap.end_x), (32.0, 34.0));
+        // Sustained outage (>=3 NaNs) resets curve history cleanly.
+        let outage = build_spark_curve(
+            &[1024.0, f32::NAN, f32::NAN, f32::NAN, 0.0, 1024.0],
+            0.0,
+            0.0,
+            34.0,
+            18.0,
+        );
+        assert_eq!(outage.segments.len(), 1);
+        assert_eq!((outage.start.x, outage.end_x), (32.0, 34.0));
+        // Isolated 1-tick NaN preserves earlier sparkline samples instead of blanking 22s of history.
+        let hiccup = build_spark_curve(&[1024.0, 2048.0, f32::NAN, 512.0], 0.0, 0.0, 34.0, 18.0);
+        assert_eq!(hiccup.segments.len(), 3);
+
+        // Disk chip always renders in bytes/sec even when network units are Mbps bits.
+        let bits_cfg = Config {
+            unit: crate::format::UnitMode::Bits,
+            ..Default::default()
+        };
+        let disk_disp = chip_display(
+            MetricChip::Disk,
+            &bits_cfg,
+            &PillLiveValues {
+                disk_bps: 2_000_000.0,
+                ..Default::default()
+            },
+            &palette_for_theme(ThemePreset::ObsidianDither, true, 0.0, false),
+            true,
+        );
+        assert!(
+            disk_disp.value.contains("B/s"),
+            "expected Disk byte units, got {}",
+            disk_disp.value
+        );
+        assert!(
+            !disk_disp.value.contains("bps"),
+            "disk must not use bits/sec: {}",
+            disk_disp.value
+        );
 
         let low_keepalive = build_spark_curve(&[0.0, 1024.0, 512.0, 1024.0], 0.0, 0.0, 34.0, 18.0);
         assert!(!low_keepalive.idle);
         // 1 KB/s against 32 KB/s floor stays calm near bottom (< 15% height) rather than spiking 100%
-        let min_y = low_keepalive.segments.iter().map(|s| s.to.y).fold(f32::MAX, f32::min);
-        assert!(min_y > 14.0, "expected calm ripple near baseline, got min_y={min_y}");
+        let min_y = low_keepalive
+            .segments
+            .iter()
+            .map(|s| s.to.y)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            min_y > 14.0,
+            "expected calm ripple near baseline, got min_y={min_y}"
+        );
     }
 
     #[test]
@@ -1090,7 +1353,11 @@ mod tests {
                 net.net_spark_x + m.spark_w <= net.x + net.width + 0.01,
                 "sparkline overflows Net chip slot at {fs}pt"
             );
-            assert!(net.net_unit_w >= 22.0, "unit_w too narrow for Mbps/Kbps: {}", net.net_unit_w);
+            assert!(
+                net.net_unit_w >= 22.0,
+                "unit_w too narrow for Mbps/Kbps: {}",
+                net.net_unit_w
+            );
             assert!(m.chips[1].width >= 54.0);
             assert!(m.chips[2].width >= 48.0);
             assert!(m.chips[3].width >= 49.0);

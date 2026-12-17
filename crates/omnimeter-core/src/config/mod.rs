@@ -5,16 +5,19 @@ mod pill;
 mod theme;
 mod wellbeing;
 
-pub use limits::{AlertRules, AppLimitRule, BarShows, Limit, LimitAction, Limits};
+pub use limits::{
+    AlertRules, AppLimitRule, BarShows, Limit, LimitAction, Limits, NetworkQuotaRule,
+};
 pub use pill::{
-    Connection, MeterLayout, MetricChip, MultiMonitorMode, OsdCorner, OsdShortcut,
-    PaletteShortcut, PaletteSizeMode, PillAppearance, PillClickAction, PillGrouping,
-    PillProfilePreset, PillShadow, PillShape, PillSpacing, Placement,
+    bottleneck_badge, filter_conditional_chips, BottleneckKind, Connection, MeterLayout,
+    MetricChip, MultiMonitorMode, OsdCorner, OsdShortcut, PaletteShortcut, PaletteSizeMode,
+    PillAppearance, PillClickAction, PillGrouping, PillProfilePreset, PillShadow, PillShape,
+    PillSpacing, Placement,
 };
 pub use theme::{CustomTheme, Heat, ThemePreset};
 pub use wellbeing::{
-    AppCategory, ProductivityTier, WellbeingConfig, app_history_identity, canonical_context_name,
-    friendly_app_name, is_self_app_exe, is_system_overlay_exe,
+    app_history_identity, canonical_context_name, friendly_app_name, is_self_app_exe,
+    is_system_overlay_exe, AppCategory, ProductivityTier, WellbeingConfig,
 };
 
 use crate::format::{Decimals, UnitMode};
@@ -25,6 +28,67 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 pub const DECIMAL_MB: f64 = 1_000_000.0;
 pub const MB: f64 = 1024.0 * 1024.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatingMode {
+    Eco,
+    #[default]
+    Balanced,
+    Performance,
+    Diagnostic,
+}
+
+impl OperatingMode {
+    pub const ALL: [Self; 4] = [
+        Self::Eco,
+        Self::Balanced,
+        Self::Performance,
+        Self::Diagnostic,
+    ];
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Balanced => 0,
+            Self::Eco => 1,
+            Self::Performance => 2,
+            Self::Diagnostic => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Eco,
+            2 => Self::Performance,
+            3 => Self::Diagnostic,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eco => "Eco",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+            Self::Diagnostic => "Diagnostic",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Eco => {
+                "Minimal battery & idle wakes; stretches GPU/thermal/ping intervals on DC."
+            }
+            Self::Balanced => {
+                "Adapts secondary polling on battery or idle while keeping 1 Hz core metrics."
+            }
+            Self::Performance => "Continuous responsive 1 Hz telemetry across AC and battery.",
+            Self::Diagnostic => {
+                "Maximum sensor freshness and full hardware probing for troubleshooting."
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +142,41 @@ impl ExportFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewWidget {
+    NetworkChart,
+    ComputeKpis,
+    WellbeingStrip,
+    ComputeChart,
+    HealthStrip,
+    CoresAndStorage,
+}
+
+impl OverviewWidget {
+    pub const DEFAULT_ORDER: [Self; 6] = [
+        Self::NetworkChart,
+        Self::ComputeKpis,
+        Self::WellbeingStrip,
+        Self::ComputeChart,
+        Self::HealthStrip,
+        Self::CoresAndStorage,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NetworkChart => "Interface throughput chart",
+            Self::ComputeKpis => "CPU / Memory / GPU cards",
+            Self::WellbeingStrip => "Digital Wellbeing strip",
+            Self::ComputeChart => "Compute telemetry chart",
+            Self::HealthStrip => "System Health diagnosis",
+            Self::CoresAndStorage => "CPU cores & physical drives",
+        }
+    }
+}
+
+pub const MAX_PILL_PROFILE_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaintenanceConfig {
@@ -85,6 +184,7 @@ pub struct MaintenanceConfig {
     pub auto_backup_interval_days: u32,
     pub auto_backup_keep: u32,
     pub auto_backup_dir: String,
+    pub encrypt_auto_backups: bool,
     pub auto_export_enabled: bool,
     pub auto_export_interval_days: u32,
     pub auto_export_format: ExportFormat,
@@ -100,6 +200,7 @@ impl Default for MaintenanceConfig {
             auto_backup_interval_days: 7,
             auto_backup_keep: 5,
             auto_backup_dir: String::new(),
+            encrypt_auto_backups: false,
             auto_export_enabled: false,
             auto_export_interval_days: 7,
             auto_export_format: ExportFormat::Both,
@@ -114,9 +215,14 @@ impl Default for MaintenanceConfig {
 #[serde(default)]
 pub struct Config {
     pub connection: Connection,
+    pub operating_mode: OperatingMode,
     pub exclude_lan_from_live_speeds: bool,
     pub exclude_lan_from_app_history: bool,
     pub lan_private_ranges: bool,
+    /// When false (default), CGNAT `100.64.0.0/10` counts as WAN so mobile hotspot/Starlink ISPs aren't zeroed.
+    pub treat_cgnat_as_lan: bool,
+    /// Optional comma-separated custom LAN CIDR overrides (e.g. `100.64.0.0/10, 198.18.0.0/15`).
+    pub custom_lan_cidrs: String,
     pub placement: Placement,
     pub multi_monitor: MultiMonitorMode,
     pub offset: i32,
@@ -131,6 +237,11 @@ pub struct Config {
     pub show_sparkline_in_taskbar: bool,
     pub show_temps_in_pill: bool,
     pub upload_first: bool,
+    pub taskbar_auto_compact: bool,
+    pub conditional_pill_chips: bool,
+    pub pill_hover_expand: bool,
+    pub auto_profile_switch: bool,
+    pub app_profile_rules: BTreeMap<String, PillProfilePreset>,
     pub font: String,
     pub font_size: f32,
     pub show_arrows: bool,
@@ -147,6 +258,9 @@ pub struct Config {
     pub osd_chips: Vec<MetricChip>,
     pub osd_opacity: u8,
     pub osd_show_fps: bool,
+    pub osd_auto_fullscreen: bool,
+    pub osd_show_frametime_graph: bool,
+    pub osd_show_bottleneck: bool,
     pub osd_shortcut: OsdShortcut,
     pub palette_shortcut: PaletteShortcut,
     pub palette_size: PaletteSizeMode,
@@ -161,6 +275,12 @@ pub struct Config {
     pub language: String,
     pub clock_format: ClockFormat,
     pub keep_minutes_days: u32,
+    pub hourly_retention_days: u32,
+    pub studio_basic_mode: bool,
+    pub privacy_pause: bool,
+    pub overview_widget_order: Vec<OverviewWidget>,
+    pub overview_hidden_widgets: Vec<OverviewWidget>,
+    pub srum_last_imported_ms: Option<i64>,
     pub auto_update: bool,
     pub studio_bounds: Option<(i32, i32, i32, i32)>,
     pub studio_sidebar_collapsed: bool,
@@ -175,9 +295,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             connection: Connection::Auto,
+            operating_mode: OperatingMode::Balanced,
             exclude_lan_from_live_speeds: false,
             exclude_lan_from_app_history: false,
             lan_private_ranges: true,
+            treat_cgnat_as_lan: false,
+            custom_lan_cidrs: String::new(),
             placement: Placement::Floating,
             multi_monitor: MultiMonitorMode::AllTaskbars,
             offset: 0,
@@ -192,6 +315,11 @@ impl Default for Config {
             show_sparkline_in_taskbar: true,
             show_temps_in_pill: true,
             upload_first: true,
+            taskbar_auto_compact: true,
+            conditional_pill_chips: false,
+            pill_hover_expand: true,
+            auto_profile_switch: false,
+            app_profile_rules: BTreeMap::new(),
             font: "Inter".into(),
             font_size: 10.5,
             show_arrows: true,
@@ -208,6 +336,9 @@ impl Default for Config {
             osd_chips: vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram],
             osd_opacity: 88,
             osd_show_fps: true,
+            osd_auto_fullscreen: false,
+            osd_show_frametime_graph: true,
+            osd_show_bottleneck: true,
             osd_shortcut: OsdShortcut::default(),
             palette_shortcut: PaletteShortcut::default(),
             palette_size: PaletteSizeMode::default(),
@@ -221,6 +352,12 @@ impl Default for Config {
             language: String::new(),
             clock_format: ClockFormat::System,
             keep_minutes_days: 90,
+            hourly_retention_days: 365,
+            studio_basic_mode: false,
+            privacy_pause: false,
+            overview_widget_order: OverviewWidget::DEFAULT_ORDER.to_vec(),
+            overview_hidden_widgets: Vec::new(),
+            srum_last_imported_ms: None,
             auto_update: true,
             studio_bounds: None,
             studio_sidebar_collapsed: false,
@@ -234,6 +371,48 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns a matching `PillProfilePreset` override for the foreground app when auto-switching is enabled.
+    pub fn visible_overview_widgets(&self) -> Vec<OverviewWidget> {
+        let mut out = Vec::with_capacity(OverviewWidget::DEFAULT_ORDER.len());
+        for &w in &self.overview_widget_order {
+            if !self.overview_hidden_widgets.contains(&w) && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+        for &w in &OverviewWidget::DEFAULT_ORDER {
+            if !self.overview_hidden_widgets.contains(&w)
+                && !self.overview_widget_order.contains(&w)
+                && !out.contains(&w)
+            {
+                out.push(w);
+            }
+        }
+        out
+    }
+
+    pub fn effective_profile_for_app(&self, app_key: &str) -> Option<PillProfilePreset> {
+        if !self.auto_profile_switch || self.app_profile_rules.is_empty() {
+            return None;
+        }
+        let key = app_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(&preset) = self.app_profile_rules.get(&key) {
+            return Some(preset);
+        }
+        let base = key.rsplit(['\\', '/']).next().unwrap_or(&key);
+        if let Some(&preset) = self.app_profile_rules.get(base) {
+            return Some(preset);
+        }
+        let stem = base.strip_suffix(".exe").unwrap_or(base);
+        self.app_profile_rules.iter().find_map(|(rule_k, &preset)| {
+            let rk = rule_k.rsplit(['\\', '/']).next().unwrap_or(rule_k);
+            let r_stem = rk.strip_suffix(".exe").unwrap_or(rk);
+            (r_stem == stem).then_some(preset)
+        })
+    }
+
     pub fn use_24h_clock(&self) -> bool {
         self.clock_format.use_24h()
     }
@@ -299,13 +478,27 @@ impl Config {
             osd_chips: self.osd_chips.clone(),
             osd_opacity: self.osd_opacity,
             osd_show_fps: self.osd_show_fps,
+            osd_auto_fullscreen: self.osd_auto_fullscreen,
+            osd_show_frametime_graph: self.osd_show_frametime_graph,
+            osd_show_bottleneck: self.osd_show_bottleneck,
+            taskbar_auto_compact: self.taskbar_auto_compact,
+            conditional_pill_chips: self.conditional_pill_chips,
+            pill_hover_expand: self.pill_hover_expand,
+            auto_profile_switch: self.auto_profile_switch,
+            app_profile_rules: self.app_profile_rules.clone(),
         };
         serde_json::to_string_pretty(&p).map_err(|e| e.to_string())
     }
 
     pub fn import_pill_json(&mut self, json: &str) -> Result<(), String> {
-        let p: PillProfileExport = serde_json::from_str(json.trim_start_matches('\u{feff}'))
-            .map_err(|e| format!("Invalid pill profile JSON: {e}"))?;
+        let trimmed = json.trim_start_matches('\u{feff}');
+        if trimmed.len() > MAX_PILL_PROFILE_BYTES {
+            return Err(format!(
+                "Pill profile JSON exceeds the {MAX_PILL_PROFILE_BYTES}-byte safety limit"
+            ));
+        }
+        let p: PillProfileExport =
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid pill profile JSON: {e}"))?;
         self.placement = p.placement;
         self.layout = p.layout;
         self.pill_grouping = p.pill_grouping;
@@ -324,13 +517,21 @@ impl Config {
         self.osd_chips = p.osd_chips;
         self.osd_opacity = p.osd_opacity;
         self.osd_show_fps = p.osd_show_fps;
+        self.osd_auto_fullscreen = p.osd_auto_fullscreen;
+        self.osd_show_frametime_graph = p.osd_show_frametime_graph;
+        self.osd_show_bottleneck = p.osd_show_bottleneck;
+        self.taskbar_auto_compact = p.taskbar_auto_compact;
+        self.conditional_pill_chips = p.conditional_pill_chips;
+        self.pill_hover_expand = p.pill_hover_expand;
+        self.auto_profile_switch = p.auto_profile_switch;
+        self.app_profile_rules = p.app_profile_rules;
         *self = sanitize(self.clone());
         Ok(())
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PillProfileExport {
     pub placement: Placement,
     pub layout: MeterLayout,
@@ -350,6 +551,14 @@ pub struct PillProfileExport {
     pub osd_chips: Vec<MetricChip>,
     pub osd_opacity: u8,
     pub osd_show_fps: bool,
+    pub osd_auto_fullscreen: bool,
+    pub osd_show_frametime_graph: bool,
+    pub osd_show_bottleneck: bool,
+    pub taskbar_auto_compact: bool,
+    pub conditional_pill_chips: bool,
+    pub pill_hover_expand: bool,
+    pub auto_profile_switch: bool,
+    pub app_profile_rules: BTreeMap<String, PillProfilePreset>,
 }
 
 impl Default for PillProfileExport {
@@ -374,6 +583,14 @@ impl Default for PillProfileExport {
             osd_chips: d.osd_chips,
             osd_opacity: d.osd_opacity,
             osd_show_fps: d.osd_show_fps,
+            osd_auto_fullscreen: d.osd_auto_fullscreen,
+            osd_show_frametime_graph: d.osd_show_frametime_graph,
+            osd_show_bottleneck: d.osd_show_bottleneck,
+            taskbar_auto_compact: d.taskbar_auto_compact,
+            conditional_pill_chips: d.conditional_pill_chips,
+            pill_hover_expand: d.pill_hover_expand,
+            auto_profile_switch: d.auto_profile_switch,
+            app_profile_rules: d.app_profile_rules,
         }
     }
 }
@@ -404,8 +621,53 @@ pub fn config_path() -> PathBuf {
     data_dir().join("config.json")
 }
 
+pub fn db_location_pointer_path() -> PathBuf {
+    data_dir().join("db_location.txt")
+}
+
+pub fn custom_db_dir_override() -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(db_location_pointer_path()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(trimmed);
+    dir.is_absolute().then_some(dir)
+}
+
+pub fn set_custom_db_dir_override(dir: Option<&std::path::Path>) -> std::io::Result<()> {
+    let ptr = db_location_pointer_path();
+    match dir {
+        Some(path) => {
+            let trimmed = path.to_string_lossy().trim().to_string();
+            if trimmed.is_empty() {
+                if ptr.exists() {
+                    let _ = std::fs::remove_file(&ptr);
+                }
+                return Ok(());
+            }
+            if !path.is_absolute() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Choose an absolute folder path for telemetry.db",
+                ));
+            }
+            std::fs::create_dir_all(path)?;
+            write_atomic(&ptr, &trimmed)
+        }
+        None => {
+            if ptr.exists() {
+                std::fs::remove_file(&ptr)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn db_path() -> PathBuf {
-    data_dir().join("telemetry.db")
+    custom_db_dir_override()
+        .unwrap_or_else(data_dir)
+        .join("telemetry.db")
 }
 
 pub fn log_path() -> PathBuf {
@@ -465,6 +727,43 @@ fn sanitize(mut c: Config) -> Config {
     };
     c.offset = c.offset.clamp(-2000, 2000);
     c.keep_minutes_days = c.keep_minutes_days.clamp(1, 3650);
+    c.hourly_retention_days = c.hourly_retention_days.clamp(7, 3650);
+    c.custom_lan_cidrs = c.custom_lan_cidrs.trim().to_string();
+    c.alerts.idle_bg_spike_mb_per_min = if c.alerts.idle_bg_spike_mb_per_min.is_finite() {
+        c.alerts.idle_bg_spike_mb_per_min.clamp(0.0, 100_000.0)
+    } else {
+        50.0
+    };
+    c.wellbeing.excluded_apps = c
+        .wellbeing
+        .excluded_apps
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    c.wellbeing.excluded_apps.sort();
+    c.wellbeing.excluded_apps.dedup();
+    c.wellbeing.excluded_domains = c
+        .wellbeing
+        .excluded_domains
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    c.wellbeing.excluded_domains.sort();
+    c.wellbeing.excluded_domains.dedup();
+    c.limits.per_network_quotas.retain(|k, rule| {
+        !k.trim().is_empty() && {
+            rule.renewal_day = rule.renewal_day.min(28);
+            if !rule.daily_gb.is_finite() || rule.daily_gb < 0.0 {
+                rule.daily_gb = 0.0;
+            }
+            if !rule.monthly_gb.is_finite() || rule.monthly_gb < 0.0 {
+                rule.monthly_gb = 0.0;
+            }
+            true
+        }
+    });
     c.wellbeing.context_retention_days = c
         .wellbeing
         .context_retention_days
@@ -487,7 +786,10 @@ fn sanitize(mut c: Config) -> Config {
         other => other.to_string(),
     };
     dedup_chips(&mut c.chips, &[MetricChip::Net]);
-    dedup_chips(&mut c.osd_chips, &[MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram]);
+    dedup_chips(
+        &mut c.osd_chips,
+        &[MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram],
+    );
     if let Some((x, y, w, h)) = c.studio_bounds {
         c.studio_bounds = Some((x, y, w.clamp(640, 7680), h.clamp(520, 4320)));
     }
@@ -510,7 +812,11 @@ fn sanitize(mut c: Config) -> Config {
     h.heavy = sanitize_rate(h.heavy, 10.0 * DECIMAL_MB).max(h.busy * 1.01);
     h.extreme = sanitize_rate(h.extreme, 40.0 * DECIMAL_MB).max(h.heavy * 1.01);
     let sanitize_f32 = |v: &mut f32, lo: f32, hi: f32, fallback: f32| {
-        *v = if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+        *v = if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            fallback
+        };
     };
     sanitize_f32(&mut c.alerts.cpu_temp_c, 40.0, 125.0, 90.0);
     sanitize_f32(&mut c.alerts.gpu_temp_c, 40.0, 125.0, 85.0);
@@ -562,6 +868,58 @@ fn sanitize(mut c: Config) -> Config {
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
         .filter(|(k, _)| !k.is_empty())
         .collect();
+    c.wellbeing.day_rollover_hour = c.wellbeing.day_rollover_hour.min(12);
+    c.wellbeing.weekend_daily_screen_limit_mins =
+        c.wellbeing.weekend_daily_screen_limit_mins.min(1440);
+    c.wellbeing.weekend_bedtime_start_hour = c.wellbeing.weekend_bedtime_start_hour.min(23);
+    c.wellbeing.weekend_bedtime_end_hour = c.wellbeing.weekend_bedtime_end_hour.min(23);
+    let mut normalized_custom: Vec<String> = Vec::new();
+    for raw in std::mem::take(&mut c.wellbeing.custom_categories) {
+        if let Some(label) = WellbeingConfig::normalize_custom_label(&raw) {
+            if !normalized_custom
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&label))
+            {
+                normalized_custom.push(label);
+            }
+        }
+    }
+    c.wellbeing.custom_app_categories = std::mem::take(&mut c.wellbeing.custom_app_categories)
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_ascii_lowercase();
+            let label = WellbeingConfig::normalize_custom_label(&v)?;
+            if key.is_empty() {
+                return None;
+            }
+            if !normalized_custom
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&label))
+            {
+                normalized_custom.push(label.clone());
+            }
+            Some((key, label))
+        })
+        .collect();
+    c.wellbeing.custom_context_categories =
+        std::mem::take(&mut c.wellbeing.custom_context_categories)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_ascii_lowercase();
+                let label = WellbeingConfig::normalize_custom_label(&v)?;
+                if key.is_empty() {
+                    return None;
+                }
+                if !normalized_custom
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&label))
+                {
+                    normalized_custom.push(label.clone());
+                }
+                Some((key, label))
+            })
+            .collect();
+    c.wellbeing.custom_categories = normalized_custom;
     c.maintenance.auto_backup_interval_days = c.maintenance.auto_backup_interval_days.clamp(1, 90);
     c.maintenance.auto_backup_keep = c.maintenance.auto_backup_keep.clamp(1, 30);
     c.maintenance.auto_backup_dir = c.maintenance.auto_backup_dir.trim().to_string();
@@ -570,6 +928,36 @@ fn sanitize(mut c: Config) -> Config {
     c.maintenance.auto_export_dir = c.maintenance.auto_export_dir.trim().to_string();
     c.maintenance.update_repo = crate::updater::normalize_github_repo(&c.maintenance.update_repo)
         .unwrap_or_else(|_| crate::updater::DEFAULT_GITHUB_REPO.to_string());
+    c.overview_widget_order = {
+        let mut order = Vec::with_capacity(OverviewWidget::DEFAULT_ORDER.len());
+        for w in c.overview_widget_order {
+            if !order.contains(&w) {
+                order.push(w);
+            }
+        }
+        for w in OverviewWidget::DEFAULT_ORDER {
+            if !order.contains(&w) {
+                order.push(w);
+            }
+        }
+        order
+    };
+    c.overview_hidden_widgets = {
+        let mut hidden = Vec::new();
+        for w in c.overview_hidden_widgets {
+            if !hidden.contains(&w) {
+                hidden.push(w);
+            }
+        }
+        hidden
+    };
+    c.app_profile_rules = std::mem::take(&mut c.app_profile_rules)
+        .into_iter()
+        .filter_map(|(k, preset)| {
+            let clean = k.trim().to_ascii_lowercase();
+            (!clean.is_empty()).then_some((clean, preset))
+        })
+        .collect();
     c
 }
 
@@ -751,13 +1139,19 @@ mod tests {
         };
         let s2 = sanitize(empty);
         assert_eq!(s2.chips, vec![MetricChip::Net]);
-        assert_eq!(s2.osd_chips, vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram]);
+        assert_eq!(
+            s2.osd_chips,
+            vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram]
+        );
         assert_eq!(s2.font, "Inter");
 
         let legacy: Config = serde_json::from_str(r#"{"ping_target":"8.8.8.8"}"#).unwrap();
         assert!(legacy.lan_private_ranges);
         assert_eq!(legacy.osd_corner, OsdCorner::TopLeft);
-        assert_eq!(legacy.pill_click_action, PillClickAction::HudOnSingleStudioOnDouble);
+        assert_eq!(
+            legacy.pill_click_action,
+            PillClickAction::HudOnSingleStudioOnDouble
+        );
         assert_eq!(legacy.palette_size, PaletteSizeMode::Compact);
         assert_eq!(legacy.palette_dimensions(false), (548.0, 528.0));
         assert_eq!(legacy.palette_dimensions(true), (560.0, 540.0));
@@ -826,7 +1220,11 @@ mod tests {
         edited.theme = ThemePreset::FluentLight;
         edited.pill_appearance.border = false;
         let mut current = serde_json::json!({ "start_with_windows": false });
-        merge_changes(&serde_json::to_value(&base).unwrap(), &serde_json::to_value(&edited).unwrap(), &mut current);
+        merge_changes(
+            &serde_json::to_value(&base).unwrap(),
+            &serde_json::to_value(&edited).unwrap(),
+            &mut current,
+        );
         let merged: Config = serde_json::from_value(current).unwrap();
         assert_eq!(merged.connection, base.connection);
         assert!(merged.floating_always_on_top);
@@ -890,18 +1288,54 @@ mod tests {
 
     #[test]
     fn wellbeing_defaults_classify_and_sanitize() {
-        assert_eq!(AppCategory::classify(r"C:\Program Files\Brave\brave.exe", "Brave"), AppCategory::Browsers);
-        assert_eq!(AppCategory::classify(r"C:\Apps\VSCode\Code.exe", "Code"), AppCategory::CodeDev);
-        assert_eq!(AppCategory::classify(r"C:\Apps\Figma\Figma.exe", "Figma"), AppCategory::Creative);
-        assert_eq!(AppCategory::classify(r"D:\Steam\steamapps\common\Game\g.exe", "Game"), AppCategory::Gaming);
-        assert_eq!(AppCategory::classify_context("YouTube"), AppCategory::Entertainment);
-        assert_eq!(AppCategory::classify_context("YouTube Music"), AppCategory::Audio);
-        assert_eq!(AppCategory::classify_context("ani.pm"), AppCategory::Entertainment);
-        assert_eq!(AppCategory::classify_context("GitHub"), AppCategory::CodeDev);
-        assert_eq!(AppCategory::classify_context("Gemini"), AppCategory::AiResearch);
-        assert_eq!(AppCategory::classify_context("X / Twitter"), AppCategory::Social);
-        assert_eq!(AppCategory::classify_context("WhatsApp Web"), AppCategory::Communication);
-        assert_eq!(friendly_app_name(r"C:\Tools\qbittorrent.exe", "qbittorrent"), "qBittorrent");
+        assert_eq!(
+            AppCategory::classify(r"C:\Program Files\Brave\brave.exe", "Brave"),
+            AppCategory::Browsers
+        );
+        assert_eq!(
+            AppCategory::classify(r"C:\Apps\VSCode\Code.exe", "Code"),
+            AppCategory::CodeDev
+        );
+        assert_eq!(
+            AppCategory::classify(r"C:\Apps\Figma\Figma.exe", "Figma"),
+            AppCategory::Creative
+        );
+        assert_eq!(
+            AppCategory::classify(r"D:\Steam\steamapps\common\Game\g.exe", "Game"),
+            AppCategory::Gaming
+        );
+        assert_eq!(
+            AppCategory::classify_context("YouTube"),
+            AppCategory::Entertainment
+        );
+        assert_eq!(
+            AppCategory::classify_context("YouTube Music"),
+            AppCategory::Audio
+        );
+        assert_eq!(
+            AppCategory::classify_context("ani.pm"),
+            AppCategory::Entertainment
+        );
+        assert_eq!(
+            AppCategory::classify_context("GitHub"),
+            AppCategory::CodeDev
+        );
+        assert_eq!(
+            AppCategory::classify_context("Gemini"),
+            AppCategory::AiResearch
+        );
+        assert_eq!(
+            AppCategory::classify_context("X / Twitter"),
+            AppCategory::Social
+        );
+        assert_eq!(
+            AppCategory::classify_context("WhatsApp Web"),
+            AppCategory::Communication
+        );
+        assert_eq!(
+            friendly_app_name(r"C:\Tools\qbittorrent.exe", "qbittorrent"),
+            "qBittorrent"
+        );
         assert_eq!(friendly_app_name(r"C:\Tools\mpc-hc64.exe", ""), "MPC-HC");
 
         // Backward-compatibility alias test for legacy category names in saved config.json
@@ -922,34 +1356,278 @@ mod tests {
         assert_eq!(cfg.wellbeing.idle_threshold_secs, 120);
         cfg.wellbeing.idle_threshold_secs = 5;
         cfg.wellbeing.focus_minutes = 999;
-        cfg.wellbeing.app_limits.insert("C:\\Apps\\Brave.EXE".into(), AppLimitRule { daily_mins: 60, action: LimitAction::Nudge });
-        cfg.wellbeing.app_limits.insert("zero.exe".into(), AppLimitRule { daily_mins: 0, action: LimitAction::Notify });
-        cfg.wellbeing.context_overrides.insert(" YouTube ".into(), AppCategory::AiResearch);
+        cfg.wellbeing.app_limits.insert(
+            "C:\\Apps\\Brave.EXE".into(),
+            AppLimitRule {
+                daily_mins: 60,
+                action: LimitAction::Nudge,
+            },
+        );
+        cfg.wellbeing.app_limits.insert(
+            "zero.exe".into(),
+            AppLimitRule {
+                daily_mins: 0,
+                action: LimitAction::Notify,
+            },
+        );
+        cfg.wellbeing
+            .context_overrides
+            .insert(" YouTube ".into(), AppCategory::AiResearch);
         let s = sanitize(cfg);
         assert_eq!(s.wellbeing.idle_threshold_secs, 30);
         assert_eq!(s.wellbeing.focus_minutes, 180);
         assert!(s.wellbeing.app_limits.contains_key(r"c:\apps\brave.exe"));
         assert!(!s.wellbeing.app_limits.contains_key("zero.exe"));
-        assert_eq!(s.wellbeing.category_for_context("YouTube", "chrome.exe", "Chrome"), AppCategory::AiResearch);
+        assert_eq!(
+            s.wellbeing
+                .category_for_context("YouTube", "chrome.exe", "Chrome"),
+            AppCategory::AiResearch
+        );
 
         // Desktop app signatures & basename/substring rule matching
-        assert_eq!(AppCategory::classify(r"C:\Users\u\AppData\Local\Programs\UniGetUI\UniGetUI.exe", "UniGetUI"), AppCategory::Utilities);
-        assert_eq!(AppCategory::classify(r"C:\Users\u\AppData\Local\WEB\engine\wallpaper64.exe", "Wallpaper Engine"), AppCategory::Utilities);
-        assert_eq!(AppCategory::classify(r"C:\Users\u\lumosync.exe", "Lumo Sync Music Player"), AppCategory::Audio);
-        assert_eq!(AppCategory::classify(r"C:\Program Files\NectarLink\nectarlink-desktop.exe", "NectarLink"), AppCategory::Communication);
-        assert_eq!(friendly_app_name(r"C:\Users\u\AppData\Local\imput\Helium\Application\chrome.exe", "chrome.exe"), "Helium");
-        assert_eq!(friendly_app_name(r"C:\Apps\lumosync.exe", ""), "Lumo Sync Music Player");
+        assert_eq!(
+            AppCategory::classify(
+                r"C:\Users\u\AppData\Local\Programs\UniGetUI\UniGetUI.exe",
+                "UniGetUI"
+            ),
+            AppCategory::Utilities
+        );
+        assert_eq!(
+            AppCategory::classify(
+                r"C:\Users\u\AppData\Local\WEB\engine\wallpaper64.exe",
+                "Wallpaper Engine"
+            ),
+            AppCategory::Utilities
+        );
+        assert_eq!(
+            AppCategory::classify(r"C:\Users\u\lumosync.exe", "Lumo Sync Music Player"),
+            AppCategory::Audio
+        );
+        assert_eq!(
+            AppCategory::classify(
+                r"C:\Program Files\NectarLink\nectarlink-desktop.exe",
+                "NectarLink"
+            ),
+            AppCategory::Communication
+        );
+        assert_eq!(
+            friendly_app_name(
+                r"C:\Users\u\AppData\Local\imput\Helium\Application\chrome.exe",
+                "chrome.exe"
+            ),
+            "Helium"
+        );
+        assert_eq!(
+            friendly_app_name(r"C:\Apps\lumosync.exe", ""),
+            "Lumo Sync Music Player"
+        );
 
         let mut custom = Config::default();
-        custom.wellbeing.category_overrides.insert("customtool.exe".into(), AppCategory::Creative);
-        custom.wellbeing.context_overrides.insert("docs.internal".into(), AppCategory::CodeDev);
-        custom.wellbeing.app_limits.insert("customtool.exe".into(), AppLimitRule { daily_mins: 45, action: LimitAction::Nudge });
-        custom.wellbeing.category_limits.insert(AppCategory::Gaming, AppLimitRule { daily_mins: 90, action: LimitAction::Notify });
+        custom
+            .wellbeing
+            .category_overrides
+            .insert("customtool.exe".into(), AppCategory::Creative);
+        custom
+            .wellbeing
+            .context_overrides
+            .insert("docs.internal".into(), AppCategory::CodeDev);
+        custom.wellbeing.app_limits.insert(
+            "customtool.exe".into(),
+            AppLimitRule {
+                daily_mins: 45,
+                action: LimitAction::Nudge,
+            },
+        );
+        custom.wellbeing.category_limits.insert(
+            AppCategory::Gaming,
+            AppLimitRule {
+                daily_mins: 90,
+                action: LimitAction::Notify,
+            },
+        );
         let custom = sanitize(custom);
-        assert_eq!(custom.wellbeing.category_for(r"D:\Tools\CustomTool.exe", "Custom"), AppCategory::Creative);
-        assert!(custom.wellbeing.has_category_override(r"D:\Tools\CustomTool.exe"));
-        assert_eq!(custom.wellbeing.app_limit_for(r"D:\Tools\CustomTool.exe").unwrap().daily_mins, 45);
-        assert_eq!(custom.wellbeing.category_limit_for(AppCategory::Gaming).unwrap().daily_mins, 90);
-        assert_eq!(custom.wellbeing.category_for_context("API Spec — docs.internal", "brave.exe", "Brave"), AppCategory::CodeDev);
+        assert_eq!(
+            custom
+                .wellbeing
+                .category_for(r"D:\Tools\CustomTool.exe", "Custom"),
+            AppCategory::Creative
+        );
+        assert!(custom
+            .wellbeing
+            .has_category_override(r"D:\Tools\CustomTool.exe"));
+        assert_eq!(
+            custom
+                .wellbeing
+                .app_limit_for(r"D:\Tools\CustomTool.exe")
+                .unwrap()
+                .daily_mins,
+            45
+        );
+        assert_eq!(
+            custom
+                .wellbeing
+                .category_limit_for(AppCategory::Gaming)
+                .unwrap()
+                .daily_mins,
+            90
+        );
+        assert_eq!(
+            custom
+                .wellbeing
+                .category_for_context("API Spec — docs.internal", "brave.exe", "Brave"),
+            AppCategory::CodeDev
+        );
+
+        // Day rollover hour, weekend schedules, and custom category labels
+        let early_sat = chrono::NaiveDate::from_ymd_opt(2026, 12, 12)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .unwrap();
+        assert_eq!(
+            WellbeingConfig::logical_date(early_sat, 4),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()
+        );
+        assert_eq!(
+            WellbeingConfig::logical_date(early_sat, 2),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap()
+        );
+
+        let mut sched = Config::default();
+        sched.wellbeing.day_rollover_hour = 20;
+        sched.wellbeing.daily_screen_limit_mins = 240;
+        sched.wellbeing.weekend_schedule_enabled = true;
+        sched.wellbeing.weekend_daily_screen_limit_mins = 420;
+        sched.wellbeing.weekend_bedtime_enabled = true;
+        sched.wellbeing.weekend_bedtime_start_hour = 1;
+        sched.wellbeing.weekend_bedtime_end_hour = 9;
+        sched
+            .wellbeing
+            .custom_categories
+            .push(" Side Hustle ".into());
+        sched
+            .wellbeing
+            .custom_app_categories
+            .insert("Blender.exe".into(), "3D Lab".into());
+        sched
+            .wellbeing
+            .custom_context_categories
+            .insert(" Client Portal ".into(), "Side Hustle".into());
+        let sched = sanitize(sched);
+        assert_eq!(sched.wellbeing.day_rollover_hour, 12);
+        let fri = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let sat = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        assert_eq!(sched.wellbeing.effective_daily_limit_mins(fri), 240);
+        assert_eq!(sched.wellbeing.effective_daily_limit_mins(sat), 420);
+        assert_eq!(sched.wellbeing.effective_bedtime(sat), (true, 1, 9));
+        assert!(sched
+            .wellbeing
+            .custom_categories
+            .contains(&"3D Lab".to_string()));
+        assert_eq!(
+            sched
+                .wellbeing
+                .category_label_for_app(r"C:\Apps\blender.exe", "Blender"),
+            "3D Lab"
+        );
+        assert_eq!(
+            sched
+                .wellbeing
+                .category_label_for_context("Client Portal", "brave.exe", "Brave"),
+            "Side Hustle"
+        );
+
+        // Phase 4: Conditional chips, Bottleneck badge, Auto-profile rules, and JSON round-trip.
+        let chips = vec![
+            MetricChip::Net,
+            MetricChip::Cpu,
+            MetricChip::Gpu,
+            MetricChip::Disk,
+            MetricChip::Ping,
+            MetricChip::Battery,
+            MetricChip::Focus,
+        ];
+        let filtered =
+            filter_conditional_chips(&chips, 1.2, 0.5, 1024.0, None, true, 100.0, true, false);
+        assert_eq!(filtered, vec![MetricChip::Net]);
+        let active = filter_conditional_chips(
+            &chips,
+            18.0,
+            44.0,
+            2_000_000.0,
+            Some(14.0),
+            true,
+            72.0,
+            false,
+            true,
+        );
+        assert_eq!(active, chips);
+
+        assert_eq!(
+            bottleneck_badge(35.0, 96.0, 2_000, 8_000),
+            Some(BottleneckKind::GpuBound)
+        );
+        assert_eq!(
+            bottleneck_badge(92.0, 48.0, 2_000, 8_000),
+            Some(BottleneckKind::CpuBound)
+        );
+        assert_eq!(
+            bottleneck_badge(40.0, 60.0, 7_400, 8_000),
+            Some(BottleneckKind::VramHigh)
+        );
+        assert_eq!(
+            bottleneck_badge(35.0, 45.0, 2_000, 8_000),
+            Some(BottleneckKind::Balanced)
+        );
+
+        let mut p4 = Config {
+            auto_profile_switch: true,
+            conditional_pill_chips: true,
+            osd_auto_fullscreen: true,
+            ..Config::default()
+        };
+        p4.app_profile_rules
+            .insert(" Cyberpunk2077.EXE ".into(), PillProfilePreset::GamerHud);
+        let json = p4.export_pill_json().unwrap();
+        let mut p4_restored = Config::default();
+        p4_restored.import_pill_json(&json).unwrap();
+        assert!(p4_restored.auto_profile_switch);
+        assert!(p4_restored.conditional_pill_chips);
+        assert!(p4_restored.osd_auto_fullscreen);
+        assert_eq!(
+            p4_restored.effective_profile_for_app(r"C:\Games\bin\cyberpunk2077.exe"),
+            Some(PillProfilePreset::GamerHud)
+        );
+        assert_eq!(
+            p4_restored.effective_profile_for_app("cyberpunk2077"),
+            Some(PillProfilePreset::GamerHud)
+        );
+
+        // Phase 5 & 6 config checks: Overview widget order/visibility, Pill JSON size & unknown-field rejection.
+        let mut c5 = Config::default();
+        assert_eq!(
+            c5.visible_overview_widgets().len(),
+            OverviewWidget::DEFAULT_ORDER.len()
+        );
+        c5.overview_hidden_widgets
+            .push(OverviewWidget::WellbeingStrip);
+        c5.overview_widget_order = vec![OverviewWidget::ComputeKpis, OverviewWidget::NetworkChart];
+        let c5 = sanitize(c5);
+        assert_eq!(c5.overview_widget_order.len(), 6);
+        assert_eq!(c5.overview_widget_order[0], OverviewWidget::ComputeKpis);
+        assert!(!c5
+            .visible_overview_widgets()
+            .contains(&OverviewWidget::WellbeingStrip));
+
+        let mut target = Config::default();
+        assert!(target
+            .import_pill_json(r#"{"unexpected_field":123}"#)
+            .is_err());
+        let oversized = format!(
+            "{{\"font\":\"{}\"}}",
+            "a".repeat(MAX_PILL_PROFILE_BYTES + 128)
+        );
+        assert!(target.import_pill_json(&oversized).is_err());
     }
 }

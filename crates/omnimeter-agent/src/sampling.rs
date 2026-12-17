@@ -3,7 +3,7 @@
 //! * Async `omnimeter-hw-sensors` worker (~2.5s): DXGI/NVML/ADL2 GPU, ACPI/Drive Thermals, Battery/OEM, Specs.
 
 use super::apps::{self, AppTracker};
-use omnimeter_core::config::Config;
+use omnimeter_core::config::{Config, OperatingMode};
 use omnimeter_ipc::shm::*;
 use omnimeter_sensors::{
     battery_advisor,
@@ -21,8 +21,8 @@ use omnimeter_sensors::{
     wellbeing::{self, DesktopActivitySnapshot, DesktopWindowSample, ForegroundSample},
 };
 use std::sync::{
-    Arc, Mutex, mpsc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
+    mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use windows::Win32::{
@@ -35,6 +35,11 @@ pub(super) struct Frame {
     pub net: NetReading,
     pub traffic: apps::AppTraffic,
     pub cores: Vec<f32>,
+    pub core_mhzs: Vec<f32>,
+    pub core_kinds: Vec<u8>,
+    pub displays: Vec<LiveDisplay>,
+    pub system_fan_rpm: u32,
+    pub system_fan_label: String,
     pub gpus: Vec<LiveGpu>,
     pub disks: Vec<LiveDisk>,
     pub specs: SystemSpecs,
@@ -45,16 +50,23 @@ pub(super) struct Frame {
     pub label: (String, String),
     pub oem_charge_limit_pct: u32,
     pub desktop: DesktopActivitySnapshot,
+    pub hw_idle_secs: u32,
+    pub network_key: String,
+    pub os_metered: bool,
+    pub network_is_wifi: bool,
 }
 
 #[derive(Clone, Default)]
 struct HwSnapshot {
     gpus: Vec<LiveGpu>,
     disks: Vec<LiveDisk>,
+    displays: Vec<LiveDisplay>,
     power: omnimeter_sensors::power::PowerReading,
     thermal: omnimeter_sensors::thermal::ThermalReading,
     specs: SystemSpecs,
     oem_charge_limit_pct: u32,
+    system_fan_rpm: u32,
+    system_fan_label: String,
     gpu_at: Option<Instant>,
     disk_at: Option<Instant>,
     disk_temp_at: Option<Instant>,
@@ -68,6 +80,13 @@ struct HwSnapshot {
     package_temp_diag: u32,
 }
 
+pub(super) struct SamplingControl {
+    pub throttled: Arc<AtomicBool>,
+    pub hw_policy: Arc<AtomicU8>,
+    pub probe_mode: Arc<AtomicU8>,
+    pub session_locked: Arc<AtomicBool>,
+}
+
 pub(super) struct Sampler {
     requests: mpsc::SyncSender<(Config, bool, bool)>,
     pub frames: mpsc::Receiver<Frame>,
@@ -76,7 +95,7 @@ pub(super) struct Sampler {
     pub reset_baselines: bool,
 }
 
-fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc::SyncSender<()>) {
+fn spawn_hw_worker(hw_policy: Arc<AtomicU8>) -> (Arc<Mutex<HwSnapshot>>, mpsc::SyncSender<()>) {
     let shared = Arc::new(Mutex::new(HwSnapshot::default()));
     let state = Arc::clone(&shared);
     let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
@@ -89,19 +108,29 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
             let mut thermal = ThermalSampler::new();
             let package_reader = CpuPackageReader::new();
             let mut sys_specs = specs::collect_static_specs(&power.sample());
+            let mut sys_displays = specs::collect_displays();
             let mut tick = 0u64;
             let mut last_disk_temp_ts = 0i64;
             let mut last_disk_temp_at: Option<Instant> = None;
 
             loop {
                 tick += 1;
-                let gpus = gpu.sample();
+                let bits = hw_policy.load(Ordering::Acquire);
+                let mode = OperatingMode::from_u8(bits & 0b11);
+                let on_dc = (bits & 0x04) != 0;
+                let user_idle = (bits & 0x08) != 0;
+                let throttled = (bits & 0x10) != 0;
+                let prefer_low_power = mode == OperatingMode::Eco
+                    || (mode == OperatingMode::Balanced && (on_dc || user_idle || throttled));
+                let gpus = gpu.sample_with_policy(prefer_low_power);
                 let gpu_at = Instant::now();
                 let gpu_ts = chrono::Utc::now().timestamp_millis();
                 let disks = disk.sample();
                 let disk_at = Some(Instant::now());
                 let disk_ts = chrono::Utc::now().timestamp_millis();
-                if disk.temperature_timestamp_ms > 0 && disk.temperature_timestamp_ms != last_disk_temp_ts {
+                if disk.temperature_timestamp_ms > 0
+                    && disk.temperature_timestamp_ms != last_disk_temp_ts
+                {
                     last_disk_temp_ts = disk.temperature_timestamp_ms;
                     last_disk_temp_at = Some(Instant::now());
                 } else if last_disk_temp_at.is_none() && disks.iter().any(|d| d.temp_c > 0.0) {
@@ -118,11 +147,13 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                     thermal_ts
                 };
                 let mut pkg_at = if therm.cpu_temp_source != 0 || therm.cpu_power_source != 0 {
-                    Some(if therm.cpu_temp_source == 1 || therm.cpu_power_source == 2 {
-                        gpu_at
-                    } else {
-                        thermal_at
-                    })
+                    Some(
+                        if therm.cpu_temp_source == 1 || therm.cpu_power_source == 2 {
+                            gpu_at
+                        } else {
+                            thermal_at
+                        },
+                    )
                 } else {
                     None
                 };
@@ -139,7 +170,8 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                 }
                 let mut pwr_src = therm.cpu_power_source;
                 if pwr_src == 0 {
-                    if let Some((watts, observed, src)) = package_reader.latest_power_with_source() {
+                    if let Some((watts, observed, src)) = package_reader.latest_power_with_source()
+                    {
                         therm.cpu_power_w = watts;
                         pwr_src = src;
                         if pkg_src == 0 {
@@ -151,18 +183,26 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
 
                 if tick.is_multiple_of(2) {
                     specs::refresh_dynamic_specs(&mut sys_specs, &pwr);
+                    sys_displays = specs::collect_displays();
                 }
                 sys_specs.acpi_zone = thermal.acpi_zone_name().unwrap_or_default();
-                let oem_cap = battery_advisor::cached_oem_charge_limit_pct(&sys_specs.system_manufacturer);
+                let (system_fan_rpm, system_fan_label) = package_reader
+                    .latest_fan_with_label()
+                    .unwrap_or((0, String::new()));
+                let oem_cap =
+                    battery_advisor::cached_oem_charge_limit_pct(&sys_specs.system_manufacturer);
 
                 if let Ok(mut out) = state.lock() {
                     *out = HwSnapshot {
                         gpus,
                         disks,
+                        displays: sys_displays.clone(),
                         power: pwr,
                         thermal: therm,
                         specs: sys_specs.clone(),
                         oem_charge_limit_pct: oem_cap,
+                        system_fan_rpm,
+                        system_fan_label,
                         gpu_at: Some(gpu_at),
                         disk_at,
                         disk_temp_at: last_disk_temp_at,
@@ -177,7 +217,43 @@ fn spawn_hw_worker(throttled: Arc<AtomicBool>) -> (Arc<Mutex<HwSnapshot>>, mpsc:
                     };
                 }
 
-                let sleep_ms = if throttled.load(Ordering::Relaxed) { 6500 } else { 2200 };
+                let bits = hw_policy.load(Ordering::Acquire);
+                let mode = OperatingMode::from_u8(bits & 0b11);
+                let on_dc = (bits & 0x04) != 0;
+                let user_idle = (bits & 0x08) != 0;
+                let throttled = (bits & 0x10) != 0;
+                let sleep_ms = match mode {
+                    OperatingMode::Diagnostic => {
+                        if throttled {
+                            2500
+                        } else {
+                            1000
+                        }
+                    }
+                    OperatingMode::Performance => {
+                        if throttled {
+                            3500
+                        } else {
+                            1500
+                        }
+                    }
+                    OperatingMode::Eco => {
+                        if throttled || on_dc || user_idle {
+                            8000
+                        } else {
+                            3500
+                        }
+                    }
+                    OperatingMode::Balanced => {
+                        if throttled {
+                            7000
+                        } else if on_dc && user_idle {
+                            5000
+                        } else {
+                            2200
+                        }
+                    }
+                };
                 match wake_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -192,13 +268,18 @@ impl Sampler {
         hwnd: HWND,
         probe_state: Arc<Mutex<probe::ProbeStatus>>,
         gateway_state: Arc<Mutex<String>>,
-        throttled: Arc<AtomicBool>,
-        session_locked: Arc<AtomicBool>,
+        ctrl: SamplingControl,
         demo: bool,
     ) -> Self {
         let window = hwnd.0 as isize;
         let (requests, queue) = mpsc::sync_channel::<(Config, bool, bool)>(1);
         let (output, frames) = mpsc::sync_channel(1);
+        let SamplingControl {
+            throttled,
+            hw_policy,
+            probe_mode,
+            session_locked,
+        } = ctrl;
         std::thread::Builder::new()
             .name("omnimeter-sampler".into())
             .spawn(move || {
@@ -207,11 +288,32 @@ impl Sampler {
                 let mut apps = AppTracker::new();
                 let mut disk_io = ProcessIoSampler::default();
                 let ram_speed = memory::sample(None).speed_mts;
-                let (hw_shared, wake_hw) = spawn_hw_worker(Arc::clone(&throttled));
+                let (hw_shared, wake_hw) = spawn_hw_worker(Arc::clone(&hw_policy));
                 let mut tick = 0u64;
+                let mut last_net_key = String::new();
+                let mut last_os_metered = false;
 
                 while let Ok((cfg, resync_adapters, reset_baselines)) = queue.recv() {
                     tick += 1;
+                    let hw_idle_secs = wellbeing::user_idle_secs();
+                    let user_idle = hw_idle_secs >= 60;
+                    let thr = throttled.load(Ordering::Acquire);
+                    let on_dc = hw_shared
+                        .lock()
+                        .map(|g| g.power.has_battery && !g.power.ac_online)
+                        .unwrap_or(false);
+                    let mode = cfg.operating_mode;
+                    let policy_bits = (mode.as_u8() & 0b11)
+                        | (u8::from(on_dc) << 2)
+                        | (u8::from(user_idle) << 3)
+                        | (u8::from(thr) << 4);
+                    hw_policy.store(policy_bits, Ordering::Release);
+                    let eff_probe_mode = if mode == OperatingMode::Balanced && (thr || (on_dc && user_idle)) {
+                        OperatingMode::Eco.as_u8()
+                    } else {
+                        mode.as_u8()
+                    };
+                    probe_mode.store(eff_probe_mode, Ordering::Release);
                     if reset_baselines {
                         net.reset_baselines();
                         net.force_refresh();
@@ -250,12 +352,48 @@ impl Sampler {
                     let memory_timestamp_ms = chrono::Utc::now().timestamp_millis();
 
                     let probe = probe_state.lock().map(|g| g.clone()).unwrap_or_default();
+                    let label = network::selection_label(&cfg.connection, &net.active());
+                    let network_key = if !probe.wifi_ssid.trim().is_empty() {
+                        probe.wifi_ssid.trim().to_owned()
+                    } else {
+                        label.0.clone()
+                    };
+                    let network_is_wifi = !probe.wifi_ssid.trim().is_empty()
+                        || net
+                            .active()
+                            .iter()
+                            .any(|a| a.kind == network::AdapterKind::WiFi);
+                    if tick == 1
+                        || tick.is_multiple_of(10)
+                        || resync_adapters
+                        || reset_baselines
+                        || network_key != last_net_key
+                    {
+                        last_os_metered = !demo && network::is_connection_metered();
+                        last_net_key.clone_from(&network_key);
+                    }
+                    let rule_metered = cfg
+                        .limits
+                        .active_network_quota(&probe.wifi_ssid, &label.0)
+                        .is_some_and(|r| r.metered);
+                    let os_metered = last_os_metered;
+                    let any_metered = os_metered || rule_metered;
+                    probe_mode.store(
+                        eff_probe_mode
+                            | if any_metered {
+                                probe::POLICY_METERED_BIT
+                            } else {
+                                0
+                            },
+                        Ordering::Release,
+                    );
                     let mut traffic = if demo {
                         apps::AppTraffic::default()
                     } else {
-                        apps.tick(
+                        apps.tick_with_vpn(
                             &cfg.connection,
                             net.active_luids(),
+                            &net.vpn_tunnel_luids(),
                             cfg.exclude_lan_from_live_speeds,
                         )
                     };
@@ -266,15 +404,20 @@ impl Sampler {
 
                     let mut hw = hw_shared.lock().map(|g| g.clone()).unwrap_or_default();
                     let now = chrono::Utc::now().timestamp_millis();
+                    let slow_hw = mode == OperatingMode::Eco
+                        || thr
+                        || (mode == OperatingMode::Balanced && on_dc && user_idle);
+                    let hw_stale = Duration::from_secs(if slow_hw { 20 } else { 12 });
                     if cpu_at.elapsed() > Duration::from_millis(4500) {
                         cpu_r.total_pct = f32::NAN;
                         cpu_r.per_core_pct.clear();
+                        cpu_r.per_core_mhz.clear();
                     }
                     if memory_at.elapsed() > Duration::from_millis(4500) {
                         mem_r.used_bytes = 0;
                         mem_r.total_bytes = 0;
                     }
-                    if hw.gpu_at.is_some_and(|at| at.elapsed() > Duration::from_secs(12)) {
+                    if hw.gpu_at.is_some_and(|at| at.elapsed() > hw_stale) {
                         for g in &mut hw.gpus {
                             g.util_3d_pct = -1.0;
                             g.temp_c = 0.0;
@@ -292,19 +435,19 @@ impl Sampler {
                             hw.package_power_source = 0;
                         }
                     }
-                    if hw.package_at.is_some_and(|at| at.elapsed() > Duration::from_secs(12)) {
+                    if hw.package_at.is_some_and(|at| at.elapsed() > hw_stale) {
                         hw.thermal.cpu_temp_c = 0.0;
                         hw.thermal.cpu_power_w = 0.0;
                         hw.package_source = 0;
                         hw.package_power_source = 0;
                     }
-                    if hw.disk_temp_at.is_some_and(|at| at.elapsed() > Duration::from_secs(20)) {
+                    if hw.disk_temp_at.is_some_and(|at| at.elapsed() > Duration::from_secs(28)) {
                         for d in &mut hw.disks {
                             d.temp_c = 0.0;
                         }
                         hw.thermal.nvme_max_temp_c = 0.0;
                     }
-                    if hw.disk_at.is_some_and(|at| at.elapsed() > Duration::from_secs(12)) {
+                    if hw.disk_at.is_some_and(|at| at.elapsed() > hw_stale) {
                         for d in &mut hw.disks {
                             d.read_bps = f32::NAN;
                             d.write_bps = f32::NAN;
@@ -312,8 +455,14 @@ impl Sampler {
                     }
 
                     let wan_opt = traffic.wan_rates;
-                    let (fps, frametime_ms) = if demo {
-                        (118.4, 8.4)
+                    let fps_metrics = if demo {
+                        apps::FpsMetrics {
+                            fps: 118.4,
+                            frametime_ms: 8.4,
+                            fps_1pct_low: 96.2,
+                            frametime_p99_ms: 10.4,
+                            stutters: 0,
+                        }
                     } else {
                         let fg_pid = unsafe {
                             let fg = GetForegroundWindow();
@@ -327,19 +476,30 @@ impl Sampler {
                             .fps_by_pid
                             .get(&fg_pid)
                             .copied()
-                            .unwrap_or((f32::NAN, f32::NAN))
+                            .unwrap_or_default()
                     };
                     let selected_gpu = gpu::select_gpu(&hw.gpus, &cfg.preferred_gpu)
                         .map(|(_, g)| g.clone())
                         .unwrap_or_default();
+                    let discharge_w = if hw.power.has_battery
+                        && !hw.power.ac_online
+                        && hw.power.watts_valid
+                        && hw.power.watts < -0.5
+                    {
+                        -hw.power.watts
+                    } else {
+                        0.0
+                    };
+                    apps::estimate_app_battery_share_mw(&mut traffic.live, discharge_w);
 
                     let any_disk_io = hw
                         .disks
                         .iter()
                         .any(|d| d.read_bps.is_finite() && d.write_bps.is_finite());
                     let target_trimmed = cfg.ping_target.trim();
+                    let probe_ttl = if eff_probe_mode == OperatingMode::Eco.as_u8() { 14 } else { 6 };
                     let probe_fresh =
-                        probe.completed.is_some_and(|at| at.elapsed() < Duration::from_secs(6));
+                        probe.completed.is_some_and(|at| at.elapsed() < Duration::from_secs(probe_ttl));
 
                     let mut valid_mask = 0u32;
                     if cpu_r.total_pct.is_finite() {
@@ -367,6 +527,9 @@ impl Sampler {
                     {
                         valid_mask |= VALID_GATEWAY_PING;
                     }
+                    if probe.dns_rtt_ms.is_finite() && probe.dns_rtt_ms >= 0.0 && probe_fresh {
+                        valid_mask |= VALID_DNS_PING;
+                    }
                     if selected_gpu.util_3d_pct >= 0.0 {
                         valid_mask |= VALID_GPU;
                     }
@@ -385,10 +548,32 @@ impl Sampler {
                     if !probe.wifi_ssid.is_empty() {
                         valid_mask |= VALID_WIFI;
                     }
-                    if hw.thermal.cpu_temp_c > 0.0
-                        || hw.thermal.cpu_power_w > 0.0
-                        || hw.thermal.board_temp_c > 0.0
-                        || hw.thermal.nvme_max_temp_c > 0.0
+                    if hw.thermal.cpu_temp_c > 0.0 {
+                        valid_mask |= VALID_CPU_TEMP;
+                    }
+                    if hw.thermal.cpu_power_w > 0.0 {
+                        valid_mask |= VALID_CPU_POWER;
+                    }
+                    if hw.thermal.board_temp_c > 0.0 {
+                        valid_mask |= VALID_BOARD_TEMP;
+                    }
+                    if hw.thermal.nvme_max_temp_c > 0.0 {
+                        valid_mask |= VALID_NVME_TEMP;
+                    }
+                    if selected_gpu.hotspot_c > 0.0 {
+                        valid_mask |= VALID_GPU_HOTSPOT;
+                    }
+                    if selected_gpu.power_w > 0.0 {
+                        valid_mask |= VALID_GPU_POWER;
+                    }
+                    if (valid_mask
+                        & (VALID_CPU_TEMP
+                            | VALID_CPU_POWER
+                            | VALID_BOARD_TEMP
+                            | VALID_NVME_TEMP
+                            | VALID_GPU_HOTSPOT
+                            | VALID_GPU_POWER))
+                        != 0
                     {
                         valid_mask |= VALID_THERMAL;
                     }
@@ -411,6 +596,7 @@ impl Sampler {
                     };
                     let sample = TelemetrySample {
                         timestamp_ms: now,
+                        monotonic_ms: omnimeter_ipc::monotonic_ms(),
                         cpu_timestamp_ms: if cpu_r.total_pct.is_finite() { cpu_timestamp_ms } else { 0 },
                         memory_timestamp_ms: if mem_r.total_bytes > 0 { memory_timestamp_ms } else { 0 },
                         gpu_timestamp_ms: if !hw.gpus.is_empty() && selected_gpu.util_3d_pct >= 0.0 {
@@ -448,7 +634,7 @@ impl Sampler {
                         gpu_hotspot_c: selected_gpu.hotspot_c,
                         ram_used_bytes: mem_r.used_bytes,
                         ram_total_bytes: mem_r.total_bytes,
-                        gpu_pct: selected_gpu.util_3d_pct.max(0.0),
+                        gpu_pct: selected_gpu.util_3d_pct,
                         gpu_temp_c: selected_gpu.temp_c,
                         gpu_power_w: selected_gpu.power_w,
                         gpu_core_mhz: selected_gpu.core_mhz,
@@ -466,10 +652,17 @@ impl Sampler {
                         } else {
                             f32::NAN
                         },
+                        dns_rtt_ms: if valid_mask & VALID_DNS_PING != 0 {
+                            probe.dns_rtt_ms
+                        } else {
+                            f32::NAN
+                        },
                         jitter_ms: probe.jitter_ms,
                         packet_loss_pct: probe.loss_pct,
-                        fps,
-                        frametime_ms,
+                        fps: fps_metrics.fps,
+                        frametime_ms: fps_metrics.frametime_ms,
+                        fps_1pct_low: fps_metrics.fps_1pct_low,
+                        frametime_p99_ms: fps_metrics.frametime_p99_ms,
                         battery_pct: hw.power.percent,
                         battery_watts: hw.power.watts,
                         battery_health_pct: hw.power.health_pct,
@@ -483,14 +676,19 @@ impl Sampler {
                         battery_ac_online: u32::from(hw.power.ac_online),
                         battery_charging: u32::from(hw.power.charging),
                         hotkey_status: 0,
+                        cpu_throttle_flags: cpu_r.throttle_flags | hw.thermal.cpu_throttle_flags,
+                        net_flags: (if os_metered { NET_FLAG_METERED_OS } else { 0 })
+                            | (if rule_metered { NET_FLAG_METERED_RULE } else { 0 })
+                            | (if network_is_wifi { NET_FLAG_WIFI } else { 0 }),
                     };
-                    let label = network::selection_label(&cfg.connection, &net.active());
                     let desktop = if demo {
                         let fg = ForegroundSample {
                             app_key: r"c:\program files\brave\brave.exe".into(),
                             app_name: "Brave".into(),
                             app_file: r"C:\Program Files\Brave\brave.exe".into(),
                             context: "GitHub".into(),
+                            virtual_desktop: 1,
+                            is_remote_session: false,
                             ..Default::default()
                         };
                         DesktopActivitySnapshot {
@@ -501,6 +699,7 @@ impl Sampler {
                                     app_file: fg.app_file.clone(),
                                     context: fg.context.clone(),
                                     is_foreground: true,
+                                    virtual_desktop: 1,
                                     ..Default::default()
                                 },
                                 DesktopWindowSample {
@@ -509,16 +708,25 @@ impl Sampler {
                                     app_file: r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe".into(),
                                     context: "omnimeter".into(),
                                     is_visible_split: true,
+                                    virtual_desktop: 1,
                                     ..Default::default()
                                 },
                             ],
                             foreground: fg,
+                            active_virtual_desktop: 1,
+                            is_remote_session: false,
                         }
-                    } else if cfg.wellbeing.enabled && !cfg.wellbeing.paused && !session_locked.load(Ordering::Acquire) {
-                        wellbeing::sample_desktop_snapshot(
+                    } else if !cfg.privacy_pause
+                        && cfg.wellbeing.enabled
+                        && !cfg.wellbeing.paused
+                        && !session_locked.load(Ordering::Acquire)
+                    {
+                        wellbeing::sample_desktop_snapshot_with_opts(
                             cfg.wellbeing.track_window_context,
                             cfg.wellbeing.count_media_while_idle,
                             cfg.wellbeing.ignore_os_shell_overlays,
+                            cfg.wellbeing.suppress_private_browsing,
+                            cfg.wellbeing.domain_only_browser_tracking,
                         )
                     } else {
                         DesktopActivitySnapshot::default()
@@ -528,6 +736,11 @@ impl Sampler {
                         net: net_r,
                         traffic,
                         cores: cpu_r.per_core_pct,
+                        core_mhzs: cpu_r.per_core_mhz,
+                        core_kinds: cpu_r.per_core_kind,
+                        displays: hw.displays,
+                        system_fan_rpm: hw.system_fan_rpm,
+                        system_fan_label: hw.system_fan_label,
                         gpus: hw.gpus,
                         disks: hw.disks,
                         specs: hw.specs,
@@ -538,6 +751,10 @@ impl Sampler {
                         label,
                         oem_charge_limit_pct: hw.oem_charge_limit_pct,
                         desktop,
+                        hw_idle_secs,
+                        network_key,
+                        os_metered,
+                        network_is_wifi,
                     };
                     if output.send(frame).is_err() {
                         break;

@@ -4,7 +4,9 @@ use super::{
 };
 use crate::brand::tabular_nums;
 use crate::pill_preview::{render_osd_preview, render_pill_simulation, PillPreviewOpts};
-use crate::theme_engine::{contrast_ratio_u32, dark_theme_swatches, light_and_custom_swatches, ThemeSwatch};
+use crate::theme_engine::{
+    contrast_ratio_u32, dark_theme_swatches, light_and_custom_swatches, ThemeSwatch,
+};
 use crate::{
     hairline_panel, inset_well, interactive_card, meta_chip, page_header_for, page_spacing,
     OmniStudio, STUDIO_CONTENT_MAX,
@@ -18,6 +20,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizabl
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, ClipboardItem, Context, Div, IntoElement, KeyDownEvent, ParentElement, Role, Styled,
+    Window,
 };
 use omnimeter_core::config::{
     self, CustomTheme, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
@@ -25,6 +28,218 @@ use omnimeter_core::config::{
 };
 
 impl OmniStudio {
+    pub(crate) fn add_pill_app_rule_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .pill_rule_app_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        if raw.is_empty() {
+            return;
+        }
+        let preset = self.pill_rule_preset;
+        self.cfg.app_profile_rules.insert(raw.clone(), preset);
+        self.pill_rule_app_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.status_is_err = false;
+        self.status_toast = Some(format!("Bound {raw} → {}", preset.label()));
+        self.save_and_apply(window, cx);
+    }
+
+    fn pill_adaptive_panel(&self, vw: f32, cx: &Context<Self>) -> Div {
+        let hairline = cx.theme().border.opacity(0.70);
+        let auto_on = self.cfg.auto_profile_switch;
+        let active_fg_exe = self
+            .snap
+            .is_fresh()
+            .then(|| self.snap.screen.fg_app_key.clone())
+            .filter(|s| !s.is_empty())
+            .map(|k| {
+                std::path::Path::new(&k)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|s| !s.is_empty());
+
+        hairline_panel(cx)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .bg(cx.theme().muted)
+                    .border_b_1()
+                    .border_color(hairline)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child("Adaptive Pill Behaviors & Per-App Auto-Profiles"),
+                    )
+                    .child(meta_chip(
+                        &format!("{} rules", self.cfg.app_profile_rules.len()),
+                        Some(if auto_on { cx.theme().primary } else { cx.theme().muted_foreground }),
+                        cx,
+                    )),
+            )
+            .child(settings_row_for(
+                vw,
+                "Crowded-taskbar auto-compact",
+                "Compact docked spacing and hide the taskbar sparkline when taskbar width gets tight before dropping trailing metrics.",
+                studio_switch("des-auto-compact", self.cfg.taskbar_auto_compact, cx)
+                    .accessibility_label("Crowded-taskbar auto-compact")
+                    .on_click(cx.listener(|this, &v, window, cx| {
+                        this.cfg.taskbar_auto_compact = v;
+                        this.save_and_apply(window, cx);
+                    }))
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            ))
+            .child(settings_row_for(
+                vw,
+                "Conditional metric visibility",
+                "Hide idle secondary chips (AC-full Battery, < 3% GPU, < 512 KB/s Disk, offline Ping) while keeping primary throughput visible.",
+                studio_switch("des-cond-chips", self.cfg.conditional_pill_chips, cx)
+                    .accessibility_label("Conditional metric visibility")
+                    .on_click(cx.listener(|this, &v, window, cx| {
+                        this.cfg.conditional_pill_chips = v;
+                        this.save_and_apply(window, cx);
+                    }))
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            ))
+            .child(settings_row_for(
+                vw,
+                "Hover-to-expand diagnostics flyout",
+                "Open a crisp click-through Direct2D card above the pill on hover showing active context, top app, thermals, link RTT, and power.",
+                studio_switch("des-hover-flyout", self.cfg.pill_hover_expand, cx)
+                    .accessibility_label("Hover-to-expand diagnostics flyout")
+                    .on_click(cx.listener(|this, &v, window, cx| {
+                        this.cfg.pill_hover_expand = v;
+                        this.save_and_apply(window, cx);
+                    }))
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            ))
+            .child(settings_row_for(
+                vw,
+                "Auto-switch profile by active app",
+                "Temporarily overlay a Pill Preset whenever a matching foreground app is focused without modifying saved defaults.",
+                studio_switch("des-auto-profile", self.cfg.auto_profile_switch, cx)
+                    .accessibility_label("Auto-switch profile by active app")
+                    .on_click(cx.listener(|this, &v, window, cx| {
+                        this.cfg.auto_profile_switch = v;
+                        this.save_and_apply(window, cx);
+                    }))
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .when(!auto_on, |el| el.opacity(0.65))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(div().w(px(230.)).child(Input::new(&self.pill_rule_app_input).small().aria_label("Foreground executable rule")))
+                            .children(PillProfilePreset::ALL.into_iter().map(|preset| {
+                                let sel = self.pill_rule_preset == preset;
+                                Button::new(format!("pill-rule-preset-{preset:?}"))
+                                    .xsmall()
+                                    .when(sel, |b| b.primary())
+                                    .when(!sel, |b| b.outline())
+                                    .label(preset.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pill_rule_preset = preset;
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(
+                                Button::new("pill-rule-add")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label("Bind rule")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_pill_app_rule_from_input(window, cx);
+                                    })),
+                            )
+                            .when_some(active_fg_exe, |row, fg| {
+                                let label = format!("Use {fg}");
+                                row.child(
+                                    Button::new("pill-rule-use-fg")
+                                        .xsmall()
+                                        .outline()
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pill_rule_app_input.update(cx, |st, cx| st.set_value(fg.clone(), window, cx));
+                                            this.add_pill_app_rule_from_input(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(self.cfg.app_profile_rules.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No per-app rules configured yet. Example: bind cs2.exe to Gamer HUD or Code.exe to Dev Workstation."),
+                        )
+                    })
+                    .when(!self.cfg.app_profile_rules.is_empty(), |panel| {
+                        panel.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .children(self.cfg.app_profile_rules.iter().enumerate().map(|(ix, (app_k, &preset))| {
+                                    let del_key = app_k.clone();
+                                    h_flex()
+                                        .px_2p5()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded_lg()
+                                        .bg(cx.theme().muted.opacity(0.6))
+                                        .border_1()
+                                        .border_color(hairline)
+                                        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(app_k.clone()))
+                                        .child(meta_chip(preset.label(), Some(cx.theme().primary), cx))
+                                        .child(
+                                            Button::new(format!("pill-rule-del-{ix}"))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .accessibility_label(format!("Remove rule for {app_k}"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.cfg.app_profile_rules.remove(&del_key);
+                                                    this.save_and_apply(window, cx);
+                                                })),
+                                        )
+                                })),
+                        )
+                    }),
+            )
+    }
+
     fn pill_appearance_panel(&self, vw: f32, cx: &Context<Self>) -> Div {
         let appearance = self.cfg.pill_appearance;
         let floating = self.cfg.placement == Placement::Floating;
@@ -42,7 +257,8 @@ impl OmniStudio {
                         this.cfg.pill_appearance = config::PillAppearance::default();
                         this.save_and_apply(window, cx);
                     }))))
-            .child(settings_row_for(vw, 
+            .child(settings_row_for(
+                vw,
                 "Shape", "Choose the outline of the pill.",
                 h_flex().gap_2().flex_wrap().children([(PillShape::Rounded, "Rounded rectangle"), (PillShape::Capsule, "Capsule"), (PillShape::Custom, "Custom")]
                     .into_iter().map(|(value, label)| Button::new(format!("pill-shape-{value:?}")).small()
@@ -53,12 +269,14 @@ impl OmniStudio {
                             this.save_and_apply(window, cx);
                         })))).into_any_element(), border, cx,
             ))
-            .when(appearance.shape == PillShape::Custom, |panel| panel.child(settings_row_for(vw, 
+            .when(appearance.shape == PillShape::Custom, |panel| panel.child(settings_row_for(
+                vw,
                 "Corner radius", "Pills cap the radius at half their height.",
                 h_flex().gap_2().items_center().child(div().w(px(130.)).child(Slider::new(&self.pill_radius_slider)))
                     .child(stepper_value_badge(format!("{radius:.0} px"), cx)).into_any_element(), border, cx,
             )))
-            .child(settings_row_for(vw, 
+            .child(settings_row_for(
+                vw,
                 "Spacing", "Adjust padding and the gap between metrics.",
                 h_flex().gap_2().flex_wrap().children([(PillSpacing::Compact, "Compact"), (PillSpacing::Balanced, "Balanced"), (PillSpacing::Spacious, "Spacious")]
                     .into_iter().map(|(value, label)| Button::new(format!("pill-spacing-{value:?}")).small()
@@ -92,7 +310,8 @@ impl OmniStudio {
                             })))).into_any_element(), border, cx,
             )))
             .child(
-                div().when(!floating, |row| row.opacity(0.60)).child(settings_row_for(vw, 
+                div().when(!floating, |row| row.opacity(0.60)).child(settings_row_for(
+                    vw,
                     "Background opacity",
                     if floating {
                         "Adjust the fill behind Floating pill readings."
@@ -117,7 +336,8 @@ impl OmniStudio {
                 )),
             )
             .child(
-                div().when(!floating, |row| row.opacity(0.60)).child(settings_row_for(vw, 
+                div().when(!floating, |row| row.opacity(0.60)).child(settings_row_for(
+                    vw,
                     "Border",
                     if floating {
                         "Draw an outline around the floating pill."
@@ -706,10 +926,7 @@ impl OmniStudio {
             } else {
                 "Battery Level"
             };
-            all_chips.insert(
-                6,
-                (MetricChip::Battery, bat_lbl, IconName::BatteryCharging),
-            );
+            all_chips.insert(6, (MetricChip::Battery, bat_lbl, IconName::BatteryCharging));
         }
         all_chips.sort_by_key(|(chip, _, _)| {
             self.cfg
@@ -943,7 +1160,8 @@ impl OmniStudio {
                     .border_color(hairline)
                     .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("Placement, Layout & Typography")),
             )
-            .child(settings_row_for(vw, 
+            .child(settings_row_for(
+                vw,
                 "Pill Placement",
                 "Dock in free taskbar space or float on the desktop. A docked pill hides when the group cannot fit.",
                 h_flex()
@@ -998,7 +1216,8 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             )))
-            .when(!is_floating, |panel| panel.child(settings_row_for(vw, 
+            .when(!is_floating, |panel| panel.child(settings_row_for(
+                vw,
                 "Multi-Monitor Taskbars",
                 "Mirror docked pills across secondary monitor taskbars (when not Floating)",
                 studio_switch("des-multimon", self.cfg.multi_monitor == MultiMonitorMode::AllTaskbars, cx)
@@ -1011,7 +1230,8 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             )))
-            .when(!is_floating, |panel| panel.child(settings_row_for(vw, 
+            .when(!is_floating, |panel| panel.child(settings_row_for(
+                vw,
                 "Taskbar offset",
                 "Fine horizontal nudge inside Windows taskbar docking slot",
                 h_flex()
@@ -1030,7 +1250,8 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             )))
-            .child(settings_row_for(vw, 
+            .child(settings_row_for(
+                vw,
                 "Pill Grouping",
                 "Combine metrics inside one unified capsule or split into discrete micro-pills",
                 h_flex()
@@ -1061,7 +1282,8 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .child(settings_row_for(vw, 
+            .child(settings_row_for(
+                vw,
                 "Pill Click Behavior",
                 "Instant single-click modes bypass Windows' double-click delay timer.",
                 h_flex()
@@ -1088,7 +1310,8 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .child(settings_row_for(vw, 
+            .child(settings_row_for(
+                vw,
                 "Density Mode",
                 "Compact 2-row capsule vs ultra-slim single-line strip",
                 h_flex()
@@ -1119,7 +1342,8 @@ impl OmniStudio {
                 Some(hairline.opacity(0.6)),
                 cx,
             ))
-            .child(settings_row_for(vw, 
+            .child(settings_row_for(
+                vw,
                 "Pill Font & Size",
                 "Explicit taskbar font choice and optical point scale",
                 v_flex()
@@ -1303,7 +1527,9 @@ impl OmniStudio {
                                             }
                                             Err(e) => {
                                                 this.status_is_err = true;
-                                                this.status_toast = Some(format!("Could not paste profile JSON: {e}"));
+                                                this.status_toast = Some(format!(
+                                                    "Could not paste profile JSON: {e}"
+                                                ));
                                                 cx.notify();
                                             }
                                         }
@@ -1327,22 +1553,33 @@ impl OmniStudio {
                                     interactive_card(format!("pill-preset-{pi}"), false, cx)
                                         .flex_1()
                                         .min_w_0()
-                                        .aria_label(format!("Apply {} pill preset: {}", preset.label(), preset.description()))
-                                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                                preset.apply(&mut this.cfg);
-                                                this.designer_preview_dark =
-                                                    this.cfg.theme.is_dark_with(
-                                                        omnimeter_core::sys::apps_are_dark(),
-                                                        this.cfg.custom_theme.dark,
-                                                    );
-                                                this.status_is_err = false;
-                                                this.status_toast =
-                                                    Some(format!("Applied {} preset", preset.label()));
-                                                this.save_and_apply(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        }))
+                                        .aria_label(format!(
+                                            "Apply {} pill preset: {}",
+                                            preset.label(),
+                                            preset.description()
+                                        ))
+                                        .on_key_down(cx.listener(
+                                            move |this, ev: &KeyDownEvent, window, cx| {
+                                                if matches!(
+                                                    ev.keystroke.key.as_str(),
+                                                    "enter" | "space"
+                                                ) {
+                                                    preset.apply(&mut this.cfg);
+                                                    this.designer_preview_dark =
+                                                        this.cfg.theme.is_dark_with(
+                                                            omnimeter_core::sys::apps_are_dark(),
+                                                            this.cfg.custom_theme.dark,
+                                                        );
+                                                    this.status_is_err = false;
+                                                    this.status_toast = Some(format!(
+                                                        "Applied {} preset",
+                                                        preset.label()
+                                                    ));
+                                                    this.save_and_apply(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             preset.apply(&mut this.cfg);
                                             this.designer_preview_dark =
@@ -1463,6 +1700,7 @@ impl OmniStudio {
                         .child(fx_panel)
                         .into_any_element()
                 })
+                .child(self.pill_adaptive_panel(vw, cx))
             });
 
         v_flex()
@@ -1594,7 +1832,7 @@ impl OmniStudio {
                             )
                         }),
                     )
-                    .when(self.cfg.show_osd, |card| {
+                    .when(self.cfg.show_osd || self.cfg.osd_auto_fullscreen, |card| {
                         card.child(
                             h_flex()
                                 .w_full()

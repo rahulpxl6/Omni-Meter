@@ -1,4 +1,5 @@
 use super::limits::{AppLimitRule, LimitAction};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -21,7 +22,9 @@ impl ProductivityTier {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AppCategory {
     #[serde(alias = "work_dev")]
@@ -93,7 +96,9 @@ impl AppCategory {
 
     pub fn productivity_tier(self) -> ProductivityTier {
         match self {
-            Self::CodeDev | Self::AiResearch | Self::Creative | Self::Office => ProductivityTier::FocusWork,
+            Self::CodeDev | Self::AiResearch | Self::Creative | Self::Office => {
+                ProductivityTier::FocusWork
+            }
             Self::Communication | Self::Browsers => ProductivityTier::Collaborative,
             Self::Utilities | Self::Audio | Self::Other => ProductivityTier::Neutral,
             Self::Social | Self::Entertainment | Self::Gaming => ProductivityTier::Leisure,
@@ -119,32 +124,89 @@ impl AppCategory {
     }
 
     pub fn classify(app_key: &str, name: &str) -> Self {
-        let exe = app_key.rsplit(['\\', '/']).next().unwrap_or(app_key).to_ascii_lowercase();
+        let exe = app_key
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(app_key)
+            .to_ascii_lowercase();
         let low_name = name.to_ascii_lowercase();
         let path_low = app_key.to_ascii_lowercase();
 
         if matches!(
             exe.as_str(),
-            "chrome.exe" | "msedge.exe" | "brave.exe" | "firefox.exe" | "opera.exe"
-                | "opera_gx.exe" | "vivaldi.exe" | "arc.exe" | "tor.exe" | "zen.exe"
-                | "waterfox.exe" | "librewolf.exe"
+            "chrome.exe"
+                | "msedge.exe"
+                | "brave.exe"
+                | "firefox.exe"
+                | "opera.exe"
+                | "opera_gx.exe"
+                | "vivaldi.exe"
+                | "arc.exe"
+                | "tor.exe"
+                | "zen.exe"
+                | "waterfox.exe"
+                | "librewolf.exe"
         ) {
             return Self::Browsers;
         }
         if matches!(
             exe.as_str(),
-            "code.exe" | "cursor.exe" | "windsurf.exe" | "antigravity.exe" | "zed.exe"
-                | "devenv.exe" | "rider64.exe" | "idea64.exe" | "clion64.exe"
-                | "pycharm64.exe" | "rustrover64.exe" | "webstorm64.exe" | "goland64.exe"
-                | "datagrip64.exe" | "studio64.exe" | "sublime_text.exe" | "notepad++.exe"
-                | "nvim.exe" | "vim.exe" | "windowsterminal.exe" | "powershell.exe"
-                | "pwsh.exe" | "cmd.exe" | "wezterm-gui.exe" | "alacritty.exe" | "wt.exe"
-                | "kitty.exe" | "dbeaver.exe" | "postman.exe" | "insomnia.exe" | "bruno.exe"
-                | "docker desktop.exe" | "githubdesktop.exe" | "fork.exe" | "sourcetree.exe"
-                | "pgadmin4.exe" | "cargo.exe" | "rustc.exe" | "node.exe" | "python.exe"
-                | "python3.exe" | "go.exe" | "git.exe" | "gh.exe" | "wsl.exe" | "ubuntu.exe"
-                | "adb.exe" | "scrcpy.exe" | "gitkraken.exe" | "lazygit.exe" | "mobaxterm.exe"
-                | "termius.exe" | "winscp.exe" | "filezilla.exe" | "wireshark.exe" | "fiddler.exe"
+            "code.exe"
+                | "cursor.exe"
+                | "windsurf.exe"
+                | "antigravity.exe"
+                | "zed.exe"
+                | "devenv.exe"
+                | "rider64.exe"
+                | "idea64.exe"
+                | "clion64.exe"
+                | "pycharm64.exe"
+                | "rustrover64.exe"
+                | "webstorm64.exe"
+                | "goland64.exe"
+                | "datagrip64.exe"
+                | "studio64.exe"
+                | "sublime_text.exe"
+                | "notepad++.exe"
+                | "nvim.exe"
+                | "vim.exe"
+                | "windowsterminal.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "cmd.exe"
+                | "wezterm-gui.exe"
+                | "alacritty.exe"
+                | "wt.exe"
+                | "kitty.exe"
+                | "dbeaver.exe"
+                | "postman.exe"
+                | "insomnia.exe"
+                | "bruno.exe"
+                | "docker desktop.exe"
+                | "githubdesktop.exe"
+                | "fork.exe"
+                | "sourcetree.exe"
+                | "pgadmin4.exe"
+                | "cargo.exe"
+                | "rustc.exe"
+                | "node.exe"
+                | "python.exe"
+                | "python3.exe"
+                | "go.exe"
+                | "git.exe"
+                | "gh.exe"
+                | "wsl.exe"
+                | "ubuntu.exe"
+                | "adb.exe"
+                | "scrcpy.exe"
+                | "gitkraken.exe"
+                | "lazygit.exe"
+                | "mobaxterm.exe"
+                | "termius.exe"
+                | "winscp.exe"
+                | "filezilla.exe"
+                | "wireshark.exe"
+                | "fiddler.exe"
         ) || exe.starts_with("language_server")
             || path_low.contains("jetbrains")
             || path_low.contains("microsoft vs code")
@@ -156,9 +218,20 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "obsidian.exe" | "notion.exe" | "anytype.exe" | "anki.exe" | "zotero.exe" | "logseq.exe"
-                | "ollama.exe" | "ollama app.exe" | "lmstudio.exe" | "lm studio.exe"
-                | "claude.exe" | "chatgpt.exe" | "codex.exe" | "perplexity.exe"
+            "obsidian.exe"
+                | "notion.exe"
+                | "anytype.exe"
+                | "anki.exe"
+                | "zotero.exe"
+                | "logseq.exe"
+                | "ollama.exe"
+                | "ollama app.exe"
+                | "lmstudio.exe"
+                | "lm studio.exe"
+                | "claude.exe"
+                | "chatgpt.exe"
+                | "codex.exe"
+                | "perplexity.exe"
         ) || low_name.contains("obsidian")
             || low_name.contains("notion")
             || low_name.contains("anytype")
@@ -170,11 +243,28 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "figma.exe" | "canva.exe" | "blender.exe" | "unity.exe" | "godot.exe"
-                | "unrealeditor.exe" | "photoshop.exe" | "illustrator.exe" | "premiere.exe"
-                | "adobe premiere pro.exe" | "afterfx.exe" | "lightroom.exe" | "resolve.exe"
-                | "krita.exe" | "gimp-2.10.exe" | "inkscape.exe" | "obs64.exe" | "obs32.exe"
-                | "streamlabs obs.exe" | "audacity.exe" | "fl64.exe" | "capcut.exe"
+            "figma.exe"
+                | "canva.exe"
+                | "blender.exe"
+                | "unity.exe"
+                | "godot.exe"
+                | "unrealeditor.exe"
+                | "photoshop.exe"
+                | "illustrator.exe"
+                | "premiere.exe"
+                | "adobe premiere pro.exe"
+                | "afterfx.exe"
+                | "lightroom.exe"
+                | "resolve.exe"
+                | "krita.exe"
+                | "gimp-2.10.exe"
+                | "inkscape.exe"
+                | "obs64.exe"
+                | "obs32.exe"
+                | "streamlabs obs.exe"
+                | "audacity.exe"
+                | "fl64.exe"
+                | "capcut.exe"
         ) || path_low.contains(r"\adobe\")
             || low_name.contains("figma")
             || low_name.contains("blender")
@@ -186,11 +276,26 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "winword.exe" | "excel.exe" | "powerpnt.exe" | "onenote.exe" | "msaccess.exe"
-                | "mspub.exe" | "visio.exe" | "soffice.exe" | "swriter.exe" | "scalc.exe"
-                | "acrobat.exe" | "acrord32.exe" | "sumatrapdf.exe" | "foxitpdfreader.exe"
-                | "todoist.exe" | "linear.exe"
-                | "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe"
+            "winword.exe"
+                | "excel.exe"
+                | "powerpnt.exe"
+                | "onenote.exe"
+                | "msaccess.exe"
+                | "mspub.exe"
+                | "visio.exe"
+                | "soffice.exe"
+                | "swriter.exe"
+                | "scalc.exe"
+                | "acrobat.exe"
+                | "acrord32.exe"
+                | "sumatrapdf.exe"
+                | "foxitpdfreader.exe"
+                | "todoist.exe"
+                | "linear.exe"
+                | "sdxhelper.exe"
+                | "officeclicktorun.exe"
+                | "officec2rclient.exe"
+                | "actionsserver.exe"
         ) || low_name.contains("libreoffice")
             || low_name.contains("acrobat")
             || path_low.contains(r"\microsoft office\")
@@ -199,27 +304,53 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "discord.exe" | "slack.exe" | "ms-teams.exe" | "teams.exe" | "telegram.exe"
-                | "whatsapp.root.exe" | "whatsapp.exe" | "signal.exe" | "zoom.exe"
-                | "webex.exe" | "olk.exe" | "outlook.exe" | "thunderbird.exe" | "skype.exe"
-                | "hxmail.exe" | "hxcalendarappimm.exe" | "nectarlink-desktop.exe"
-                | "nectarlink-agent.exe" | "phonexperiencehost.exe"
+            "discord.exe"
+                | "slack.exe"
+                | "ms-teams.exe"
+                | "teams.exe"
+                | "telegram.exe"
+                | "whatsapp.root.exe"
+                | "whatsapp.exe"
+                | "signal.exe"
+                | "zoom.exe"
+                | "webex.exe"
+                | "olk.exe"
+                | "outlook.exe"
+                | "thunderbird.exe"
+                | "skype.exe"
+                | "hxmail.exe"
+                | "hxcalendarappimm.exe"
+                | "nectarlink-desktop.exe"
+                | "nectarlink-agent.exe"
+                | "phonexperiencehost.exe"
         ) || low_name.contains("whatsapp")
             || low_name.contains("discord")
             || low_name.contains("slack")
             || low_name.contains("telegram")
             || low_name.contains("microsoft teams")
             || low_name.contains("outlook")
-            || (low_name.contains("nectarlink") && !exe.contains("setup") && !exe.contains("uninstall"))
+            || (low_name.contains("nectarlink")
+                && !exe.contains("setup")
+                && !exe.contains("uninstall"))
             || low_name.contains("phone link")
         {
             return Self::Communication;
         }
         if matches!(
             exe.as_str(),
-            "spotify.exe" | "music.ui.exe" | "applemusic.exe" | "itunes.exe" | "musicbee.exe"
-                | "foobar2000.exe" | "aimp.exe" | "fxsound.exe" | "tidal.exe"
-                | "voicemeeter.exe" | "voicemeeter8.exe" | "lumosync.exe" | "plexamp.exe"
+            "spotify.exe"
+                | "music.ui.exe"
+                | "applemusic.exe"
+                | "itunes.exe"
+                | "musicbee.exe"
+                | "foobar2000.exe"
+                | "aimp.exe"
+                | "fxsound.exe"
+                | "tidal.exe"
+                | "voicemeeter.exe"
+                | "voicemeeter8.exe"
+                | "lumosync.exe"
+                | "plexamp.exe"
         ) || low_name.contains("spotify")
             || low_name.contains("apple music")
             || low_name.contains("soundcloud")
@@ -230,10 +361,21 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "vlc.exe" | "mpv.exe" | "mpc-hc64.exe" | "mpc-be64.exe" | "potplayermini64.exe"
-                | "video.ui.exe" | "stremio.exe" | "plex.exe" | "plex htpc.exe"
-                | "netflix.exe" | "kodi.exe" | "kmplayer64.exe" | "kmplayer.exe"
-                | "kmploading.exe" | "moonlight.exe"
+            "vlc.exe"
+                | "mpv.exe"
+                | "mpc-hc64.exe"
+                | "mpc-be64.exe"
+                | "potplayermini64.exe"
+                | "video.ui.exe"
+                | "stremio.exe"
+                | "plex.exe"
+                | "plex htpc.exe"
+                | "netflix.exe"
+                | "kodi.exe"
+                | "kmplayer64.exe"
+                | "kmplayer.exe"
+                | "kmploading.exe"
+                | "moonlight.exe"
         ) || low_name.contains("media player")
             || low_name.contains("kmplayer")
             || low_name.contains("vlc")
@@ -242,11 +384,25 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "steam.exe" | "steamwebhelper.exe" | "epicgameslauncher.exe" | "riotclientservices.exe"
-                | "valorant.exe" | "valorant-win64-shipping.exe" | "leagueclient.exe"
-                | "minecraft.exe" | "xboxpcapp.exe" | "battle.net.exe" | "eaapp.exe"
-                | "eadesktop.exe" | "upc.exe" | "galaxyclient.exe" | "robloxplayerbeta.exe"
-                | "genshinimpact.exe" | "cs2.exe" | "gamingservices.exe" | "gamebar.exe"
+            "steam.exe"
+                | "steamwebhelper.exe"
+                | "epicgameslauncher.exe"
+                | "riotclientservices.exe"
+                | "valorant.exe"
+                | "valorant-win64-shipping.exe"
+                | "leagueclient.exe"
+                | "minecraft.exe"
+                | "xboxpcapp.exe"
+                | "battle.net.exe"
+                | "eaapp.exe"
+                | "eadesktop.exe"
+                | "upc.exe"
+                | "galaxyclient.exe"
+                | "robloxplayerbeta.exe"
+                | "genshinimpact.exe"
+                | "cs2.exe"
+                | "gamingservices.exe"
+                | "gamebar.exe"
                 | "gameinputrawinputproxy.exe"
         ) || path_low.contains(r"\steamapps\")
             || path_low.contains(r"\epic games\")
@@ -258,38 +414,111 @@ impl AppCategory {
         }
         if matches!(
             exe.as_str(),
-            "explorer.exe" | "taskmgr.exe" | "systemsettings.exe" | "control.exe"
-                | "regedit.exe" | "omnimeter-studio.exe" | "omnimeter.exe" | "notepad.exe"
-                | "calc.exe" | "calculatorapp.exe" | "snippingtool.exe" | "screenclippinghost.exe"
-                | "powertoys.exe" | "everything.exe" | "7zfm.exe" | "winrar.exe"
-                | "peazip.exe" | "qbittorrent.exe" | "utorrent.exe" | "idman.exe"
-                | "searchhost.exe" | "shellexperiencehost.exe" | "mmc.exe"
-                | "textinputhost.exe" | "sechealthui.exe" | "shellhost.exe"
-                | "startmenuexperiencehost.exe" | "lockapp.exe" | "hwinfo64.exe"
-                | "msi afterburner.exe" | "nvidia app.exe" | "lenovovantage.exe"
-                | "armourycrate.exe" | "logioptionsplus.exe" | "lghub.exe"
-                | "svchost.exe" | "msedgewebview2.exe" | "speedtest.exe"
-                | "omnimeter-service.exe" | "system" | "speedmeter.exe"
-                | "braveupdate.exe" | "updater.exe" | "googleupdate.exe"
-                | "taskhostw.exe" | "backgroundtaskhost.exe" | "wermgr.exe" | "rundll32.exe"
-                | "sihclient.exe" | "mousocoreworker.exe" | "usoclient.exe" | "wuauclt.exe"
-                | "tiworker.exe" | "apphostregistrationverifier.exe"
-                | "windowspackagemanagerserver.exe" | "softlandingtask.exe"
-                | "microsoftstartfeedprovider.exe" | "mpdefendercoreservice.exe"
-                | "msmpeng.exe" | "mpcmdrun.exe" | "mspcmanagerservice.exe"
-                | "mspcmanagercore.exe" | "mspcmanager.exe" | "asusverifyjwt.exe"
-                | "asussoftwaremanager.exe" | "asusmyasus.exe" | "asuskeyboardhost.exe"
-                | "unigetui.exe" | "wingetui.exe" | "winget.exe" | "wallpaper64.exe"
-                | "wallpaper32.exe" | "wallpaperui.exe" | "web-desktop.exe" | "localsend_app.exe"
-                | "abdownloadmanager.exe" | "abdownloadmanagernativemessaginghost.exe"
-                | "misterdownloadmanager.exe" | "protonpass.exe" | "proton-authenticator.exe"
-                | "rtkuwp.exe" | "photos.exe" | "winstore.app.exe" | "widgetboard.exe"
-                | "pickerhost.exe" | "openwith.exe" | "yt-dlp.exe" | "prism.exe"
-                | "prism-native-host.exe" | "twindesk.exe" | "flow.launcher.exe"
-                | "wiztree.exe" | "wiztree64.exe" | "treesizefree.exe" | "tailscale-ipn.exe"
-                | "tailscaled.exe" | "wireguard.exe" | "sharex.exe" | "greenshot.exe"
-                | "flameshot.exe" | "eartrumpet.exe" | "translucenttb.exe" | "rainmeter.exe"
-                | "rufus.exe" | "wixstdba.exe"
+            "explorer.exe"
+                | "taskmgr.exe"
+                | "systemsettings.exe"
+                | "control.exe"
+                | "regedit.exe"
+                | "omnimeter-studio.exe"
+                | "omnimeter.exe"
+                | "notepad.exe"
+                | "calc.exe"
+                | "calculatorapp.exe"
+                | "snippingtool.exe"
+                | "screenclippinghost.exe"
+                | "powertoys.exe"
+                | "everything.exe"
+                | "7zfm.exe"
+                | "winrar.exe"
+                | "peazip.exe"
+                | "qbittorrent.exe"
+                | "utorrent.exe"
+                | "idman.exe"
+                | "searchhost.exe"
+                | "shellexperiencehost.exe"
+                | "mmc.exe"
+                | "textinputhost.exe"
+                | "sechealthui.exe"
+                | "shellhost.exe"
+                | "startmenuexperiencehost.exe"
+                | "lockapp.exe"
+                | "hwinfo64.exe"
+                | "msi afterburner.exe"
+                | "nvidia app.exe"
+                | "lenovovantage.exe"
+                | "armourycrate.exe"
+                | "logioptionsplus.exe"
+                | "lghub.exe"
+                | "svchost.exe"
+                | "msedgewebview2.exe"
+                | "speedtest.exe"
+                | "omnimeter-service.exe"
+                | "system"
+                | "speedmeter.exe"
+                | "braveupdate.exe"
+                | "updater.exe"
+                | "googleupdate.exe"
+                | "taskhostw.exe"
+                | "backgroundtaskhost.exe"
+                | "wermgr.exe"
+                | "rundll32.exe"
+                | "sihclient.exe"
+                | "mousocoreworker.exe"
+                | "usoclient.exe"
+                | "wuauclt.exe"
+                | "tiworker.exe"
+                | "apphostregistrationverifier.exe"
+                | "windowspackagemanagerserver.exe"
+                | "softlandingtask.exe"
+                | "microsoftstartfeedprovider.exe"
+                | "mpdefendercoreservice.exe"
+                | "msmpeng.exe"
+                | "mpcmdrun.exe"
+                | "mspcmanagerservice.exe"
+                | "mspcmanagercore.exe"
+                | "mspcmanager.exe"
+                | "asusverifyjwt.exe"
+                | "asussoftwaremanager.exe"
+                | "asusmyasus.exe"
+                | "asuskeyboardhost.exe"
+                | "unigetui.exe"
+                | "wingetui.exe"
+                | "winget.exe"
+                | "wallpaper64.exe"
+                | "wallpaper32.exe"
+                | "wallpaperui.exe"
+                | "web-desktop.exe"
+                | "localsend_app.exe"
+                | "abdownloadmanager.exe"
+                | "abdownloadmanagernativemessaginghost.exe"
+                | "misterdownloadmanager.exe"
+                | "protonpass.exe"
+                | "proton-authenticator.exe"
+                | "rtkuwp.exe"
+                | "photos.exe"
+                | "winstore.app.exe"
+                | "widgetboard.exe"
+                | "pickerhost.exe"
+                | "openwith.exe"
+                | "yt-dlp.exe"
+                | "prism.exe"
+                | "prism-native-host.exe"
+                | "twindesk.exe"
+                | "flow.launcher.exe"
+                | "wiztree.exe"
+                | "wiztree64.exe"
+                | "treesizefree.exe"
+                | "tailscale-ipn.exe"
+                | "tailscaled.exe"
+                | "wireguard.exe"
+                | "sharex.exe"
+                | "greenshot.exe"
+                | "flameshot.exe"
+                | "eartrumpet.exe"
+                | "translucenttb.exe"
+                | "rainmeter.exe"
+                | "rufus.exe"
+                | "wixstdba.exe"
         ) || low_name.contains("windows security")
             || low_name.contains("task manager")
             || low_name.contains("powertoys")
@@ -506,7 +735,11 @@ impl AppCategory {
         {
             return Self::Entertainment;
         }
-        if low.contains("music") || low.contains("podcast") || low.contains("radio") || low.contains("lyrics") {
+        if low.contains("music")
+            || low.contains("podcast")
+            || low.contains("radio")
+            || low.contains("lyrics")
+        {
             return Self::Audio;
         }
         if low.contains("docs")
@@ -518,14 +751,26 @@ impl AppCategory {
         {
             return Self::AiResearch;
         }
-        if low.contains("api") || low.contains("console") || low.contains("sdk") || low.contains("deploy") {
+        if low.contains("api")
+            || low.contains("console")
+            || low.contains("sdk")
+            || low.contains("deploy")
+        {
             return Self::CodeDev;
         }
-        if low.contains("inbox") || low.contains("chat") || low.contains("messages") || low.contains("mail") {
+        if low.contains("inbox")
+            || low.contains("chat")
+            || low.contains("messages")
+            || low.contains("mail")
+        {
             return Self::Communication;
         }
 
-        if host == Self::Other { Self::Browsers } else { host }
+        if host == Self::Other {
+            Self::Browsers
+        } else {
+            host
+        }
     }
 }
 
@@ -562,7 +807,10 @@ pub fn canonical_context_name(raw: &str) -> String {
     if low.contains("miruro") {
         return "Miruro".into();
     }
-    if low.contains("v0.app") || low.contains("build full-stack web apps") || low.contains("v0 by vercel") {
+    if low.contains("v0.app")
+        || low.contains("build full-stack web apps")
+        || low.contains("v0 by vercel")
+    {
         return "v0.app".into();
     }
     if matches!(
@@ -624,11 +872,7 @@ pub fn app_history_identity(key: &str, file: &str, name: &str) -> (String, Strin
 }
 
 pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
-    let base = app_key
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(app_key)
-        .trim();
+    let base = app_key.rsplit(['\\', '/']).next().unwrap_or(app_key).trim();
     let base_low = base.to_ascii_lowercase();
     let path_low = app_key.to_ascii_lowercase();
     if base_low == "chrome.exe" && path_low.contains(r"\helium\") {
@@ -727,7 +971,11 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         "backgroundtaskhost.exe" => Some("Windows Background Task"),
         "wermgr.exe" => Some("Windows Error Reporting"),
         "rundll32.exe" => Some("Windows Host Process"),
-        "sihclient.exe" | "mousocoreworker.exe" | "usoclient.exe" | "wuauclt.exe" | "tiworker.exe" => Some("Windows Update"),
+        "sihclient.exe"
+        | "mousocoreworker.exe"
+        | "usoclient.exe"
+        | "wuauclt.exe"
+        | "tiworker.exe" => Some("Windows Update"),
         "microsoftstartfeedprovider.exe" => Some("Windows News & Feeds"),
         "windowspackagemanagerserver.exe" => Some("Windows Package Manager"),
         "apphostregistrationverifier.exe" => Some("App Registration Verifier"),
@@ -735,8 +983,12 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
         "msmpeng.exe" => Some("Microsoft Defender"),
         "mpdefendercoreservice.exe" => Some("Microsoft Defender Core"),
         "mpcmdrun.exe" => Some("Microsoft Defender CLI"),
-        "mspcmanagerservice.exe" | "mspcmanagercore.exe" | "mspcmanager.exe" => Some("Microsoft PC Manager"),
-        "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe" => Some("Microsoft Office"),
+        "mspcmanagerservice.exe" | "mspcmanagercore.exe" | "mspcmanager.exe" => {
+            Some("Microsoft PC Manager")
+        }
+        "sdxhelper.exe" | "officeclicktorun.exe" | "officec2rclient.exe" | "actionsserver.exe" => {
+            Some("Microsoft Office")
+        }
         "asusverifyjwt.exe" | "asussoftwaremanager.exe" => Some("ASUS System Service"),
         "asusmyasus.exe" | "asuskeyboardhost.exe" => Some("MyASUS"),
         "unigetui.exe" | "wingetui.exe" => Some("UniGetUI"),
@@ -794,6 +1046,8 @@ pub struct WellbeingConfig {
     pub track_window_context: bool,
     #[serde(default)]
     pub context_retention_days: Option<u32>,
+    pub suppress_private_browsing: bool,
+    pub domain_only_browser_tracking: bool,
     pub track_background_states: bool,
     pub ignore_os_shell_overlays: bool,
     pub exclude_self_app: bool,
@@ -807,10 +1061,21 @@ pub struct WellbeingConfig {
     pub bedtime_end_hour: u8,
     pub daily_screen_limit_mins: u32,
     pub daily_limit_action: LimitAction,
+    pub excluded_apps: Vec<String>,
+    pub excluded_domains: Vec<String>,
     pub app_limits: BTreeMap<String, AppLimitRule>,
     pub category_limits: BTreeMap<AppCategory, AppLimitRule>,
     pub category_overrides: BTreeMap<String, AppCategory>,
     pub context_overrides: BTreeMap<String, AppCategory>,
+    pub day_rollover_hour: u8,
+    pub weekend_schedule_enabled: bool,
+    pub weekend_daily_screen_limit_mins: u32,
+    pub weekend_bedtime_enabled: bool,
+    pub weekend_bedtime_start_hour: u8,
+    pub weekend_bedtime_end_hour: u8,
+    pub custom_categories: Vec<String>,
+    pub custom_app_categories: BTreeMap<String, String>,
+    pub custom_context_categories: BTreeMap<String, String>,
 }
 
 impl Default for WellbeingConfig {
@@ -820,6 +1085,8 @@ impl Default for WellbeingConfig {
             paused: false,
             track_window_context: false,
             context_retention_days: Some(30),
+            suppress_private_browsing: true,
+            domain_only_browser_tracking: false,
             track_background_states: true,
             ignore_os_shell_overlays: true,
             exclude_self_app: true,
@@ -833,10 +1100,21 @@ impl Default for WellbeingConfig {
             bedtime_end_hour: 7,
             daily_screen_limit_mins: 0,
             daily_limit_action: LimitAction::Notify,
+            excluded_apps: Vec::new(),
+            excluded_domains: Vec::new(),
             app_limits: BTreeMap::new(),
             category_limits: BTreeMap::new(),
             category_overrides: BTreeMap::new(),
             context_overrides: BTreeMap::new(),
+            day_rollover_hour: 0,
+            weekend_schedule_enabled: false,
+            weekend_daily_screen_limit_mins: 0,
+            weekend_bedtime_enabled: false,
+            weekend_bedtime_start_hour: 0,
+            weekend_bedtime_end_hour: 8,
+            custom_categories: Vec::new(),
+            custom_app_categories: BTreeMap::new(),
+            custom_context_categories: BTreeMap::new(),
         }
     }
 }
@@ -884,9 +1162,40 @@ impl WellbeingConfig {
             .map(|(pat, &cat)| (pat.clone(), cat))
     }
 
-    pub fn category_for_context(&self, context: &str, app_key: &str, app_name: &str) -> AppCategory {
+    pub fn is_excluded_app(&self, app_key: &str, app_name: &str) -> bool {
+        let low = app_key.trim().to_ascii_lowercase();
+        let exe = exe_basename_lower(&low);
+        let name_low = app_name.trim().to_ascii_lowercase();
+        self.excluded_apps.iter().any(|rule| {
+            let r = rule.trim().to_ascii_lowercase();
+            !r.is_empty() && (low == r || exe == r || name_low == r || exe.contains(&r))
+        })
+    }
+
+    pub fn is_excluded_domain_or_context(&self, context: &str) -> bool {
+        let low = context.trim().to_ascii_lowercase();
+        !low.is_empty()
+            && self.excluded_domains.iter().any(|rule| {
+                let r = rule.trim().to_ascii_lowercase();
+                !r.is_empty() && low.contains(&r)
+            })
+    }
+
+    pub fn category_for_context(
+        &self,
+        context: &str,
+        app_key: &str,
+        app_name: &str,
+    ) -> AppCategory {
+        if !self.smart_context_categories {
+            return self.category_for(app_key, app_name);
+        }
         if let Some((_, override_cat)) = self.matching_context_override(context) {
             return override_cat;
+        }
+        let host = self.category_for(app_key, app_name);
+        if self.has_category_override(app_key) {
+            return host;
         }
         AppCategory::classify_context_for_app(context, app_key, app_name)
     }
@@ -897,7 +1206,9 @@ impl WellbeingConfig {
             .get(&low)
             .or_else(|| {
                 let exe = exe_basename_lower(&low);
-                (!exe.is_empty()).then(|| self.app_limits.get(exe)).flatten()
+                (!exe.is_empty())
+                    .then(|| self.app_limits.get(exe))
+                    .flatten()
             })
             .filter(|r| r.daily_mins > 0)
     }
@@ -907,5 +1218,174 @@ impl WellbeingConfig {
             .get(&category)
             .filter(|r| r.daily_mins > 0)
     }
-}
 
+    pub fn logical_date(dt: DateTime<Local>, rollover_hour: u8) -> NaiveDate {
+        let r = u32::from(rollover_hour.min(12));
+        if dt.hour() < r {
+            dt.date_naive()
+                .pred_opt()
+                .unwrap_or_else(|| dt.date_naive())
+        } else {
+            dt.date_naive()
+        }
+    }
+
+    pub fn logical_day_of(&self, dt: DateTime<Local>) -> NaiveDate {
+        Self::logical_date(dt, self.day_rollover_hour)
+    }
+
+    pub fn logical_day_key(&self, dt: DateTime<Local>) -> String {
+        self.logical_day_of(dt).format("%Y-%m-%d").to_string()
+    }
+
+    pub fn is_weekend_date(date: NaiveDate) -> bool {
+        matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
+    }
+
+    pub fn effective_daily_limit_mins(&self, date: NaiveDate) -> u32 {
+        if self.weekend_schedule_enabled && Self::is_weekend_date(date) {
+            self.weekend_daily_screen_limit_mins
+        } else {
+            self.daily_screen_limit_mins
+        }
+    }
+
+    pub fn effective_bedtime(&self, date: NaiveDate) -> (bool, u8, u8) {
+        if self.weekend_schedule_enabled && Self::is_weekend_date(date) {
+            (
+                self.weekend_bedtime_enabled,
+                self.weekend_bedtime_start_hour.min(23),
+                self.weekend_bedtime_end_hour.min(23),
+            )
+        } else {
+            (
+                self.bedtime_enabled,
+                self.bedtime_start_hour.min(23),
+                self.bedtime_end_hour.min(23),
+            )
+        }
+    }
+
+    pub fn custom_category_for_app(&self, app_key: &str) -> Option<&str> {
+        let low = app_key.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if let Some(label) = self
+            .custom_app_categories
+            .get(&low)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(label.as_str());
+        }
+        let exe = exe_basename_lower(&low);
+        if !exe.is_empty() {
+            if let Some(label) = self
+                .custom_app_categories
+                .get(exe)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(label.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn custom_category_for_context(&self, context: &str) -> Option<(String, String)> {
+        let k = context.trim().to_ascii_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        if let Some(label) = self
+            .custom_context_categories
+            .get(&k)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some((k, label.clone()));
+        }
+        self.custom_context_categories
+            .iter()
+            .filter(|(pat, label)| {
+                !pat.is_empty() && !label.trim().is_empty() && k.contains(pat.as_str())
+            })
+            .max_by_key(|(pat, _)| pat.len())
+            .map(|(pat, label)| (pat.clone(), label.clone()))
+    }
+
+    pub fn has_any_app_override(&self, app_key: &str) -> bool {
+        self.has_category_override(app_key) || self.custom_category_for_app(app_key).is_some()
+    }
+
+    pub fn category_label_for_app(&self, app_key: &str, name: &str) -> String {
+        if let Some(custom) = self.custom_category_for_app(app_key) {
+            return custom.to_string();
+        }
+        self.category_for(app_key, name).label().to_string()
+    }
+
+    pub fn category_label_for_context(
+        &self,
+        context: &str,
+        app_key: &str,
+        app_name: &str,
+    ) -> String {
+        if self.smart_context_categories {
+            if let Some((_, custom_ctx)) = self.custom_category_for_context(context) {
+                return custom_ctx;
+            }
+            if let Some((_, override_cat)) = self.matching_context_override(context) {
+                return override_cat.label().to_string();
+            }
+        }
+        if let Some(custom_app) = self.custom_category_for_app(app_key) {
+            return custom_app.to_string();
+        }
+        if self.has_category_override(app_key) {
+            return self.category_for(app_key, app_name).label().to_string();
+        }
+        if self.smart_context_categories {
+            AppCategory::classify_context_for_app(context, app_key, app_name)
+                .label()
+                .to_string()
+        } else {
+            self.category_for(app_key, app_name).label().to_string()
+        }
+    }
+
+    pub fn normalize_custom_label(raw: &str) -> Option<String> {
+        let trimmed: String = raw.trim().chars().take(32).collect();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if AppCategory::ALL
+            .iter()
+            .any(|cat| cat.label().eq_ignore_ascii_case(&trimmed))
+        {
+            return None;
+        }
+        Some(trimmed)
+    }
+
+    pub fn add_custom_category(&mut self, raw: &str) -> Option<String> {
+        let label = Self::normalize_custom_label(raw)?;
+        if let Some(existing) = self
+            .custom_categories
+            .iter()
+            .find(|c| c.eq_ignore_ascii_case(&label))
+        {
+            return Some(existing.clone());
+        }
+        self.custom_categories.push(label.clone());
+        Some(label)
+    }
+
+    pub fn remove_custom_category(&mut self, label: &str) {
+        let target = label.trim();
+        self.custom_categories
+            .retain(|c| !c.eq_ignore_ascii_case(target));
+        self.custom_app_categories
+            .retain(|_, v| !v.eq_ignore_ascii_case(target));
+        self.custom_context_categories
+            .retain(|_, v| !v.eq_ignore_ascii_case(target));
+    }
+}

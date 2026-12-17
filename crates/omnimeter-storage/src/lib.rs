@@ -16,41 +16,54 @@ mod wellbeing;
 mod writer;
 
 pub use backup::{
-    backup_to_path, restore_from_path, run_scheduled_backup, RestoreSource, RestoreSummary,
+    backup_encrypted_to_path, backup_to_path, is_encrypted_backup_file, is_passphrase_backup_file,
+    restore_encrypted_from_path, restore_from_path, run_scheduled_backup,
+    run_scheduled_backup_with_opts, RestoreSource, RestoreSummary,
 };
 pub use export::{
-    export_apps_csv, export_days_csv, export_focus_apps_csv, export_focus_contexts_csv,
-    export_focus_range_csv, export_range_csv, export_summary_json, run_scheduled_export,
+    csv_cell, export_apps_csv, export_apps_csv_with_cancel, export_days_csv, export_focus_apps_csv,
+    export_focus_contexts_csv, export_focus_range_csv, export_range_csv,
+    export_range_csv_with_cancel, export_summary_json, export_summary_json_with_cancel,
+    export_weekly_digest_csv, export_weekly_digest_json, run_scheduled_export,
+    run_scheduled_export_with_cancel,
 };
 pub use models::{
     AlertEventRow, AppDelta, AppFocusRow, AppFocusTrendDay, AppHistoryRow, AppMinute,
-    ContextFocusRow, FocusAppDelta, FocusContextDelta, FocusDayTotals, FocusMinute,
-    FocusPeriodRow, MinuteRecord, PeriodRow, WriteMsg,
+    BatteryDayRow, BatterySample, BatterySleepSessionRow, ContextFocusRow, DbStats,
+    DigestPeriodStats, FocusAppDelta, FocusContextDelta, FocusDayTotals, FocusMinute,
+    FocusPeriodRow, FocusWeeklyDigest, MinuteRecord, NetworkDayRow, OutageEventRow, PeriodRow,
+    RangeAppDelta, RangeComparison, RangeSummary, WriteMsg,
 };
 pub use queries::{
-    app_history_series, apps_between, apps_for_hour, day_key, day_totals, days_of_month,
-    hours_of_day, month_bounds, month_totals, months_of_year, recent_alert_events,
-    recent_minutes, sum_days, try_day_totals, try_month_totals, try_sum_days, years_summary,
+    app_history_series, apps_between, apps_for_hour, battery_history_days, battery_sleep_sessions,
+    compare_ranges_summary, day_key, day_totals, days_of_month, db_stats, hours_of_day,
+    month_bounds, month_totals, months_of_year, network_breakdown_for_range,
+    network_totals_for_range, recent_alert_events, recent_daily_baseline_bytes, recent_minutes,
+    recent_outages, srum_app_days, srum_totals_for_range, sum_days, try_apps_between,
+    try_battery_history_days, try_day_totals, try_days_of_month, try_month_totals, try_sum_days,
+    years_summary,
 };
 pub use rusqlite::Connection;
 pub use schema::{get_meta, merge_duplicate_apps_with, open_readonly, open_writer, set_meta};
 pub use wellbeing::{
     focus_app_history_series, focus_apps_between, focus_apps_for_hour, focus_completions_between,
     focus_contexts_between, focus_contexts_for_hour, focus_day_totals, focus_days_of_month,
-    focus_hours_of_day, focus_months_of_year, focus_years_summary, today_app_focus_map,
+    focus_hours_of_day, focus_hours_of_logical_day, focus_months_of_year, focus_weekly_digest,
+    focus_years_summary, today_app_focus_map,
 };
 pub use writer::{
     clear_alert_events, clear_context_history, clear_history, clear_history_offline,
-    insert_alert_event, prune, prune_context_history, spawn_writer, write_apps, write_focus,
-    write_minute, HistoryWriter,
+    clear_srum_history, insert_alert_event, insert_battery_sleep_session, insert_outage_event,
+    prune, prune_context_history, spawn_writer, upsert_battery_day, upsert_srum_records,
+    write_apps, write_focus, write_minute, HistoryWriter,
 };
 
 #[cfg(test)]
 use backup::import_legacy_from_path;
 #[cfg(test)]
-use writer::{drain_buckets, stage_bucket, write_bucket, PendingBucket};
-#[cfg(test)]
 use chrono::{Local, NaiveDate, TimeZone};
+#[cfg(test)]
+use writer::{drain_buckets, stage_bucket, write_bucket, PendingBucket};
 #[cfg(test)]
 mod tests {
     #[test]
@@ -65,7 +78,8 @@ mod tests {
                 (3600, 1, 10, 20, 8, 16, 0, 0),
                 (7200, 1, 30, 40, 24, 32, 0, 0),
                 (10800, 1, 90, 90, 0, 0, 0, 0);",
-        ).unwrap();
+        )
+        .unwrap();
         let repeated = apps_for_hour(&db, 3600, 7200);
         assert_eq!(repeated.len(), 1);
         assert_eq!((repeated[0].rx, repeated[0].tx), (40, 60));
@@ -630,7 +644,7 @@ mod tests {
         .unwrap();
         assert_eq!(drain_buckets(&mut db, &journal).unwrap(), 0);
         assert!(!journal.join("committed.json").exists());
-        prune(&db, 1, Some(1)).unwrap();
+        prune(&db, 1, 1, Some(1)).unwrap();
         assert_eq!(
             db.query_row("SELECT count(*) FROM committed_bucket", [], |r| r
                 .get::<_, u32>(0))
@@ -664,10 +678,9 @@ mod tests {
         )
         .unwrap();
 
-        let merged = merge_duplicate_apps_with(&mut c, |raw| {
-            raw.replace(r"\device\harddiskvolume3", "c:")
-        })
-        .unwrap();
+        let merged =
+            merge_duplicate_apps_with(&mut c, |raw| raw.replace(r"\device\harddiskvolume3", "c:"))
+                .unwrap();
         assert_eq!(merged, 2);
 
         let apps = apps_between(&c, "2026-12-02", "2026-12-02");
@@ -728,6 +741,7 @@ mod tests {
                 idle_secs: 30,
                 battery_secs: 300,
                 late_secs: 0,
+                remote_secs: 0,
                 switches: 4,
                 longest_streak_secs: 420,
                 apps: vec![FocusAppDelta {
@@ -740,6 +754,7 @@ mod tests {
                     minimized_secs: 60,
                     battery_secs: 300,
                     late_secs: 0,
+                    remote_secs: 0,
                     switches: 4,
                     longest_streak_secs: 420,
                 }],
@@ -769,20 +784,37 @@ mod tests {
 
         let dt = focus_day_totals(&c, "2026-12-03");
         assert_eq!(
-            (dt.active_secs, dt.visible_secs, dt.bg_work_secs, dt.battery_secs, dt.switches, dt.longest_streak_secs),
+            (
+                dt.active_secs,
+                dt.visible_secs,
+                dt.bg_work_secs,
+                dt.battery_secs,
+                dt.switches,
+                dt.longest_streak_secs
+            ),
             (900, 240, 180, 300, 4, 420)
         );
 
         let apps = focus_apps_between(&c, "2026-12-03", "2026-12-03");
         assert_eq!(apps.len(), 1);
         assert_eq!(
-            (apps[0].active_secs, apps[0].visible_secs, apps[0].bg_work_secs, apps[0].minimized_secs, apps[0].net_rx, apps[0].net_tx),
+            (
+                apps[0].active_secs,
+                apps[0].visible_secs,
+                apps[0].bg_work_secs,
+                apps[0].minimized_secs,
+                apps[0].net_rx,
+                apps[0].net_tx
+            ),
             (900, 240, 180, 60, 50_000, 10_000)
         );
 
         let ctxs = focus_contexts_between(&c, "2026-12-03", "2026-12-03");
         assert_eq!(ctxs.len(), 2);
-        assert_eq!((ctxs[0].context.as_str(), ctxs[0].active_secs), ("GitHub", 600));
+        assert_eq!(
+            (ctxs[0].context.as_str(), ctxs[0].active_secs),
+            ("GitHub", 600)
+        );
 
         let hr_apps = focus_apps_for_hour(&c, hour, hour);
         assert_eq!(hr_apps.len(), 1);
@@ -790,11 +822,17 @@ mod tests {
 
         let hr_ctxs = focus_contexts_for_hour(&c, hour, hour);
         assert_eq!(hr_ctxs.len(), 2);
-        assert_eq!((hr_ctxs[0].context.as_str(), hr_ctxs[0].active_secs), ("GitHub", 600));
+        assert_eq!(
+            (hr_ctxs[0].context.as_str(), hr_ctxs[0].active_secs),
+            ("GitHub", 600)
+        );
         assert!(focus_contexts_for_hour(&c, hour + 3600, hour + 3600).is_empty());
 
         let today_map = today_app_focus_map(&c, "2026-12-03");
-        assert_eq!(today_map.get(r"c:\program files\brave\brave.exe"), Some(&900));
+        assert_eq!(
+            today_map.get(r"c:\program files\brave\brave.exe"),
+            Some(&900)
+        );
     }
 
     #[test]
@@ -851,7 +889,11 @@ mod tests {
         )
         .unwrap();
         assert!(!e1.exists());
-        assert!(e2.exists() && e3.join("omnimeter-report.json").exists() && e3.join("traffic-days.csv").exists());
+        assert!(
+            e2.exists()
+                && e3.join("omnimeter-report.json").exists()
+                && e3.join("traffic-days.csv").exists()
+        );
     }
 
     #[test]
@@ -908,8 +950,416 @@ mod tests {
         .unwrap();
 
         let day_apps = apps_between(&db, "2026-12-10", "2026-12-10");
-        assert!(day_apps.iter().any(|a| a.name == "diskonly.exe" && a.disk_total() == 12288));
+        assert!(day_apps
+            .iter()
+            .any(|a| a.name == "diskonly.exe" && a.disk_total() == 12288));
         let hour_apps = apps_for_hour(&db, 0, 3600);
-        assert!(hour_apps.iter().any(|a| a.name == "diskonly.exe" && a.disk_total() == 12288));
+        assert!(hour_apps
+            .iter()
+            .any(|a| a.name == "diskonly.exe" && a.disk_total() == 12288));
+    }
+
+    #[test]
+    fn srum_battery_and_repeated_corrupt_journal_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("v3.db");
+        let pending = db_p.with_extension("pending");
+        std::fs::create_dir_all(&pending).unwrap();
+        // Pre-seed an existing `.invalid` file plus two corrupted `.json` journals to verify no collision stall.
+        std::fs::write(pending.join("bucket-bad.invalid"), b"{bad").unwrap();
+        std::fs::write(pending.join("bucket-bad.json"), b"{bad2").unwrap();
+        std::fs::write(pending.join("bucket-bad2.json"), b"{bad3").unwrap();
+
+        let mut db = open_writer(&db_p).unwrap();
+        let damaged = drain_buckets(&mut db, &pending).unwrap();
+        assert!(damaged >= 3);
+        assert!(!pending.join("bucket-bad.json").exists());
+        assert!(!pending.join("bucket-bad2.json").exists());
+
+        let rec = MinuteRecord {
+            ts: 1200,
+            day: "2026-12-10".into(),
+            rx: 2048,
+            tx: 1024,
+            sample_count: 45,
+            temp_sample_count: 10,
+            ping_sample_count: 45,
+            valid_mask: 7,
+            ..Default::default()
+        };
+        write_minute(&mut db, &rec).unwrap();
+        let recent = recent_minutes(&db, 10);
+        assert_eq!(recent[0].sample_count, 45);
+        assert_eq!(recent[0].temp_sample_count, 10);
+        assert_eq!(recent[0].valid_mask, 7);
+
+        upsert_battery_day(
+            &db,
+            &BatterySample {
+                day: "2026-12-10".into(),
+                health_pct: 91.5,
+                full_mwh: 45000,
+                design_mwh: 49180,
+                cycles: 42,
+                discharge_w: 11.4,
+            },
+        )
+        .unwrap();
+        let bat = battery_history_days(&db, 30);
+        assert_eq!(bat.len(), 1);
+        assert!((bat[0].avg_health_pct - 91.5).abs() < 0.01);
+
+        let srum = vec![omnimeter_core::srum::SrumAppDayRecord {
+            date: "2026-12-08".into(),
+            app_key: r"c:\tools\app.exe".into(),
+            app_name: "App".into(),
+            rx_bytes: 5_000_000,
+            tx_bytes: 1_000_000,
+            screen_secs: 900,
+            energy_mwh: 120,
+        }];
+        assert_eq!(upsert_srum_records(&mut db, &srum).unwrap(), 1);
+        // Must stay isolated from live ETW `day` totals!
+        assert_eq!(day_totals(&db, "2026-12-08"), (0, 0));
+        assert_eq!(
+            srum_totals_for_range(&db, "2026-12-01", "2026-12-31"),
+            (5_000_000, 1_000_000, 900, 1)
+        );
+    }
+
+    #[test]
+    fn network_day_outages_sleep_drain_and_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_writer(&dir.path().join("phase2.db")).unwrap();
+
+        for (i, day) in ["2026-12-07", "2026-12-08", "2026-12-09"]
+            .iter()
+            .enumerate()
+        {
+            let rec = MinuteRecord {
+                ts: 1_796_000_000 + (i as i64) * 86_400,
+                day: (*day).into(),
+                rx: 100_000 * (i as u64 + 1),
+                tx: 50_000,
+                wan_rx: 90_000,
+                wan_tx: 40_000,
+                network_key: if i == 1 {
+                    "PhoneHotspot".into()
+                } else {
+                    "HomeWiFi".into()
+                },
+                network_is_wifi: true,
+                network_metered: i == 1,
+                loss_pct: if i == 1 { 12.5 } else { 0.0 },
+                dns_avg_ms: 18.0 + i as f32,
+                sample_count: 60,
+                ..Default::default()
+            };
+            write_minute(&mut db, &rec).unwrap();
+        }
+
+        assert_eq!(
+            network_totals_for_range(&db, "homewifi", "2026-12-07", "2026-12-10"),
+            (400_000, 100_000)
+        );
+        let breakdown = network_breakdown_for_range(&db, "2026-12-07", "2026-12-10", 8);
+        assert_eq!(breakdown.len(), 2);
+        assert_eq!(breakdown[0].network_key, "HomeWiFi");
+        assert_eq!(breakdown[1].network_key, "PhoneHotspot");
+        assert_eq!(breakdown[1].metered_secs, 60);
+
+        let (avg, count) = recent_daily_baseline_bytes(&db, "2026-12-10").unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(avg, 250_000);
+
+        insert_outage_event(
+            &db,
+            &OutageEventRow {
+                start_ts: 1_796_100_000,
+                end_ts: 1_796_100_045,
+                target: "1.1.1.1".into(),
+                kind: "Internet".into(),
+                loss_pct: 100.0,
+                detail: "3 consecutive probe timeouts".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let outages = recent_outages(&db, 10);
+        assert_eq!(outages.len(), 1);
+        assert_eq!(outages[0].target, "1.1.1.1");
+
+        insert_battery_sleep_session(
+            &db,
+            &BatterySleepSessionRow {
+                sleep_ts: 1_796_110_000,
+                wake_ts: 1_796_138_800,
+                duration_secs: 28_800,
+                start_mwh: 45_000,
+                end_mwh: 41_400,
+                start_pct: 90.0,
+                end_pct: 82.8,
+                avg_drain_w: 0.45,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sleeps = battery_sleep_sessions(&db, 10);
+        assert_eq!(sleeps.len(), 1);
+        assert_eq!(sleeps[0].duration_secs, 28_800);
+        assert!((sleeps[0].avg_drain_w - 0.45).abs() < 0.01);
+
+        let stats = db_stats(&db, &dir.path().join("phase2.db"));
+        assert!(stats.network_rows >= 3);
+        assert_eq!(stats.outage_rows, 1);
+    }
+
+    #[test]
+    fn stores_remote_secs_logical_day_hours_and_weekly_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("phase3.db");
+        let mut db = open_writer(&db_path).unwrap();
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let prev_day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let late_hr = Local
+            .from_local_datetime(&anchor.succ_opt().unwrap().and_hms_opt(1, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp();
+        let early_hr = Local
+            .from_local_datetime(&anchor.and_hms_opt(9, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp();
+        let prev_hr = Local
+            .from_local_datetime(&prev_day.and_hms_opt(14, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp();
+
+        write_focus(
+            &mut db,
+            &FocusMinute {
+                hour: prev_hr,
+                day: "2026-12-03".into(),
+                active_secs: 600,
+                visible_secs: 120,
+                remote_secs: 300,
+                switches: 5,
+                apps: vec![FocusAppDelta {
+                    key: "code.exe".into(),
+                    name: "VS Code".into(),
+                    file: r"C:\VSCode\Code.exe".into(),
+                    active_secs: 600,
+                    remote_secs: 300,
+                    switches: 5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_focus(
+            &mut db,
+            &FocusMinute {
+                hour: early_hr,
+                day: "2026-12-11".into(),
+                active_secs: 1200,
+                visible_secs: 300,
+                bg_work_secs: 240,
+                remote_secs: 450,
+                switches: 9,
+                apps: vec![FocusAppDelta {
+                    key: "code.exe".into(),
+                    name: "VS Code".into(),
+                    file: r"C:\VSCode\Code.exe".into(),
+                    active_secs: 1200,
+                    remote_secs: 450,
+                    switches: 9,
+                    ..Default::default()
+                }],
+                contexts: vec![FocusContextDelta {
+                    app_key: "brave.exe".into(),
+                    app_name: "Brave".into(),
+                    app_file: r"C:\Brave\brave.exe".into(),
+                    context: "=formula-site".into(),
+                    active_secs: 400,
+                    bg_audio_secs: 180,
+                    switches: 3,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_focus(
+            &mut db,
+            &FocusMinute {
+                hour: late_hr,
+                day: "2026-12-11".into(),
+                active_secs: 900,
+                remote_secs: 900,
+                switches: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let totals = focus_day_totals(&db, "2026-12-11");
+        assert_eq!(totals.active_secs, 2100);
+        assert_eq!(totals.remote_secs, 1350);
+
+        let logical_hours = focus_hours_of_logical_day(&db, anchor, 4);
+        assert_eq!(logical_hours[0].key, "04");
+        assert_eq!(logical_hours[21].key, "01");
+        assert_eq!(logical_hours[21].remote_secs, 900);
+        assert_eq!(logical_hours[5].key, "09");
+        assert_eq!(logical_hours[5].active_secs, 1200);
+
+        let digest = focus_weekly_digest(&db, anchor);
+        assert_eq!(digest.current.active_secs, 2100);
+        assert_eq!(digest.current.remote_secs, 1350);
+        assert_eq!(digest.current.bg_audio_secs, 180);
+        assert_eq!(digest.previous.active_secs, 600);
+        assert_eq!(digest.previous.remote_secs, 300);
+
+        let csv_path = dir.path().join("digest.csv");
+        export_weekly_digest_csv(&db, &csv_path, anchor).unwrap();
+        let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.contains("\"'=formula-site\""));
+        assert!(csv_text.contains("current_week"));
+
+        let json_path = dir.path().join("digest.json");
+        export_weekly_digest_json(&db, &json_path, anchor).unwrap();
+        let json_text = std::fs::read_to_string(&json_path).unwrap();
+        assert!(json_text.contains("\"remote_secs\": 1350"));
+    }
+
+    #[test]
+    fn encrypted_backups_pre_restore_snapshot_prune_hourly_and_cancellable_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_p = dir.path().join("live.db");
+        let mut live = open_writer(&live_p).unwrap();
+
+        let today = Local::now().date_naive();
+        let d_a = day_key(today - chrono::Duration::days(1));
+        let d_b = day_key(today - chrono::Duration::days(2));
+        write_minute(
+            &mut live,
+            &MinuteRecord {
+                ts: Local::now().timestamp() - 86_400,
+                day: d_a.clone(),
+                rx: 5_000,
+                tx: 2_000,
+                sample_count: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_apps(
+            &mut live,
+            &AppMinute {
+                hour: (Local::now().timestamp() - 86_400) / 3600 * 3600,
+                day: d_a.clone(),
+                rows: vec![AppDelta {
+                    key: "brave.exe".into(),
+                    name: "Brave".into(),
+                    file: "brave.exe".into(),
+                    rx: 5_000,
+                    tx: 2_000,
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+        write_minute(
+            &mut live,
+            &MinuteRecord {
+                ts: Local::now().timestamp() - 2 * 86_400,
+                day: d_b.clone(),
+                rx: 1_000,
+                tx: 500,
+                sample_count: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Range A vs B comparison
+        let cmp = compare_ranges_summary(&live, &d_a, &d_a, &d_b, &d_b);
+        assert_eq!(cmp.a.rx, 5_000);
+        assert_eq!(cmp.b.rx, 1_000);
+        assert!(!cmp.top_apps.is_empty());
+        assert_eq!(cmp.top_apps[0].delta_bytes, 7_000);
+
+        // Passphrase-encrypted backup & pre-restore safety snapshot
+        let enc_p = dir.path().join("secret.ombak");
+        backup_encrypted_to_path(&live_p, &enc_p, Some("my-secret-pass")).unwrap();
+        assert!(is_encrypted_backup_file(&enc_p));
+        assert!(is_passphrase_backup_file(&enc_p));
+
+        let dst_p = dir.path().join("restored.db");
+        let mut dst = open_writer(&dst_p).unwrap();
+        assert!(restore_encrypted_from_path(&mut dst, &enc_p, Some("wrong"), false).is_err());
+        let sum =
+            restore_encrypted_from_path(&mut dst, &enc_p, Some("my-secret-pass"), false).unwrap();
+        assert_eq!(sum.days_imported, 2);
+        // Pre-restore snapshot created beside `dst_p` under `backups/`
+        let snap_entries: Vec<_> = std::fs::read_dir(dir.path().join("backups"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(snap_entries.len(), 1);
+
+        // Cancelled export aborts cleanly without writing file
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let cancel_out = dir.path().join("cancelled.csv");
+        let err = export_range_csv_with_cancel(
+            &live,
+            &cancel_out,
+            "0000-00-00",
+            "9999-99-99",
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(!cancel_out.exists());
+
+        // Hourly retention parameter works independently of minute retention
+        let old_hr = Local::now().timestamp() - 40 * 86_400;
+        let old_day = day_key(today - chrono::Duration::days(40));
+        write_apps(
+            &mut live,
+            &AppMinute {
+                hour: old_hr / 3600 * 3600,
+                day: old_day,
+                rows: vec![AppDelta {
+                    key: "old.exe".into(),
+                    name: "Old".into(),
+                    file: "old.exe".into(),
+                    rx: 100,
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+        let before_app_hr: i64 = live
+            .query_row(
+                "SELECT COUNT(*) FROM app_hour WHERE ts < ?1",
+                [Local::now().timestamp() - 30 * 86_400],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(before_app_hr >= 1);
+        prune(&live, 7, 14, Some(14)).unwrap();
+        let after_app_hr: i64 = live
+            .query_row(
+                "SELECT COUNT(*) FROM app_hour WHERE ts < ?1",
+                [Local::now().timestamp() - 30 * 86_400],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_app_hr, 0);
     }
 }

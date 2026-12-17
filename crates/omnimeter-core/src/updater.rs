@@ -3,9 +3,9 @@
 
 use serde::Deserialize;
 use std::ffi::c_void;
+use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, BOOL};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{HSTRING, PCWSTR, s, w};
 
 pub const DEFAULT_GITHUB_REPO: &str = "rahulpxl6/Omni-Meter";
 pub const DEFAULT_WEBSITE_URL: &str = "https://omni-meter.vercel.app";
@@ -22,6 +22,8 @@ pub struct ReleaseInfo {
     pub published_at: String,
     pub prerelease: bool,
     pub update_available: bool,
+    pub sha256: Option<String>,
+    pub download_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +45,10 @@ impl UpdateCheckOutcome {
                 if rel.tag_name.is_empty() {
                     format!("Up to date on OmniMeter v{current_version}")
                 } else {
-                    format!("Up to date on OmniMeter v{current_version} (latest {})", rel.tag_name)
+                    format!(
+                        "Up to date on OmniMeter v{current_version} (latest {})",
+                        rel.tag_name
+                    )
                 }
             }
             Self::NoReleasePublished { repo, detail } => {
@@ -77,6 +82,10 @@ pub fn normalize_github_repo(raw: &str) -> Result<String, &'static str> {
     if owner.is_empty()
         || repo.is_empty()
         || parts.next().is_some()
+        || matches!(owner, "." | "..")
+        || matches!(repo, "." | "..")
+        || owner.contains("..")
+        || repo.contains("..")
         || !owner
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -218,6 +227,10 @@ struct GitHubReleasePayload {
     prerelease: bool,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    download_url: Option<String>,
 }
 
 pub fn parse_github_release_json(
@@ -253,6 +266,18 @@ pub fn parse_github_release_json(
     } else {
         fallback_release_url(repo)
     };
+    let download_url = parsed
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| is_allowed_release_url(u))
+        .map(ToString::to_string);
+    let sha256 = parsed
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
     let info = ReleaseInfo {
         repo: repo.to_string(),
         tag_name: parsed.tag_name,
@@ -262,6 +287,8 @@ pub fn parse_github_release_json(
         published_at: parsed.published_at,
         prerelease: parsed.prerelease,
         update_available,
+        sha256,
+        download_url,
     };
     if update_available {
         UpdateCheckOutcome::UpdateAvailable(info)
@@ -274,8 +301,16 @@ type HInternet = *mut c_void;
 type WinHttpOpenFn = unsafe extern "system" fn(PCWSTR, u32, PCWSTR, PCWSTR, u32) -> HInternet;
 type WinHttpSetTimeoutsFn = unsafe extern "system" fn(HInternet, i32, i32, i32, i32) -> BOOL;
 type WinHttpConnectFn = unsafe extern "system" fn(HInternet, PCWSTR, u16, u32) -> HInternet;
-type WinHttpOpenRequestFn =
-    unsafe extern "system" fn(HInternet, PCWSTR, PCWSTR, PCWSTR, PCWSTR, *const PCWSTR, u32) -> HInternet;
+type WinHttpOpenRequestFn = unsafe extern "system" fn(
+    HInternet,
+    PCWSTR,
+    PCWSTR,
+    PCWSTR,
+    PCWSTR,
+    *const PCWSTR,
+    u32,
+) -> HInternet;
+type WinHttpSetOptionFn = unsafe extern "system" fn(HInternet, u32, *const c_void, u32) -> BOOL;
 type WinHttpSendRequestFn =
     unsafe extern "system" fn(HInternet, PCWSTR, u32, *const c_void, u32, u32, usize) -> BOOL;
 type WinHttpReceiveResponseFn = unsafe extern "system" fn(HInternet, *mut c_void) -> BOOL;
@@ -295,26 +330,24 @@ pub fn check_for_updates(repo_input: &str, current_version: &str) -> UpdateCheck
         Err(msg) => return UpdateCheckOutcome::Error(msg.to_string()),
     };
 
-    let mut primary_up_to_date: Option<UpdateCheckOutcome> = None;
     if repo.eq_ignore_ascii_case(DEFAULT_GITHUB_REPO) {
-        if let Ok((200, body)) =
-            winhttp_https_get(OFFICIAL_RELEASE_HOST, OFFICIAL_RELEASE_PATH, current_version)
-        {
+        if let Ok((200, body)) = winhttp_https_get(
+            OFFICIAL_RELEASE_HOST,
+            OFFICIAL_RELEASE_PATH,
+            current_version,
+        ) {
             let outcome = parse_github_release_json(&repo, current_version, &body);
             match outcome {
-                UpdateCheckOutcome::UpdateAvailable(_) => return outcome,
-                UpdateCheckOutcome::UpToDate(_) => primary_up_to_date = Some(outcome),
+                UpdateCheckOutcome::UpdateAvailable(_) | UpdateCheckOutcome::UpToDate(_) => {
+                    // Official manifest succeeded cleanly; avoid redundant unauthenticated GitHub calls.
+                    return outcome;
+                }
                 UpdateCheckOutcome::Error(_) | UpdateCheckOutcome::NoReleasePublished { .. } => {}
             }
         }
     }
 
-    let gh_outcome = check_github_release(&repo, current_version);
-    match (&gh_outcome, primary_up_to_date) {
-        (UpdateCheckOutcome::UpdateAvailable(_), _) => gh_outcome,
-        (UpdateCheckOutcome::Error(_) | UpdateCheckOutcome::NoReleasePublished { .. }, Some(web)) => web,
-        _ => gh_outcome,
-    }
+    check_github_release(&repo, current_version)
 }
 
 pub fn check_github_release(repo_input: &str, current_version: &str) -> UpdateCheckOutcome {
@@ -344,13 +377,82 @@ fn winhttp_https_get(
     path: &str,
     current_version: &str,
 ) -> Result<(u32, String), String> {
+    const MAX_BODY_BYTES: usize = 256 * 1024;
+    let hdrs = w!("Accept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    let mut body = Vec::new();
+    let status = winhttp_https_stream(host, path, current_version, hdrs, 7_000, None, |chunk| {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(format!("Response from {host} exceeded maximum size"));
+        }
+        body.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// Explicitly user-initiated HTTPS download throughput check (Cloudflare speed CDN, capped at `max_bytes`).
+/// Never called automatically by background polling. Returns `(bytes_downloaded, elapsed_secs, bytes_per_sec)`.
+pub fn measure_https_download_throughput(
+    max_bytes: usize,
+    current_version: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(u64, f64, f64), String> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Cancelled by user".into());
+    }
+    let target_bytes = max_bytes.clamp(256 * 1024, 25 * 1024 * 1024);
+    let path = format!("/__down?bytes={target_bytes}");
+    let hdrs = w!("Accept: application/octet-stream\r\n");
+    let started = std::time::Instant::now();
+    let mut total: u64 = 0;
+    let status = winhttp_https_stream(
+        "speed.cloudflare.com",
+        &path,
+        current_version,
+        hdrs,
+        15_000,
+        Some(cancel),
+        |chunk| {
+            total = total.saturating_add(chunk.len() as u64);
+            if total >= target_bytes as u64 {
+                Err("__DONE__".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    match status {
+        Ok(code) if code != 200 => return Err(format!("Speed endpoint returned HTTP {code}")),
+        Err(e) if e != "__DONE__" => return Err(e),
+        _ => {}
+    }
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Cancelled by user".into());
+    }
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    if total == 0 {
+        return Err("No throughput payload received".into());
+    }
+    Ok((total, elapsed, total as f64 / elapsed))
+}
+
+fn winhttp_https_stream(
+    host: &str,
+    path: &str,
+    current_version: &str,
+    hdrs: PCWSTR,
+    recv_timeout_ms: i32,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u32, String> {
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-    const MAX_BODY_BYTES: usize = 256 * 1024;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
 
     let lib = unsafe { LoadLibraryW(w!("winhttp.dll")) }
         .map_err(|e| format!("Could not load winhttp.dll: {e}"))?;
@@ -377,6 +479,7 @@ fn winhttp_https_get(
     let fn_timeouts = load_sym!("WinHttpSetTimeouts", WinHttpSetTimeoutsFn);
     let fn_connect = load_sym!("WinHttpConnect", WinHttpConnectFn);
     let fn_open_req = load_sym!("WinHttpOpenRequest", WinHttpOpenRequestFn);
+    let fn_set_opt = load_sym!("WinHttpSetOption", WinHttpSetOptionFn);
     let fn_send = load_sym!("WinHttpSendRequest", WinHttpSendRequestFn);
     let fn_recv = load_sym!("WinHttpReceiveResponse", WinHttpReceiveResponseFn);
     let fn_query_hdr = load_sym!("WinHttpQueryHeaders", WinHttpQueryHeadersFn);
@@ -421,11 +524,18 @@ fn winhttp_https_get(
     }
     let session_guard = HandleGuard(h_session, fn_close);
     unsafe {
-        let _ = fn_timeouts(session_guard.0, 5_000, 5_000, 5_000, 7_000);
+        let _ = fn_timeouts(session_guard.0, 5_000, 5_000, 5_000, recv_timeout_ms);
     }
 
     let host_w = HSTRING::from(host);
-    let h_connect = unsafe { fn_connect(session_guard.0, PCWSTR(host_w.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0) };
+    let h_connect = unsafe {
+        fn_connect(
+            session_guard.0,
+            PCWSTR(host_w.as_ptr()),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        )
+    };
     if h_connect.is_null() {
         return Err(format!("Unable to connect to {host}"));
     }
@@ -447,8 +557,16 @@ fn winhttp_https_get(
         return Err("WinHttpOpenRequest failed".into());
     }
     let req_guard = HandleGuard(h_req, fn_close);
+    let redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    unsafe {
+        let _ = fn_set_opt(
+            req_guard.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redir_policy as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 
-    let hdrs = w!("Accept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
     if !unsafe { fn_send(req_guard.0, hdrs, u32::MAX, std::ptr::null(), 0, 0, 0) }.as_bool() {
         return Err("Network offline or TLS request failed".into());
     }
@@ -475,26 +593,47 @@ fn winhttp_https_get(
         return Err(format!("Unable to read HTTP status from {host}"));
     }
 
-    let mut body = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
     loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("Cancelled by user".into());
+        }
         let mut avail: u32 = 0;
         if !unsafe { fn_query_avail(req_guard.0, &mut avail) }.as_bool() || avail == 0 {
             break;
         }
-        if body.len() >= MAX_BODY_BYTES {
-            return Err(format!("Response from {host} exceeded maximum size"));
-        }
-        let to_read = (avail as usize).min(16 * 1024).min(MAX_BODY_BYTES - body.len());
-        let mut chunk = vec![0u8; to_read];
+        let to_read = (avail as usize).min(chunk.len());
         let mut read = 0u32;
-        if !unsafe { fn_read(req_guard.0, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) }.as_bool()
+        if !unsafe {
+            fn_read(
+                req_guard.0,
+                chunk.as_mut_ptr().cast(),
+                to_read as u32,
+                &mut read,
+            )
+        }
+        .as_bool()
             || read == 0
         {
             break;
         }
-        body.extend_from_slice(&chunk[..read as usize]);
+        on_chunk(&chunk[..read as usize])?;
     }
-    Ok((status_code, String::from_utf8_lossy(&body).into_owned()))
+    Ok(status_code)
+}
+
+pub fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<String, String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Release manifest did not provide a valid 64-hex SHA-256 checksum".into());
+    }
+    let actual = crate::security::sha256_file(path)?;
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 verification failed: expected {expected}, computed {actual}"
+        ));
+    }
+    Ok(actual)
 }
 
 #[cfg(test)]
@@ -503,7 +642,10 @@ mod tests {
 
     #[test]
     fn normalizes_repo_slugs_and_rejects_invalid_inputs() {
-        assert_eq!(normalize_github_repo("rahulpxl6/Omni-Meter").unwrap(), "rahulpxl6/Omni-Meter");
+        assert_eq!(
+            normalize_github_repo("rahulpxl6/Omni-Meter").unwrap(),
+            "rahulpxl6/Omni-Meter"
+        );
         assert_eq!(
             normalize_github_repo("https://github.com/rahulpxl6/Omni-Meter.git/").unwrap(),
             "rahulpxl6/Omni-Meter"
@@ -511,6 +653,9 @@ mod tests {
         assert!(normalize_github_repo("just-owner").is_err());
         assert!(normalize_github_repo("https://evil.com/a/b").is_err());
         assert!(normalize_github_repo("a/b/c").is_err());
+        assert!(normalize_github_repo("../evil").is_err());
+        assert!(normalize_github_repo("owner/..").is_err());
+        assert!(normalize_github_repo("a..b/repo").is_err());
     }
 
     #[test]
@@ -544,14 +689,20 @@ mod tests {
             "2.0.4",
             r#"{"tag_name":"v2.1.0","draft":true}"#,
         );
-        assert!(matches!(draft, UpdateCheckOutcome::NoReleasePublished { .. }));
+        assert!(matches!(
+            draft,
+            UpdateCheckOutcome::NoReleasePublished { .. }
+        ));
 
         let web_manifest = parse_github_release_json(
             DEFAULT_GITHUB_REPO,
             "2.0.5",
             r#"{"tag_name":"v2.0.6","version":"2.0.6","name":"OmniMeter v2.0.6","html_url":"https://omni-meter.vercel.app/changelog","published_at":"2026-12-10T10:00:00Z","prerelease":false,"draft":false}"#,
         );
-        assert!(matches!(web_manifest, UpdateCheckOutcome::UpdateAvailable(_)));
+        assert!(matches!(
+            web_manifest,
+            UpdateCheckOutcome::UpdateAvailable(_)
+        ));
         assert_eq!(
             web_manifest.release_url(),
             Some("https://omni-meter.vercel.app/changelog")
@@ -566,10 +717,40 @@ mod tests {
             "2.0.5",
             r#"{"tag_name":"v2.0.6-rc.1","html_url":"https://evil.example/payload","prerelease":true}"#,
         );
-        assert!(matches!(prerelease_for_stable, UpdateCheckOutcome::UpToDate(_)));
+        assert!(matches!(
+            prerelease_for_stable,
+            UpdateCheckOutcome::UpToDate(_)
+        ));
         assert_eq!(
             prerelease_for_stable.release_url(),
             Some("https://github.com/rahulpxl6/Omni-Meter/releases/latest")
         );
+    }
+
+    #[test]
+    fn cancelled_throughput_test_aborts_before_network_io() {
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let res = measure_https_download_throughput(1024 * 1024, "2.3.0", &flag);
+        assert_eq!(res.unwrap_err(), "Cancelled by user");
+    }
+
+    #[test]
+    fn sha256_verifier_accepts_matching_digest_and_rejects_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnimeter-upd-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("installer.exe");
+        std::fs::write(&p, b"abc").unwrap();
+        let good = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert_eq!(
+            verify_file_sha256(&p, good).unwrap(),
+            good.to_ascii_lowercase()
+        );
+        assert!(verify_file_sha256(&p, &"0".repeat(64)).is_err());
+        assert!(verify_file_sha256(&p, "short").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

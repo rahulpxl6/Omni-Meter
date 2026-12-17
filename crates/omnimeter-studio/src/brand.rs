@@ -3,11 +3,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::app_icons::AppIconCache;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme, Icon};
-use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
-use crate::app_icons::AppIconCache;
+use gpui_kit::*;
 
 /// Shared OpenType `tnum` (tabular lining numerals) font feature set so Inter
 /// KPIs, byte totals, latency readouts, and table metrics stay column-aligned
@@ -25,18 +25,27 @@ pub fn brand_mark(size_px: f32) -> impl IntoElement {
         let source = image::load_from_memory_with_format(
             include_bytes!("../../../assets/logo.png"),
             image::ImageFormat::Png,
-        ).ok()?;
+        )
+        .ok()?;
         let target = ((size_px.max(32.0) * 2.0).ceil() as u32).clamp(64, 128);
-        let mut pixels = source.resize_exact(target, target, image::imageops::FilterType::Lanczos3).into_rgba8();
+        let mut pixels = source
+            .resize_exact(target, target, image::imageops::FilterType::Lanczos3)
+            .into_rgba8();
         for pixel in pixels.pixels_mut() {
             let [r, g, b, a] = pixel.0;
             let premultiply = |channel| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;
             pixel.0 = [premultiply(b), premultiply(g), premultiply(r), a];
         }
-        Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)])))
+        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+            image::Frame::new(pixels)
+        ])))
     });
-    div().size(px(size_px)).flex_shrink_0()
-        .when_some(icon.as_ref().cloned(), |element, icon| element.child(img(icon).size_full()))
+    div()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .when_some(icon.as_ref().cloned(), |element, icon| {
+            element.child(img(icon).size_full())
+        })
 }
 
 /// Renders an executable's cached shell icon or a clean, neutral app-window badge
@@ -51,7 +60,11 @@ pub fn studio_app_icon(
     app_icon_image(cache.icon_for(key, file), size_px, cx)
 }
 
-pub(crate) fn app_icon_image(image: Option<Arc<RenderImage>>, size_px: f32, cx: &App) -> AnyElement {
+pub(crate) fn app_icon_image(
+    image: Option<Arc<RenderImage>>,
+    size_px: f32,
+    cx: &App,
+) -> AnyElement {
     let radius = (size_px * 0.25).clamp(4.0, 7.0);
     if let Some(ri) = image {
         img(ri)

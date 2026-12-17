@@ -7,10 +7,9 @@ use omnimeter_core::sys::APP_USER_MODEL_ID;
 use omnimeter_ipc::{set_wide, shm::StudioPage};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use windows::core::{HSTRING, IInspectable, PCWSTR};
+use windows::core::{IInspectable, HSTRING, PCWSTR};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{LoadIconMetric, LIM_SMALL};
@@ -20,6 +19,7 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PostMessageW, HICON};
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToastStyle {
@@ -128,7 +128,8 @@ impl Tray {
         nid.uFlags |= NIF_INFO;
         set_wide(&mut nid.szInfoTitle, title);
         set_wide(&mut nid.szInfo, &combined);
-        nid.dwInfoFlags = (if warning { NIIF_WARNING } else { NIIF_INFO }) | NIIF_RESPECT_QUIET_TIME;
+        nid.dwInfoFlags =
+            (if warning { NIIF_WARNING } else { NIIF_INFO }) | NIIF_RESPECT_QUIET_TIME;
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
             self.balloon_target = Some(target);
         }
@@ -157,7 +158,9 @@ impl Tray {
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: WM_APP_TRAY,
             hIcon: self.icon,
-            Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 },
+            Anonymous: NOTIFYICONDATAW_0 {
+                uVersion: NOTIFYICON_VERSION_4,
+            },
             ..Default::default()
         };
         set_wide(&mut nid.szTip, &self.tip);
@@ -183,14 +186,15 @@ impl Tray {
         self.added = false;
         self.set_visible(visible);
     }
-
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
         self.set_visible(false);
         if !self.icon.is_invalid() {
-            unsafe { let _ = DestroyIcon(self.icon); }
+            unsafe {
+                let _ = DestroyIcon(self.icon);
+            }
         }
     }
 }
@@ -216,7 +220,11 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -340,9 +348,12 @@ fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
                         }
                         let ang = dy.atan2(dx);
                         let in_gauge_span = !(ang > end_ang && ang < start_ang);
-                        let cap_start_d = ((dx - start_cap.0).powi(2) + (dy - start_cap.1).powi(2)).sqrt();
-                        let cap_end_d = ((dx - end_cap.0).powi(2) + (dy - end_cap.1).powi(2)).sqrt();
-                        let cap_active_d = ((dx - active_cap.0).powi(2) + (dy - active_cap.1).powi(2)).sqrt();
+                        let cap_start_d =
+                            ((dx - start_cap.0).powi(2) + (dy - start_cap.1).powi(2)).sqrt();
+                        let cap_end_d =
+                            ((dx - end_cap.0).powi(2) + (dy - end_cap.1).powi(2)).sqrt();
+                        let cap_active_d =
+                            ((dx - active_cap.0).powi(2) + (dy - active_cap.1).powi(2)).sqrt();
                         let in_ring_band = (dist - ring_r).abs() <= ring_half_w;
                         let in_track = (in_ring_band && in_gauge_span)
                             || cap_start_d <= ring_half_w
@@ -351,7 +362,8 @@ fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
                         let in_active = (in_ring_band && in_active_span)
                             || cap_start_d <= ring_half_w
                             || cap_active_d <= ring_half_w;
-                        let needle_d = dist_to_segment(dx, dy, 0.0, 0.0, needle_tip.0, needle_tip.1);
+                        let needle_d =
+                            dist_to_segment(dx, dy, 0.0, 0.0, needle_tip.0, needle_tip.1);
                         let hub_d = dist;
 
                         if in_track {
@@ -405,7 +417,12 @@ fn send_winrt_toast(
     (style, (page, section)): (ToastStyle, AlertTarget),
 ) -> windows::core::Result<()> {
     let logo = ensure_toast_logo_uri(style)
-        .map(|u| format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>", xml_escape(&u)))
+        .map(|u| {
+            format!(
+                "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>",
+                xml_escape(&u)
+            )
+        })
         .unwrap_or_default();
     let line2_xml = if line2.trim().is_empty() {
         String::new()
@@ -449,7 +466,8 @@ fn send_winrt_toast(
             },
         ))?;
     }
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))?;
+    let notifier =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))?;
     notifier.Show(&toast)
 }
 

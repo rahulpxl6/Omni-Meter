@@ -1,6 +1,9 @@
 use crate::brand::{studio_app_icon, tabular_nums};
-use crate::pages::{category_color, inline_category_pill, ranked_entry_shell, segmented_tabs, SegSize};
 use crate::pages::screentime::analytics::{ContextAppGroup, ContextCategoryGroup};
+use crate::pages::{
+    category_color, custom_category_color, inline_category_pill, inline_label_pill,
+    ranked_entry_shell, segmented_tabs, SegSize,
+};
 use crate::{inset_well, meta_chip, OmniStudio};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -35,7 +38,20 @@ impl OmniStudio {
             .cfg
             .wellbeing
             .category_for_context(&c.context, &c.app_key, &c.app_name);
-        let cat_col = category_color(cat, is_dark);
+        let custom_ctx_match = self.cfg.wellbeing.custom_category_for_context(&c.context);
+        let custom_cat_lbl = custom_ctx_match
+            .as_ref()
+            .map(|(_, l)| l.clone())
+            .or_else(|| {
+                self.cfg
+                    .wellbeing
+                    .custom_category_for_app(&c.app_key)
+                    .map(str::to_string)
+            });
+        let cat_col = custom_cat_lbl
+            .as_deref()
+            .map(|lbl| custom_category_color(lbl, is_dark))
+            .unwrap_or_else(|| category_color(cat, is_dark));
         let host_name = config::friendly_app_name(&c.app_key, &c.app_name);
         let app_key_lower = c.app_key.to_ascii_lowercase();
         let can_filter_host = show_host_app
@@ -56,11 +72,13 @@ impl OmniStudio {
             .as_ref()
             .is_some_and(|k| k == &ctx_key);
         let matched_override = self.cfg.wellbeing.matching_context_override(&ctx_key);
-        let is_overridden = matched_override.is_some();
+        let is_overridden = matched_override.is_some() || custom_ctx_match.is_some();
         let hover_bg = cx.theme().secondary_hover;
         let click_key = ctx_key.clone();
-        let has_sub_chips =
-            show_category_chip || c.visible_secs > 0 || c.bg_audio_secs > 0 || c.active_secs > c.foreground_secs;
+        let has_sub_chips = show_category_chip
+            || c.visible_secs > 0
+            || c.bg_audio_secs > 0
+            || c.active_secs > c.foreground_secs;
 
         let mut row_body = v_flex()
             .gap_1p5()
@@ -77,9 +95,22 @@ impl OmniStudio {
                             .items_center()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(c.context.clone()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(c.context.clone()),
+                            )
                             .when(show_host_app, |r| {
-                                r.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).truncate().child(format!("· {host_name}")))
+                                r.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(format!("· {host_name}")),
+                                )
                             }),
                     )
                     .child(
@@ -114,7 +145,11 @@ impl OmniStudio {
                         .items_center()
                         .flex_wrap()
                         .when(show_category_chip, |chips| {
-                            chips.child(inline_category_pill(cat, is_dark, cx))
+                            if let Some(ref custom_lbl) = custom_cat_lbl {
+                                chips.child(inline_label_pill(custom_lbl, cat_col, is_dark, cx))
+                            } else {
+                                chips.child(inline_category_pill(cat, is_dark, cx))
+                            }
                         })
                         .when(c.visible_secs > 0, |chips| {
                             chips.child(meta_chip(
@@ -148,46 +183,104 @@ impl OmniStudio {
                     .h(px(3.5))
                     .rounded_full()
                     .bg(cx.theme().muted)
-                    .child(div().w(gpui_kit::relative(bar_pct / 100.0)).h_full().rounded_full().bg(cat_col.opacity(0.86))),
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(bar_pct / 100.0))
+                            .h_full()
+                            .rounded_full()
+                            .bg(cat_col.opacity(0.86)),
+                    ),
             );
 
         if is_editing {
             let auto_key = ctx_key.clone();
             let auto_pat = matched_override.as_ref().map(|(p, _)| p.clone());
+            let custom_pat = custom_ctx_match.as_ref().map(|(p, _)| p.clone());
+            let has_custom_ctx = custom_ctx_match.is_some();
             row_body = row_body.child(
                 h_flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1()
                     .pt_1()
-                    .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(if is_overridden {
-                        "Category (Custom):"
-                    } else {
-                        "Category:"
-                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if is_overridden {
+                                "Category (Custom):"
+                            } else {
+                                "Category:"
+                            }),
+                    )
                     .child({
                         let b = Button::new(("st-ctx-auto", row_id)).xsmall();
-                        let b = if !is_overridden { b.primary() } else { b.outline() };
-                        b.label("Auto").on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.cfg.wellbeing.context_overrides.remove(&auto_key);
-                            if let Some(pat) = auto_pat.as_deref() {
-                                this.cfg.wellbeing.context_overrides.remove(pat);
-                            }
-                            this.save_and_apply(window, cx);
-                        }))
+                        let b = if !is_overridden {
+                            b.primary()
+                        } else {
+                            b.outline()
+                        };
+                        b.label("Auto")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.cfg.wellbeing.context_overrides.remove(&auto_key);
+                                this.cfg
+                                    .wellbeing
+                                    .custom_context_categories
+                                    .remove(&auto_key);
+                                if let Some(pat) = auto_pat.as_deref() {
+                                    this.cfg.wellbeing.context_overrides.remove(pat);
+                                }
+                                if let Some(pat) = custom_pat.as_deref() {
+                                    this.cfg.wellbeing.custom_context_categories.remove(pat);
+                                }
+                                this.save_and_apply(window, cx);
+                            }))
                     })
-                    .children(AppCategory::ALL.into_iter().enumerate().map(|(ci, choice)| {
-                        let active = is_overridden && cat == choice;
-                        let k = ctx_key.clone();
-                        let b = Button::new(("st-ctx-cat", row_id * 32 + ci)).xsmall();
-                        let b = if active { b.primary() } else { b.outline() };
-                        b.label(choice.label()).on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.cfg.wellbeing.context_overrides.insert(k.clone(), choice);
-                            this.save_and_apply(window, cx);
-                        }))
-                    }))
+                    .children(
+                        AppCategory::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ci, choice)| {
+                                let active = is_overridden && !has_custom_ctx && cat == choice;
+                                let k = ctx_key.clone();
+                                let b = Button::new(("st-ctx-cat", row_id * 32 + ci)).xsmall();
+                                let b = if active { b.primary() } else { b.outline() };
+                                b.label(choice.label()).on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.cfg.wellbeing.custom_context_categories.remove(&k);
+                                        this.cfg
+                                            .wellbeing
+                                            .context_overrides
+                                            .insert(k.clone(), choice);
+                                        this.save_and_apply(window, cx);
+                                    },
+                                ))
+                            }),
+                    )
+                    .children(self.cfg.wellbeing.custom_categories.iter().enumerate().map(
+                        |(ci, clbl)| {
+                            let active = custom_ctx_match
+                                .as_ref()
+                                .is_some_and(|(_, l)| l.eq_ignore_ascii_case(clbl));
+                            let k = ctx_key.clone();
+                            let clbl_val = clbl.clone();
+                            let b = Button::new(("st-ctx-custom-cat", row_id * 32 + ci)).xsmall();
+                            let b = if active { b.primary() } else { b.outline() };
+                            b.label(clbl.clone()).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.cfg.wellbeing.context_overrides.remove(&k);
+                                    this.cfg
+                                        .wellbeing
+                                        .custom_context_categories
+                                        .insert(k.clone(), clbl_val.clone());
+                                    this.save_and_apply(window, cx);
+                                },
+                            ))
+                        },
+                    ))
                     .when(can_filter_host, |r| {
                         let fk = app_key_lower.clone();
                         let fnm = host_name.clone();
@@ -221,7 +314,11 @@ impl OmniStudio {
         )
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
-            if this.st_selected_context.as_ref().is_some_and(|k| k == &click_key) {
+            if this
+                .st_selected_context
+                .as_ref()
+                .is_some_and(|k| k == &click_key)
+            {
                 this.st_selected_context = None;
             } else {
                 this.st_selected_context = Some(click_key.clone());
@@ -246,17 +343,32 @@ impl OmniStudio {
         ctx_app_groups: Vec<ContextAppGroup<'_>>,
         cx: &Context<Self>,
     ) -> Div {
-        let any_filter_active = self.st_category_filter.is_some() || self.st_ctx_app_filter.is_some();
+        let any_filter_active = self.st_category_filter.is_some()
+            || self.st_custom_category_filter.is_some()
+            || self.st_ctx_app_filter.is_some();
         let all_group_keys: Vec<String> = match self.st_ctx_group_mode {
-            1 => ctx_cat_groups.iter().map(|g| format!("cat:{}", g.category.key())).collect(),
-            2 => ctx_app_groups.iter().map(|g| format!("app:{}", g.group_key)).collect(),
+            1 => ctx_cat_groups
+                .iter()
+                .map(|g| format!("cat:{}", g.category.key()))
+                .collect(),
+            2 => ctx_app_groups
+                .iter()
+                .map(|g| format!("app:{}", g.group_key))
+                .collect(),
             _ => Vec::new(),
         };
         let all_collapsed = !all_group_keys.is_empty()
-            && all_group_keys.iter().all(|k| self.st_ctx_collapsed.contains(k));
+            && all_group_keys
+                .iter()
+                .all(|k| self.st_ctx_collapsed.contains(k));
         let uncat_ctx_count = active_contexts
             .iter()
-            .filter(|c| self.cfg.wellbeing.category_for_context(&c.context, &c.app_key, &c.app_name) == AppCategory::Other)
+            .filter(|c| {
+                self.cfg
+                    .wellbeing
+                    .category_for_context(&c.context, &c.app_key, &c.app_name)
+                    == AppCategory::Other
+            })
             .count();
         let ctx_toolbar = h_flex()
             .w_full()
@@ -305,6 +417,7 @@ impl OmniStudio {
                                 .label("Show all")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.st_category_filter = None;
+                                    this.st_custom_category_filter = None;
                                     this.st_ctx_app_filter = None;
                                     this.st_apps_scroll.reset();
                                     cx.notify();
@@ -316,27 +429,34 @@ impl OmniStudio {
                 h_flex()
                     .items_center()
                     .gap_1()
-                    .when(uncat_ctx_count > 0 && self.st_category_filter != Some(AppCategory::Other), |row| {
-                        row.child(
-                            Button::new("st-ctx-review-other")
-                                .xsmall()
-                                .warning()
-                                .label(format!("Uncategorized ({uncat_ctx_count})"))
-                                .tooltip("Filter to uncategorized sites & workspaces")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.st_category_filter = Some(AppCategory::Other);
-                                    this.st_apps_scroll.reset();
-                                    cx.notify();
-                                })),
-                        )
-                    })
+                    .when(
+                        uncat_ctx_count > 0 && self.st_category_filter != Some(AppCategory::Other),
+                        |row| {
+                            row.child(
+                                Button::new("st-ctx-review-other")
+                                    .xsmall()
+                                    .warning()
+                                    .label(format!("Uncategorized ({uncat_ctx_count})"))
+                                    .tooltip("Filter to uncategorized sites & workspaces")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.st_category_filter = Some(AppCategory::Other);
+                                        this.st_apps_scroll.reset();
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
                     .when(all_group_keys.len() > 1, |row| {
                         let keys = all_group_keys.clone();
                         row.child(
                             Button::new("st-ctx-collapse-all")
                                 .xsmall()
                                 .ghost()
-                                .label(if all_collapsed { "Expand all" } else { "Collapse all" })
+                                .label(if all_collapsed {
+                                    "Expand all"
+                                } else {
+                                    "Collapse all"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if all_collapsed {
                                         for k in &keys {

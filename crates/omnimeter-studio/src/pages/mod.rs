@@ -28,7 +28,7 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-    SIGDN_FILESYSPATH,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,12 +52,21 @@ pub(super) fn category_color(cat: AppCategory, is_dark: bool) -> Hsla {
     hsla(cat.hue(), 0.72, if is_dark { 0.64 } else { 0.44 }, 1.0)
 }
 
-pub(super) fn inline_category_pill(
-    cat: AppCategory,
-    is_dark: bool,
+pub(super) fn custom_category_color(label: &str, is_dark: bool) -> Hsla {
+    let mut h: u32 = 2_166_136_261;
+    for b in label.trim().to_ascii_lowercase().bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(16_777_619);
+    }
+    let hue = ((h % 360) as f32) / 360.0;
+    hsla(hue, 0.68, if is_dark { 0.66 } else { 0.44 }, 1.0)
+}
+
+pub(super) fn inline_label_pill(
+    label: &str,
+    col: Hsla,
+    _is_dark: bool,
     cx: &App,
 ) -> gpui_kit::AnyElement {
-    let col = category_color(cat, is_dark);
     h_flex()
         .flex_shrink_0()
         .items_center()
@@ -74,9 +83,17 @@ pub(super) fn inline_category_pill(
                 .text_size(px(10.))
                 .font_medium()
                 .text_color(cx.theme().foreground.opacity(0.88))
-                .child(cat.label()),
+                .child(label.to_string()),
         )
         .into_any_element()
+}
+
+pub(super) fn inline_category_pill(
+    cat: AppCategory,
+    is_dark: bool,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    inline_label_pill(cat.label(), category_color(cat, is_dark), is_dark, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -102,7 +119,9 @@ pub(super) fn ranked_entry_shell(
         .gap_2p5()
         .rounded_md()
         .when(selected, |r| r.bg(cx.theme().primary.opacity(0.09)))
-        .when(divider, |r| r.border_b_1().border_color(hairline.opacity(0.55)))
+        .when(divider, |r| {
+            r.border_b_1().border_color(hairline.opacity(0.55))
+        })
         .hover(move |s| s.bg(hover_bg))
         .when(has_lead, |row| {
             row.child(
@@ -254,8 +273,12 @@ where
                             SegSize::XSmall => d.text_xs(),
                             SegSize::Small | SegSize::Medium => d.text_sm(),
                         })
-                        .when(active, |d| d.font_semibold().text_color(cx.theme().foreground))
-                        .when(!active, |d| d.font_medium().text_color(cx.theme().muted_foreground))
+                        .when(active, |d| {
+                            d.font_semibold().text_color(cx.theme().foreground)
+                        })
+                        .when(!active, |d| {
+                            d.font_medium().text_color(cx.theme().muted_foreground)
+                        })
                         .whitespace_nowrap()
                         .child(lbl),
                 )
@@ -293,7 +316,11 @@ pub(super) fn hex_hsla(rgb: u32) -> gpui_kit::Hsla {
     if d < 1e-5 {
         return hsla(0.0, 0.0, l, 1.0);
     }
-    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
     let h = if (max - r).abs() < 1e-5 {
         ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
     } else if (max - g).abs() < 1e-5 {
@@ -428,6 +455,36 @@ pub(super) fn pick_save_backup_path() -> Option<PathBuf> {
     )
 }
 
+pub(super) fn pick_save_encrypted_backup_path() -> Option<PathBuf> {
+    let default_name = format!("omnimeter-backup-{}.ombak", Local::now().format("%Y%m%d"));
+    pick_save_path(
+        w!("Save Encrypted OmniMeter Backup"),
+        w!("ombak"),
+        &default_name,
+        w!("Encrypted OmniMeter Backup (*.ombak)"),
+        w!("*.ombak"),
+    )
+}
+
+pub(super) fn pick_folder(title: PCWSTR) -> Option<PathBuf> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let base: IFileDialog = windows::core::Interface::cast(&dlg).ok()?;
+        let _ = base.SetTitle(title);
+        let _ = base.SetOptions(FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
+        let owner = GetActiveWindow();
+        if base.Show(owner).is_err() {
+            return None;
+        }
+        let item = base.GetResult().ok()?;
+        let pwstr: windows::core::PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        let _ = PCWSTR::null();
+        s.map(PathBuf::from)
+    }
+}
+
 pub(super) fn pick_save_json_path(default_name: &str) -> Option<PathBuf> {
     pick_save_path(
         w!("Export OmniMeter Screen Time"),
@@ -448,15 +505,15 @@ pub(super) fn pick_save_csv_path(default_name: &str) -> Option<PathBuf> {
     )
 }
 
-pub(super) fn pick_open_restore_path() -> Option<PathBuf> {
+fn pick_open_path(title: PCWSTR, filter_name: PCWSTR, filter_spec: PCWSTR) -> Option<PathBuf> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let base: IFileDialog = windows::core::Interface::cast(&dlg).ok()?;
-        let _ = base.SetTitle(w!("Restore OmniMeter Backup"));
+        let _ = base.SetTitle(title);
         let filters = [
             COMDLG_FILTERSPEC {
-                pszName: w!("SQLite History Databases (*.db;*.omnibak)"),
-                pszSpec: w!("*.db;*.omnibak"),
+                pszName: filter_name,
+                pszSpec: filter_spec,
             },
             COMDLG_FILTERSPEC {
                 pszName: w!("All Files (*.*)"),
@@ -476,6 +533,22 @@ pub(super) fn pick_open_restore_path() -> Option<PathBuf> {
         let _ = PCWSTR::null();
         s.map(PathBuf::from)
     }
+}
+
+pub(super) fn pick_open_restore_path() -> Option<PathBuf> {
+    pick_open_path(
+        w!("Restore OmniMeter Backup"),
+        w!("OmniMeter Backups (*.db;*.ombak;*.omnibak)"),
+        w!("*.db;*.ombak;*.omnibak"),
+    )
+}
+
+pub(super) fn pick_open_csv_path() -> Option<PathBuf> {
+    pick_open_path(
+        w!("Import Windows SRUM CSV Report"),
+        w!("Comma-Separated Values (*.csv)"),
+        w!("*.csv"),
+    )
 }
 
 pub(super) const ARCHIVE_SPLIT_MIN_WIDTH: f32 = 1040.0;
@@ -503,7 +576,12 @@ pub(crate) fn section_heading(
         .items_center()
         .gap_2()
         .when_some(icon, |row, ic| {
-            row.child(Icon::new(ic).size(px(16.)).flex_shrink_0().text_color(cx.theme().primary))
+            row.child(
+                Icon::new(ic)
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .text_color(cx.theme().primary),
+            )
         })
         .child(
             div()
@@ -532,9 +610,9 @@ pub(crate) fn info_popover(
     body: String,
     cx: &App,
 ) -> gpui_kit::component::popover::Popover {
-    use gpui_kit::component::Sizable as _;
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::popover::Popover;
+    use gpui_kit::component::Sizable as _;
 
     let _ = cx;
     Popover::new(id)
@@ -613,11 +691,7 @@ pub(crate) fn step_chart_focus(cur: Option<usize>, key: &str, len: usize) -> Opt
     }
 }
 
-pub(crate) fn chart_readout_slot(
-    text: String,
-    highlighted: bool,
-    cx: &App,
-) -> Div {
+pub(crate) fn chart_readout_slot(text: String, highlighted: bool, cx: &App) -> Div {
     h_flex()
         .w_full()
         .min_h(px(20.))
@@ -666,12 +740,12 @@ impl crate::OmniStudio {
             .relative()
             .w_full()
             .when(bounded, |wrap| {
-                wrap.on_scroll(cx.listener(
-                    move |this, ev: &gpui_kit::ScrollEvent, window, cx| {
+                wrap.on_scroll(
+                    cx.listener(move |this, ev: &gpui_kit::ScrollEvent, window, cx| {
                         let animate = this.should_animate();
                         get_scroll(this).on_wheel_locked(ev, window, cx, animate, get_scroll);
-                    },
-                ))
+                    }),
+                )
             })
             .child(
                 div()
@@ -731,8 +805,20 @@ impl crate::OmniStudio {
         use gpui_kit::component::tooltip::Tooltip;
         use gpui_kit::Role;
 
-        let cal_gap = px(if dense { 2.5 } else if compact { 3.5 } else { 6.0 });
-        let tile_h = px(if dense { 48.0 } else if compact { 52.0 } else { 58.0 });
+        let cal_gap = px(if dense {
+            2.5
+        } else if compact {
+            3.5
+        } else {
+            6.0
+        });
+        let tile_h = px(if dense {
+            48.0
+        } else if compact {
+            52.0
+        } else {
+            58.0
+        });
         let y = anchor.year();
         let m = anchor.month();
         let max_denom = max_value.max(1) as f32;
@@ -767,15 +853,17 @@ impl crate::OmniStudio {
                                     .text_size(px(10.5))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(div().child("Less"))
-                                    .children([0.08f32, 0.16, 0.24, 0.32, 0.40].into_iter().map(|op| {
-                                        div()
-                                            .w(px(10.))
-                                            .h(px(10.))
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(cx.theme().primary.opacity(0.24))
-                                            .bg(cx.theme().primary.opacity(op))
-                                    }))
+                                    .children([0.08f32, 0.16, 0.24, 0.32, 0.40].into_iter().map(
+                                        |op| {
+                                            div()
+                                                .w(px(10.))
+                                                .h(px(10.))
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(cx.theme().primary.opacity(0.24))
+                                                .bg(cx.theme().primary.opacity(op))
+                                        },
+                                    ))
                                     .child(div().child("More")),
                             ),
                     )
@@ -786,25 +874,29 @@ impl crate::OmniStudio {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_1p5()
-                                .children(summary_chips.into_iter().map(|(label, accent)| {
-                                    crate::meta_chip(&label, accent, cx)
-                                })),
+                                .children(
+                                    summary_chips.into_iter().map(|(label, accent)| {
+                                        crate::meta_chip(&label, accent, cx)
+                                    }),
+                                ),
                         )
                     }),
             )
             .child(
-                h_flex()
-                    .gap(cal_gap)
-                    .children(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].into_iter().map(|d| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_center()
-                            .text_size(px(10.5))
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if dense { &d[..1] } else { d })
-                    })),
+                h_flex().gap(cal_gap).children(
+                    ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+                        .into_iter()
+                        .map(|d| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_center()
+                                .text_size(px(10.5))
+                                .font_semibold()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if dense { &d[..1] } else { d })
+                        }),
+                ),
             )
             .child(
                 v_flex()
@@ -815,16 +907,18 @@ impl crate::OmniStudio {
                             if let Some(cell) = slot {
                                 let day = cell.day;
                                 let intensity = (cell.value as f32 / max_denom).clamp(0.0, 1.0);
-                                let tile_bg = if cell.is_future {
-                                    cx.theme().secondary.opacity(0.28)
-                                } else if cell.value > 0 {
-                                    let alpha = (0.10 + intensity * 0.26).max(if cell.is_today { 0.16 } else { 0.10 });
-                                    cx.theme().primary.opacity(alpha)
-                                } else if cell.is_today {
-                                    cx.theme().primary.opacity(0.08)
-                                } else {
-                                    cx.theme().secondary.opacity(0.55)
-                                };
+                                let tile_bg =
+                                    if cell.is_future {
+                                        cx.theme().secondary.opacity(0.28)
+                                    } else if cell.value > 0 {
+                                        let alpha = (0.10 + intensity * 0.26)
+                                            .max(if cell.is_today { 0.16 } else { 0.10 });
+                                        cx.theme().primary.opacity(alpha)
+                                    } else if cell.is_today {
+                                        cx.theme().primary.opacity(0.08)
+                                    } else {
+                                        cx.theme().secondary.opacity(0.55)
+                                    };
                                 let border_col = if cell.is_today {
                                     cx.theme().primary
                                 } else if cell.is_peak && cell.value > 0 {
@@ -852,26 +946,41 @@ impl crate::OmniStudio {
                                     .when(!cell.is_future, |d| {
                                         let tip_aria = tip.clone();
                                         d.role(Role::Button)
-                                            .when(!tip_aria.is_empty(), |el| el.aria_label(tip_aria))
+                                            .when(!tip_aria.is_empty(), |el| {
+                                                el.aria_label(tip_aria)
+                                            })
                                             .cursor_pointer()
                                             .focusable()
                                             .tab_stop(true)
                                             .focus_visible(move |s| s.border_color(ring))
-                                            .hover(|s| s.border_color(cx.theme().foreground.opacity(0.45)))
-                                            .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
-                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                                    if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
-                                                        if screen_time {
-                                                            this.select_screentime_day(target, cx);
-                                                        } else {
-                                                            this.select_history_day(target, cx);
+                                            .hover(|s| {
+                                                s.border_color(cx.theme().foreground.opacity(0.45))
+                                            })
+                                            .on_key_down(cx.listener(
+                                                move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                                                    if matches!(
+                                                        ev.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    ) {
+                                                        if let Some(target) =
+                                                            NaiveDate::from_ymd_opt(y, m, day)
+                                                        {
+                                                            if screen_time {
+                                                                this.select_screentime_day(
+                                                                    target, cx,
+                                                                );
+                                                            } else {
+                                                                this.select_history_day(target, cx);
+                                                            }
+                                                            cx.stop_propagation();
                                                         }
-                                                        cx.stop_propagation();
                                                     }
-                                                }
-                                            }))
+                                                },
+                                            ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(target) = NaiveDate::from_ymd_opt(y, m, day) {
+                                                if let Some(target) =
+                                                    NaiveDate::from_ymd_opt(y, m, day)
+                                                {
                                                     if screen_time {
                                                         this.select_screentime_day(target, cx);
                                                     } else {
@@ -883,13 +992,21 @@ impl crate::OmniStudio {
                                     .flex_1()
                                     .min_w_0()
                                     .h(tile_h)
-                                    .p(if dense { px(3.) } else if compact { px(4.) } else { px(7.) })
+                                    .p(if dense {
+                                        px(3.)
+                                    } else if compact {
+                                        px(4.)
+                                    } else {
+                                        px(7.)
+                                    })
                                     .rounded_lg()
                                     .border_1()
                                     .border_color(border_col)
                                     .bg(tile_bg)
                                     .when(!tip.is_empty(), |d| {
-                                        d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                        d.tooltip(move |w, cx| {
+                                            Tooltip::new(tip.clone()).build(w, cx)
+                                        })
                                     })
                                     .child(
                                         v_flex()
@@ -904,23 +1021,56 @@ impl crate::OmniStudio {
                                                         div()
                                                             .text_size(px(11.5))
                                                             .font_features(tabular_nums())
-                                                            .when(cell.is_today || cell.is_peak || cell.value > 0, |d| d.font_semibold())
-                                                            .when(!(cell.is_today || cell.is_peak || cell.value > 0), |d| d.font_medium())
+                                                            .when(
+                                                                cell.is_today
+                                                                    || cell.is_peak
+                                                                    || cell.value > 0,
+                                                                |d| d.font_semibold(),
+                                                            )
+                                                            .when(
+                                                                !(cell.is_today
+                                                                    || cell.is_peak
+                                                                    || cell.value > 0),
+                                                                |d| d.font_medium(),
+                                                            )
                                                             .text_color(day_col)
                                                             .child(day.to_string()),
                                                     )
                                                     .when(cell.is_today, |d| {
-                                                        d.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(cx.theme().primary))
+                                                        d.child(
+                                                            div()
+                                                                .w(px(5.))
+                                                                .h(px(5.))
+                                                                .rounded_full()
+                                                                .bg(cx.theme().primary),
+                                                        )
                                                     })
-                                                    .when(!cell.is_today && cell.is_peak && cell.value > 0, |d| {
-                                                        d.child(div().w(px(5.)).h(px(5.)).rounded_full().bg(cx.theme().chart_3))
-                                                    }),
+                                                    .when(
+                                                        !cell.is_today
+                                                            && cell.is_peak
+                                                            && cell.value > 0,
+                                                        |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .w(px(5.))
+                                                                    .h(px(5.))
+                                                                    .rounded_full()
+                                                                    .bg(cx.theme().chart_3),
+                                                            )
+                                                        },
+                                                    ),
                                             )
                                             .when(cell.value > 0, |c| {
                                                 c.child(
                                                     div()
                                                         .w_full()
-                                                        .text_size(if dense { px(9.0) } else if compact { px(10.0) } else { px(11.) })
+                                                        .text_size(if dense {
+                                                            px(9.0)
+                                                        } else if compact {
+                                                            px(10.0)
+                                                        } else {
+                                                            px(11.)
+                                                        })
                                                         .font_features(tabular_nums())
                                                         .font_semibold()
                                                         .text_color(cx.theme().foreground)
@@ -928,15 +1078,21 @@ impl crate::OmniStudio {
                                                         .child(cell.short_label),
                                                 )
                                             })
-                                            .when(cell.value == 0 && cell.recorded && !cell.is_future, |c| {
-                                                c.child(
-                                                    div()
-                                                        .w(px(4.))
-                                                        .h(px(4.))
-                                                        .rounded_full()
-                                                        .bg(cx.theme().muted_foreground.opacity(0.35)),
-                                                )
-                                            }),
+                                            .when(
+                                                cell.value == 0 && cell.recorded && !cell.is_future,
+                                                |c| {
+                                                    c.child(
+                                                        div()
+                                                            .w(px(4.))
+                                                            .h(px(4.))
+                                                            .rounded_full()
+                                                            .bg(cx
+                                                                .theme()
+                                                                .muted_foreground
+                                                                .opacity(0.35)),
+                                                    )
+                                                },
+                                            ),
                                     )
                                     .into_any_element()
                             } else {

@@ -4,7 +4,7 @@
 //! Pills, Docked Taskbar Capsules, Separate Micro-Pills, and Studio's Preview match 1:1.
 
 use omnimeter_core::anim::RowState;
-use omnimeter_core::config::{Config, MetricChip};
+use omnimeter_core::config::{bottleneck_badge, BottleneckKind, Config, MetricChip};
 use omnimeter_core::fonts;
 use omnimeter_core::format;
 use omnimeter_core::heat;
@@ -23,12 +23,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
@@ -36,10 +35,10 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -108,11 +107,16 @@ pub struct OsdScene<'a> {
     pub cfg: &'a Config,
     pub fps: f32,
     pub frametime_ms: f32,
+    pub fps_1pct_low: f32,
+    pub frametime_p99_ms: f32,
+    pub frametimes: &'a [f32],
     pub cpu_pct: f32,
     pub cpu_temp_c: f32,
     pub gpu_pct: f32,
     pub gpu_temp_c: f32,
     pub gpu_power_w: f32,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
     pub ram_used_bytes: u64,
     pub ram_total_bytes: u64,
     pub disk_bps: f32,
@@ -123,6 +127,35 @@ pub struct OsdScene<'a> {
     pub screen_secs: u64,
     pub focus_active: bool,
     pub focus_remaining_secs: u32,
+    pub dark: bool,
+}
+
+pub struct HoverFlyoutScene<'a> {
+    pub cfg: &'a Config,
+    pub app_name: &'a str,
+    pub context: &'a str,
+    pub category: &'a str,
+    pub top_app_name: &'a str,
+    pub top_down_bps: f64,
+    pub top_up_bps: f64,
+    pub top_cpu_pct: f32,
+    pub cpu_pct: f32,
+    pub cpu_temp_c: f32,
+    pub gpu_pct: f32,
+    pub gpu_temp_c: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub ping_ms: f32,
+    pub dns_rtt_ms: f32,
+    pub has_battery: bool,
+    pub battery_pct: f32,
+    pub battery_watts: f32,
+    pub ac_online: bool,
+    pub screen_secs: u64,
+    pub focus_active: bool,
+    pub focus_remaining_secs: u32,
+    pub active_preset: Option<&'static str>,
+    pub auto_compacted: bool,
     pub dark: bool,
 }
 
@@ -199,7 +232,12 @@ fn pt(x: f32, y: f32) -> D2D_POINT_2F {
 
 fn rrect(l: f32, t: f32, r: f32, b: f32, rad: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+        rect: D2D_RECT_F {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        },
         radiusX: rad,
         radiusY: rad,
     }
@@ -210,7 +248,8 @@ fn has_family(col: &IDWriteFontCollection, name: &str) -> bool {
     let mut idx = 0u32;
     let mut exists = BOOL(0);
     unsafe {
-        col.FindFamilyName(PCWSTR(fam.as_ptr()), &mut idx, &mut exists).is_ok()
+        col.FindFamilyName(PCWSTR(fam.as_ptr()), &mut idx, &mut exists)
+            .is_ok()
             && exists.as_bool()
     }
 }
@@ -328,7 +367,10 @@ impl PillRenderer {
                 }
             }
         }
-        (fonts::UI_FONT_FAMILY.to_string(), self.bundled_fonts.as_ref())
+        (
+            fonts::UI_FONT_FAMILY.to_string(),
+            self.bundled_fonts.as_ref(),
+        )
     }
 
     fn make_format(
@@ -372,25 +414,85 @@ impl PillRenderer {
         let (val_fam, val_col) = self.resolve_collection(metrics.value_family);
 
         self.fmts = Some(FontFormats {
-            val: self.make_format(&val_fam, val_col, metrics.val_pt, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?,
-            chip_val: self.make_format(&val_fam, val_col, metrics.val_pt, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
-            unit: self.make_format(&lbl_fam, lbl_col, metrics.unit_pt, DWRITE_FONT_WEIGHT_MEDIUM, false)?,
-            tag: self.make_format(&lbl_fam, lbl_col, metrics.label_pt, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
-            temp: self.make_format(&lbl_fam, lbl_col, metrics.label_pt, DWRITE_FONT_WEIGHT_MEDIUM, true)?,
-            inline_val: self.make_format(&val_fam, val_col, metrics.inline_val_pt, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
-            inline_tag: self.make_format(&lbl_fam, lbl_col, metrics.inline_label_pt, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
-            inline_unit: self.make_format(&lbl_fam, lbl_col, metrics.inline_unit_pt, DWRITE_FONT_WEIGHT_MEDIUM, false)?,
+            val: self.make_format(
+                &val_fam,
+                val_col,
+                metrics.val_pt,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                true,
+            )?,
+            chip_val: self.make_format(
+                &val_fam,
+                val_col,
+                metrics.val_pt,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                false,
+            )?,
+            unit: self.make_format(
+                &lbl_fam,
+                lbl_col,
+                metrics.unit_pt,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                false,
+            )?,
+            tag: self.make_format(
+                &lbl_fam,
+                lbl_col,
+                metrics.label_pt,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                false,
+            )?,
+            temp: self.make_format(
+                &lbl_fam,
+                lbl_col,
+                metrics.label_pt,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                true,
+            )?,
+            inline_val: self.make_format(
+                &val_fam,
+                val_col,
+                metrics.inline_val_pt,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                false,
+            )?,
+            inline_tag: self.make_format(
+                &lbl_fam,
+                lbl_col,
+                metrics.inline_label_pt,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                false,
+            )?,
+            inline_unit: self.make_format(
+                &lbl_fam,
+                lbl_col,
+                metrics.inline_unit_pt,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                false,
+            )?,
         });
         self.cached_font = cfg.font.clone();
         self.cached_size = sz;
         Ok(())
     }
 
-    fn layout(&self, text: &str, fmt: &IDWriteTextFormat, w: f32, h: f32) -> Result<IDWriteTextLayout> {
+    fn layout(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        w: f32,
+        h: f32,
+    ) -> Result<IDWriteTextLayout> {
         unsafe {
             let s: Vec<u16> = text.encode_utf16().collect();
             let l = self.dw.CreateTextLayout(&s, fmt, w, h)?;
-            l.SetTypography(&self.tnum, DWRITE_TEXT_RANGE { startPosition: 0, length: s.len() as u32 })?;
+            l.SetTypography(
+                &self.tnum,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: s.len() as u32,
+                },
+            )?;
             Ok(l)
         }
     }
@@ -458,7 +560,14 @@ impl PillRenderer {
                 }
             };
             let old = SelectObject(dc, bmp);
-            self.surface = Some(Surface { dc, bmp, old, w, h, bits: bits as *mut u8 });
+            self.surface = Some(Surface {
+                dc,
+                bmp,
+                old,
+                w,
+                h,
+                bits: bits as *mut u8,
+            });
             Ok(dc)
         }
     }
@@ -496,7 +605,15 @@ impl PillRenderer {
         for _ in 0..2 {
             let rt = self.ensure_target()?;
             let res = unsafe {
-                if let Err(e) = rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }) {
+                if let Err(e) = rt.BindDC(
+                    dc,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    },
+                ) {
                     Err(e)
                 } else {
                     rt.SetDpi(96.0 * scene.scale, 96.0 * scene.scale);
@@ -519,12 +636,20 @@ impl PillRenderer {
     fn paint(&self, rt: &ID2D1DCRenderTarget, s: &PillScene, w: f32, h: f32) {
         let Some(fmts) = &self.fmts else { return };
         let m = PillMetrics::compute(s.cfg, s.chips, s.floating, Some(h));
-        let pal = omnimeter_core::pill_layout::palette_for_config(s.cfg, s.dark, s.hover, s.floating);
+        let pal =
+            omnimeter_core::pill_layout::palette_for_config(s.cfg, s.dark, s.hover, s.floating);
         let live = s.live_values();
 
         unsafe {
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) else { return };
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) else {
+                return;
+            };
 
             let capsule = rrect(
                 m.capsule_x,
@@ -545,18 +670,36 @@ impl PillRenderer {
                     let (spread, opacity) = appearance.shadow.style();
                     for layer in (1..=spread).rev() {
                         let d = f32::from(layer);
-                        brush.SetColor(&rgba([0; 3], opacity * (1.0 - d / (f32::from(spread) + 1.0)) / f32::from(spread) * 2.0));
-                        let shadow = rrect(m.capsule_x - d, m.capsule_y - d, w - m.capsule_x + d,
-                            m.capsule_y + m.capsule_h + d, m.corner_radius + d);
+                        brush.SetColor(&rgba(
+                            [0; 3],
+                            opacity * (1.0 - d / (f32::from(spread) + 1.0)) / f32::from(spread)
+                                * 2.0,
+                        ));
+                        let shadow = rrect(
+                            m.capsule_x - d,
+                            m.capsule_y - d,
+                            w - m.capsule_x + d,
+                            m.capsule_y + m.capsule_h + d,
+                            m.corner_radius + d,
+                        );
                         rt.FillRoundedRectangle(&shadow, &brush);
                     }
                 }
-                let opacity = if s.floating { f32::from(appearance.opacity) / 100.0 } else { 1.0 };
+                let opacity = if s.floating {
+                    f32::from(appearance.opacity) / 100.0
+                } else {
+                    1.0
+                };
                 brush.SetColor(&rgba(pal.bg, pal.bg_alpha * opacity));
                 rt.FillRoundedRectangle(&capsule, &brush);
                 if !s.floating || appearance.border {
                     brush.SetColor(&rgba(pal.border, pal.border_alpha));
-                    rt.DrawRoundedRectangle(&capsule, &brush, if s.floating { 1.0 } else { 0.85 }, None);
+                    rt.DrawRoundedRectangle(
+                        &capsule,
+                        &brush,
+                        if s.floating { 1.0 } else { 0.85 },
+                        None,
+                    );
                 }
                 if s.floating && pal.effective_dark && s.cfg.dither_fx && appearance.border {
                     let inner = rrect(
@@ -668,11 +811,17 @@ impl PillRenderer {
                 let inset = (m.corner_radius * 0.85).max(m.pad_h) + m.capsule_x - 1.0;
                 let bw = (w - inset * 2.0).max(12.0);
                 brush.SetColor(&rgba(pal.track, pal.track_alpha));
-                rt.FillRoundedRectangle(&rrect(inset, bar_y, inset + bw, bar_y + bar_h, 0.6), &brush);
+                rt.FillRoundedRectangle(
+                    &rrect(inset, bar_y, inset + bw, bar_y + bar_h, 0.6),
+                    &brush,
+                );
                 let fill_w = bw * frac.clamp(0.0, 1.0);
                 if fill_w > 1.5 {
                     brush.SetColor(&rgba(col, 0.88));
-                    rt.FillRoundedRectangle(&rrect(inset, bar_y, inset + fill_w, bar_y + bar_h, 0.6), &brush);
+                    rt.FillRoundedRectangle(
+                        &rrect(inset, bar_y, inset + fill_w, bar_y + bar_h, 0.6),
+                        &brush,
+                    );
                 }
             }
         }
@@ -692,11 +841,35 @@ impl PillRenderer {
         let stroke = self.round_stroke.as_ref();
         rt.DrawLine(pt(cx, cy - 2.6), pt(cx, cy + 2.6), brush, 1.25, stroke);
         if is_up {
-            rt.DrawLine(pt(cx - 2.2, cy - 0.3), pt(cx, cy - 2.6), brush, 1.25, stroke);
-            rt.DrawLine(pt(cx + 2.2, cy - 0.3), pt(cx, cy - 2.6), brush, 1.25, stroke);
+            rt.DrawLine(
+                pt(cx - 2.2, cy - 0.3),
+                pt(cx, cy - 2.6),
+                brush,
+                1.25,
+                stroke,
+            );
+            rt.DrawLine(
+                pt(cx + 2.2, cy - 0.3),
+                pt(cx, cy - 2.6),
+                brush,
+                1.25,
+                stroke,
+            );
         } else {
-            rt.DrawLine(pt(cx - 2.2, cy + 0.3), pt(cx, cy + 2.6), brush, 1.25, stroke);
-            rt.DrawLine(pt(cx + 2.2, cy + 0.3), pt(cx, cy + 2.6), brush, 1.25, stroke);
+            rt.DrawLine(
+                pt(cx - 2.2, cy + 0.3),
+                pt(cx, cy + 2.6),
+                brush,
+                1.25,
+                stroke,
+            );
+            rt.DrawLine(
+                pt(cx + 2.2, cy + 0.3),
+                pt(cx, cy + 2.6),
+                brush,
+                1.25,
+                stroke,
+            );
         }
     }
 
@@ -713,8 +886,18 @@ impl PillRenderer {
         top_y: f32,
         row_h: f32,
     ) {
-        let up_s = format::speed_with_base(s.up.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
-        let dn_s = format::speed_with_base(s.down.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
+        let up_s = format::speed_with_base(
+            s.up.speed,
+            s.cfg.unit,
+            s.cfg.decimals,
+            s.cfg.limits.decimal_gb,
+        );
+        let dn_s = format::speed_with_base(
+            s.down.speed,
+            s.cfg.unit,
+            s.cfg.decimals,
+            s.cfg.limits.decimal_gb,
+        );
         let rows = if s.cfg.upload_first {
             [(true, &up_s, s.up), (false, &dn_s, s.down)]
         } else {
@@ -723,7 +906,11 @@ impl PillRenderer {
 
         for (idx, (is_up, sp, st)) in rows.iter().enumerate() {
             let y = top_y + idx as f32 * row_h;
-            let arrow_col = if *is_up { pal.up_accent } else { pal.down_accent };
+            let arrow_col = if *is_up {
+                pal.up_accent
+            } else {
+                pal.down_accent
+            };
             let text_rgb = animated_speed_color(*st, s.cfg, pal);
             if s.cfg.show_arrows {
                 self.paint_arrow(rt, brush, slot.x + 3.5, y + row_h * 0.5, *is_up, arrow_col);
@@ -736,7 +923,10 @@ impl PillRenderer {
             if let Ok(l) = self.layout(sp.unit, &fmts.unit, slot.net_unit_w, row_h) {
                 brush.SetColor(&rgba(pal.muted, 0.88));
                 rt.DrawTextLayout(
-                    pt(vx + slot.net_val_w + pill_layout::STACKED_VAL_UNIT_GAP, y + 0.5),
+                    pt(
+                        vx + slot.net_val_w + pill_layout::STACKED_VAL_UNIT_GAP,
+                        y + 0.5,
+                    ),
                     &l,
                     brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -746,7 +936,16 @@ impl PillRenderer {
 
         if s.cfg.show_sparkline_in_taskbar {
             let sy = m.capsule_y + (m.capsule_h - m.spark_h) * 0.5;
-            self.paint_spark(rt, brush, s, slot.net_spark_x, sy, m.spark_h, m.spark_w, pal.down_accent);
+            self.paint_spark(
+                rt,
+                brush,
+                s,
+                slot.net_spark_x,
+                sy,
+                m.spark_h,
+                m.spark_w,
+                pal.down_accent,
+            );
         }
     }
 
@@ -763,8 +962,18 @@ impl PillRenderer {
         mid_y: f32,
         mid_h: f32,
     ) {
-        let up_s = format::speed_with_base(s.up.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
-        let dn_s = format::speed_with_base(s.down.speed, s.cfg.unit, s.cfg.decimals, s.cfg.limits.decimal_gb);
+        let up_s = format::speed_with_base(
+            s.up.speed,
+            s.cfg.unit,
+            s.cfg.decimals,
+            s.cfg.limits.decimal_gb,
+        );
+        let dn_s = format::speed_with_base(
+            s.down.speed,
+            s.cfg.unit,
+            s.cfg.decimals,
+            s.cfg.limits.decimal_gb,
+        );
         let pairs = if s.cfg.upload_first {
             [(true, &up_s, s.up), (false, &dn_s, s.down)]
         } else {
@@ -773,7 +982,11 @@ impl PillRenderer {
 
         let mut cx = slot.x;
         for (i, (is_up, sp, st)) in pairs.iter().enumerate() {
-            let arrow_col = if *is_up { pal.up_accent } else { pal.down_accent };
+            let arrow_col = if *is_up {
+                pal.up_accent
+            } else {
+                pal.down_accent
+            };
             let text_rgb = animated_speed_color(*st, s.cfg, pal);
             if s.cfg.show_arrows {
                 self.paint_arrow(rt, brush, cx + 3.5, mid_y + mid_h * 0.5, *is_up, arrow_col);
@@ -797,7 +1010,16 @@ impl PillRenderer {
 
         if s.cfg.show_sparkline_in_taskbar {
             let sy = m.capsule_y + (m.capsule_h - m.spark_h) * 0.5;
-            self.paint_spark(rt, brush, s, slot.net_spark_x, sy, m.spark_h, m.spark_w, pal.down_accent);
+            self.paint_spark(
+                rt,
+                brush,
+                s,
+                slot.net_spark_x,
+                sy,
+                m.spark_h,
+                m.spark_w,
+                pal.down_accent,
+            );
         }
     }
 
@@ -822,7 +1044,9 @@ impl PillRenderer {
             .collect();
         let curve = build_spark_curve(&samples, sx, sy0, spark_w, sh);
         if curve.idle {
-            if curve.start.x >= curve.end_x { return; }
+            if curve.start.x >= curve.end_x {
+                return;
+            }
             brush.SetColor(&rgba(line_col, 0.22));
             rt.DrawLine(
                 pt(curve.start.x, curve.baseline_y),
@@ -836,7 +1060,10 @@ impl PillRenderer {
 
         if let Ok(area_geo) = self.d2d.CreatePathGeometry() {
             if let Ok(sink) = area_geo.Open() {
-                sink.BeginFigure(pt(curve.start.x, curve.baseline_y), D2D1_FIGURE_BEGIN_FILLED);
+                sink.BeginFigure(
+                    pt(curve.start.x, curve.baseline_y),
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
                 sink.AddLine(pt(curve.start.x, curve.start.y));
                 for seg in &curve.segments {
                     sink.AddBezier(&D2D1_BEZIER_SEGMENT {
@@ -849,12 +1076,20 @@ impl PillRenderer {
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 if sink.Close().is_ok() {
                     let stops = [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(line_col, 0.28) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(line_col, 0.02) },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba(line_col, 0.28),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba(line_col, 0.02),
+                        },
                     ];
-                    if let Ok(stop_col) =
-                        rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                    {
+                    if let Ok(stop_col) = rt.CreateGradientStopCollection(
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) {
                         if let Ok(grad) = rt.CreateLinearGradientBrush(
                             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                                 startPoint: pt(sx, sy0),
@@ -930,7 +1165,12 @@ impl PillRenderer {
                 tag_actual_w = tm.widthIncludingTrailingWhitespace;
             }
             brush.SetColor(&rgba(pal.muted, 0.88));
-            rt.DrawTextLayout(pt(x + dot_w, y + 0.5), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            rt.DrawTextLayout(
+                pt(x + dot_w, y + 0.5),
+                &l,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
         }
         let val_x = x + dot_w + tag_actual_w + 3.5;
         let val_w = (x + cw - val_x).max(12.0);
@@ -998,6 +1238,10 @@ impl PillRenderer {
         }
     }
 
+    fn osd_has_ft_graph(s: &OsdScene) -> bool {
+        s.cfg.osd_show_frametime_graph && s.cfg.osd_show_fps && !s.frametimes.is_empty()
+    }
+
     fn osd_segments(s: &OsdScene) -> Vec<(&'static str, String, [u8; 3])> {
         let mut segs: Vec<(&'static str, String, [u8; 3])> = Vec::new();
         if s.cfg.osd_show_fps && s.fps.is_finite() && s.fps > 0.0 {
@@ -1008,11 +1252,13 @@ impl PillRenderer {
             } else {
                 [255, 108, 108]
             };
-            let ft = if s.frametime_ms.is_finite() && s.frametime_ms > 0.0 {
-                format!("{:.0} · {:.1}ms", s.fps, s.frametime_ms)
-            } else {
-                format!("{:.0}", s.fps)
-            };
+            let mut ft = format!("{:.0}", s.fps);
+            if s.fps_1pct_low.is_finite() && s.fps_1pct_low > 0.0 {
+                ft.push_str(&format!(" · 1% {:.0}", s.fps_1pct_low));
+            }
+            if s.frametime_ms.is_finite() && s.frametime_ms > 0.0 {
+                ft.push_str(&format!(" · {:.1}ms", s.frametime_ms));
+            }
             segs.push(("Present/s", ft, fps_col));
         }
         for chip in &s.cfg.osd_chips {
@@ -1042,25 +1288,64 @@ impl PillRenderer {
                     segs.push(("GPU", val, [202, 166, 255]));
                 }
                 MetricChip::Ram => {
-                    let g = if s.cfg.limits.decimal_gb { 1_000_000_000.0 } else { 1_073_741_824.0 };
-                    let u = if s.ram_total_bytes > 0 { s.ram_used_bytes as f64 / g } else { 0.0 };
-                    segs.push(("RAM", format!("{u:.1}{}", if s.cfg.limits.decimal_gb { "G" } else { "Gi" }), [122, 188, 255]));
+                    let g = if s.cfg.limits.decimal_gb {
+                        1_000_000_000.0
+                    } else {
+                        1_073_741_824.0
+                    };
+                    let u = if s.ram_total_bytes > 0 {
+                        s.ram_used_bytes as f64 / g
+                    } else {
+                        0.0
+                    };
+                    segs.push((
+                        "RAM",
+                        format!("{u:.1}{}", if s.cfg.limits.decimal_gb { "G" } else { "Gi" }),
+                        [122, 188, 255],
+                    ));
                 }
                 MetricChip::Net => {
-                    let sp = format::speed_with_base(s.down_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
-                    let up = format::speed_with_base(s.up_bps, s.cfg.unit, format::Decimals::One, s.cfg.limits.decimal_gb);
-                    segs.push(("NET", format!("↓{}{} ↑{}{}", sp.value, sp.unit, up.value, up.unit), [118, 224, 174]));
+                    let sp = format::speed_with_base(
+                        s.down_bps,
+                        s.cfg.unit,
+                        format::Decimals::One,
+                        s.cfg.limits.decimal_gb,
+                    );
+                    let up = format::speed_with_base(
+                        s.up_bps,
+                        s.cfg.unit,
+                        format::Decimals::One,
+                        s.cfg.limits.decimal_gb,
+                    );
+                    segs.push((
+                        "NET",
+                        format!("↓{}{} ↑{}{}", sp.value, sp.unit, up.value, up.unit),
+                        [118, 224, 174],
+                    ));
                 }
                 MetricChip::Ping => {
-                    let val = if s.ping_ms.is_finite() { format!("{:.0}ms", s.ping_ms) } else { "—".into() };
+                    let val = if s.ping_ms.is_finite() {
+                        format!("{:.0}ms", s.ping_ms)
+                    } else {
+                        "—".into()
+                    };
                     segs.push(("PING", val, [245, 194, 102]));
                 }
                 MetricChip::Disk => {
-                    let sp = format::speed_with_base(s.disk_bps as f64, format::UnitMode::Bytes, format::Decimals::One, s.cfg.limits.decimal_gb);
+                    let sp = format::speed_with_base(
+                        s.disk_bps as f64,
+                        format::UnitMode::Bytes,
+                        format::Decimals::One,
+                        s.cfg.limits.decimal_gb,
+                    );
                     segs.push(("DSK", format!("{}{}", sp.value, sp.unit), [122, 188, 255]));
                 }
                 MetricChip::Battery => {
-                    let val = if s.battery_pct.is_finite() { format!("{:.0}%", s.battery_pct) } else { "—".into() };
+                    let val = if s.battery_pct.is_finite() {
+                        format!("{:.0}%", s.battery_pct)
+                    } else {
+                        "—".into()
+                    };
                     segs.push(("BAT", val, [118, 224, 174]));
                 }
                 MetricChip::Focus => {
@@ -1073,10 +1358,27 @@ impl PillRenderer {
                 }
             }
         }
+        if s.cfg.osd_show_bottleneck {
+            if let Some(kind) =
+                bottleneck_badge(s.cpu_pct, s.gpu_pct, s.vram_used_bytes, s.vram_total_bytes)
+            {
+                let col = match kind {
+                    BottleneckKind::Balanced => [118, 224, 174],
+                    BottleneckKind::GpuBound => [202, 166, 255],
+                    BottleneckKind::CpuBound => [122, 188, 255],
+                    BottleneckKind::VramHigh => [255, 118, 118],
+                };
+                segs.push(("LIMIT", kind.label().to_string(), col));
+            }
+        }
         segs
     }
 
-    fn measure_osd_segments(&self, segs: &[(&'static str, String, [u8; 3])]) -> (Vec<f32>, f32) {
+    fn measure_osd_segments(
+        &self,
+        segs: &[(&'static str, String, [u8; 3])],
+        has_ft_graph: bool,
+    ) -> (Vec<f32>, f32, f32) {
         let mut widths = Vec::with_capacity(segs.len());
         let measure_text = |text: &str, fmt: &IDWriteTextFormat, max_w: f32| -> Option<f32> {
             let l = self.layout(text, fmt, max_w, 24.0).ok()?;
@@ -1095,15 +1397,112 @@ impl PillRenderer {
             widths.push(cw);
         }
         let gap = 10.0f32;
-        let total = 22.0 + widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
-        (widths, total.clamp(150.0, 1080.0))
+        let spark_w = if has_ft_graph { 56.0 } else { 0.0 };
+        let spark_extra = if has_ft_graph { spark_w + gap } else { 0.0 };
+        let total = 22.0
+            + widths.iter().sum::<f32>()
+            + gap * widths.len().saturating_sub(1) as f32
+            + spark_extra;
+        (widths, spark_w, total.clamp(150.0, 1220.0))
     }
 
-    /// Renders the Gaming HUD / Performance OSD v2 overlay with optional live FPS & custom opacity.
+    unsafe fn paint_osd_frametime_spark(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        frametimes: &[f32],
+        p99_ms: f32,
+        area: D2D_RECT_F,
+        alpha: f32,
+    ) {
+        let D2D_RECT_F {
+            left: x,
+            top: y,
+            right,
+            bottom,
+        } = area;
+        let w = right - x;
+        let h = bottom - y;
+        if frametimes.is_empty() || w < 12.0 || h < 8.0 {
+            return;
+        }
+        brush.SetColor(&rgba([255, 255, 255], 0.06 * alpha));
+        rt.FillRoundedRectangle(&rrect(x, y, x + w, y + h, 3.0), brush);
+
+        let valid: Vec<f32> = frametimes
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let p99_floor = if p99_ms.is_finite() && p99_ms > 0.0 {
+            p99_ms
+        } else {
+            0.0
+        };
+        let max_ms = valid
+            .iter()
+            .copied()
+            .fold(20.0f32, f32::max)
+            .max(p99_floor)
+            .clamp(16.7, 100.0);
+        let min_ms = 2.0f32;
+        let last_ms = *valid.last().unwrap_or(&8.3);
+        let col = if last_ms <= 16.7 {
+            [96, 224, 148]
+        } else if last_ms <= 33.4 {
+            [245, 184, 72]
+        } else {
+            [255, 108, 108]
+        };
+
+        let pad = 2.0;
+        let inner_w = (w - pad * 2.0).max(4.0);
+        let inner_h = (h - pad * 2.0).max(4.0);
+        let count = valid.len();
+        if count == 1 {
+            let py =
+                y + h - pad - ((valid[0] - min_ms) / (max_ms - min_ms)).clamp(0.05, 1.0) * inner_h;
+            brush.SetColor(&rgba(col, 0.92 * alpha));
+            rt.DrawLine(
+                pt(x + pad, py),
+                pt(x + w - pad, py),
+                brush,
+                1.35,
+                self.round_stroke.as_ref(),
+            );
+            return;
+        }
+        if let Ok(geo) = self.d2d.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                for (i, &ms) in valid.iter().enumerate() {
+                    let t = i as f32 / (count - 1) as f32;
+                    let norm = ((ms - min_ms) / (max_ms - min_ms)).clamp(0.04, 1.0);
+                    let px = x + pad + t * inner_w;
+                    let py = y + h - pad - norm * inner_h;
+                    if i == 0 {
+                        sink.BeginFigure(pt(px, py), D2D1_FIGURE_BEGIN_HOLLOW);
+                    } else {
+                        sink.AddLine(pt(px, py));
+                    }
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                if sink.Close().is_ok() {
+                    brush.SetColor(&rgba(col, 0.95 * alpha));
+                    rt.DrawGeometry(&geo, brush, 1.35, self.round_stroke.as_ref());
+                }
+            }
+        }
+    }
+
+    /// Renders the Gaming HUD / Performance OSD v2 overlay with optional live FPS, 1% lows, frametime sparkline & bottleneck tag.
     pub fn draw_osd(&mut self, s: &OsdScene, scale: f32) -> Result<(HDC, i32, i32)> {
         self.ensure_fonts(s.cfg)?;
+        let has_ft_graph = Self::osd_has_ft_graph(s);
         let segs = Self::osd_segments(s);
-        let (seg_ws, measured_dip_w) = self.measure_osd_segments(&segs);
+        let (seg_ws, spark_raw_w, measured_dip_w) = self.measure_osd_segments(&segs, has_ft_graph);
         let w = (measured_dip_w * scale).ceil() as i32;
         let h = (30.0 * scale).ceil() as i32;
         let dc = self.ensure_surface(w, h)?;
@@ -1121,12 +1520,25 @@ impl PillRenderer {
                 return Ok((dc, w, h));
             };
             let res = unsafe {
-                if let Err(e) = rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }) {
+                if let Err(e) = rt.BindDC(
+                    dc,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    },
+                ) {
                     Err(e)
                 } else {
                     rt.SetDpi(96.0 * scale, 96.0 * scale);
                     rt.BeginDraw();
-                    rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                    rt.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
                     if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) {
                         let card = rrect(1.0, 1.0, dip_w - 1.0, dip_h - 1.0, 8.0);
                         brush.SetColor(&rgba([14, 16, 22], alpha * 0.92));
@@ -1135,15 +1547,305 @@ impl PillRenderer {
                         rt.DrawRoundedRectangle(&card, &brush, 0.9, None);
 
                         let gap = 10.0f32;
-                        let avail = (dip_w - 22.0 - gap * segs.len().saturating_sub(1) as f32).max(60.0);
-                        let sum_w: f32 = seg_ws.iter().sum::<f32>().max(1.0);
+                        let extra_slots = usize::from(has_ft_graph);
+                        let total_gaps =
+                            gap * segs.len().saturating_add(extra_slots).saturating_sub(1) as f32;
+                        let avail = (dip_w - 22.0 - total_gaps).max(60.0);
+                        let sum_w: f32 = (seg_ws.iter().sum::<f32>() + spark_raw_w).max(1.0);
                         let fit_scale = if sum_w > avail { avail / sum_w } else { 1.0 };
                         let mut x = 11.0;
-                        for ((tag, val, col), cw_raw) in segs.iter().zip(seg_ws.iter()) {
+                        let mut spark_drawn = false;
+                        for (idx, ((tag, val, col), cw_raw)) in
+                            segs.iter().zip(seg_ws.iter()).enumerate()
+                        {
                             let cw = (cw_raw * fit_scale).max(40.0);
-                            self.paint_inline_tag(&rt, &brush, fmts, x, 4.0, cw, dip_h - 8.0, tag, val, &pal, *col, None);
+                            self.paint_inline_tag(
+                                &rt,
+                                &brush,
+                                fmts,
+                                x,
+                                4.0,
+                                cw,
+                                dip_h - 8.0,
+                                tag,
+                                val,
+                                &pal,
+                                *col,
+                                None,
+                            );
                             x += cw + gap;
+                            if idx == 0 && has_ft_graph && !spark_drawn {
+                                let sw = (spark_raw_w * fit_scale).max(28.0);
+                                let area = D2D_RECT_F {
+                                    left: x,
+                                    top: 7.0,
+                                    right: x + sw,
+                                    bottom: dip_h - 7.0,
+                                };
+                                self.paint_osd_frametime_spark(
+                                    &rt,
+                                    &brush,
+                                    s.frametimes,
+                                    s.frametime_p99_ms,
+                                    area,
+                                    alpha,
+                                );
+                                x += sw + gap;
+                                spark_drawn = true;
+                            }
                         }
+                        if has_ft_graph && !spark_drawn {
+                            let sw = (spark_raw_w * fit_scale).max(28.0);
+                            let area = D2D_RECT_F {
+                                left: x,
+                                top: 7.0,
+                                right: x + sw,
+                                bottom: dip_h - 7.0,
+                            };
+                            self.paint_osd_frametime_spark(
+                                &rt,
+                                &brush,
+                                s.frametimes,
+                                s.frametime_p99_ms,
+                                area,
+                                alpha,
+                            );
+                        }
+                    }
+                    rt.EndDraw(None, None)
+                }
+            };
+            match res {
+                Ok(()) => return Ok((dc, w, h)),
+                Err(e) => {
+                    self.rt = None;
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| windows::core::Error::from(E_FAIL)))
+    }
+
+    /// Renders the Hover-to-Expand rich Direct2D flyout card above the taskbar or beside floating pills.
+    pub fn draw_hover_flyout(
+        &mut self,
+        s: &HoverFlyoutScene,
+        scale: f32,
+    ) -> Result<(HDC, i32, i32)> {
+        self.ensure_fonts(s.cfg)?;
+        let dip_w = 324.0f32;
+        let dip_h = 118.0f32;
+        let w = (dip_w * scale).ceil() as i32;
+        let h = (dip_h * scale).ceil() as i32;
+        let dc = self.ensure_surface(w, h)?;
+        if self.fmts.is_none() {
+            return Ok((dc, w, h));
+        }
+        let pal = palette_for_config(s.cfg, s.dark, 0.0, true);
+        let ellipsis = |txt: &str, max_chars: usize| -> String {
+            if txt.chars().count() <= max_chars {
+                txt.to_string()
+            } else {
+                let mut out: String = txt.chars().take(max_chars.saturating_sub(1)).collect();
+                out.push('…');
+                out
+            }
+        };
+
+        let header_left = if s.app_name.is_empty() {
+            "Idle Desktop".to_string()
+        } else if !s.context.is_empty() {
+            ellipsis(&format!("{} — {}", s.app_name, s.context), 32)
+        } else {
+            ellipsis(s.app_name, 32)
+        };
+        let mut badge_parts: Vec<&str> = Vec::new();
+        if let Some(p) = s.active_preset {
+            badge_parts.push(p);
+        } else if !s.category.is_empty() {
+            badge_parts.push(s.category);
+        }
+        if s.auto_compacted {
+            badge_parts.push("Compact");
+        }
+        let header_right = badge_parts.join(" · ");
+
+        let top_line = if !s.top_app_name.is_empty() {
+            let dn =
+                format::speed_short_with_base(s.top_down_bps, s.cfg.unit, s.cfg.limits.decimal_gb);
+            let up =
+                format::speed_short_with_base(s.top_up_bps, s.cfg.unit, s.cfg.limits.decimal_gb);
+            let app_lbl = ellipsis(s.top_app_name, 14);
+            format!("{app_lbl} · ↓{dn} ↑{up} · {:.0}%", s.top_cpu_pct.max(0.0))
+        } else {
+            "Quiet · no active process burst".into()
+        };
+
+        let g_div = if s.cfg.limits.decimal_gb {
+            1_000_000_000.0
+        } else {
+            1_073_741_824.0
+        };
+        let g_unit = if s.cfg.limits.decimal_gb { "G" } else { "Gi" };
+        let cpu_s = if s.cpu_pct.is_finite() {
+            if s.cpu_temp_c.is_finite() && s.cpu_temp_c > 0.0 {
+                format!("{:.0}%/{:.0}°", s.cpu_pct.max(0.0), s.cpu_temp_c)
+            } else {
+                format!("{:.0}%", s.cpu_pct.max(0.0))
+            }
+        } else {
+            "—".into()
+        };
+        let gpu_s = if s.gpu_pct.is_finite() {
+            if s.gpu_temp_c.is_finite() && s.gpu_temp_c > 0.0 {
+                format!("{:.0}%/{:.0}°", s.gpu_pct.max(0.0), s.gpu_temp_c)
+            } else {
+                format!("{:.0}%", s.gpu_pct.max(0.0))
+            }
+        } else {
+            "—".into()
+        };
+        let ram_s = if s.ram_total_bytes > 0 {
+            format!(
+                "{:.1}/{:.0}{}",
+                s.ram_used_bytes as f64 / g_div,
+                s.ram_total_bytes as f64 / g_div,
+                g_unit
+            )
+        } else {
+            "—".into()
+        };
+        let sys_line = format!("CPU {cpu_s} · GPU {gpu_s} · RAM {ram_s}");
+
+        let ping_s = if s.ping_ms.is_finite() {
+            if s.dns_rtt_ms.is_finite() && s.dns_rtt_ms > 0.0 {
+                format!("{:.0}ms (DNS {:.0}ms)", s.ping_ms, s.dns_rtt_ms)
+            } else {
+                format!("{:.0}ms", s.ping_ms)
+            }
+        } else {
+            "Offline".into()
+        };
+        let pwr_s = if s.has_battery && s.battery_pct.is_finite() {
+            if !s.ac_online && s.battery_watts.is_finite() && s.battery_watts < -0.5 {
+                format!("Bat {:.0}% ({:.1}W)", s.battery_pct, -s.battery_watts)
+            } else {
+                format!("Bat {:.0}% AC", s.battery_pct)
+            }
+        } else {
+            "AC Power".into()
+        };
+        let foc_s = if s.focus_active {
+            format!("Focus {}", format::countdown_secs(s.focus_remaining_secs))
+        } else {
+            format!("Screen {}", format::duration_compact(s.screen_secs))
+        };
+        let link_line = format!("{ping_s} · {pwr_s} · {foc_s}");
+
+        let mut last_err = None;
+        for _ in 0..2 {
+            let rt = self.ensure_target()?;
+            let Some(fmts) = self.fmts.as_ref() else {
+                return Ok((dc, w, h));
+            };
+            let res = unsafe {
+                if let Err(e) = rt.BindDC(
+                    dc,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    },
+                ) {
+                    Err(e)
+                } else {
+                    rt.SetDpi(96.0 * scale, 96.0 * scale);
+                    rt.BeginDraw();
+                    rt.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    if let Ok(brush) = rt.CreateSolidColorBrush(&rgba(pal.ink, 1.0), None) {
+                        let card = rrect(2.0, 2.0, dip_w - 2.0, dip_h - 2.0, 10.0);
+                        brush.SetColor(&rgba(pal.bg, 0.96));
+                        rt.FillRoundedRectangle(&card, &brush);
+                        brush.SetColor(&rgba(pal.border, pal.border_alpha.max(0.24)));
+                        rt.DrawRoundedRectangle(&card, &brush, 1.0, None);
+                        if pal.effective_dark {
+                            brush.SetColor(&rgba([255, 255, 255], 0.04));
+                            rt.DrawRoundedRectangle(
+                                &rrect(3.0, 3.0, dip_w - 3.0, dip_h - 3.0, 9.0),
+                                &brush,
+                                0.75,
+                                None,
+                            );
+                        }
+
+                        // Header dot + Active app/context + right preset badge
+                        brush.SetColor(&rgba(pal.down_accent, 0.95));
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: pt(16.0, 21.0),
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            },
+                            &brush,
+                        );
+                        if let Ok(l) = self.layout(&header_left, &fmts.inline_val, 206.0, 18.0) {
+                            brush.SetColor(&rgba(pal.ink, 0.98));
+                            rt.DrawTextLayout(
+                                pt(24.0, 12.0),
+                                &l,
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                        }
+                        if !header_right.is_empty() {
+                            if let Ok(l) = self.layout(&header_right, &fmts.temp, 86.0, 18.0) {
+                                brush.SetColor(&rgba(pal.up_accent, 0.95));
+                                rt.DrawTextLayout(
+                                    pt(dip_w - 98.0, 12.0),
+                                    &l,
+                                    &brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                );
+                            }
+                        }
+
+                        brush.SetColor(&rgba(pal.divider, pal.divider_alpha.max(0.2)));
+                        rt.DrawLine(pt(12.0, 34.0), pt(dip_w - 12.0, 34.0), &brush, 0.85, None);
+
+                        let paint_row = |y: f32, tag: &str, text: &str, col: [u8; 3]| {
+                            if let Ok(tl) = self.layout(tag, &fmts.inline_tag, 38.0, 18.0) {
+                                brush.SetColor(&rgba(pal.muted, 0.90));
+                                rt.DrawTextLayout(
+                                    pt(13.0, y),
+                                    &tl,
+                                    &brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                );
+                            }
+                            if let Ok(vl) = self.layout(
+                                &ellipsis(text, 44),
+                                &fmts.inline_val,
+                                dip_w - 64.0,
+                                18.0,
+                            ) {
+                                brush.SetColor(&rgba(col, 0.95));
+                                rt.DrawTextLayout(
+                                    pt(52.0, y),
+                                    &vl,
+                                    &brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                );
+                            }
+                        };
+                        paint_row(40.0, "TOP", &top_line, pal.ink);
+                        paint_row(64.0, "SYS", &sys_line, pal.ink);
+                        paint_row(88.0, "LINK", &link_line, pal.muted);
                     }
                     rt.EndDraw(None, None)
                 }
@@ -1175,7 +1877,7 @@ impl Drop for PillRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omnimeter_core::config::{FONT_CHOICES, MeterLayout};
+    use omnimeter_core::config::{MeterLayout, FONT_CHOICES};
 
     #[test]
     fn bundled_fonts_and_render_smoke() {
@@ -1183,7 +1885,8 @@ mod tests {
         assert!(
             r.bundled_fonts
                 .as_ref()
-                .is_some_and(|c| has_family(c, fonts::UI_FONT_FAMILY) && has_family(c, fonts::MONO_FONT_FAMILY)),
+                .is_some_and(|c| has_family(c, fonts::UI_FONT_FAMILY)
+                    && has_family(c, fonts::MONO_FONT_FAMILY)),
             "Inter and JetBrains Mono must register in DirectWrite memory collection"
         );
 
@@ -1208,13 +1911,21 @@ mod tests {
                     ],
                     ..Default::default()
                 };
-                let (w, h) = r.measure(&cfg, &cfg.chips, true, 1.25, None).expect("measure");
+                let (w, h) = r
+                    .measure(&cfg, &cfg.chips, true, 1.25, None)
+                    .expect("measure");
                 assert!(w > 80 && h > 24);
                 let scene = PillScene {
                     cfg: &cfg,
                     chips: &cfg.chips,
-                    down: RowState { speed: 1_450_000.0, ..Default::default() },
-                    up: RowState { speed: 92_000.0, ..Default::default() },
+                    down: RowState {
+                        speed: 1_450_000.0,
+                        ..Default::default()
+                    },
+                    up: RowState {
+                        speed: 92_000.0,
+                        ..Default::default()
+                    },
                     ping_ms: 16.0,
                     cpu_pct: 14.0,
                     cpu_temp_c: 52.0,
@@ -1244,7 +1955,10 @@ mod tests {
                 r.draw(&scene, w, h).expect("draw pill");
                 let surface = r.surface.as_ref().expect("dib surface");
                 let px = unsafe { std::slice::from_raw_parts(surface.bits, (w * h * 4) as usize) };
-                assert!(px.iter().skip(3).step_by(4).any(|&a| a > 200), "expected opaque rendered pixels");
+                assert!(
+                    px.iter().skip(3).step_by(4).any(|&a| a > 200),
+                    "expected opaque rendered pixels"
+                );
             }
         }
     }
@@ -1268,7 +1982,9 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let (w, h) = r.measure(&cfg, &cfg.chips, true, 1.0, None).expect("measure");
+            let (w, h) = r
+                .measure(&cfg, &cfg.chips, true, 1.0, None)
+                .expect("measure");
             let m = PillMetrics::compute(&cfg, &cfg.chips, true, None);
             let fmts = r.fmts.as_ref().expect("fonts");
 
@@ -1295,7 +2011,9 @@ mod tests {
                 "inline RAM overflowed in {font_choice}"
             );
             assert!(
-                6.5 + measure_w("RTT", &fmts.inline_tag) + 3.5 + measure_w("120ms", &fmts.inline_val)
+                6.5 + measure_w("RTT", &fmts.inline_tag)
+                    + 3.5
+                    + measure_w("120ms", &fmts.inline_val)
                     <= m.chips[1].width + 0.5,
                 "inline Ping overflowed in {font_choice}"
             );
@@ -1308,8 +2026,14 @@ mod tests {
             let scene = PillScene {
                 cfg: &cfg,
                 chips: &cfg.chips,
-                down: RowState { speed: 12_500_000.0, ..Default::default() },
-                up: RowState { speed: 1_250_000.0, ..Default::default() },
+                down: RowState {
+                    speed: 12_500_000.0,
+                    ..Default::default()
+                },
+                up: RowState {
+                    speed: 1_250_000.0,
+                    ..Default::default()
+                },
                 ping_ms: 120.0,
                 cpu_pct: 99.0,
                 cpu_temp_c: 70.0,
@@ -1361,11 +2085,16 @@ mod tests {
             cfg: &cfg,
             fps: 120.0,
             frametime_ms: 8.3,
+            fps_1pct_low: 98.0,
+            frametime_p99_ms: 10.2,
+            frametimes: &[8.1, 8.3, 9.5, 8.4, 11.2, 8.2],
             cpu_pct: 48.0,
             cpu_temp_c: 64.0,
             gpu_pct: 82.0,
             gpu_temp_c: 71.0,
             gpu_power_w: 185.0,
+            vram_used_bytes: 4_200_000_000,
+            vram_total_bytes: 8_589_934_592,
             ram_used_bytes: 18_200_000_000,
             ram_total_bytes: 34_359_738_368,
             disk_bps: 42_500_000.0,
@@ -1378,7 +2107,51 @@ mod tests {
             focus_remaining_secs: 0,
             dark: true,
         };
+        let segs = PillRenderer::osd_segments(&scene);
+        assert!(segs[0].1.contains("1% 98"));
+        assert!(segs
+            .iter()
+            .any(|(tag, val, _)| *tag == "LIMIT" && val == "Balanced"));
         let (_, w, h) = r.draw_osd(&scene, 1.25).expect("draw_osd");
-        assert!(w > 600 && h >= 36, "OSD width {w}x{h} should expand cleanly for all chips");
+        assert!(
+            w > 600 && h >= 36,
+            "OSD width {w}x{h} should expand cleanly for all chips"
+        );
+    }
+
+    #[test]
+    fn hover_flyout_card_draws_cleanly() {
+        let mut r = PillRenderer::new().expect("create PillRenderer");
+        let cfg = Config::default();
+        let fly = HoverFlyoutScene {
+            cfg: &cfg,
+            app_name: "Brave",
+            context: "GitHub — OmniMeter",
+            category: "Work & Dev",
+            top_app_name: "brave.exe",
+            top_down_bps: 14_200_000.0,
+            top_up_bps: 820_000.0,
+            top_cpu_pct: 12.5,
+            cpu_pct: 28.0,
+            cpu_temp_c: 58.0,
+            gpu_pct: 19.0,
+            gpu_temp_c: 49.0,
+            ram_used_bytes: 12_400_000_000,
+            ram_total_bytes: 34_359_738_368,
+            ping_ms: 14.0,
+            dns_rtt_ms: 8.0,
+            has_battery: true,
+            battery_pct: 82.0,
+            battery_watts: -11.5,
+            ac_online: false,
+            screen_secs: 5400,
+            focus_active: false,
+            focus_remaining_secs: 0,
+            active_preset: Some("Dev Workstation"),
+            auto_compacted: true,
+            dark: true,
+        };
+        let (_, w, h) = r.draw_hover_flyout(&fly, 1.0).expect("draw_hover_flyout");
+        assert!(w >= 300 && h >= 110);
     }
 }

@@ -128,7 +128,10 @@ impl SmoothScroll {
                     return;
                 }
                 let now = Instant::now();
-                let dt = now.duration_since(s.last_frame).as_secs_f32().clamp(0.001, 0.05);
+                let dt = now
+                    .duration_since(s.last_frame)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.05);
                 s.last_frame = now;
 
                 let cur = s.handle.offset();

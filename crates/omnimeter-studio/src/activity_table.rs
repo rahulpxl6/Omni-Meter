@@ -170,19 +170,37 @@ impl ActivityTable {
             }
             (ActivityTabMode::ByApp, "down") => {
                 for g in &self.groups {
-                    let s = format::speed_with_base(g.down_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        g.down_bps.max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     max_w = max_w.max(Self::est_text_px(&s, 8.2));
                 }
             }
             (ActivityTabMode::ByApp, "up") => {
                 for g in &self.groups {
-                    let s = format::speed_with_base(g.up_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        g.up_bps.max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     max_w = max_w.max(Self::est_text_px(&s, 8.2));
                 }
             }
             (ActivityTabMode::ByApp, "disk") => {
                 for g in &self.groups {
-                    let s = format::speed_with_base(g.disk_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        g.disk_bps.max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     max_w = max_w.max(Self::est_text_px(&s, 8.2));
                 }
             }
@@ -209,7 +227,10 @@ impl ActivityTable {
             }
             (ActivityTabMode::ByApp, "ram") => {
                 for g in &self.groups {
-                    max_w = max_w.max(Self::est_text_px(&format::bytes_with_unit(g.total_ram, self.decimal_gb), 8.2));
+                    max_w = max_w.max(Self::est_text_px(
+                        &format::bytes_with_unit(g.total_ram, self.decimal_gb),
+                        8.2,
+                    ));
                 }
             }
             (ActivityTabMode::ByApp, "pid") => {
@@ -230,25 +251,46 @@ impl ActivityTable {
             }
             (_, "down") => {
                 for p in &self.procs {
-                    let s = format::speed_with_base(p.down_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        p.down_bps.max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     max_w = max_w.max(Self::est_text_px(&s, 8.2));
                 }
             }
             (_, "up") => {
                 for p in &self.procs {
-                    let s = format::speed_with_base(p.up_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        p.up_bps.max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     max_w = max_w.max(Self::est_text_px(&s, 8.2));
                 }
             }
             (_, "disk") => {
                 for p in &self.procs {
-                    let s = format::speed_with_base((p.disk_read_bps + p.disk_write_bps).max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        (p.disk_read_bps + p.disk_write_bps).max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     max_w = max_w.max(Self::est_text_px(&s, 8.2));
                 }
             }
             (_, "ram") => {
                 for p in &self.procs {
-                    max_w = max_w.max(Self::est_text_px(&format::bytes_with_unit(p.ram_bytes, self.decimal_gb), 8.2));
+                    max_w = max_w.max(Self::est_text_px(
+                        &format::bytes_with_unit(p.ram_bytes, self.decimal_gb),
+                        8.2,
+                    ));
                 }
             }
             (_, "pid") => {
@@ -261,7 +303,9 @@ impl ActivityTable {
         Some(max_w.ceil())
     }
 
-    pub(crate) fn specs_for_mode(mode: ActivityTabMode) -> Vec<(&'static str, &'static str, f32, f32)> {
+    pub(crate) fn specs_for_mode(
+        mode: ActivityTabMode,
+    ) -> Vec<(&'static str, &'static str, f32, f32)> {
         // (key, title, min_w, max_auto_w)
         if mode == ActivityTabMode::Services {
             return vec![
@@ -273,7 +317,16 @@ impl ActivityTable {
         }
         let grouped = mode == ActivityTabMode::ByApp;
         let mut specs = vec![
-            ("app", if grouped { "Application" } else { "Application / Process" }, if grouped { 200.0 } else { 210.0 }, 560.0),
+            (
+                "app",
+                if grouped {
+                    "Application"
+                } else {
+                    "Application / Process"
+                },
+                if grouped { 200.0 } else { 210.0 },
+                560.0,
+            ),
             ("cpu", "CPU", 76.0, 96.0),
             ("down", "Down/s", 96.0, 142.0),
             ("up", "Up/s", 96.0, 142.0),
@@ -284,11 +337,19 @@ impl ActivityTable {
             specs.push(("screen", "Screen time", 104.0, 145.0));
         }
         specs.push(("ram", "Memory", 96.0, 128.0));
-        specs.push(("pid", if grouped { "Instances" } else { "PID" }, if grouped { 112.0 } else { 82.0 }, if grouped { 140.0 } else { 112.0 }));
+        specs.push((
+            "pid",
+            if grouped { "Instances" } else { "PID" },
+            if grouped { 112.0 } else { 82.0 },
+            if grouped { 140.0 } else { 112.0 },
+        ));
         specs
     }
 
-    pub(crate) fn build_columns(mode: ActivityTabMode, saved_widths: &HashMap<String, f32>) -> Vec<Column> {
+    pub(crate) fn build_columns(
+        mode: ActivityTabMode,
+        saved_widths: &HashMap<String, f32>,
+    ) -> Vec<Column> {
         Self::specs_for_mode(mode)
             .into_iter()
             .map(|(key, title, def_w, _)| {
@@ -309,13 +370,21 @@ impl ActivityTable {
 
         // Ensure `self.columns` matches the mode schema before measuring per index.
         if prev_widths.len() != specs.len()
-            || self.columns.iter().zip(specs.iter()).any(|(c, (k, t, _, _))| c.key.as_ref() != *k || c.name.as_ref() != *t)
+            || self
+                .columns
+                .iter()
+                .zip(specs.iter())
+                .any(|(c, (k, t, _, _))| c.key.as_ref() != *k || c.name.as_ref() != *t)
         {
             self.columns = Self::build_columns(self.mode, &self.col_widths);
         }
 
         let cell_pad = 30.0;
-        let primary_key = if self.mode == ActivityTabMode::Services { "svc_disp" } else { "app" };
+        let primary_key = if self.mode == ActivityTabMode::Services {
+            "svc_disp"
+        } else {
+            "app"
+        };
         let mut widths: Vec<f32> = Vec::with_capacity(specs.len());
         let mut primary_ix = 0usize;
 
@@ -348,7 +417,10 @@ impl ActivityTable {
             let sum: f32 = widths.iter().sum();
             let extra = (self.viewport_w - sum).max(0.0);
             if extra > 0.5 {
-                if self.mode == ActivityTabMode::Services && !self.col_widths.contains_key("svc_id") && widths.len() > 1 {
+                if self.mode == ActivityTabMode::Services
+                    && !self.col_widths.contains_key("svc_id")
+                    && widths.len() > 1
+                {
                     let id_share = (extra * 0.30).min((340.0 - widths[1]).max(0.0));
                     widths[1] += id_share;
                     widths[primary_ix] += extra - id_share;
@@ -366,7 +438,9 @@ impl ActivityTable {
             || prev_widths
                 .iter()
                 .zip(next_cols.iter())
-                .any(|((pk, pw), nc)| pk != nc.key.as_ref() || (*pw - nc.width.as_f32()).abs() >= 2.0);
+                .any(|((pk, pw), nc)| {
+                    pk != nc.key.as_ref() || (*pw - nc.width.as_f32()).abs() >= 2.0
+                });
         self.columns = next_cols;
         changed
     }
@@ -447,7 +521,12 @@ impl ActivityTable {
         self.rebuild();
     }
 
-    pub(crate) fn set_data(&mut self, procs: Vec<ProcessEntry>, groups: Vec<AppGroupSummary>, svcs: Vec<ServiceEntry>) -> bool {
+    pub(crate) fn set_data(
+        &mut self,
+        procs: Vec<ProcessEntry>,
+        groups: Vec<AppGroupSummary>,
+        svcs: Vec<ServiceEntry>,
+    ) -> bool {
         self.all_procs = procs;
         self.all_groups = groups;
         self.all_svcs = svcs;
@@ -462,9 +541,12 @@ impl ActivityTable {
     }
 
     pub(crate) fn row_process(&self, row_ix: usize) -> Option<&ProcessEntry> {
-        matches!(self.mode, ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive)
-            .then(|| self.procs.get(row_ix))
-            .flatten()
+        matches!(
+            self.mode,
+            ActivityTabMode::AllProcesses | ActivityTabMode::NetworkActive
+        )
+        .then(|| self.procs.get(row_ix))
+        .flatten()
     }
 
     pub(crate) fn row_group(&self, row_ix: usize) -> Option<&AppGroupSummary> {
@@ -502,20 +584,25 @@ impl ActivityTable {
     }
 
     pub(crate) fn lookup_today(&self, path: &str) -> (u64, u64) {
-        self.today_app_bytes.get(&path.to_lowercase()).copied().unwrap_or_default()
+        self.today_app_bytes
+            .get(&path.to_lowercase())
+            .copied()
+            .unwrap_or_default()
     }
 
     pub(crate) fn lookup_focus(&self, path: &str) -> u64 {
-        self.today_app_focus.get(&path.to_lowercase()).copied().unwrap_or(0)
+        self.today_app_focus
+            .get(&path.to_lowercase())
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(crate) fn row_matches_query(q: &str, fields: &[&str]) -> bool {
         if q.is_empty() {
             return true;
         }
-        q.split_whitespace().all(|tok| {
-            fields.iter().any(|f| f.to_ascii_lowercase().contains(tok))
-        })
+        q.split_whitespace()
+            .all(|tok| fields.iter().any(|f| f.to_ascii_lowercase().contains(tok)))
     }
 
     pub(crate) fn rebuild(&mut self) {
@@ -536,9 +623,14 @@ impl ActivityTable {
             self.svcs.sort_by(|a, b| {
                 let ord = match self.sort_col {
                     AppSortCol::SvcId => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                    AppSortCol::SvcState => (a.state == ServiceState::Running).cmp(&(b.state == ServiceState::Running)),
+                    AppSortCol::SvcState => {
+                        (a.state == ServiceState::Running).cmp(&(b.state == ServiceState::Running))
+                    }
                     AppSortCol::Pid => a.pid.cmp(&b.pid),
-                    _ => a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()),
+                    _ => a
+                        .display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase()),
                 };
                 match dir {
                     ColumnSort::Ascending => ord,
@@ -570,7 +662,9 @@ impl ActivityTable {
                     AppSortCol::Up => a.up_bps.total_cmp(&b.up_bps),
                     AppSortCol::Disk => a.disk_bps.total_cmp(&b.disk_bps),
                     AppSortCol::Today => lookup(a).cmp(&lookup(b)),
-                    AppSortCol::ScreenTime => self.lookup_focus(&a.path).cmp(&self.lookup_focus(&b.path)),
+                    AppSortCol::ScreenTime => {
+                        self.lookup_focus(&a.path).cmp(&self.lookup_focus(&b.path))
+                    }
                     AppSortCol::Ram => a.total_ram.cmp(&b.total_ram),
                     AppSortCol::Pid => a.count.cmp(&b.count),
                     _ => a.total_ram.cmp(&b.total_ram),
@@ -605,7 +699,8 @@ impl ActivityTable {
                 AppSortCol::Cpu => a.cpu_pct.total_cmp(&b.cpu_pct),
                 AppSortCol::Down => a.down_bps.total_cmp(&b.down_bps),
                 AppSortCol::Up => a.up_bps.total_cmp(&b.up_bps),
-                AppSortCol::Disk => (a.disk_read_bps + a.disk_write_bps).total_cmp(&(b.disk_read_bps + b.disk_write_bps)),
+                AppSortCol::Disk => (a.disk_read_bps + a.disk_write_bps)
+                    .total_cmp(&(b.disk_read_bps + b.disk_write_bps)),
                 AppSortCol::Ram => a.ram_bytes.cmp(&b.ram_bytes),
                 AppSortCol::Pid => a.pid.cmp(&b.pid),
                 _ => a.ram_bytes.cmp(&b.ram_bytes),
@@ -636,11 +731,22 @@ impl TableDelegate for ActivityTable {
         self.columns[col_ix].clone()
     }
 
-    fn fit_column(&mut self, col_ix: usize, _: &mut Window, _: &mut Context<TableState<Self>>) -> Option<Pixels> {
+    fn fit_column(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
         self.column_inner_px(col_ix).map(|w| px(w + 6.0))
     }
 
-    fn perform_sort(&mut self, col_ix: usize, sort: ColumnSort, _: &mut Window, _: &mut Context<TableState<Self>>) {
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
         self.sort_col = if self.mode == ActivityTabMode::Services {
             match col_ix {
                 0 => AppSortCol::Name,
@@ -649,7 +755,11 @@ impl TableDelegate for ActivityTable {
                 _ => AppSortCol::Pid,
             }
         } else {
-            let col_ix = if self.mode != ActivityTabMode::ByApp && col_ix >= 5 { col_ix + 2 } else { col_ix };
+            let col_ix = if self.mode != ActivityTabMode::ByApp && col_ix >= 5 {
+                col_ix + 2
+            } else {
+                col_ix
+            };
             match col_ix {
                 0 => AppSortCol::Name,
                 1 => AppSortCol::Cpu,
@@ -666,7 +776,13 @@ impl TableDelegate for ActivityTable {
         self.rebuild();
     }
 
-    fn render_td(&mut self, row_ix: usize, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
         if self.mode == ActivityTabMode::Services {
             let Some(svc) = self.svcs.get(row_ix) else {
                 return div().into_any_element();
@@ -676,10 +792,29 @@ impl TableDelegate for ActivityTable {
                     .gap_2p5()
                     .items_center()
                     .overflow_hidden()
-                    .child(Icon::new(IconName::Server).small().text_color(if svc.state == ServiceState::Running { cx.theme().green } else { cx.theme().muted_foreground }))
-                    .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(svc.display_name.clone()))
+                    .child(Icon::new(IconName::Server).small().text_color(
+                        if svc.state == ServiceState::Running {
+                            cx.theme().green
+                        } else {
+                            cx.theme().muted_foreground
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(svc.display_name.clone()),
+                    )
                     .into_any_element(),
-                1 => div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).truncate().child(svc.name.clone()).into_any_element(),
+                1 => div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(svc.name.clone())
+                    .into_any_element(),
                 2 => {
                     let dot = match svc.state {
                         ServiceState::Running => Some(cx.theme().green),
@@ -692,46 +827,63 @@ impl TableDelegate for ActivityTable {
                     .text_sm()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_color(cx.theme().muted_foreground)
-                    .child(if svc.pid > 0 { format!("{}", svc.pid) } else { "—".into() })
+                    .child(if svc.pid > 0 {
+                        format!("{}", svc.pid)
+                    } else {
+                        "—".into()
+                    })
                     .into_any_element(),
             };
         }
 
-        let (name, path, cpu_pct, down_bps, up_bps, disk_bps, ram_bytes, id_label, measured, count_opt) =
-            if self.mode == ActivityTabMode::ByApp {
-                let Some(g) = self.groups.get(row_ix) else {
-                    return div().into_any_element();
-                };
-                let net_ok = self.capture_live || g.down_bps + g.up_bps > 0.0;
-                (
-                    g.name.clone(),
-                    g.path.clone(),
-                    g.cpu_pct,
-                    g.down_bps,
-                    g.up_bps,
-                    g.disk_bps,
-                    g.total_ram,
-                    format!("{} proc{}", g.count, if g.count == 1 { "" } else { "s" }),
-                    net_ok,
-                    Some(g.count),
-                )
-            } else {
-                let Some(row) = self.procs.get(row_ix) else {
-                    return div().into_any_element();
-                };
-                (
-                    row.name.clone(),
-                    row.path.clone(),
-                    row.cpu_pct,
-                    row.down_bps,
-                    row.up_bps,
-                    (row.disk_read_bps + row.disk_write_bps).max(0.0),
-                    row.ram_bytes,
-                    format!("{}", row.pid),
-                    self.capture_live || self.measured_pids.contains(&row.pid),
-                    None,
-                )
+        let (
+            name,
+            path,
+            cpu_pct,
+            down_bps,
+            up_bps,
+            disk_bps,
+            ram_bytes,
+            hard_faults_s,
+            id_label,
+            measured,
+            count_opt,
+        ) = if self.mode == ActivityTabMode::ByApp {
+            let Some(g) = self.groups.get(row_ix) else {
+                return div().into_any_element();
             };
+            let net_ok = self.capture_live || g.down_bps + g.up_bps > 0.0;
+            (
+                g.name.clone(),
+                g.path.clone(),
+                g.cpu_pct,
+                g.down_bps,
+                g.up_bps,
+                g.disk_bps,
+                g.total_ram,
+                g.hard_faults_per_sec,
+                format!("{} proc{}", g.count, if g.count == 1 { "" } else { "s" }),
+                net_ok,
+                Some(g.count),
+            )
+        } else {
+            let Some(row) = self.procs.get(row_ix) else {
+                return div().into_any_element();
+            };
+            (
+                row.name.clone(),
+                row.path.clone(),
+                row.cpu_pct,
+                row.down_bps,
+                row.up_bps,
+                (row.disk_read_bps + row.disk_write_bps).max(0.0),
+                row.ram_bytes,
+                row.hard_faults_per_sec,
+                format!("{}", row.pid),
+                self.capture_live || self.measured_pids.contains(&row.pid),
+                None,
+            )
+        };
 
         if col_ix == 0 {
             let icon = {
@@ -743,26 +895,55 @@ impl TableDelegate for ActivityTable {
                 .items_center()
                 .overflow_hidden()
                 .child(icon)
-                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(name))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .truncate()
+                        .child(name),
+                )
                 .when_some(count_opt.filter(|&c| c > 1), |row, c| {
                     row.child(meta_chip(&format!("{c}"), None, cx))
                 })
                 .into_any_element();
         }
 
-        let col_ix = if count_opt.is_none() && col_ix >= 5 { col_ix + 2 } else { col_ix };
-        let today = if col_ix == 5 { self.lookup_today(&path) } else { (0, 0) };
-        let focus_secs = if col_ix == 6 { self.lookup_focus(&path) } else { 0 };
+        let col_ix = if count_opt.is_none() && col_ix >= 5 {
+            col_ix + 2
+        } else {
+            col_ix
+        };
+        let today = if col_ix == 5 {
+            self.lookup_today(&path)
+        } else {
+            (0, 0)
+        };
+        let focus_secs = if col_ix == 6 {
+            self.lookup_focus(&path)
+        } else {
+            0
+        };
         let (label, color) = match col_ix {
             1 => (
                 format!("{cpu_pct:.1}%"),
-                if cpu_pct >= 25.0 { cx.theme().yellow } else { cx.theme().foreground },
+                if cpu_pct >= 25.0 {
+                    cx.theme().yellow
+                } else {
+                    cx.theme().foreground
+                },
             ),
             2 => {
                 if !measured {
                     ("—".into(), cx.theme().muted_foreground)
                 } else {
-                    let s = format::speed_with_base(down_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        down_bps.max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     let col = if down_bps > 16_384.0 {
                         cx.theme().chart_1
                     } else if down_bps <= 1.0 {
@@ -777,7 +958,13 @@ impl TableDelegate for ActivityTable {
                 if !measured {
                     ("—".into(), cx.theme().muted_foreground)
                 } else {
-                    let s = format::speed_with_base(up_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
+                    let s = format::speed_with_base(
+                        up_bps.max(0.0) as f64,
+                        self.unit,
+                        self.decimals,
+                        self.decimal_gb,
+                    )
+                    .to_string();
                     let col = if up_bps > 16_384.0 {
                         cx.theme().chart_2
                     } else if up_bps <= 1.0 {
@@ -789,8 +976,18 @@ impl TableDelegate for ActivityTable {
                 }
             }
             4 => {
-                let s = format::speed_with_base(disk_bps.max(0.0) as f64, self.unit, self.decimals, self.decimal_gb).to_string();
-                let col = if disk_bps <= 1.0 { cx.theme().muted_foreground } else { cx.theme().foreground };
+                let s = format::speed_with_base(
+                    disk_bps.max(0.0) as f64,
+                    self.unit,
+                    self.decimals,
+                    self.decimal_gb,
+                )
+                .to_string();
+                let col = if disk_bps <= 1.0 {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                };
                 (s, col)
             }
             5 => {
@@ -814,7 +1011,19 @@ impl TableDelegate for ActivityTable {
                     (format::duration_secs(focus_secs), cx.theme().foreground)
                 }
             }
-            7 => (format::bytes_with_unit(ram_bytes, self.decimal_gb), cx.theme().foreground),
+            7 => {
+                let base = format::bytes_with_unit(ram_bytes, self.decimal_gb);
+                if hard_faults_s >= 0.5 {
+                    let col = if hard_faults_s >= 20.0 {
+                        cx.theme().yellow
+                    } else {
+                        cx.theme().foreground
+                    };
+                    (format!("{base} · {:.0}/s pf", hard_faults_s), col)
+                } else {
+                    (base, cx.theme().foreground)
+                }
+            }
             _ => (id_label, cx.theme().muted_foreground),
         };
         div()
@@ -832,7 +1041,6 @@ impl TableDelegate for ActivityTable {
             .into_any_element()
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -885,6 +1093,7 @@ mod tests {
                 up_bps: 420_000.0,
                 disk_read_bps: 22_600_000.0,
                 disk_write_bps: 0.0,
+                ..Default::default()
             },
             ProcessEntry {
                 pid: 4202,
@@ -899,6 +1108,7 @@ mod tests {
                 up_bps: 0.0,
                 disk_read_bps: 0.0,
                 disk_write_bps: 0.0,
+                ..Default::default()
             },
         ];
         let groups = build_app_groups(&procs);
@@ -906,13 +1116,18 @@ mod tests {
             r"c:\apps\language_server_windows_x64.exe".into(),
             (847 * 1_048_576, 2_700 * 1_048_576),
         );
-        table.today_app_focus.insert(r"c:\apps\language_server_windows_x64.exe".into(), 3665);
+        table
+            .today_app_focus
+            .insert(r"c:\apps\language_server_windows_x64.exe".into(), 3665);
         table.set_viewport_width(1100.0);
         table.set_data(procs, groups, Vec::new());
 
         // Process tab fills the full 1100px viewport via expanded Application / Process column.
         let proc_sum: f32 = table.columns.iter().map(|c| c.width.as_f32()).sum();
-        assert!((proc_sum - 1100.0).abs() <= 2.0, "expected full width, got {proc_sum}");
+        assert!(
+            (proc_sum - 1100.0).abs() <= 2.0,
+            "expected full width, got {proc_sum}"
+        );
         assert!(table.columns[0].width.as_f32() >= 340.0);
         assert!(table.columns[1].width.as_f32() >= 76.0);
 

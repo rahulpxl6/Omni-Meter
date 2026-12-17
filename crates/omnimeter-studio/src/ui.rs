@@ -4,13 +4,19 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, rems, App, Context, Div, ElementId, Hsla, ParentElement, Pixels, Role, Stateful, Styled};
+use gpui_kit::{
+    div, px, rems, App, Context, Div, ElementId, Hsla, ParentElement, Pixels, Role, Stateful,
+    Styled,
+};
 
 pub(crate) const STUDIO_CONTENT_MAX: f32 = 1100.0;
 
 pub(crate) fn page_spacing(width: f32) -> (Pixels, Pixels) {
     let scale = ((width - 560.0) / 580.0).clamp(0.0, 1.0);
-    (px((16.0 + 16.0 * scale).round()), px((14.0 + 10.0 * scale).round()))
+    (
+        px((16.0 + 16.0 * scale).round()),
+        px((14.0 + 10.0 * scale).round()),
+    )
 }
 
 pub(crate) struct SidebarRailLayout {
@@ -53,8 +59,14 @@ pub(crate) fn studio_sidebar_width(expansion: f32, text_scale: f32) -> f32 {
 }
 
 pub(crate) fn accent_icon(icon: IconName, accent: Hsla, size: f32) -> Div {
-    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center()
-        .rounded_lg().bg(accent.opacity(0.13))
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_lg()
+        .bg(accent.opacity(0.13))
         .child(Icon::new(icon).size(px(size * 0.53)).text_color(accent))
 }
 
@@ -90,11 +102,30 @@ pub(crate) fn page_header_for(
         .border_b_1()
         .border_color(cx.theme().border)
         .child(
-            h_flex().gap_3().items_center().min_w_0()
+            h_flex()
+                .gap_3()
+                .items_center()
+                .min_w_0()
                 .child(accent_icon(icon, cx.theme().primary, icon_sz))
-                .child(v_flex().gap_0p5().min_w_0()
-                    .child(div().text_size(title_sz).line_height(title_lh).font_semibold().text_color(cx.theme().foreground).child(title.into()))
-                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(description.to_string()))),
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(title_sz)
+                                .line_height(title_lh)
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(title.into()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(description.to_string()),
+                        ),
+                ),
         )
         .child(right)
 }
@@ -151,9 +182,13 @@ pub(crate) fn meta_chip(label: &str, dot_color: Option<Hsla>, cx: &App) -> Div {
         .when_some(dot_color, |row, col| {
             row.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(col))
         })
-        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label.to_string()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_string()),
+        )
 }
-
 
 impl OmniStudio {
     pub(crate) fn kpi_cell(
@@ -197,7 +232,12 @@ impl OmniStudio {
                     .text_color(cx.theme().foreground)
                     .child(primary),
             )
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(sub))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(sub),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -222,7 +262,11 @@ impl OmniStudio {
             .items_center()
             .child(
                 ProgressCircle::new(id.to_string())
-                    .value(if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 })
+                    .value(if pct.is_finite() {
+                        pct.clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    })
                     .color(accent)
                     .w(px(54.))
                     .h(px(54.))
@@ -235,7 +279,11 @@ impl OmniStudio {
                             .font_features(tabular_nums())
                             .font_semibold()
                             .text_color(cx.theme().foreground)
-                            .child(if pct.is_finite() { format!("{:.0}%", pct) } else { "—".into() }),
+                            .child(if pct.is_finite() {
+                                format!("{:.0}%", pct)
+                            } else {
+                                "—".into()
+                            }),
                     ),
             )
             .child(
@@ -248,7 +296,14 @@ impl OmniStudio {
                             .gap_1p5()
                             .items_center()
                             .child(Icon::new(icon).xsmall().text_color(accent))
-                            .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).truncate().child(title.to_string())),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(title.to_string()),
+                            ),
                     )
                     .child(
                         div()
@@ -258,11 +313,22 @@ impl OmniStudio {
                             .truncate()
                             .child(headline),
                     )
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(sub1))
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(sub2)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(sub1),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(sub2),
+                    ),
             )
     }
-
 }
 
 #[cfg(test)]

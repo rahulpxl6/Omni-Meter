@@ -10,23 +10,23 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::sync::OnceLock;
 use std::time::Instant;
+use windows::core::{s, w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, NTSTATUS};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
-    OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatus,
-    SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_CONTROL_STOP,
-    SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS,
-    SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32, StartServiceW,
+    CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
+    QueryServiceConfigW, QueryServiceStatus, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW,
+    QUERY_SERVICE_CONFIGW, SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
+    SERVICE_CONTROL_STOP, SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL,
+    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_WIN32,
 };
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
-use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
-use windows::core::{HSTRING, PCWSTR, PWSTR, s, w};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -105,11 +105,14 @@ pub struct ProcessEntry {
     pub threads: u32,
     pub ram_bytes: u64,
     pub private_bytes: u64,
+    pub pagefile_bytes: u64,
+    pub hard_faults_per_sec: f32,
     pub cpu_pct: f32,
     pub down_bps: f32,
     pub up_bps: f32,
     pub disk_read_bps: f32,
     pub disk_write_bps: f32,
+    pub est_battery_mw: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,6 +121,8 @@ pub struct ProcessIoDelta {
     pub name: String,
     pub path: String,
     pub ram_bytes: u64,
+    pub pagefile_bytes: u64,
+    pub hard_faults_per_sec: f32,
     pub cpu_pct: f32,
     pub read_bytes: u64,
     pub write_bytes: u64,
@@ -178,9 +183,7 @@ fn query_process_buffer(buf: &mut Vec<u8>) -> bool {
         if status.0 >= 0 {
             return true;
         }
-        let next_len = (needed as usize)
-            .max(buf.len() * 2)
-            .saturating_add(65_536);
+        let next_len = (needed as usize).max(buf.len() * 2).saturating_add(65_536);
         buf.resize(next_len, 0);
     }
     false
@@ -189,7 +192,7 @@ fn query_process_buffer(buf: &mut Vec<u8>) -> bool {
 /// Stateful, low-memory process sampler that reuses a scratch buffer and prunes dead PIDs.
 pub struct ProcessMonitor {
     buf: Vec<u8>,
-    prev_ticks: HashMap<(u32, i64), (i64, u64, u64)>,
+    prev_ticks: HashMap<(u32, i64), (i64, u64, u64, u32)>,
     prev_at: Option<Instant>,
     path_cache: HashMap<(u32, i64), String>,
     cpus: f64,
@@ -226,7 +229,9 @@ impl ProcessMonitor {
             .prev_at
             .map(|t| now.saturating_duration_since(t).as_secs_f64())
             .filter(|v| *v > 0.05);
-        let elapsed_ticks = wall_secs.map(|s| s * 10_000_000.0 * self.cpus).filter(|v| *v > 1_000.0);
+        let elapsed_ticks = wall_secs
+            .map(|s| s * 10_000_000.0 * self.cpus)
+            .filter(|v| *v > 1_000.0);
 
         let mut alive = HashSet::with_capacity(256);
         let mut next_ticks = HashMap::with_capacity(256);
@@ -244,17 +249,24 @@ impl ProcessMonitor {
                 let total_ticks = entry.kernel_time.saturating_add(entry.user_time);
                 let read_tot = entry.read_transfer_count.max(0) as u64;
                 let write_tot = entry.write_transfer_count.max(0) as u64;
-                next_ticks.insert(identity, (total_ticks, read_tot, write_tot));
+                let hf = entry.hard_fault_count;
+                next_ticks.insert(identity, (total_ticks, read_tot, write_tot, hf));
 
-                let (cpu_pct, disk_read_bps, disk_write_bps) =
+                let (cpu_pct, disk_read_bps, disk_write_bps, hard_faults_per_sec) =
                     match (elapsed_ticks, wall_secs, self.prev_ticks.get(&identity)) {
-                        (Some(denom), Some(secs), Some(&(prev_t, prev_r, prev_w))) => {
+                        (Some(denom), Some(secs), Some(&(prev_t, prev_r, prev_w, prev_hf))) => {
                             let d = total_ticks.saturating_sub(prev_t) as f64;
                             let dr = read_tot.saturating_sub(prev_r) as f64 / secs;
                             let dw = write_tot.saturating_sub(prev_w) as f64 / secs;
-                            (((d / denom) * 100.0).clamp(0.0, 100.0) as f32, dr as f32, dw as f32)
+                            let dhf = hf.wrapping_sub(prev_hf) as f64 / secs;
+                            (
+                                ((d / denom) * 100.0).clamp(0.0, 100.0) as f32,
+                                dr as f32,
+                                dw as f32,
+                                dhf as f32,
+                            )
                         }
-                        _ => (0.0, 0.0, 0.0),
+                        _ => (0.0, 0.0, 0.0, 0.0),
                     };
 
                 let raw_name = if pid == 4 {
@@ -278,7 +290,9 @@ impl ProcessMonitor {
                         .entry(identity)
                         .or_insert_with(|| a.key.clone());
                     cached.clone()
-                } else if let Some(cached) = self.path_cache.get(&identity).filter(|s| !s.is_empty()) {
+                } else if let Some(cached) =
+                    self.path_cache.get(&identity).filter(|s| !s.is_empty())
+                {
                     cached.clone()
                 } else {
                     let p = query_exe_path(pid).unwrap_or_default();
@@ -302,11 +316,14 @@ impl ProcessMonitor {
                     threads: entry.number_of_threads,
                     ram_bytes,
                     private_bytes: (entry.private_page_count as u64).saturating_mul(4096),
+                    pagefile_bytes: entry.pagefile_usage as u64,
+                    hard_faults_per_sec,
                     cpu_pct,
                     down_bps: etw.map_or(0.0, |a| a.down_bps),
                     up_bps: etw.map_or(0.0, |a| a.up_bps),
                     disk_read_bps,
                     disk_write_bps,
+                    est_battery_mw: etw.map_or(0.0, |a| a.est_battery_mw),
                 });
             }
 
@@ -324,11 +341,12 @@ impl ProcessMonitor {
     }
 }
 
-/// Lightweight per-process disk I/O delta tracker for Agent SHM & 1-minute SQLite history.
+/// Lightweight per-process disk I/O & hard-fault delta tracker for Agent SHM & 1-minute SQLite history.
 pub struct ProcessIoSampler {
     buf: Vec<u8>,
     prev_io: HashMap<(u32, i64), (u64, u64)>,
     prev_ticks: HashMap<(u32, i64), i64>,
+    prev_faults: HashMap<(u32, i64), u32>,
     prev_at: Option<Instant>,
     path_cache: HashMap<(u32, i64), String>,
 }
@@ -339,6 +357,7 @@ impl Default for ProcessIoSampler {
             buf: vec![0u8; 256 * 1024],
             prev_io: HashMap::with_capacity(256),
             prev_ticks: HashMap::with_capacity(256),
+            prev_faults: HashMap::with_capacity(256),
             prev_at: None,
             path_cache: HashMap::with_capacity(256),
         }
@@ -359,6 +378,7 @@ impl ProcessIoSampler {
         let mut alive = HashSet::with_capacity(256);
         let mut next_io = HashMap::with_capacity(256);
         let mut next_ticks = HashMap::with_capacity(256);
+        let mut next_faults = HashMap::with_capacity(256);
         let mut out = Vec::new();
         let mut offset = 0usize;
 
@@ -372,28 +392,34 @@ impl ProcessIoSampler {
                 let read_tot = entry.read_transfer_count.max(0) as u64;
                 let write_tot = entry.write_transfer_count.max(0) as u64;
                 let ticks = entry.user_time.saturating_add(entry.kernel_time);
+                let hf = entry.hard_fault_count;
                 next_io.insert(identity, (read_tot, write_tot));
                 next_ticks.insert(identity, ticks);
+                next_faults.insert(identity, hf);
 
                 if let Some(secs) = wall_secs {
-                    let (dr, dw) = self
-                        .prev_io
+                    let (dr, dw) =
+                        self.prev_io
+                            .get(&identity)
+                            .map_or((0, 0), |&(prev_r, prev_w)| {
+                                (
+                                    read_tot.saturating_sub(prev_r),
+                                    write_tot.saturating_sub(prev_w),
+                                )
+                            });
+                    let cpu_pct = self.prev_ticks.get(&identity).map_or(0.0, |&prev_t| {
+                        let d_ticks = (ticks - prev_t).max(0) as f64;
+                        ((d_ticks / 10_000_000.0) / (secs * cores) * 100.0).clamp(0.0, 100.0) as f32
+                    });
+                    let d_hf = self
+                        .prev_faults
                         .get(&identity)
-                        .map_or((0, 0), |&(prev_r, prev_w)| {
-                            (read_tot.saturating_sub(prev_r), write_tot.saturating_sub(prev_w))
-                        });
-                    let cpu_pct = self
-                        .prev_ticks
-                        .get(&identity)
-                        .map_or(0.0, |&prev_t| {
-                            let d_ticks = (ticks - prev_t).max(0) as f64;
-                            ((d_ticks / 10_000_000.0) / (secs * cores) * 100.0).clamp(0.0, 100.0)
-                                as f32
-                        });
-                    if dr > 0 || dw > 0 || cpu_pct >= 0.5 {
+                        .map_or(0, |&prev_hf| hf.wrapping_sub(prev_hf));
+                    if dr > 0 || dw > 0 || cpu_pct >= 0.5 || d_hf > 0 {
                         let name = if pid == 4 {
                             "System".to_string()
-                        } else if entry.image_name.length > 0 && !entry.image_name.buffer.is_null() {
+                        } else if entry.image_name.length > 0 && !entry.image_name.buffer.is_null()
+                        {
                             let slice = unsafe {
                                 std::slice::from_raw_parts(
                                     entry.image_name.buffer,
@@ -404,7 +430,9 @@ impl ProcessIoSampler {
                         } else {
                             format!("pid-{pid}")
                         };
-                        let path = if let Some(cached) = self.path_cache.get(&identity).filter(|s| !s.is_empty()) {
+                        let path = if let Some(cached) =
+                            self.path_cache.get(&identity).filter(|s| !s.is_empty())
+                        {
                             cached.clone()
                         } else {
                             let p = query_exe_path(pid).unwrap_or_default();
@@ -423,6 +451,8 @@ impl ProcessIoSampler {
                             name,
                             path,
                             ram_bytes,
+                            pagefile_bytes: entry.pagefile_usage as u64,
+                            hard_faults_per_sec: (d_hf as f64 / secs) as f32,
                             cpu_pct,
                             read_bytes: dr,
                             write_bytes: dw,
@@ -441,6 +471,7 @@ impl ProcessIoSampler {
         self.path_cache.retain(|pid, _| alive.contains(pid));
         self.prev_io = next_io;
         self.prev_ticks = next_ticks;
+        self.prev_faults = next_faults;
         self.prev_at = Some(now);
         out
     }
@@ -869,8 +900,14 @@ pub struct StartupEntry {
     pub reg_path: String,
 }
 
-fn is_startup_approved_enabled(root: windows::Win32::System::Registry::HKEY, subkey: &str, name: &str) -> bool {
-    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ};
+fn is_startup_approved_enabled(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+) -> bool {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ,
+    };
     unsafe {
         let mut h = HKEY::default();
         let sub = HSTRING::from(subkey);
@@ -880,7 +917,15 @@ fn is_startup_approved_enabled(root: windows::Win32::System::Registry::HKEY, sub
         let val_name = HSTRING::from(name);
         let mut data = [0u8; 32];
         let mut len = data.len() as u32;
-        let ok = RegQueryValueExW(h, &val_name, None, None, Some(data.as_mut_ptr()), Some(&mut len)).is_ok();
+        let ok = RegQueryValueExW(
+            h,
+            &val_name,
+            None,
+            None,
+            Some(data.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok();
         let _ = RegCloseKey(h);
         if ok && len >= 1 {
             matches!(data[0], 0x02 | 0x06 | 0x00)
@@ -897,7 +942,9 @@ fn read_run_registry_scope(
     scope: &'static str,
     out: &mut Vec<StartupEntry>,
 ) {
-    use windows::Win32::System::Registry::{RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, KEY_READ};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, KEY_READ,
+    };
     unsafe {
         let mut h = HKEY::default();
         let sub = HSTRING::from(run_key);
@@ -1009,7 +1056,8 @@ pub fn set_startup_enabled(item: &StartupEntry, enable: bool) -> Result<(), Stri
         let val_name = HSTRING::from(&item.name);
         let res = RegSetValueExW(h, &val_name, 0, REG_BINARY, Some(&data));
         let _ = RegCloseKey(h);
-        res.ok().map_err(|e| format!("Failed updating startup state: {e}"))
+        res.ok()
+            .map_err(|e| format!("Failed updating startup state: {e}"))
     }
 }
 

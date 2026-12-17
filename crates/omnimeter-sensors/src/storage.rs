@@ -61,7 +61,12 @@ impl DiskSampler {
             let prev_rates: HashMap<String, (f32, f32, f32, f32)> = self
                 .cached
                 .iter()
-                .map(|d| (d.mount.clone(), (d.read_bps, d.write_bps, d.active_pct, d.latency_ms)))
+                .map(|d| {
+                    (
+                        d.mount.clone(),
+                        (d.read_bps, d.write_bps, d.active_pct, d.latency_ms),
+                    )
+                })
                 .collect();
             self.cached = sample_volume_geometry();
             self.temperature_timestamp_ms = chrono::Utc::now().timestamp_millis();
@@ -90,7 +95,8 @@ impl DiskSampler {
                             let (read, write) = (dr as f64 / dt, dw as f64 / dt);
                             disk.read_bps = read as f32;
                             disk.write_bps = write as f32;
-                            let d_idle = (idle_100ns - prev.idle_100ns).max(0) as f64 / 10_000_000.0;
+                            let d_idle =
+                                (idle_100ns - prev.idle_100ns).max(0) as f64 / 10_000_000.0;
                             let busy = ((dt - d_idle) / dt * 100.0).clamp(0.0, 100.0);
                             disk.active_pct = busy as f32;
                             let d_ops = u64::from(read_ops.wrapping_sub(prev.read_ops))
@@ -152,10 +158,13 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let slice = &buf[..n.min(buf.len())];
-    let mut phys_cache: HashMap<u32, (String, String, Option<f32>, f32)> = HashMap::new();
+    let mut phys_cache: HashMap<u32, (String, String, Option<f32>, Option<NvmeSmartHealth>)> =
+        HashMap::new();
 
     while start < slice.len() {
-        let Some(rel_end) = slice[start..].iter().position(|&c| c == 0) else { break };
+        let Some(rel_end) = slice[start..].iter().position(|&c| c == 0) else {
+            break;
+        };
         if rel_end == 0 {
             break;
         }
@@ -176,16 +185,21 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
             let mut bus_type = String::new();
             let mut temp_c = 0.0_f32;
             let mut wear_pct = 0.0_f32;
+            let mut smart_written_bytes = 0u64;
+            let mut smart_media_errors = 0u32;
+            let mut smart_unsafe_shutdowns = 0u32;
+            let mut smart_critical_warning = 0u8;
+            let mut smart_valid = false;
             let mut physical_index = u32::MAX;
             if let Some(disk_idx) = volume_physical_disk(&mount) {
                 physical_index = disk_idx;
-                let (hw_name, hw_bus, hw_temp, hw_wear) = phys_cache
-                    .entry(disk_idx)
-                    .or_insert_with(|| {
-                        let (desc, bus) = physical_drive_model_and_bus(disk_idx).unwrap_or_default();
+                let (hw_name, hw_bus, hw_temp, hw_smart) =
+                    phys_cache.entry(disk_idx).or_insert_with(|| {
+                        let (desc, bus) =
+                            physical_drive_model_and_bus(disk_idx).unwrap_or_default();
                         let temp = physical_drive_temp(disk_idx);
-                        let wear = physical_drive_wear(disk_idx).unwrap_or(0.0);
-                        (desc, bus, temp, wear)
+                        let smart = physical_drive_nvme_smart(disk_idx);
+                        (desc, bus, temp, smart)
                     });
                 if !hw_name.is_empty() {
                     model = hw_name.clone();
@@ -195,8 +209,17 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
                 }
                 if let Some(t) = *hw_temp {
                     temp_c = t;
+                } else if let Some(t) = hw_smart.and_then(|s| s.temp_c) {
+                    temp_c = t;
                 }
-                wear_pct = *hw_wear;
+                if let Some(smart) = *hw_smart {
+                    wear_pct = smart.wear_pct;
+                    smart_written_bytes = smart.written_bytes;
+                    smart_media_errors = smart.media_errors;
+                    smart_unsafe_shutdowns = smart.unsafe_shutdowns;
+                    smart_critical_warning = smart.critical_warning;
+                    smart_valid = true;
+                }
             }
             out.push(LiveDisk {
                 model,
@@ -207,6 +230,11 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
                 free_bytes: free,
                 total_bytes: total,
                 physical_index,
+                smart_written_bytes,
+                smart_media_errors,
+                smart_unsafe_shutdowns,
+                smart_critical_warning,
+                smart_valid,
                 ..Default::default()
             });
         }
@@ -389,8 +417,47 @@ fn volume_io_counters(mount: &str) -> Option<(u64, u64, i64, i64, u32, u32)> {
     }
 }
 
-/// Queries NVMe SMART Health Log (`0x02`) PercentageUsed (0..=100+ %) via Windows native IOCTL.
-pub fn physical_drive_wear(index: u32) -> Option<f32> {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NvmeSmartHealth {
+    pub wear_pct: f32,
+    pub written_bytes: u64,
+    pub media_errors: u32,
+    pub unsafe_shutdowns: u32,
+    pub critical_warning: u8,
+    pub temp_c: Option<f32>,
+}
+
+/// Decodes a 512-byte NVMe SMART / Health Information Log (Log Page `0x02`).
+pub fn decode_nvme_smart_log(smart: &[u8]) -> Option<NvmeSmartHealth> {
+    if smart.len() < 176 {
+        return None;
+    }
+    let critical_warning = smart[0];
+    let temp_k = u16::from_le_bytes([smart[1], smart[2]]);
+    let temp_c = (250..=400)
+        .contains(&temp_k)
+        .then_some(temp_k as f32 - 273.15);
+    let wear_pct = (smart[5] as f32).clamp(0.0, 255.0);
+    let data_units_written = u128::from_le_bytes(smart[48..64].try_into().ok()?);
+    let written_bytes = data_units_written
+        .saturating_mul(512_000)
+        .min(u128::from(u64::MAX)) as u64;
+    let unsafe_shutdowns =
+        u128::from_le_bytes(smart[144..160].try_into().ok()?).min(u128::from(u32::MAX)) as u32;
+    let media_errors =
+        u128::from_le_bytes(smart[160..176].try_into().ok()?).min(u128::from(u32::MAX)) as u32;
+    Some(NvmeSmartHealth {
+        wear_pct,
+        written_bytes,
+        media_errors,
+        unsafe_shutdowns,
+        critical_warning,
+        temp_c,
+    })
+}
+
+/// Queries NVMe SMART Health Log (`0x02`) telemetry via Windows native IOCTL.
+pub fn physical_drive_nvme_smart(index: u32) -> Option<NvmeSmartHealth> {
     use windows::Win32::System::Ioctl::{
         ProtocolTypeNvme, StorageDeviceProtocolSpecificProperty, STORAGE_PROTOCOL_DATA_DESCRIPTOR,
         STORAGE_PROTOCOL_SPECIFIC_DATA,
@@ -447,21 +514,43 @@ pub fn physical_drive_wear(index: u32) -> Option<f32> {
     unsafe {
         let _ = CloseHandle(h);
     }
-    if !ok || (bytes as usize) < std::mem::size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() + 8 {
+    if !ok || (bytes as usize) < std::mem::size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() + 176 {
         return None;
     }
     let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_PROTOCOL_DATA_DESCRIPTOR) };
     let data_off = desc.ProtocolSpecificData.ProtocolDataOffset as usize
         + std::mem::offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
-    let smart_byte_5 = buf.get(data_off + 5).copied()?;
-    Some((smart_byte_5 as f32).clamp(0.0, 255.0))
+    buf.get(data_off..).and_then(decode_nvme_smart_log)
+}
+
+/// Queries NVMe SMART Health Log (`0x02`) PercentageUsed (0..=100+ %) via Windows native IOCTL.
+pub fn physical_drive_wear(index: u32) -> Option<f32> {
+    physical_drive_nvme_smart(index).map(|s| s.wear_pct)
 }
 
 pub fn physical_drive_temp(index: u32) -> Option<f32> {
     let path = HSTRING::from(format!(r"\\.\PhysicalDrive{index}"));
     let h = unsafe {
-        CreateFileW(&path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None)
-            .or_else(|_| CreateFileW(&path, GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None))
+        CreateFileW(
+            &path,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+        .or_else(|_| {
+            CreateFileW(
+                &path,
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                Default::default(),
+                None,
+            )
+        })
     }
     .ok()?;
     if h == INVALID_HANDLE_VALUE {
@@ -496,7 +585,8 @@ pub fn physical_drive_temp(index: u32) -> Option<f32> {
     }
     let desc = unsafe { &*(out_buf.as_ptr() as *const STORAGE_TEMPERATURE_DATA_DESCRIPTOR) };
     let count = (desc.InfoCount as usize).min(
-        (out_buf.len() - std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo))
+        (out_buf.len()
+            - std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo))
             / std::mem::size_of::<windows::Win32::System::Ioctl::STORAGE_TEMPERATURE_INFO>(),
     );
     let mut best: Option<f32> = None;
@@ -524,6 +614,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(80));
         let second = s.sample();
         assert_eq!(first.len(), second.len());
-        assert!(second.iter().all(|d| d.read_bps >= 0.0 && d.write_bps >= 0.0));
+        assert!(second
+            .iter()
+            .all(|d| d.read_bps >= 0.0 && d.write_bps >= 0.0));
+    }
+
+    #[test]
+    fn decodes_nvme_smart_tbw_media_errors_and_temp() {
+        let mut raw = [0u8; 512];
+        raw[0] = 0x02; // temperature warning bit
+        let k: u16 = 315; // 41.85 C
+        raw[1..3].copy_from_slice(&k.to_le_bytes());
+        raw[5] = 4; // 4% wear
+                    // 100,000 units = 51,200,000,000 bytes (~51.2 GB)
+        raw[48..64].copy_from_slice(&(100_000u128).to_le_bytes());
+        raw[144..160].copy_from_slice(&(17u128).to_le_bytes());
+        raw[160..176].copy_from_slice(&(2u128).to_le_bytes());
+        let parsed = decode_nvme_smart_log(&raw).unwrap();
+        assert_eq!(parsed.critical_warning, 0x02);
+        assert_eq!(parsed.wear_pct, 4.0);
+        assert_eq!(parsed.written_bytes, 51_200_000_000);
+        assert_eq!(parsed.unsafe_shutdowns, 17);
+        assert_eq!(parsed.media_errors, 2);
+        assert!((parsed.temp_c.unwrap() - 41.85).abs() < 0.05);
     }
 }

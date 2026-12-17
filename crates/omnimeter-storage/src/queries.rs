@@ -1,6 +1,11 @@
-use crate::models::{io_error, AlertEventRow, AppHistoryRow, MinuteRecord, PeriodRow};
+use crate::models::{
+    io_error, AlertEventRow, AppHistoryRow, BatteryDayRow, DbStats, MinuteRecord, PeriodRow,
+    RangeAppDelta, RangeComparison, RangeSummary,
+};
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
-use rusqlite::{Connection, params};
+use omnimeter_core::srum::SrumAppDayRecord;
+use rusqlite::{params, Connection};
+use std::path::Path;
 pub fn day_key(d: NaiveDate) -> String {
     d.format("%Y-%m-%d").to_string()
 }
@@ -67,7 +72,7 @@ pub fn sum_days(c: &Connection, from: &str, to: &str) -> (u64, u64) {
 pub fn recent_minutes(c: &Connection, limit: usize) -> Vec<MinuteRecord> {
     let lim = (limit.clamp(1, 240)) as i64;
     let Ok(mut st) = c.prepare(
-        "SELECT ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,COALESCE(samples,0),COALESCE(wan_samples,0),COALESCE(cpu_samples,0)
+        "SELECT ts,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,COALESCE(samples,coverage_secs),COALESCE(wan_samples,0),COALESCE(cpu_samples,0),valid_mask,temp_samples,ping_samples,loss_pct,dns_avg_ms
          FROM minute LEFT JOIN minute_samples USING(ts) ORDER BY ts DESC LIMIT ?1",
     ) else {
         return Vec::new();
@@ -90,10 +95,16 @@ pub fn recent_minutes(c: &Connection, limit: usize) -> Vec<MinuteRecord> {
                 max_temp_c: r.get(11)?,
                 ping_avg_ms: r.get(12)?,
                 ping_p95_ms: r.get(13)?,
-                sample_count: r.get(14)?,
-                cpu_sample_count: r.get(16)?,
-                wan_samples: r.get(15)?,
+                sample_count: r.get::<_, i64>(14).unwrap_or(0).max(0) as u32,
+                cpu_sample_count: r.get::<_, i64>(16).unwrap_or(0).max(0) as u32,
+                valid_mask: r.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
+                temp_sample_count: r.get::<_, i64>(18).unwrap_or(0).max(0) as u32,
+                ping_sample_count: r.get::<_, i64>(19).unwrap_or(0).max(0) as u32,
+                wan_samples: r.get::<_, i64>(15).unwrap_or(0).max(0) as u32,
                 ping_samples: Vec::new(),
+                loss_pct: r.get(20).unwrap_or(0.0),
+                dns_avg_ms: r.get(21).unwrap_or(0.0),
+                ..Default::default()
             })
         })
         .ok()
@@ -103,15 +114,22 @@ pub fn recent_minutes(c: &Connection, limit: usize) -> Vec<MinuteRecord> {
     out
 }
 
-pub fn days_of_month(c: &Connection, year: i32, month: u32) -> Vec<PeriodRow> {
+pub fn try_days_of_month(
+    c: &Connection,
+    year: i32,
+    month: u32,
+) -> rusqlite::Result<Vec<PeriodRow>> {
     let (a, b) = month_bounds(year, month);
-    let Ok(mut st) = c.prepare(
-        "SELECT day, rx, tx, wan_rx, wan_tx, peak_rx, peak_tx, cpu_peak, gpu_peak, max_temp_c
-         FROM day WHERE day >= ?1 AND day <= ?2 ORDER BY day",
-    ) else {
-        return Vec::new();
-    };
-    st.query_map(params![a, b], |r| {
+    let mut st = c.prepare(
+        "SELECT d.day, d.rx, d.tx, d.wan_rx, d.wan_tx, d.peak_rx, d.peak_tx, d.cpu_peak, d.gpu_peak, d.max_temp_c,
+                COALESCE(ms.mins, 0)
+         FROM day d
+         LEFT JOIN (SELECT day, COUNT(*) AS mins FROM minute_samples GROUP BY day) ms ON ms.day = d.day
+         WHERE d.day >= ?1 AND d.day <= ?2 ORDER BY d.day",
+    )?;
+    let rows = st.query_map(params![a, b], |r| {
+        let gpu_peak: f32 = r.get(8)?;
+        let max_temp_c: f32 = r.get(9)?;
         Ok(PeriodRow {
             key: r.get(0)?,
             rx: r.get::<_, i64>(1)?.max(0) as u64,
@@ -121,12 +139,18 @@ pub fn days_of_month(c: &Connection, year: i32, month: u32) -> Vec<PeriodRow> {
             peak_rx: r.get(5)?,
             peak_tx: r.get(6)?,
             cpu_peak: r.get(7)?,
-            gpu_peak: r.get(8)?,
-            max_temp_c: r.get(9)?,
+            gpu_peak,
+            max_temp_c,
+            coverage_minutes: r.get::<_, i64>(10)?.max(0) as u32,
+            measured_temp: max_temp_c > 0.0,
+            measured_gpu: gpu_peak > 0.0,
         })
-    })
-    .map(|it| it.filter_map(Result::ok).collect())
-    .unwrap_or_default()
+    })?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+pub fn days_of_month(c: &Connection, year: i32, month: u32) -> Vec<PeriodRow> {
+    try_days_of_month(c, year, month).unwrap_or_default()
 }
 
 pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
@@ -139,6 +163,8 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
         return Vec::new();
     };
     st.query_map(params![a, b], |r| {
+        let gpu_peak: f32 = r.get(8)?;
+        let max_temp_c: f32 = r.get(9)?;
         Ok(PeriodRow {
             key: r.get(0)?,
             rx: r.get::<_, i64>(1)?.max(0) as u64,
@@ -148,8 +174,11 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
             peak_rx: r.get(5)?,
             peak_tx: r.get(6)?,
             cpu_peak: r.get(7)?,
-            gpu_peak: r.get(8)?,
-            max_temp_c: r.get(9)?,
+            gpu_peak,
+            max_temp_c,
+            coverage_minutes: 0,
+            measured_temp: max_temp_c > 0.0,
+            measured_gpu: gpu_peak > 0.0,
         })
     })
     .map(|it| it.filter_map(Result::ok).collect())
@@ -164,6 +193,8 @@ pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
         return Vec::new();
     };
     st.query_map([], |r| {
+        let gpu_peak: f32 = r.get(8)?;
+        let max_temp_c: f32 = r.get(9)?;
         Ok(PeriodRow {
             key: r.get(0)?,
             rx: r.get::<_, i64>(1)?.max(0) as u64,
@@ -173,8 +204,11 @@ pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
             peak_rx: r.get(5)?,
             peak_tx: r.get(6)?,
             cpu_peak: r.get(7)?,
-            gpu_peak: r.get(8)?,
-            max_temp_c: r.get(9)?,
+            gpu_peak,
+            max_temp_c,
+            coverage_minutes: 0,
+            measured_temp: max_temp_c > 0.0,
+            measured_gpu: gpu_peak > 0.0,
         })
     })
     .map(|it| it.filter_map(Result::ok).collect())
@@ -231,6 +265,13 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
                 h.cpu_peak = h.cpu_peak.max(cpup);
                 h.gpu_peak = h.gpu_peak.max(gpup);
                 h.max_temp_c = h.max_temp_c.max(temp);
+                h.coverage_minutes += 1;
+                if temp > 0.0 {
+                    h.measured_temp = true;
+                }
+                if gpup > 0.0 {
+                    h.measured_gpu = true;
+                }
             }
         }
     }
@@ -393,3 +434,356 @@ pub fn apps_between(c: &Connection, from_day: &str, to_day: &str) -> Vec<AppHist
     rows
 }
 
+pub fn try_apps_between(
+    c: &Connection,
+    from_day: &str,
+    to_day: &str,
+) -> rusqlite::Result<Vec<AppHistoryRow>> {
+    let mut st = c.prepare(
+        "SELECT a.name, a.file, a.key, MAX(a.id), SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), SUM(d.disk_read), SUM(d.disk_write)
+         FROM app_day d JOIN app a ON a.id = d.app
+         WHERE d.day >= ?1 AND d.day <= ?2
+         GROUP BY a.id",
+    )?;
+    let mapped = st.query_map(params![from_day, to_day], |r| {
+        Ok(AppHistoryRow {
+            name: r.get(0)?,
+            file: r.get(1)?,
+            key: r.get(2)?,
+            rx: r.get::<_, i64>(4)?.max(0) as u64,
+            tx: r.get::<_, i64>(5)?.max(0) as u64,
+            wan_rx: r.get::<_, i64>(6)?.max(0) as u64,
+            wan_tx: r.get::<_, i64>(7)?.max(0) as u64,
+            disk_read: r.get::<_, i64>(8)?.max(0) as u64,
+            disk_write: r.get::<_, i64>(9)?.max(0) as u64,
+        })
+    })?;
+    let mut rows: Vec<AppHistoryRow> = mapped
+        .filter_map(Result::ok)
+        .filter(|r| r.total() > 0 || r.disk_total() > 0)
+        .collect();
+    rows.sort_by(|a, b| {
+        b.total()
+            .cmp(&a.total())
+            .then_with(|| b.disk_total().cmp(&a.disk_total()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(rows)
+}
+
+pub fn srum_app_days(c: &Connection, from_day: &str, to_day: &str) -> Vec<SrumAppDayRecord> {
+    let Ok(mut st) = c.prepare(
+        "SELECT app_key, MIN(app_name), SUM(rx_bytes), SUM(tx_bytes), SUM(screen_secs), SUM(energy_mwh)
+         FROM srum_app_day WHERE day >= ?1 AND day <= ?2 GROUP BY app_key
+         ORDER BY SUM(rx_bytes) + SUM(tx_bytes) DESC, SUM(screen_secs) DESC",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![from_day, to_day], |r| {
+        Ok(SrumAppDayRecord {
+            date: format!("{from_day}..{to_day}"),
+            app_key: r.get(0)?,
+            app_name: r.get(1)?,
+            rx_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+            tx_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+            screen_secs: r.get::<_, i64>(4)?.max(0) as u64,
+            energy_mwh: r.get::<_, i64>(5)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn srum_totals_for_range(
+    c: &Connection,
+    from_day: &str,
+    to_day: &str,
+) -> (u64, u64, u64, usize) {
+    c.query_row(
+        "SELECT COALESCE(SUM(rx_bytes),0), COALESCE(SUM(tx_bytes),0), COALESCE(SUM(screen_secs),0), COUNT(DISTINCT app_key)
+         FROM srum_app_day WHERE day >= ?1 AND day <= ?2",
+        params![from_day, to_day],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as usize,
+            ))
+        },
+    )
+    .unwrap_or((0, 0, 0, 0))
+}
+
+pub fn try_battery_history_days(
+    c: &Connection,
+    limit: usize,
+) -> rusqlite::Result<Vec<BatteryDayRow>> {
+    let lim = limit.clamp(1, 365) as i64;
+    let mut st = c.prepare(
+        "SELECT day, min_health_pct, avg_health_pct, full_mwh, design_mwh, max_cycles, avg_discharge_w
+         FROM battery_day ORDER BY day DESC LIMIT ?1",
+    )?;
+    let mut rows: Vec<BatteryDayRow> = st
+        .query_map(params![lim], |r| {
+            Ok(BatteryDayRow {
+                day: r.get(0)?,
+                min_health_pct: r.get(1)?,
+                avg_health_pct: r.get(2)?,
+                full_mwh: r.get::<_, i64>(3)?.max(0) as u32,
+                design_mwh: r.get::<_, i64>(4)?.max(0) as u32,
+                cycles: r.get::<_, i64>(5)?.max(0) as u32,
+                avg_discharge_w: r.get(6)?,
+            })
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    rows.reverse();
+    Ok(rows)
+}
+
+pub fn battery_history_days(c: &Connection, limit: usize) -> Vec<BatteryDayRow> {
+    try_battery_history_days(c, limit).unwrap_or_default()
+}
+
+pub fn db_stats(c: &Connection, db_path: &Path) -> DbStats {
+    let size_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0)
+        + std::fs::metadata(db_path.with_extension("db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+    let count_tbl = |tbl: &str| -> u64 {
+        c.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as u64
+    };
+    DbStats {
+        size_bytes,
+        minute_rows: count_tbl("minute"),
+        day_rows: count_tbl("day"),
+        app_rows: count_tbl("app"),
+        srum_rows: count_tbl("srum_app_day"),
+        battery_rows: count_tbl("battery_day"),
+        network_rows: count_tbl("network_day"),
+        outage_rows: count_tbl("outage_events"),
+    }
+}
+
+pub fn network_totals_for_range(
+    c: &Connection,
+    network_key: &str,
+    from_day: &str,
+    to_day: &str,
+) -> (u64, u64) {
+    let key = network_key.trim();
+    if key.is_empty() {
+        return (0, 0);
+    }
+    c.query_row(
+        "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0)
+         FROM network_day WHERE day >= ?1 AND day <= ?2 AND lower(network_key)=lower(?3)",
+        params![from_day, to_day, key],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        },
+    )
+    .unwrap_or((0, 0))
+}
+
+pub fn network_breakdown_for_range(
+    c: &Connection,
+    from_day: &str,
+    to_day: &str,
+    limit: usize,
+) -> Vec<crate::models::NetworkDayRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT network_key, MAX(is_wifi), SUM(rx), SUM(tx), SUM(wan_rx), SUM(wan_tx), SUM(metered_secs)
+         FROM network_day WHERE day >= ?1 AND day <= ?2
+         GROUP BY lower(network_key)
+         ORDER BY SUM(rx) + SUM(tx) DESC
+         LIMIT ?3",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![from_day, to_day, limit.clamp(1, 32) as i64], |r| {
+        Ok(crate::models::NetworkDayRow {
+            network_key: r.get(0)?,
+            is_wifi: r.get::<_, i64>(1)? != 0,
+            rx: r.get::<_, i64>(2)?.max(0) as u64,
+            tx: r.get::<_, i64>(3)?.max(0) as u64,
+            wan_rx: r.get::<_, i64>(4)?.max(0) as u64,
+            wan_tx: r.get::<_, i64>(5)?.max(0) as u64,
+            metered_secs: r.get::<_, i64>(6)?.max(0) as u64,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn recent_outages(c: &Connection, limit: usize) -> Vec<crate::models::OutageEventRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT id, start_ts, end_ts, target, kind, loss_pct, detail
+         FROM outage_events ORDER BY start_ts DESC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![limit.clamp(1, 100) as i64], |r| {
+        Ok(crate::models::OutageEventRow {
+            id: r.get(0)?,
+            start_ts: r.get(1)?,
+            end_ts: r.get(2)?,
+            target: r.get(3)?,
+            kind: r.get(4)?,
+            loss_pct: r.get(5)?,
+            detail: r.get(6)?,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+pub fn battery_sleep_sessions(
+    c: &Connection,
+    limit: usize,
+) -> Vec<crate::models::BatterySleepSessionRow> {
+    let Ok(mut st) = c.prepare(
+        "SELECT id, sleep_ts, wake_ts, duration_secs, start_mwh, end_mwh, start_pct, end_pct, avg_drain_w
+         FROM battery_sleep_sessions ORDER BY sleep_ts DESC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![limit.clamp(1, 60) as i64], |r| {
+        Ok(crate::models::BatterySleepSessionRow {
+            id: r.get(0)?,
+            sleep_ts: r.get(1)?,
+            wake_ts: r.get(2)?,
+            duration_secs: r.get::<_, i64>(3)?.max(0) as u64,
+            start_mwh: r.get::<_, i64>(4)?.max(0) as u32,
+            end_mwh: r.get::<_, i64>(5)?.max(0) as u32,
+            start_pct: r.get(6)?,
+            end_pct: r.get(7)?,
+            avg_drain_w: r.get(8)?,
+        })
+    })
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
+}
+
+/// Returns median/average active-day total bytes over the past 7 days prior to `today`.
+pub fn recent_daily_baseline_bytes(c: &Connection, today: &str) -> Option<(u64, usize)> {
+    let Ok(mut st) =
+        c.prepare("SELECT (rx + tx) FROM day WHERE day < ?1 ORDER BY day DESC LIMIT 7")
+    else {
+        return None;
+    };
+    let vals: Vec<u64> = st
+        .query_map(params![today], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|&v| v > 0)
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    let avg = vals.iter().sum::<u64>() / vals.len() as u64;
+    Some((avg, vals.len()))
+}
+
+fn summarize_range(c: &Connection, from_day: &str, to_day: &str) -> RangeSummary {
+    let mut summary = RangeSummary {
+        from_day: from_day.to_string(),
+        to_day: to_day.to_string(),
+        ..Default::default()
+    };
+    if let Ok((days, rx, tx, wan_rx, wan_tx, prx, ptx)) = c.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(wan_rx),0), COALESCE(SUM(wan_tx),0), COALESCE(MAX(peak_rx),0.0), COALESCE(MAX(peak_tx),0.0)
+         FROM day WHERE day >= ?1 AND day <= ?2",
+        params![from_day, to_day],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u32,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
+                r.get::<_, f64>(5)?.max(0.0),
+                r.get::<_, f64>(6)?.max(0.0),
+            ))
+        },
+    ) {
+        summary.active_days = days;
+        summary.rx = rx;
+        summary.tx = tx;
+        summary.wan_rx = wan_rx;
+        summary.wan_tx = wan_tx;
+        summary.peak_rx = prx;
+        summary.peak_tx = ptx;
+    }
+    summary
+}
+
+/// Compares inclusive local-date ranges `[a_from, a_to]` and `[b_from, b_to]` across totals and top shifting apps.
+pub fn compare_ranges_summary(
+    c: &Connection,
+    a_from: &str,
+    a_to: &str,
+    b_from: &str,
+    b_to: &str,
+) -> RangeComparison {
+    let a = summarize_range(c, a_from, a_to);
+    let b = summarize_range(c, b_from, b_to);
+    let apps_a = apps_between(c, a_from, a_to);
+    let apps_b = apps_between(c, b_from, b_to);
+
+    let mut by_app: std::collections::HashMap<(String, String), RangeAppDelta> =
+        std::collections::HashMap::new();
+    for row in apps_a {
+        let id = omnimeter_core::config::app_history_identity(&row.key, &row.file, &row.name);
+        let entry = by_app.entry(id).or_insert_with(|| RangeAppDelta {
+            key: row.key.clone(),
+            name: row.name.clone(),
+            file: row.file.clone(),
+            a_bytes: 0,
+            b_bytes: 0,
+            delta_bytes: 0,
+        });
+        entry.a_bytes = entry.a_bytes.saturating_add(row.total());
+    }
+    for row in apps_b {
+        let id = omnimeter_core::config::app_history_identity(&row.key, &row.file, &row.name);
+        let entry = by_app.entry(id).or_insert_with(|| RangeAppDelta {
+            key: row.key.clone(),
+            name: row.name.clone(),
+            file: row.file.clone(),
+            a_bytes: 0,
+            b_bytes: 0,
+            delta_bytes: 0,
+        });
+        if entry.name.is_empty() && !row.name.is_empty() {
+            entry.name = row.name.clone();
+        }
+        entry.b_bytes = entry.b_bytes.saturating_add(row.total());
+    }
+    let mut top_apps: Vec<RangeAppDelta> = by_app
+        .into_values()
+        .filter(|d| d.a_bytes > 0 || d.b_bytes > 0)
+        .map(|mut d| {
+            d.delta_bytes =
+                d.a_bytes.min(i64::MAX as u64) as i64 - d.b_bytes.min(i64::MAX as u64) as i64;
+            d
+        })
+        .collect();
+    top_apps.sort_by(|x, y| {
+        y.delta_bytes
+            .unsigned_abs()
+            .cmp(&x.delta_bytes.unsigned_abs())
+            .then_with(|| y.a_bytes.cmp(&x.a_bytes))
+    });
+    top_apps.truncate(8);
+
+    RangeComparison { a, b, top_apps }
+}

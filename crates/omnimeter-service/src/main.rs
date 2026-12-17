@@ -1,9 +1,9 @@
 //! `omnimeter-service.exe`: Least-privilege `LocalService` ETW telemetry service.
 //!
-//! Improvements over SpeedMeter:
+//! Architecture:
 //! * Decouples `ProcessTrace` callback from all heavy lookups via a bounded channel
 //!   so ETW buffers never stall on `WTSEnumerateProcessesW` or `GetAdaptersAddresses`.
-//! * Publishes 4,096 flow entries (`Global\OmniMeter.Service.v1`).
+//! * Publishes up to 4,096 session-isolated flow entries (`Global\OmniMeter.Service.v3.S<session>`).
 //! * Installs to `C:\Program Files\OmniMeter\omnimeter-service.exe` under `OmniMeterTelemetry`.
 
 #![windows_subsystem = "windows"]
@@ -21,7 +21,11 @@ use std::time::{Duration, Instant};
 pub fn run(stop: &AtomicBool, mut log: Option<std::fs::File>, on_ready: Option<fn()>) -> u32 {
     let mut note = |line: &str| {
         if let Some(f) = log.as_mut() {
-            let _ = writeln!(f, "[{}] {line}", chrono::Local::now().format("%H:%M:%S%.3f"));
+            let _ = writeln!(
+                f,
+                "[{}] {line}",
+                chrono::Local::now().format("%H:%M:%S%.3f")
+            );
         }
     };
     let mut publisher = match Publisher::create() {
@@ -130,6 +134,13 @@ fn main() {
         Some("--install") => std::process::exit(scm::install() as i32),
         Some("--start") => std::process::exit(scm::start() as i32),
         Some("--uninstall") => std::process::exit(scm::uninstall() as i32),
+        Some("--configure-lan") => {
+            let include_cgnat = args
+                .get(2)
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let cidrs = args.get(3).map(String::as_str).unwrap_or("");
+            std::process::exit(scm::configure_lan_policy(include_cgnat, cidrs) as i32);
+        }
         Some("--run") => {
             let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(15);
             let log = args.get(3).and_then(|p| std::fs::File::create(p).ok());

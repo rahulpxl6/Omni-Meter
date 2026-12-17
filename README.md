@@ -4,15 +4,15 @@
 
 # OmniMeter
 
-**Live Windows 11 system telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
+**Live Windows 11 & Windows 10 (1809+) telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.3.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.4.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Windows_11-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
+[![Platform](https://img.shields.io/badge/Windows_11%2F10-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
 [![License](https://img.shields.io/badge/License-MIT-18181b?style=flat-square)](LICENSE)
 
-[**Live Website**](https://omni-meter.vercel.app) &nbsp;·&nbsp; [**Download Installer**](https://omni-meter.vercel.app/changelog#download) &nbsp;·&nbsp; [**Visual Docs**](https://omni-meter.vercel.app/docs) &nbsp;·&nbsp; [Desktop Pill](#the-desktop-pill) &nbsp;·&nbsp; [Desktop vs Laptop](#adaptive-hardware-intelligence) &nbsp;·&nbsp; [Pill Studio](#pill-studio--themes) &nbsp;·&nbsp; [Workbench](#command-hud--telemetry-workbench) &nbsp;·&nbsp; [Build](#build-from-source)
+[**Live Website**](https://omni-meter.vercel.app) &nbsp;·&nbsp; [**Download Installer**](https://omni-meter.vercel.app/changelog#download) &nbsp;·&nbsp; [**Visual Docs**](https://omni-meter.vercel.app/docs) &nbsp;·&nbsp; [**Architecture**](ARCHITECTURE.md) &nbsp;·&nbsp; [**Privacy**](PRIVACY.md) &nbsp;·&nbsp; [**Compatibility**](COMPATIBILITY.md) &nbsp;·&nbsp; [**Benchmarks**](docs/BENCHMARKS.md) &nbsp;·&nbsp; [**Methodology**](docs/ACCURACY.md) &nbsp;·&nbsp; [**Changelog**](CHANGELOG.md)
 
 <br />
 
@@ -38,7 +38,7 @@
     </td>
     <td width="25%" valign="top">
       <strong>Instant Command HUD</strong><br />
-      <sub>Summon telemetry, trim standby RAM, switch units, or jump to any app diagnostic in keystrokes with <code>Ctrl+Alt+Space</code>.</sub>
+      <sub>Summon telemetry, trim idle process working sets, switch operating modes, or jump to any diagnostic in keystrokes with <code>Ctrl+Alt+Space</code>.</sub>
     </td>
   </tr>
 </table>
@@ -53,10 +53,10 @@ OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill
 
 | Placement Mode | Best For | How It Behaves |
 | :--- | :--- | :--- |
-| **Taskbar Docked** *(Left / Right)* | Clean everyday desktops without floating widgets | Probes unused Windows taskbar space via UI Automation so open app icons are never covered, matches OS Light/Dark taskbar polarity, spans **Primary** or **All Monitors**, and respects taskbar auto-hide reveals. |
+| **Taskbar Docked** *(Left / Right)* | Clean everyday desktops without floating widgets | Probes unused Windows taskbar space via UI Automation so open app icons are never covered, matches OS Light/Dark taskbar polarity, spans **Primary** or **All Monitors**, includes an interactive **hover summary flyout**, supports **per-app profile auto-switching**, and respects taskbar auto-hide reveals. |
 | **Floating Overlay** | Ultrawide displays, dual-monitor setups, or window headers | Drag anywhere with per-monitor coordinate memory, adjustable opacity, hairline borders, elevation shadows (`Off` / `Subtle` / `Medium`), **Always-on-Top** toggle, and fullscreen auto-hide. |
 | **Separate Metric Pills** | Spreading readouts cleanly across corners | Switches from `Unified` to `Separate` so any enabled metric (`NET`, `RTT`, `CPU`, `RAM`, `GPU`, `DISK`, `BAT`, `FOCUS`) becomes its own movable widget while preserving live counter baselines during drags and layout swaps. |
-| **Click-Through Gaming OSD** | Borderless & fullscreen games (`Ctrl+Alt+O`) | Pins to any screen corner with `WS_EX_TRANSPARENT` click pass-through, live DXGI `Present/s` frame rate & frame-time (`ms`), GPU thermal/load readouts, and instant hotkey toggle. |
+| **Click-Through Gaming OSD v2** | Borderless & fullscreen games (`Ctrl+Alt+O`) | Pins to any screen corner with `WS_EX_TRANSPARENT` click pass-through, live DXGI `Present/s` FPS + **1% Low / 0.1% Low frame pacing**, sparkline graph, **CPU/GPU bottleneck badge**, fullscreen auto-show, and zero DLL injection. |
 
 ### Layouts, Groupings & Live Captures
 
@@ -124,7 +124,7 @@ OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill
 - **8 Reorderable Metric Chips:** `Network (↓ / ↑)` · `Ping Latency (RTT)` · `CPU (% & °C)` · `Memory (RAM)` · `GPU (% & °C)` · `Disk I/O` · `Battery (%)` · `Focus / Screen Time`
 - **Geometry & Rhythm:** `Rounded Rectangle` (`2–16 px` radius), `Capsule`, or `Custom` corner radius · `Compact`, `Balanced`, or `Spacious` padding
 - **Typography & Curves:** `Inter` UI + `JetBrains Mono` tabular figures (`8.5 pt` – `14 pt`) · live mini sparkline graph, directional arrows, upload-first ordering, inline temperatures, and adaptive heat ramps
-- **Click & Double-Click Behaviors:** Configure single-click and double-click separately (open Command HUD, launch Studio, or cycle metrics directly on the pill)
+- **Click, Hover & Per-App Automation:** Configure single-click and double-click separately (open Command HUD, launch Studio, or cycle metrics), inspect detailed stats in a hover flyout, and auto-switch Pill profiles when launching games, IDEs, or media apps.
 
 </details>
 
@@ -144,9 +144,9 @@ OmniMeter automatically reads **SMBIOS Type 3 System Enclosure** firmware tables
 
 | Metric | OmniMeter Agent (`omnimeter.exe`) | OmniMeter Studio (`omnimeter-studio.exe`) | Typical Electron / WebView Monitor |
 | :--- | :--- | :--- | :--- |
-| **Working Set RAM** | **~18 MB** *(always-on tray &amp; pill)* | **~68 MB** *(DX11 GPU-accelerated)* | 320–580 MB |
-| **Idle CPU Usage** | **&lt; 0.2%** *(Direct2D dirty-rect loop)* | **0% background** *(closes to tray)* | 2–5% background Chromium |
-| **One-Click Cache Trim** | Reclaim idle Windows **Standby RAM** via `Ctrl+K` without stopping open apps | Live Working Set vs. Standby Cache split | Rarely exposed |
+| **Private / Working Set RAM** | **~23.5 MB private** *(61.2 MB WS · [benchmarks](docs/BENCHMARKS.md))* | **~57.0 MB private** *(99.1 MB WS · DX11 · 712 ms launch)* | 320–580 MB |
+| **Idle CPU Usage** | **~0.21%** *(0.214% measured across 12 threads · [benchmarks](docs/BENCHMARKS.md))* | **0% background** *(closes to tray)* | 2–5% background Chromium |
+| **Working-Set Control** | Trim idle process pages via `EmptyWorkingSet` (`Ctrl+K` / `Ctrl+Alt+Space`) without touching OS standby | Live Working Set vs. Standby Cache split | Rarely exposed |
 
 ---
 
@@ -160,7 +160,7 @@ Preview and tune every pixel of the Desktop Pill and Gaming OSD **live inside Pi
 
 <br />
 
-- **Curated Presets:** `Minimal Net` *(inline net + ping)* · `Dev Workstation` *(stacked Network, CPU, RAM & Disk)* · `Gamer HUD` *(high-contrast CyberHud + Gaming OSD + `Present/s`)* · `Battery Saver` *(low-overhead eco telemetry)*
+- **Curated Presets & Operating Modes:** `Minimal Net` · `Dev Workstation` · `Gamer HUD` · `Battery Saver` plus adaptive sampling **Operating Modes** (`Eco` / `Balanced` / `Performance` / `Diagnostic`) and **Basic / Advanced** workspace density.
 - **12 Built-In Themes + Custom Theme Studio:** `Obsidian Dither` · `CyberHud` · `Aurora Teal` · `Cobalt Dusk` · `Fluent Dark` · `Solar Amber` · `Crimson Noir` · `Forest Moss` · `Fluent Light` · `Glacier Mist` · `System (Auto OS Sync)` · `Custom Theme Studio` *(automatic WCAG AA legibility guardrails)*
 
 ---
@@ -172,32 +172,32 @@ Hit `Ctrl+Alt+Space` globally from **any full-screen app or editor** for a Rayca
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Command Palette HUD (<code>Ctrl+Alt+Space</code> / <code>Ctrl+K</code>)</strong><br />
-      <sub>Instant telemetry strip, fuzzy jump to any page, quick toggles, Standby RAM trimming, process actions, and speed/unit switching.</sub><br /><br />
-      <img src="assets/screenshots/command-hud.png" alt="OmniMeter Command Palette HUD" />
+      <strong>Live Monitor &amp; Custom Overview (<code>Ctrl+1</code>)</strong><br />
+      <sub>Real-time 1 Hz speed waves, CPU/GPU thermals, customizable Overview widget order &amp; visibility, and missing-data coverage bands.</sub><br /><br />
+      <img src="assets/screenshots/live-monitor.png" alt="OmniMeter Studio Live Monitor" />
     </td>
     <td width="50%" valign="top">
-      <strong>Screen Time &amp; Digital Wellbeing (<code>Ctrl+8</code>)</strong><br />
-      <sub>PC-aware <em>Focused</em>, <em>Visible Split</em>, <em>Background Work</em> &amp; <em>Minimized</em> state breakdown, sites &amp; workspaces, Focus timer (<code>15m / 25m / 50m</code>), 20-20-20 breaks, and category budgets.</sub><br /><br />
+      <strong>Screen Time &amp; Privacy Controls (<code>Ctrl+8</code>)</strong><br />
+      <sub>PC-aware <em>Focused</em>, <em>Visible Split</em>, <em>Background Work</em> &amp; <em>Minimized</em> state breakdown, <strong>Global Privacy Pause</strong>, exclusions &amp; Domain-Only / Private suppression, Focus timer, and category budgets.</sub><br /><br />
       <img src="assets/screenshots/screen-time.png" alt="Screen Time & Digital Wellbeing" />
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Usage History &amp; 30-Day Calendar (<code>Ctrl+4</code>)</strong><br />
-      <sub>DST-safe hourly drill-downs across network volume, peak speeds, compute utilization &amp; thermals, top apps, categories, and CSV/JSON/SQLite backups.</sub><br /><br />
+      <strong>Usage History &amp; Range A/B Compare (<code>Ctrl+4</code>)</strong><br />
+      <sub>21-table SQLite WAL store (Schema v5) with Range A vs. B period comparisons, chart zoom slices, hatched offline gap bands, per-SSID budgets, isolated SRUM import, encrypted <code>.ombak</code> backups (AES-256-GCM / DPAPI), custom DB path relocation &amp; cancellable exports.</sub><br /><br />
       <img src="assets/screenshots/usage-history.png" alt="Usage History & 30-Day Trends" />
     </td>
     <td width="50%" valign="top">
       <strong>System &amp; Hardware Health (<code>Ctrl+3</code>)</strong><br />
-      <sub>Detects Desktop AC vs. Laptop chassis automatically via SMBIOS Type 3: displays package watts, multi-zone thermals (CPU, SoC, GPU, ACPI, SSD), VRAM &amp; Standby bounds, plus Battery Longevity Advisor on laptops or USB UPS setups.</sub><br /><br />
+      <sub>Deterministic Bottleneck Advisor, telemetry pipeline coverage &amp; sensor quality diagnostics, multi-zone thermals (with RTD3 sleep awareness), Battery Wear History, and Chassis AC/BMS adaptation.</sub><br /><br />
       <img src="assets/screenshots/system-health.png" alt="System & Hardware Health" />
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <strong>Apps, Processes &amp; Services (<code>Ctrl+2</code>)</strong><br />
-      <sub>Per-process ETW network &amp; disk attribution, grouped <strong>By App</strong> rollups across store/versioned apps, live Services control, and HKCU/HKLM Startup manager.</sub><br /><br />
+      <sub>Per-process ETW network &amp; Windows Process I/O attribution, grouped <strong>By App</strong> rollups across store/versioned apps, live Services control, and HKCU/HKLM Startup manager.</sub><br /><br />
       <img src="assets/screenshots/apps-processes.png" alt="Apps, Processes & Services" />
     </td>
     <td width="50%" valign="top">
@@ -216,20 +216,20 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 - **Interactive Shader & Scroll Horizons** — Live Bayer 8×8 ordered dither, ASCII glyph matrix, and thermal contour canvas (`dithercn` + `asciicn` + `scrollshaders` inspired) reacting to pointer and scroll.
 - **Interactive Taskbar Pill Sandbox** — Test Stacked, Inline Capsule, and Separate Pill geometries, Docked vs. Floating placement, 6 Direct2D themes, **Desktop AC vs. Laptop BMS** hardware switching, and click-to-preview real captures directly in your browser.
-- **9-View Studio Atlas, Bento & Command HUD** — Inspect locked-height full-resolution screenshots across every Studio view, test simulated `Trim Standby RAM` / `ETW WAN vs LAN` bento cards, and try interactive `Ctrl+K` HUD commands.
-- **Visual Docs, Changelog & Release API** — Browse [**`omni-meter.vercel.app/docs`**](https://omni-meter.vercel.app/docs), [**`omni-meter.vercel.app/changelog`**](https://omni-meter.vercel.app/changelog), or query JSON metadata at [`/api/release/latest`](https://omni-meter.vercel.app/api/release/latest) and direct installer redirects at [`/api/download/latest`](https://omni-meter.vercel.app/api/download/latest).
+- **9-View Studio Atlas, Bento & Command HUD** — Inspect locked-height full-resolution screenshots across every Studio view, test simulated `Trim Working Sets` / `ETW WAN vs LAN` bento cards, and try interactive `Ctrl+K` HUD commands.
+- **Interactive Docs, Changelog & Searchable Guide** — Browse [**`omni-meter.vercel.app/docs`**](https://omni-meter.vercel.app/docs), [**`omni-meter.vercel.app/changelog`**](https://omni-meter.vercel.app/changelog), or toggle **Simple / Technical** density right in the header; query JSON metadata at [`/api/release/latest`](https://omni-meter.vercel.app/api/release/latest).
 
 ## Install
 
-Download **`OmniMeter-Setup-2.3.0.exe`** (`17,062,343 bytes`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.3.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.3.0) (`Windows 11 x64`).
+Download **`OmniMeter-Setup-2.4.0.exe`** (`17,511,809 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.0).
 
 ```text
-SHA-256: 643A9666A646AF005D85B6012AC69F532D204B2308150184688E7B49B93E55F9
+SHA-256: BE186A5C08FD69BE66AFEBB1EC1C108728F6D041D34F9B705B182B266D793D98
 ```
 
-- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`) for kernel-level per-app network, disk I/O, and DXGI `Present/s` capture.
+- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v4.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).
 - Adapts cleanly to **both Desktop PCs and Laptops**: battery-less desktop systems automatically replace BMS battery health panels and chip pickers with Direct AC platform power metrics while preserving USB HID UPS detection.
-- Includes **clean top titlebar chrome**, **quiet-by-default alerts** (wellbeing, network, and update notifications start off for clean installs and stay configurable in Preferences), and an in-app **`F1` / `Ctrl+9` Visual Guide** with a **9-step Interactive Product Tour**.
+- Includes **clean top titlebar chrome**, **quiet-by-default alerts**, **Global Privacy Pause**, **encrypted `.ombak` backups** (AES-256-GCM / Windows DPAPI) with automatic pre-restore safety snapshots, **custom database folder migration**, live **Searchable Preferences (`Ctrl+F`)**, and an in-app **`F1` / `Ctrl+9` Visual Guide** with a **9-step Interactive Product Tour**.
 - Built-in update checks query `https://omni-meter.vercel.app/api/release/latest` first (with automatic GitHub Releases fallback), alongside global unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI.
 
 ---
@@ -285,23 +285,23 @@ OmniMeter isolates privileged kernel ETW trace collection, native Direct2D overl
 
 ```mermaid
 flowchart LR
-    ETW["Kernel ETW (TcpIp · DiskIo · DXGI)"] --> SVC["omnimeter-service (LocalService ETW)"]
-    SVC -->|"Shared Memory · Service.v1"| AGT["omnimeter-agent (1 Hz Sampler · Direct2D Overlays)"]
+    ETW["Kernel ETW (TcpIp · DXGI)"] --> SVC["omnimeter-service (LocalService ETW)"]
+    SVC -->|"Shared Memory · Service.v4.S<sid>"| AGT["omnimeter-agent (Adaptive Sampler · Direct2D Overlays)"]
     HW["WDDM · NVML · ADL2 · RAPL · PDH · Wi-Fi · BMS"] --> AGT
-    AGT -->|"WAL + .pending Journal"| DB[("SQLite TSDB v2 (16 Tables)")]
-    AGT -->|"Shared Memory · Bus.v9"| STU["omnimeter-studio (GPUI Desktop UI + --hud)"]
-    STU <-->|"Named Pipe Commands"| AGT
+    AGT -->|"WAL + .pending Journal"| DB[("SQLite TSDB v5 (21 Tables)")]
+    AGT -->|"Shared Memory · Bus.v14"| STU["omnimeter-studio (GPUI Desktop UI + --hud)"]
+    STU <-->|"Bounded Overlapped Pipe"| AGT
 ```
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Lock-free shared-memory snapshots/rings (`Local\OmniMeter.Bus.v9`, `Global\OmniMeter.Service.v1`), named-pipe control & single-instance navigation |
-| [`omnimeter-core`](crates/omnimeter-core/) | Atomic `config.json` management, 12-category app/site taxonomy, unit/clock formatters, OS DPI text-scale sync, and WinHTTP GitHub updater |
-| [`omnimeter-sensors`](crates/omnimeter-sensors/) | Direct Windows WDDM/DXGI/RAPL Energy Meter, NVMe/ACPI thermals, BMS battery advisor, ICMP/DNS/Wi-Fi probes & UIA window occlusion |
-| [`omnimeter-storage`](crates/omnimeter-storage/) | Crash-safe 16-table SQLite TSDB, `.pending/` journal replay, scheduled rotating backups & CSV/JSON exports |
-| [`omnimeter-service`](crates/omnimeter-service/) | Least-privilege `LocalService` (`OmniMeterTelemetry`) kernel ETW session for per-PID traffic, disk I/O & DXGI `Present` timing |
-| [`omnimeter-agent`](crates/omnimeter-agent/) | Always-running 1 Hz collector, multi-monitor `Shell_TrayWnd` taskbar pill, floating pills, Gaming OSD v2, WinRT toast cards & global hotkeys |
-| [`omnimeter-studio`](crates/omnimeter-studio/) | Interactive desktop workbench across 9 routes (including `F1` Visual Guide & 9-step Product Tour) + standalone `--hud`, scrubbable timelines, adaptive scaling (`100%–225%`) & theme engine |
+| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Seqlock snapshot/ring readers + writer mutex (`Local\OmniMeter.Bus.v14`, session-isolated `Global\OmniMeter.Service.v4.S<session>`), bounded non-blocking named-pipe control & single-instance navigation |
+| [`omnimeter-core`](crates/omnimeter-core/) | Atomic `config.json`, Deterministic Bottleneck Analyzer, Windows SRUM CSV importer, 12-category app/site taxonomy, unit/clock formatters & HTTPS updater |
+| [`omnimeter-sensors`](crates/omnimeter-sensors/) | Direct Windows WDDM/DXGI/RAPL Energy Meter (with RTD3 sleep guards), NVMe/ACPI thermals, BMS battery advisor, multi-endpoint WASAPI audio & ICMP/DNS/Wi-Fi probes |
+| [`omnimeter-storage`](crates/omnimeter-storage/) | Crash-safe 21-table SQLite TSDB (Schema v5: coverage, SRUM baseline & battery wear tables), `.pending/` journal replay, AES-256-GCM / DPAPI encrypted `.ombak` backups, pre-restore snapshots, custom DB relocation & cancellable formula-safe CSV/JSON exports |
+| [`omnimeter-service`](crates/omnimeter-service/) | Hardened `LocalService` (`OmniMeterTelemetry`) with PE/WinVerifyTrust checks in `%ProgramFiles%\OmniMeter`, SID-scoped ACLs, CGNAT/CIDR LAN policy & `EmptyWorkingSet` trimming |
+| [`omnimeter-agent`](crates/omnimeter-agent/) | Adaptive collector (`Eco`/`Balanced`/`Performance`/`Diagnostic`), multi-monitor `Shell_TrayWnd` taskbar pill + hover flyout + per-app profile switching, floating pills, Gaming OSD v2 (`1% Low FPS` + bottleneck badge), WinRT toast cards & global hotkeys |
+| [`omnimeter-studio`](crates/omnimeter-studio/) | Interactive desktop workbench across 9 routes (customizable Overview widgets, Range A vs B History comparisons & Zoom, Searchable Preferences `Ctrl+F`, Global Privacy Pause, `F1` Visual Guide & 9-step Tour) + standalone `--hud`, adaptive scaling (`100%–225%`) & theme engine |
 | [`web`](web/) | Next.js 16 showcase website deployed on Vercel with live Pill Sandbox, shader backdrop, 9-view Studio Atlas, `/docs`, `/changelog` & `/api/release/latest` |
 
 ```text

@@ -23,6 +23,7 @@ pub struct ThermalReading {
     pub cpu_temp_source: u32,
     pub cpu_power_source: u32,
     pub cpu_temp_diag: u32,
+    pub cpu_throttle_flags: u32,
 }
 
 pub struct ThermalSampler {
@@ -76,11 +77,7 @@ impl ThermalSampler {
         self.last_zone.lock().ok().and_then(|g| g.clone())
     }
 
-    pub fn sample(
-        &mut self,
-        adl: &AdlAuxSensors,
-        disks: &[LiveDisk],
-    ) -> ThermalReading {
+    pub fn sample(&mut self, adl: &AdlAuxSensors, disks: &[LiveDisk]) -> ThermalReading {
         let (acpi_tz, acpi_zone) = self.sample_acpi_tz_c();
         if let Ok(mut g) = self.last_zone.lock() {
             *g = acpi_zone;
@@ -134,13 +131,8 @@ fn read_tz_counter(counter: isize, tenths_kelvin: bool) -> Option<(f32, Option<S
     unsafe {
         let mut buf_sz = 0u32;
         let mut count = 0u32;
-        let _ = PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_sz,
-            &mut count,
-            None,
-        );
+        let _ =
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut count, None);
         if buf_sz == 0 {
             return None;
         }
@@ -227,6 +219,14 @@ pub(crate) fn combine_reading(
         .filter(|&t| (1.0..=130.0).contains(&t))
         .fold(0.0_f32, f32::max);
 
+    let mut cpu_throttle_flags = 0u32;
+    if direct.thermal_throttle || cpu_temp_c >= 95.0 {
+        cpu_throttle_flags |= omnimeter_ipc::shm::CPU_THROTTLE_THERMAL;
+    }
+    if direct.prochot_active {
+        cpu_throttle_flags |= omnimeter_ipc::shm::CPU_THROTTLE_PROCHOT;
+    }
+
     ThermalReading {
         cpu_temp_c,
         cpu_power_w,
@@ -237,6 +237,7 @@ pub(crate) fn combine_reading(
         cpu_temp_source,
         cpu_power_source,
         cpu_temp_diag,
+        cpu_throttle_flags,
     }
 }
 
@@ -293,6 +294,7 @@ mod tests {
                 power_w: Some(30.0),
                 power_source: POWER_SRC_PAWNIO_RAPL,
                 diag_code: 0,
+                ..Default::default()
             },
             &[],
         );
@@ -317,6 +319,7 @@ mod tests {
                 power_w: Some(28.0),
                 power_source: POWER_SRC_PAWNIO_RAPL,
                 diag_code: 0,
+                ..Default::default()
             },
             &[],
         );

@@ -2,8 +2,8 @@ use crate::brand::{rssi_accent, tabular_nums};
 use crate::charts::smooth_sparkline;
 use crate::pages::{eff_viewport_w, info_popover, section_heading, truncate_middle};
 use crate::{
-    hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, OmniStudio,
-    SocketFilter, STUDIO_CONTENT_MAX,
+    hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, OmniStudio, SocketFilter,
+    STUDIO_CONTENT_MAX,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -11,7 +11,9 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, ClipboardItem, Context, IntoElement, ParentElement, Styled};
+use gpui_kit::{
+    div, px, ClipboardItem, Context, IntoElement, KeyDownEvent, ParentElement, Role, Styled,
+};
 use omnimeter_core::config::Connection;
 use omnimeter_core::format;
 use omnimeter_sensors::network::AdapterKind;
@@ -42,7 +44,12 @@ impl OmniStudio {
             1
         };
 
-        let sock_q_raw = self.socket_search.read(cx).value().trim().to_ascii_lowercase();
+        let sock_q_raw = self
+            .socket_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let sock_tokens: Vec<&str> = sock_q_raw.split_whitespace().collect();
         let sock_filter = self.socket_filter;
         let mut filtered_sockets: Vec<_> = self
@@ -60,14 +67,17 @@ impl OmniStudio {
                 if sock_tokens.is_empty() {
                     return true;
                 }
-                let pname = self
-                    .pid_names
-                    .get(&s.pid)
-                    .map(|n| n.as_str())
-                    .unwrap_or("");
+                let pname = self.pid_names.get(&s.pid).map(|n| n.as_str()).unwrap_or("");
                 let hay = format!(
                     "{} {} {} {}:{} {}:{} {}",
-                    s.pid, pname, s.proto, s.local_addr, s.local_port, s.remote_addr, s.remote_port, s.state
+                    s.pid,
+                    pname,
+                    s.proto,
+                    s.local_addr,
+                    s.local_port,
+                    s.remote_addr,
+                    s.remote_port,
+                    s.state
                 )
                 .to_ascii_lowercase();
                 sock_tokens.iter().all(|tok| hay.contains(tok))
@@ -79,10 +89,19 @@ impl OmniStudio {
 
         let fresh = self.snap.is_fresh();
         let (ping_headline, ping_missed) = self.recent_ping_headline();
-        let recent_rtt = omnimeter_ipc::shm::TelemetrySample::recent_ping_for_target(&self.snap.samples, &self.cfg.ping_target, 2);
+        let recent_rtt = omnimeter_ipc::shm::TelemetrySample::recent_ping_for_target(
+            &self.snap.samples,
+            &self.cfg.ping_target,
+            2,
+        );
         let reply = fresh && recent_rtt.is_some();
-        let ping_history = omnimeter_ipc::shm::probe_readings(&self.snap.samples, &self.cfg.ping_target, 60);
-        let measured: Vec<_> = ping_history.iter().copied().filter(|v| v.is_finite()).collect();
+        let ping_history =
+            omnimeter_ipc::shm::probe_readings(&self.snap.samples, &self.cfg.ping_target, 60);
+        let measured: Vec<_> = ping_history
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
         let ping_quality = if ping_history.is_empty() {
             "Waiting for probes".to_string()
         } else {
@@ -91,13 +110,23 @@ impl OmniStudio {
             let jitter = omnimeter_sensors::probe::reply_jitter(&ping_history)
                 .map(|ms| format!("Jitter {ms:.1} ms · "))
                 .unwrap_or_default();
-            format!("{jitter}Loss {loss:.1}% · {unanswered}/{} unanswered", ping_history.len())
+            format!(
+                "{jitter}Loss {loss:.1}% · {unanswered}/{} unanswered",
+                ping_history.len()
+            )
         };
         let ping_max = measured.iter().copied().fold(0.0_f32, f32::max);
-        let stats = if measured.is_empty() { "No replies in this window".to_string() } else {
+        let stats = if measured.is_empty() {
+            "No replies in this window".to_string()
+        } else {
             let min = measured.iter().copied().fold(f32::MAX, f32::min);
             let avg = measured.iter().sum::<f32>() / measured.len() as f32;
-            format!("Min {} · Avg {} · Max {}", format::latency(min), format::latency(avg), format::latency(ping_max))
+            format!(
+                "Min {} · Avg {} · Max {}",
+                format::latency(min),
+                format::latency(avg),
+                format::latency(ping_max)
+            )
         };
         let ping_y_hi = (ping_max * 1.25).max(55.0);
         let rtt_for_col = recent_rtt.map(|(ms, _)| ms).unwrap_or(latest.ping_ms);
@@ -151,6 +180,10 @@ impl OmniStudio {
                                     Some(cx.theme().yellow)
                                 };
                                 row.child(meta_chip(&gw_txt, gw_col, cx))
+                            })
+                            .when(fresh && (latest.valid_mask & omnimeter_ipc::shm::VALID_DNS_PING) != 0 && latest.dns_rtt_ms.is_finite(), |row| {
+                                let dcol = if latest.dns_rtt_ms < 40.0 { cx.theme().green } else { cx.theme().yellow };
+                                row.child(meta_chip(&format!("DNS {:.0} ms", latest.dns_rtt_ms), Some(dcol), cx))
                             })
                             .child(meta_chip(
                                 &self.cfg.ping_target,
@@ -214,7 +247,7 @@ impl OmniStudio {
             )
             .child(
                 inset_well(cx)
-                    .h(px(62.))
+                    .h(px((62.0 * crate::pages::text_scale(cx).clamp(1.0, 1.35)).round()))
                     .p_2()
                     .child(smooth_sparkline(
                         ping_history,
@@ -290,21 +323,30 @@ impl OmniStudio {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Icon::new(IconName::Wifi).small().text_color(if rssi_bars == 0 { cx.theme().muted_foreground } else { wifi_col }))
-                            .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("WI-FI PHY & SIGNAL")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_end()
-                            .children((1..=4).map(|b| {
+                            .child(Icon::new(IconName::Wifi).small().text_color(
+                                if rssi_bars == 0 {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    wifi_col
+                                },
+                            ))
+                            .child(
                                 div()
-                                    .w(px(4.))
-                                    .h(px(4. + b as f32 * 3.5))
-                                    .rounded_sm()
-                                    .bg(if b <= rssi_bars { wifi_col } else { cx.theme().muted })
-                            })),
-                    ),
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("WI-FI PHY & SIGNAL"),
+                            ),
+                    )
+                    .child(h_flex().gap_1().items_end().children((1..=4).map(|b| {
+                        div().w(px(4.)).h(px(4. + b as f32 * 3.5)).rounded_sm().bg(
+                            if b <= rssi_bars {
+                                wifi_col
+                            } else {
+                                cx.theme().muted
+                            },
+                        )
+                    }))),
             )
             .child(
                 div()
@@ -326,30 +368,52 @@ impl OmniStudio {
                     .child(if rssi_bars == 0 {
                         "No current Wi-Fi reading from Windows.".to_string()
                     } else {
-                        let rx = if self.snap.wifi_link_mbps > 0 { format!("RX {} Mbps", self.snap.wifi_link_mbps) } else { "RX —".into() };
-                        let tx = if self.snap.wifi_tx_mbps > 0 { format!(" · TX {} Mbps", self.snap.wifi_tx_mbps) } else { String::new() };
+                        let rx = if self.snap.wifi_link_mbps > 0 {
+                            format!("RX {} Mbps", self.snap.wifi_link_mbps)
+                        } else {
+                            "RX —".into()
+                        };
+                        let tx = if self.snap.wifi_tx_mbps > 0 {
+                            format!(" · TX {} Mbps", self.snap.wifi_tx_mbps)
+                        } else {
+                            String::new()
+                        };
                         format!("{} dBm · {rx}{tx}", self.snap.wifi_rssi_dbm)
                     }),
             )
-            .when(rssi_bars > 0 && (!self.snap.wifi_phy.is_empty() || self.snap.wifi_channel > 0 || self.snap.wifi_band_ghz > 0), |col| {
-                col.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .items_center()
-                        .when(!self.snap.wifi_phy.is_empty(), |r| r.child(meta_chip(&self.snap.wifi_phy, Some(wifi_col), cx)))
-                        .when(self.snap.wifi_band_ghz > 0, |r| {
-                            let band = match self.snap.wifi_band_ghz {
-                                2 => "2.4 GHz",
-                                5 => "5 GHz",
-                                6 => "6 GHz",
-                                b => return r.child(meta_chip(&format!("{b} GHz"), None, cx)),
-                            };
-                            r.child(meta_chip(band, None, cx))
-                        })
-                        .when(self.snap.wifi_channel > 0, |r| r.child(meta_chip(&format!("Ch {}", self.snap.wifi_channel), None, cx))),
-                )
-            });
+            .when(
+                rssi_bars > 0
+                    && (!self.snap.wifi_phy.is_empty()
+                        || self.snap.wifi_channel > 0
+                        || self.snap.wifi_band_ghz > 0),
+                |col| {
+                    col.child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .items_center()
+                            .when(!self.snap.wifi_phy.is_empty(), |r| {
+                                r.child(meta_chip(&self.snap.wifi_phy, Some(wifi_col), cx))
+                            })
+                            .when(self.snap.wifi_band_ghz > 0, |r| {
+                                let band = match self.snap.wifi_band_ghz {
+                                    2 => "2.4 GHz",
+                                    5 => "5 GHz",
+                                    6 => "6 GHz",
+                                    b => return r.child(meta_chip(&format!("{b} GHz"), None, cx)),
+                                };
+                                r.child(meta_chip(band, None, cx))
+                            })
+                            .when(self.snap.wifi_channel > 0, |r| {
+                                r.child(meta_chip(
+                                    &format!("Ch {}", self.snap.wifi_channel),
+                                    None,
+                                    cx,
+                                ))
+                            }),
+                    )
+                },
+            );
 
         let is_auto_conn = self.cfg.connection == Connection::Auto;
         let is_all_conn = self.cfg.connection == Connection::All;
@@ -369,6 +433,39 @@ impl OmniStudio {
                     .gap_1p5()
                     .items_center()
                     .flex_wrap()
+                    .when(!self.snap.network_key.is_empty(), |row| {
+                        row.child(meta_chip(&self.snap.network_key, None, cx))
+                    })
+                    .when(
+                        (latest.net_flags & (omnimeter_ipc::shm::NET_FLAG_METERED_OS | omnimeter_ipc::shm::NET_FLAG_METERED_RULE)) != 0
+                            || self.snap.network_metered,
+                        |row| {
+                            let label = if (latest.net_flags & omnimeter_ipc::shm::NET_FLAG_METERED_OS) != 0 {
+                                "Metered (OS) · Probes Throttled"
+                            } else {
+                                "Metered (Rule) · Probes Throttled"
+                            };
+                            row.child(meta_chip(label, Some(cx.theme().yellow), cx))
+                        },
+                    )
+                    .when_some(self.cfg.limits.active_network_quota(&self.snap.wifi_ssid, &self.snap.iface_name), |row, nq| {
+                        row.child(meta_chip(
+                            &format!("Net Cap: {:.1} {}/day", nq.daily_gb, format::gigabytes_unit(self.cfg.limits.decimal_gb)),
+                            Some(cx.theme().primary),
+                            cx,
+                        ))
+                    })
+                    .child(
+                        Button::new("diag-refresh")
+                            .small()
+                            .outline()
+                            .disabled(self.diagnostics_busy)
+                            .icon(IconName::RefreshCw)
+                            .label(if self.diagnostics_busy { "Refreshing..." } else { "Refresh" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_diagnostics(cx);
+                            })),
+                    )
                     .child(
                         Button::new("conn-auto-wan")
                             .small()
@@ -428,7 +525,7 @@ impl OmniStudio {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(section_heading(Some(IconName::Crosshair), "Path Traceroute & DNS Latency", cx)),
+                                    .child(section_heading(Some(IconName::Crosshair), "Path Traceroute, DNS & Bandwidth", cx)),
                             )
                             .child(
                                 h_flex()
@@ -457,9 +554,65 @@ impl OmniStudio {
                                                 let host = this.trace_input.read(cx).value().to_string();
                                                 this.run_dns_lookup_async(host, cx);
                                             })),
-                                    ),
+                                    )
+                                    .child(if self.speedtest_busy {
+                                        Button::new("diag-stop-speed")
+                                            .small()
+                                            .danger()
+                                            .label("Stop Speed Check")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_speedtest(cx);
+                                            }))
+                                    } else {
+                                        Button::new("diag-run-speed")
+                                            .small()
+                                            .outline()
+                                            .tooltip("Explicit opt-in check: downloads up to 10 MB over HTTPS from Cloudflare Speed CDN to measure actual throughput. Never runs automatically.")
+                                            .label("Speed Check (Opt-in · 10 MB)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_speedtest_opt_in_async(cx);
+                                            }))
+                                    }),
                             ),
                     )
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Throughput checks are 100% manual & opt-in (uses ~10 MB over TLS); background monitoring never runs speed tests."))
+                    .when_some(self.speedtest_error.clone(), |col, err| {
+                        col.child(div().text_xs().text_color(cx.theme().red).child(format!("Speed check: {err}")))
+                    })
+                    .when_some(self.speedtest_result, |col, (bytes, secs, bps)| {
+                        let mbps = (bps * 8.0) / 1_000_000.0;
+                        let disp = format::speed_with_base(bps, self.cfg.unit, self.cfg.decimals, self.cfg.limits.decimal_gb);
+                        let xfer = format::bytes_with_unit(bytes, self.cfg.limits.decimal_gb);
+                        col.child(
+                            inset_well(cx).child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(meta_chip(&format!("{mbps:.1} Mbps ({disp})"), Some(cx.theme().green), cx))
+                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format!("{xfer} transferred in {secs:.2}s"))),
+                                    )
+                                    .child(
+                                        Button::new("diag-clear-speed")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::X)
+                                            .accessibility_label("Clear speed check result")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.speedtest_result = None;
+                                                this.speedtest_error = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                        )
+                    })
                     .when_some(self.dns_error.clone(), |col, err| {
                         col.child(div().text_xs().text_color(cx.theme().red).child(err))
                     })
@@ -775,6 +928,137 @@ impl OmniStudio {
                         }),
                     ))
             })
+            // Per-Network Usage Breakdown (30d) + Outage Timeline
+            .child(
+                hairline_panel(cx)
+                    .w_full()
+                    .overflow_hidden()
+                    .child({
+                        let net_max = self
+                            .net_breakdown
+                            .iter()
+                            .map(|n| n.rx.saturating_add(n.tx))
+                            .max()
+                            .unwrap_or(1)
+                            .max(1);
+                        let net_col_panel = v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .p_4()
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(section_heading(Some(IconName::Wifi), "Per-Network Usage (30d)", cx))
+                                    .child(meta_chip(&format!("{} networks", self.net_breakdown.len()), None, cx)),
+                            )
+                            .when(self.net_breakdown.is_empty(), |col| {
+                                col.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Per-SSID & adapter buckets appear here as minutes flush."))
+                            })
+                            .children(self.net_breakdown.iter().take(6).enumerate().map(|(ni, row)| {
+                                let tot = row.rx.saturating_add(row.tx);
+                                let share = (tot as f32 / net_max as f32 * 100.0).clamp(4.0, 100.0);
+                                let dec = self.cfg.limits.decimal_gb;
+                                v_flex()
+                                    .py_1()
+                                    .gap_1()
+                                    .when(ni > 0, |r| r.border_t_1().border_color(hairline.opacity(0.45)))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .min_w_0()
+                                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).truncate().child(row.network_key.clone()))
+                                                    .child(meta_chip(if row.is_wifi { "Wi-Fi" } else { "Wired / Tunnel" }, None, cx))
+                                                    .when(row.metered_secs > 0, |r| {
+                                                        r.child(meta_chip(&format!("Metered {}", format::duration_compact(row.metered_secs)), Some(cx.theme().yellow), cx))
+                                                    }),
+                                            )
+                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format!(
+                                                "{} (↓{} ↑{})",
+                                                format::bytes_with_unit(tot, dec),
+                                                format::bytes_with_unit(row.rx, dec),
+                                                format::bytes_with_unit(row.tx, dec),
+                                            ))),
+                                    )
+                                    .child(div().w_full().h(px(3.5)).rounded_full().bg(cx.theme().muted).child(div().h_full().rounded_full().w(gpui_kit::relative(share / 100.0)).bg(cx.theme().primary)))
+                            }));
+
+                        let use_24h = self.cfg.use_24h_clock();
+                        let outage_col_panel = v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .p_4()
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(section_heading(Some(IconName::Activity), "Connectivity & Outage Timeline", cx))
+                                    .child(meta_chip(
+                                        if self.recent_outages.is_empty() { "0 outages" } else { "Recorded events" },
+                                        if self.recent_outages.is_empty() { Some(cx.theme().green) } else { Some(cx.theme().yellow) },
+                                        cx,
+                                    )),
+                            )
+                            .when(self.recent_outages.is_empty(), |col| {
+                                col.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No recent outages logged (>= 3 consecutive probe timeouts while adapter was online)."))
+                            })
+                            .children(self.recent_outages.iter().take(6).enumerate().map(|(oi, ev)| {
+                                let start_str = chrono::DateTime::from_timestamp(ev.start_ts, 0)
+                                    .map(|dt| {
+                                        let loc = dt.with_timezone(&chrono::Local);
+                                        format!("{} {}", loc.format("%b %d"), format::clock_hm(loc, use_24h))
+                                    })
+                                    .unwrap_or_else(|| "Recent".into());
+                                let dur = (ev.end_ts - ev.start_ts).max(1) as u64;
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .py_1()
+                                    .when(oi > 0, |r| r.border_t_1().border_color(hairline.opacity(0.45)))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .min_w_0()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(start_str))
+                                                    .child(meta_chip(&ev.target, Some(cx.theme().yellow), cx)),
+                                            )
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(ev.detail.clone())),
+                                    )
+                                    .child(meta_chip(&format::duration_compact(dur), Some(cx.theme().red), cx))
+                            }));
+
+                        if eff_viewport_w(vw, cx) >= 900.0 {
+                            h_flex()
+                                .w_full()
+                                .items_stretch()
+                                .child(net_col_panel.border_r_1().border_color(hairline))
+                                .child(outage_col_panel)
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .w_full()
+                                .child(net_col_panel.border_b_1().border_color(hairline))
+                                .child(outage_col_panel)
+                                .into_any_element()
+                        }
+                    }),
+            )
             // Sockets table (Protocol/State filters + Process Name + PID + Selected Inspector + Jump-to-PID)
             .child(
                 v_flex()
@@ -1023,10 +1307,17 @@ impl OmniStudio {
                                 };
                                 let is_sel = self.selected_socket.as_ref() == Some(s);
                                 let row_clone = s.clone();
+                                let row_key_clone = s.clone();
                                 let hover_bg = cx.theme().secondary_hover;
+                                let focus_ring = cx.theme().ring;
+                                let sock_a11y = format!("{proc_name} PID {} {} {} to {}", s.pid, s.proto, local_disp, remote);
                                 if compact_sockets {
                                     v_flex()
                                         .id(("sock-row", i))
+                                        .role(Role::Button)
+                                        .aria_label(sock_a11y)
+                                        .focusable()
+                                        .tab_stop(true)
                                         .cursor_pointer()
                                         .py_2()
                                         .px_3()
@@ -1034,8 +1325,9 @@ impl OmniStudio {
                                         .text_xs()
                                         .when(is_sel, |r| r.bg(cx.theme().primary.opacity(0.10)))
                                         .hover(move |r| r.bg(hover_bg))
-                                        .border_b_1()
-                                        .border_color(hairline.opacity(0.45))
+                                        .border_1()
+                                        .border_color(gpui_kit::transparent_black())
+                                        .focus_visible(move |s| s.border_color(focus_ring))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected_socket = if this.selected_socket.as_ref() == Some(&row_clone) {
                                                 None
@@ -1043,6 +1335,17 @@ impl OmniStudio {
                                                 Some(row_clone.clone())
                                             };
                                             cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                this.selected_socket = if this.selected_socket.as_ref() == Some(&row_key_clone) {
+                                                    None
+                                                } else {
+                                                    Some(row_key_clone.clone())
+                                                };
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
                                         }))
                                         .child(
                                             h_flex()
@@ -1073,6 +1376,10 @@ impl OmniStudio {
                                 } else {
                                     h_flex()
                                         .id(("sock-row", i))
+                                        .role(Role::Button)
+                                        .aria_label(sock_a11y)
+                                        .focusable()
+                                        .tab_stop(true)
                                         .cursor_pointer()
                                         .py_2()
                                         .px_4()
@@ -1081,8 +1388,9 @@ impl OmniStudio {
                                         .text_xs()
                                         .when(is_sel, |r| r.bg(cx.theme().primary.opacity(0.10)))
                                         .hover(move |r| r.bg(hover_bg))
-                                        .border_b_1()
-                                        .border_color(hairline.opacity(0.45))
+                                        .border_1()
+                                        .border_color(gpui_kit::transparent_black())
+                                        .focus_visible(move |s| s.border_color(focus_ring))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected_socket = if this.selected_socket.as_ref() == Some(&row_clone) {
                                                 None
@@ -1090,6 +1398,17 @@ impl OmniStudio {
                                                 Some(row_clone.clone())
                                             };
                                             cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                this.selected_socket = if this.selected_socket.as_ref() == Some(&row_key_clone) {
+                                                    None
+                                                } else {
+                                                    Some(row_key_clone.clone())
+                                                };
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
                                         }))
                                         .child(
                                             h_flex()

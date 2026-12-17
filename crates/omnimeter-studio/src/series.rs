@@ -104,7 +104,11 @@ pub(super) fn live_series(
         let vals = [
             f64::from(net[0]) / MIB,
             f64::from(net[1]) / MIB,
-            if sample.valid_mask & VALID_CPU != 0 { sample.cpu_pct.into() } else { f64::NAN },
+            if sample.valid_mask & VALID_CPU != 0 {
+                sample.cpu_pct.into()
+            } else {
+                f64::NAN
+            },
             gpu,
         ];
         if width == 1000 {
@@ -188,7 +192,9 @@ mod tests {
         assert!(points[0].cpu_pct.is_nan());
         assert!(points[1].down_mb.is_nan());
         assert!(points[2].gpu_pct.is_nan());
-        assert!(live_series(&[a, b], &[], 3, true, false)[2].down_mb.is_nan());
+        assert!(live_series(&[a, b], &[], 3, true, false)[2]
+            .down_mb
+            .is_nan());
     }
     #[test]
     fn historical_bandwidth_uses_measured_volume() {

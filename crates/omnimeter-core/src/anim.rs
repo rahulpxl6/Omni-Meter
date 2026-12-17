@@ -98,10 +98,19 @@ impl Track {
         let k = 1.0 - (-dt / 0.12).exp();
         self.row.color = heat::lerp_rgb(self.row.color, goal_color, k);
         self.row.heat += (goal_hot - self.row.heat) * k;
-        let fading = self.row.color.iter().zip(goal_color).any(|(a, b)| (a - b as f32).abs() > 0.5)
+        let fading = self
+            .row
+            .color
+            .iter()
+            .zip(goal_color)
+            .any(|(a, b)| (a - b as f32).abs() > 0.5)
             || (self.row.heat - goal_hot).abs() > 0.004;
         if !fading {
-            self.row.color = [goal_color[0] as f32, goal_color[1] as f32, goal_color[2] as f32];
+            self.row.color = [
+                goal_color[0] as f32,
+                goal_color[1] as f32,
+                goal_color[2] as f32,
+            ];
             self.row.heat = goal_hot;
         }
 

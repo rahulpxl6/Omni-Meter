@@ -3,7 +3,7 @@
 //! Responsibilities:
 //! * Samples Network, CPU, RAM, GPU, Storage, Battery, Ping/Wi-Fi every 1s.
 //! * Renders multi-monitor taskbar pills + optional floating OSD overlay.
-//! * Publishes to Local\OmniMeter.Bus.v1 and persists TSDB v2 records to telemetry.db.
+//! * Publishes to Local\OmniMeter.Bus.v10 and persists TSDB v3 records to telemetry.db.
 //! * Listens on Named Pipe \\.\pipe\OmniMeter.Control.v1 and configurable palette hotkey.
 
 #![windows_subsystem = "windows"]
@@ -21,7 +21,9 @@ mod win_loop;
 
 use chrono::Local;
 use omnimeter_core::anim::Track;
-use omnimeter_core::config::{self, Config, OsdShortcut, PaletteShortcut, PillClickAction, Placement};
+use omnimeter_core::config::{
+    self, Config, OsdShortcut, PaletteShortcut, PillClickAction, Placement,
+};
 use omnimeter_core::sys::{self, APP_USER_MODEL_ID};
 use omnimeter_core::{format, i18n, limits};
 use omnimeter_ipc::control::{self, ControlCommand, ControlReply};
@@ -33,7 +35,7 @@ use render::PillRenderer;
 use scene::{ink, read_battery_saver};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::SharedTaskbars;
@@ -45,7 +47,9 @@ use win_loop::main_proc;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
 use windows::Win32::UI::HiDpi::{
@@ -68,6 +72,7 @@ pub(crate) const WM_APP_HISTORY_IMPORTED: u32 = WM_APP + 12;
 pub(crate) const WM_APP_FLUSH_NOW: u32 = WM_APP + 24;
 pub(crate) const WM_APP_CLEAR_DONE: u32 = WM_APP + 25;
 pub(crate) const WM_APP_RESYNC_ADAPTERS: u32 = WM_APP + 26;
+pub(crate) const WM_APP_TOGGLE_PRIVACY_PAUSE: u32 = WM_APP + 27;
 pub(crate) const WM_APP_SAMPLE: u32 = WM_APP + 7;
 pub(crate) const WM_APP_START_FOCUS: u32 = WM_APP + 8;
 pub(crate) const WM_APP_STOP_FOCUS: u32 = WM_APP + 9;
@@ -102,7 +107,11 @@ fn main_class() -> &'static HSTRING {
 }
 
 fn main_window() -> Option<HWND> {
-    unsafe { FindWindowW(main_class(), None).ok().filter(|h| !h.is_invalid()) }
+    unsafe {
+        FindWindowW(main_class(), None)
+            .ok()
+            .filter(|h| !h.is_invalid())
+    }
 }
 
 pub(crate) struct Agent {
@@ -112,6 +121,8 @@ pub(crate) struct Agent {
     pub(crate) sampler: sampling::Sampler,
     pub(crate) probe_target: Arc<Mutex<String>>,
     pub(crate) throttled: Arc<AtomicBool>,
+    pub(crate) hw_policy: Arc<AtomicU8>,
+    pub(crate) probe_mode: Arc<AtomicU8>,
     pub(crate) session_locked_atomic: Arc<AtomicBool>,
     pub(crate) writer: tsdb::HistoryWriter,
     pub(crate) pending_writes: VecDeque<WriteMsg>,
@@ -123,6 +134,7 @@ pub(crate) struct Agent {
     pub(crate) chassis_kind: ChassisKind,
     pub(crate) widgets: Vec<Widget>,
     pub(crate) osd: Option<Widget>,
+    pub(crate) flyout: Option<Widget>,
     pub(crate) tray: Tray,
     pub(crate) hover: bool,
     pub(crate) hover_t: f32,
@@ -136,6 +148,7 @@ pub(crate) struct Agent {
     pub(crate) down: Track,
     pub(crate) up: Track,
     pub(crate) spark_down: VecDeque<f32>,
+    pub(crate) osd_frametimes: VecDeque<f32>,
     pub(crate) last_sample: TelemetrySample,
     pub(crate) last_probe: probe::ProbeStatus,
     pub(crate) last_live_apps: Vec<LiveApp>,
@@ -147,6 +160,32 @@ pub(crate) struct Agent {
     pub(crate) recent_ping: Option<(u64, u64, f32)>,
     pub(crate) cpu_sum: f32,
     pub(crate) cpu_samples: u32,
+    pub(crate) temp_samples: u32,
+    pub(crate) dns_sum: f32,
+    pub(crate) dns_samples: u32,
+    pub(crate) loss_sum: f32,
+    pub(crate) loss_samples: u32,
+    pub(crate) bat_discharge_sum_w: f32,
+    pub(crate) bat_discharge_samples: u32,
+    pub(crate) bat_last_sample: Option<tsdb::BatterySample>,
+    pub(crate) custom_period_before: Option<(u32, String, (u64, u64))>,
+    pub(crate) network_key: String,
+    pub(crate) os_metered: bool,
+    pub(crate) network_is_wifi: bool,
+    pub(crate) net_today: (u64, u64),
+    pub(crate) net_period_before: (u64, u64),
+    pub(crate) net_period_meta: Option<(String, u32, String)>,
+    pub(crate) daily_baseline_bytes: Option<(u64, usize)>,
+    pub(crate) daily_baseline_day: String,
+    pub(crate) daily_anomaly_alerted_day: String,
+    pub(crate) last_outage_probe_attempt: u64,
+    pub(crate) active_outage_miss_streak: u32,
+    pub(crate) active_outage_start: Option<i64>,
+    pub(crate) active_outage_target: String,
+    pub(crate) sleep_snapshot: Option<(i64, u32, f32)>,
+    pub(crate) sleep_resume_pending: bool,
+    pub(crate) idle_bg_secs: u32,
+    pub(crate) idle_bg_app_bytes: HashMap<String, u64>,
     pub(crate) totals: Totals,
     pub(crate) wellbeing: WellbeingRuntime,
     pub(crate) notified: limits::Notified,
@@ -183,28 +222,43 @@ impl Agent {
         let probe_target = Arc::new(Mutex::new(cfg.ping_target.clone()));
         let gateway_ip = Arc::new(Mutex::new(String::new()));
         let throttled = Arc::new(AtomicBool::new(false));
+        let hw_policy = Arc::new(AtomicU8::new(cfg.operating_mode.as_u8() & 0b11));
+        let probe_mode = Arc::new(AtomicU8::new(cfg.operating_mode.as_u8()));
         let session_locked_atomic = Arc::new(AtomicBool::new(false));
-        let probe_state = probe::spawn_probe_with_gateway(probe_target.clone(), gateway_ip.clone());
+        let probe_state = probe::spawn_probe_with_policy(
+            probe_target.clone(),
+            gateway_ip.clone(),
+            Arc::clone(&probe_mode),
+        );
         let _ = writer.send(WriteMsg::Prune {
             keep_days: cfg.keep_minutes_days,
+            hourly_days: cfg.hourly_retention_days,
             context_days: cfg.wellbeing.context_retention_days,
         });
         let now = Local::now();
         let demo = std::env::var_os("OMNIMETER_DEMO").is_some();
         let docked_active = Arc::new(AtomicBool::new(cfg.placement != Placement::Floating));
-        widget::set_wait_double_click(cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble);
+        widget::set_wait_double_click(
+            cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble,
+        );
         let mut agent = Self {
             hwnd,
             sampler: sampling::Sampler::new(
                 hwnd,
                 probe_state,
                 gateway_ip,
-                throttled.clone(),
-                session_locked_atomic.clone(),
+                sampling::SamplingControl {
+                    throttled: throttled.clone(),
+                    hw_policy: hw_policy.clone(),
+                    probe_mode: probe_mode.clone(),
+                    session_locked: session_locked_atomic.clone(),
+                },
                 demo,
             ),
             probe_target,
             throttled,
+            hw_policy,
+            probe_mode,
             session_locked_atomic,
             writer,
             pending_writes: VecDeque::new(),
@@ -216,6 +270,7 @@ impl Agent {
             chassis_kind: omnimeter_sensors::specs::detect_smbios_chassis().0,
             widgets: Vec::new(),
             osd: None,
+            flyout: None,
             tray: Tray::new(hwnd),
             hover: false,
             hover_t: 0.0,
@@ -229,6 +284,7 @@ impl Agent {
             down: Track::default(),
             up: Track::default(),
             spark_down: VecDeque::with_capacity(24),
+            osd_frametimes: VecDeque::with_capacity(48),
             last_sample: TelemetrySample::default(),
             last_probe: probe::ProbeStatus::default(),
             last_live_apps: Vec::new(),
@@ -244,6 +300,32 @@ impl Agent {
             recent_ping: None,
             cpu_sum: 0.0,
             cpu_samples: 0,
+            temp_samples: 0,
+            dns_sum: 0.0,
+            dns_samples: 0,
+            loss_sum: 0.0,
+            loss_samples: 0,
+            bat_discharge_sum_w: 0.0,
+            bat_discharge_samples: 0,
+            bat_last_sample: None,
+            custom_period_before: None,
+            network_key: String::new(),
+            os_metered: false,
+            network_is_wifi: false,
+            net_today: (0, 0),
+            net_period_before: (0, 0),
+            net_period_meta: None,
+            daily_baseline_bytes: None,
+            daily_baseline_day: String::new(),
+            daily_anomaly_alerted_day: String::new(),
+            last_outage_probe_attempt: 0,
+            active_outage_miss_streak: 0,
+            active_outage_start: None,
+            active_outage_target: String::new(),
+            sleep_snapshot: None,
+            sleep_resume_pending: false,
+            idle_bg_secs: 0,
+            idle_bg_app_bytes: HashMap::new(),
             totals: Totals {
                 day: String::new(),
                 month: String::new(),
@@ -272,7 +354,9 @@ impl Agent {
             maint_busy: Arc::new(AtomicBool::new(false)),
             label: (String::new(), String::new()),
             demo,
-            cfg_mtime: std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok()),
+            cfg_mtime: std::fs::metadata(config::config_path())
+                .ok()
+                .and_then(|m| m.modified().ok()),
             cfg,
         };
         agent.update_throttle();
@@ -304,24 +388,34 @@ impl Agent {
     }
 
     pub(crate) fn update_throttle(&self) {
+        let thr = self.session_locked || self.battery_saver;
         self.session_locked_atomic
             .store(self.session_locked, Ordering::Release);
-        self.throttled.store(
-            self.session_locked || self.battery_saver,
-            Ordering::Release,
-        );
+        self.throttled.store(thr, Ordering::Release);
+        let mode = self.cfg.operating_mode.as_u8() & 0b11;
+        let prev = self.hw_policy.load(Ordering::Acquire) & !(0b11 | 0x10);
+        self.hw_policy
+            .store(prev | mode | (u8::from(thr) << 4), Ordering::Release);
+        let metered_bit = self.probe_mode.load(Ordering::Acquire) & probe::POLICY_METERED_BIT;
+        self.probe_mode.store(mode | metered_bit, Ordering::Release);
     }
 
     pub(crate) fn register_shortcuts(&mut self) {
         if self.palette_shortcut_registered {
-            unsafe { let _ = UnregisterHotKey(self.hwnd, HOTKEY_HUD_ID); }
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_HUD_ID);
+            }
             self.palette_shortcut_registered = false;
         }
         if self.osd_shortcut_registered {
-            unsafe { let _ = UnregisterHotKey(self.hwnd, HOTKEY_OSD_ID); }
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_OSD_ID);
+            }
             self.osd_shortcut_registered = false;
         }
-        if config::is_isolated_instance() { return; }
+        if config::is_isolated_instance() {
+            return;
+        }
         let modifiers = match self.cfg.palette_shortcut {
             PaletteShortcut::CtrlAltSpace => Some(MOD_CONTROL | MOD_ALT),
             PaletteShortcut::CtrlShiftSpace => Some(MOD_CONTROL | MOD_SHIFT),
@@ -329,9 +423,19 @@ impl Agent {
             PaletteShortcut::Off => None,
         };
         if let Some(m) = modifiers {
-            match unsafe { RegisterHotKey(self.hwnd, HOTKEY_HUD_ID, m | MOD_NOREPEAT, VK_SPACE.0 as u32) } {
+            match unsafe {
+                RegisterHotKey(
+                    self.hwnd,
+                    HOTKEY_HUD_ID,
+                    m | MOD_NOREPEAT,
+                    VK_SPACE.0 as u32,
+                )
+            } {
                 Ok(()) => self.palette_shortcut_registered = true,
-                Err(error) => sys::log(&format!("Command Palette shortcut {} unavailable: {error}", self.cfg.palette_shortcut.label())),
+                Err(error) => sys::log(&format!(
+                    "Command Palette shortcut {} unavailable: {error}",
+                    self.cfg.palette_shortcut.label()
+                )),
             }
         }
         let osd_mod = match self.cfg.osd_shortcut {
@@ -340,7 +444,8 @@ impl Agent {
             OsdShortcut::Off => None,
         };
         if let Some(m) = osd_mod {
-            match unsafe { RegisterHotKey(self.hwnd, HOTKEY_OSD_ID, m | MOD_NOREPEAT, b'O' as u32) } {
+            match unsafe { RegisterHotKey(self.hwnd, HOTKEY_OSD_ID, m | MOD_NOREPEAT, b'O' as u32) }
+            {
                 Ok(()) => self.osd_shortcut_registered = true,
                 Err(error) => sys::log(&format!(
                     "Performance overlay shortcut {} unavailable: {error}",
@@ -367,13 +472,16 @@ impl Agent {
         }
         if (
             self.cfg.keep_minutes_days,
+            self.cfg.hourly_retention_days,
             self.cfg.wellbeing.context_retention_days,
         ) != (
             previous.keep_minutes_days,
+            previous.hourly_retention_days,
             previous.wellbeing.context_retention_days,
         ) {
             let _ = self.writer.send(WriteMsg::Prune {
                 keep_days: self.cfg.keep_minutes_days,
+                hourly_days: self.cfg.hourly_retention_days,
                 context_days: self.cfg.wellbeing.context_retention_days,
             });
         }
@@ -394,6 +502,17 @@ impl Agent {
             self.ping_samples.clear();
             self.cpu_sum = 0.0;
             self.cpu_samples = 0;
+            self.temp_samples = 0;
+            self.dns_sum = 0.0;
+            self.dns_samples = 0;
+            self.loss_sum = 0.0;
+            self.loss_samples = 0;
+            self.custom_period_before = None;
+            self.net_today = (0, 0);
+            self.net_period_before = (0, 0);
+            self.net_period_meta = None;
+            self.daily_baseline_bytes = None;
+            self.daily_baseline_day.clear();
             self.bucket = MinuteRecord {
                 ts: self.bucket.ts,
                 day: self.bucket.day.clone(),
@@ -401,7 +520,12 @@ impl Agent {
             };
             self.wellbeing = WellbeingRuntime::new(Local::now());
         }
+        if previous.operating_mode != self.cfg.operating_mode {
+            self.update_throttle();
+            self.sampler.request(&self.cfg);
+        }
         if history_changed || previous.limits.month_starts != self.cfg.limits.month_starts {
+            self.custom_period_before = None;
             self.load_totals();
         }
         if history_changed || previous.wellbeing != self.cfg.wellbeing {
@@ -448,7 +572,8 @@ impl Agent {
                 .last_sample
                 .display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
             let dark = self.pill_surface_dark();
-            self.down.retarget(down.into(), &self.cfg.heat, dark, ink(dark));
+            self.down
+                .retarget(down.into(), &self.cfg.heat, dark, ink(dark));
             self.up.retarget(up.into(), &self.cfg.heat, dark, ink(dark));
             self.start_anim();
         }
@@ -491,15 +616,29 @@ impl Agent {
                     let last_ms = tsdb::get_meta(&db, "auto_backup_last_ms")
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0);
-                    let interval_ms = i64::from(cfg.maintenance.auto_backup_interval_days) * 86_400_000;
+                    let interval_ms =
+                        i64::from(cfg.maintenance.auto_backup_interval_days) * 86_400_000;
                     if last_ms <= 0 || now_ms.saturating_sub(last_ms) >= interval_ms {
                         let dir = cfg.resolved_backup_dir();
-                        match tsdb::run_scheduled_backup(&db_path, &dir, cfg.maintenance.auto_backup_keep as usize) {
+                        match tsdb::run_scheduled_backup(
+                            &db_path,
+                            &dir,
+                            cfg.maintenance.auto_backup_keep as usize,
+                        ) {
                             Ok(path) => {
                                 let p_str = path.to_string_lossy().into_owned();
-                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_ms".into(), now_ms.to_string()));
-                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_path".into(), p_str.clone()));
-                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_err".into(), String::new()));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_backup_last_ms".into(),
+                                    now_ms.to_string(),
+                                ));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_backup_last_path".into(),
+                                    p_str.clone(),
+                                ));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_backup_last_err".into(),
+                                    String::new(),
+                                ));
                                 writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
                                     id: 0,
                                     ts: now_ms / 1000,
@@ -513,7 +652,10 @@ impl Agent {
                             }
                             Err(err) => {
                                 let msg = err.to_string();
-                                let _ = writer.send(WriteMsg::SetMeta("auto_backup_last_err".into(), msg.clone()));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_backup_last_err".into(),
+                                    msg.clone(),
+                                ));
                                 writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
                                     id: 0,
                                     ts: now_ms / 1000,
@@ -532,7 +674,8 @@ impl Agent {
                     let last_ms = tsdb::get_meta(&db, "auto_export_last_ms")
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0);
-                    let interval_ms = i64::from(cfg.maintenance.auto_export_interval_days) * 86_400_000;
+                    let interval_ms =
+                        i64::from(cfg.maintenance.auto_export_interval_days) * 86_400_000;
                     if last_ms <= 0 || now_ms.saturating_sub(last_ms) >= interval_ms {
                         let dir = cfg.resolved_export_dir();
                         match tsdb::run_scheduled_export(
@@ -543,23 +686,38 @@ impl Agent {
                         ) {
                             Ok(path) => {
                                 let p_str = path.to_string_lossy().into_owned();
-                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_ms".into(), now_ms.to_string()));
-                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_path".into(), p_str.clone()));
-                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_err".into(), String::new()));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_export_last_ms".into(),
+                                    now_ms.to_string(),
+                                ));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_export_last_path".into(),
+                                    p_str.clone(),
+                                ));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_export_last_err".into(),
+                                    String::new(),
+                                ));
                                 writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
                                     id: 0,
                                     ts: now_ms / 1000,
                                     kind: "auto_export".into(),
                                     severity: "info".into(),
                                     title: "Scheduled Data Export".into(),
-                                    detail: format!("Saved {} export to {p_str}", cfg.maintenance.auto_export_format.label()),
+                                    detail: format!(
+                                        "Saved {} export to {p_str}",
+                                        cfg.maintenance.auto_export_format.label()
+                                    ),
                                     pid: 0,
                                     app: String::new(),
                                 }));
                             }
                             Err(err) => {
                                 let msg = err.to_string();
-                                let _ = writer.send(WriteMsg::SetMeta("auto_export_last_err".into(), msg.clone()));
+                                let _ = writer.send(WriteMsg::SetMeta(
+                                    "auto_export_last_err".into(),
+                                    msg.clone(),
+                                ));
                                 writer.try_send(WriteMsg::Alert(tsdb::AlertEventRow {
                                     id: 0,
                                     ts: now_ms / 1000,
@@ -580,7 +738,9 @@ impl Agent {
     fn tick(&mut self) {
         self.ticks += 1;
         // Fallback config reload in case an external writer/elevated Studio updated config.toml.
-        let disk_mtime = std::fs::metadata(config::config_path()).ok().and_then(|m| m.modified().ok());
+        let disk_mtime = std::fs::metadata(config::config_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
         if disk_mtime.is_some() && disk_mtime != self.cfg_mtime {
             self.reload_cfg_from_disk(false);
         }
@@ -622,7 +782,9 @@ impl Agent {
             });
         }
         if !hud {
-            unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
             if control::request_studio_target(&control::StudioNavRequest {
                 page,
                 filter_pid,
@@ -651,6 +813,7 @@ impl Agent {
 
     pub(crate) fn shutdown(&mut self) {
         self.receive_sample();
+        self.flush_battery();
         self.flush_bucket();
         while let Some(msg) = self.pending_writes.pop_front() {
             if self.writer.send(msg).is_err() {
@@ -693,7 +856,8 @@ fn main() {
         let _mutex = CreateMutexW(None, true, &lock);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !args.iter().any(|a| a == "--background") {
-                let _ = control::send_command(&control::open_studio_cmd(StudioPage::Overview, false));
+                let _ =
+                    control::send_command(&control::open_studio_cmd(StudioPage::Overview, false));
             }
             return;
         }
@@ -713,7 +877,10 @@ fn main() {
         };
         RegisterClassExW(&wc);
         widget::register_class();
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -776,11 +943,21 @@ fn main() {
                 }
             }
             ControlCommand::HistoryImported => {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_HISTORY_IMPORTED, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_HISTORY_IMPORTED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
                 ControlReply::ok("refreshing history totals")
             }
             ControlCommand::ReloadConfig { history_changed } => {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RELOAD, WPARAM(history_changed as usize), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_RELOAD,
+                    WPARAM(history_changed as usize),
+                    LPARAM(0),
+                );
                 ControlReply::ok("reloading")
             }
             ControlCommand::OpenStudio {
@@ -822,47 +999,89 @@ fn main() {
                 let dec = config::load().limits.decimal_gb;
                 ControlReply {
                     ok: true,
-                    message: format!("Available memory change after trim: {}", format::bytes_with_unit(reclaimed, dec)),
+                    message: format!(
+                        "Trimmed process working sets — available memory delta: {}",
+                        format::bytes_with_unit(reclaimed, dec)
+                    ),
                     reclaimed_bytes: reclaimed,
                 }
             }
             ControlCommand::ToggleOsd => {
-                let original=config::load();
-                let mut edited=original.clone();
+                let original = config::load();
+                let mut edited = original.clone();
                 edited.show_osd = !edited.show_osd;
                 let msg = if edited.show_osd {
                     "Desktop Performance Overlay enabled"
                 } else {
                     "Desktop Performance Overlay disabled"
                 };
-                match config::save_changes(&original,&edited) {
+                match config::save_changes(&original, &edited) {
                     Ok(_) => {
-                        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_APP_RELOAD,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                         ControlReply::ok(msg)
                     }
                     Err(error) => ControlReply::err(format!("OSD setting was not saved: {error}")),
                 }
             }
             ControlCommand::ForceAdapterRefresh => {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_RESYNC_ADAPTERS, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_RESYNC_ADAPTERS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
                 ControlReply::ok("Adapter refresh requested")
             }
             ControlCommand::TestAlert => {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_TEST_ALERT, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_TEST_ALERT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
                 ControlReply::ok("Alert requested")
             }
             ControlCommand::StartFocus { minutes } => {
                 let mins = minutes.clamp(1, 240);
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_START_FOCUS, WPARAM(mins as usize), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_START_FOCUS,
+                    WPARAM(mins as usize),
+                    LPARAM(0),
+                );
                 ControlReply::ok(format!("Focus session started ({mins}m)"))
             }
             ControlCommand::StopFocus => {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_STOP_FOCUS, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_STOP_FOCUS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
                 ControlReply::ok("Focus session stopped")
             }
             ControlCommand::ToggleScreenTracking => {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_TOGGLE_TRACKING, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_TOGGLE_TRACKING,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
                 ControlReply::ok("Screen Time tracking toggled")
+            }
+            ControlCommand::TogglePrivacyPause => {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_TOGGLE_PRIVACY_PAUSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                ControlReply::ok("Privacy Pause toggled")
             }
             ControlCommand::QuitAll => {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_QUIT, WPARAM(0), LPARAM(0));
@@ -959,12 +1178,16 @@ mod tests {
     #[test]
     fn pill_layout_and_position_edits_do_not_resync_or_reset_sampler() {
         use super::should_resync_sampler;
-        use omnimeter_core::config::{Connection, MetricChip, PillGrouping, Placement, ThemePreset};
+        use omnimeter_core::config::{
+            Connection, MetricChip, PillGrouping, Placement, ThemePreset,
+        };
 
         let base = Config::default();
         let mut pill_edit = base.clone();
         pill_edit.floating_pos = Some((320, 480));
-        pill_edit.separate_positions.insert("net".into(), (100, 200));
+        pill_edit
+            .separate_positions
+            .insert("net".into(), (100, 200));
         pill_edit.placement = Placement::TaskbarRight;
         pill_edit.pill_grouping = PillGrouping::Separate;
         pill_edit.chips = vec![MetricChip::Net, MetricChip::Cpu, MetricChip::Gpu];

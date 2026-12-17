@@ -8,9 +8,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
     MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::Networking::WinSock::{
-    GetNameInfoW, WSACleanup, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR,
-    IN_ADDR_0, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA,
-    socklen_t,
+    socklen_t, GetNameInfoW, WSACleanup, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0,
+    IN_ADDR, IN_ADDR_0, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,8 +63,7 @@ pub fn list_tcp_v4() -> Vec<TcpSocketRow> {
         }
         let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
         let byte_len = buf.len() * 8;
-        let max_rows = byte_len
-            .saturating_sub(std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))
+        let max_rows = byte_len.saturating_sub(std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))
             / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
         let count = (table.dwNumEntries as usize).min(max_rows);
         let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
@@ -156,8 +154,7 @@ pub fn list_udp_v4() -> Vec<TcpSocketRow> {
         }
         let table = unsafe { &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
         let byte_len = buf.len() * 8;
-        let max_rows = byte_len
-            .saturating_sub(std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table))
+        let max_rows = byte_len.saturating_sub(std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table))
             / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
         let count = (table.dwNumEntries as usize).min(max_rows);
         let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
@@ -286,9 +283,7 @@ pub fn reverse_dns(ip: &str) -> Option<String> {
                     sin6_port: 0,
                     sin6_flowinfo: 0,
                     sin6_addr: IN6_ADDR {
-                        u: IN6_ADDR_0 {
-                            Byte: v6.octets(),
-                        },
+                        u: IN6_ADDR_0 { Byte: v6.octets() },
                     },
                     Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
                 };

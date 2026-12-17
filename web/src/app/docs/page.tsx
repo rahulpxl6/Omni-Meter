@@ -14,11 +14,11 @@ const PERMISSION_GUIDE = [
   {
     icon: ShieldCheck,
     accent: "#34d399",
-    title: "Elevated Telemetry Service (Optional, Recommended)",
-    status: "ETW + Standby RAM Trim",
+    title: "Session-Isolated Telemetry Service (Optional)",
+    status: "ETW + Working-Set Trim",
     points: [
-      "Windows restricts raw kernel ETW IPv4/IPv6 packet tracing and global standby memory purging to Administrator / LocalSystem services.",
-      "Installing Telemetry Service once via Preferences -> Maintenance enables clean Internet (WAN) vs. LAN separation per executable without repeated UAC prompts.",
+      "Windows restricts raw kernel ETW IPv4/IPv6 packet tracing to Administrator / LocalService privileges.",
+      "Installing Telemetry Service once into Program Files via Preferences -> Maintenance publishes session-scoped WAN vs. LAN attribution over SID-restricted ACLs without ongoing UAC prompts.",
     ],
   },
   {
@@ -48,7 +48,7 @@ const PERMISSION_GUIDE = [
     status: "100% Local Parsing",
     points: [
       "Captures Focused, Visible Split, Background Work, and Minimized states simultaneously across desktop apps.",
-      "Browser websites and editor workspaces are extracted locally from window titles and can be turned off anytime for exe-only tracking.",
+      "Includes one-click Global Privacy Pause, per-app/website exclusions, InPrivate/Incognito redaction, and retention controls — all 100% local.",
     ],
   },
 ];
@@ -67,8 +67,16 @@ const GLOSSARY = [
     def: "Toggle base-1000 (MB / GB) or base-1024 (MiB / GiB), Bytes/s vs. Bits/s (Mbps), and 12-hour vs. 24-hour timestamps uniformly across Studio & Pill.",
   },
   {
-    term: "Local Database & Backups",
-    def: "All telemetry persists locally in %LOCALAPPDATA%\\OmniMeter\\telemetry.db (16 tables with WAL journaling) with optional scheduled backups and CSV/JSON exports.",
+    term: "Local Database, Encrypted Backups & Migrations",
+    def: "Telemetry persists locally in %LOCALAPPDATA%\\OmniMeter\\telemetry.db (21 tables, Schema v5 with WAL journaling, SRUM baseline & battery wear history), or a custom folder chosen in Preferences. Supports encrypted .ombak snapshots (AES-256-GCM / Windows DPAPI), automatic pre-restore safety backups, and cancellable formula-safe CSV/JSON exports.",
+  },
+  {
+    term: "Gaming OSD v2 & Usage History Comparisons",
+    def: "Click-through DXGI gaming overlay shows 1% Low FPS, 0.1% Low FPS, frame times, GPU VRAM, and bottleneck hints. Usage History supports side-by-side Range A vs B period comparisons, chart zoom slices, and hatched 'No Agent Data / Offline' gap bands so missing samples never show as zero.",
+  },
+  {
+    term: "Searchable Preferences (Ctrl+F) & Custom Overview",
+    def: "Press Ctrl+F inside Preferences to search every setting across General, Sampling, Sensors, Privacy, and Maintenance, or customize Overview widget order and visibility directly.",
   },
 ];
 

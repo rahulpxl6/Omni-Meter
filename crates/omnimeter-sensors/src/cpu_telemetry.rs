@@ -19,7 +19,9 @@ use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, ERROR_ACCESS_DENIED, GENERIC_READ, HANDLE, HMODULE,
     INVALID_HANDLE_VALUE,
 };
-use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 // Intel Thermal & RAPL MSR addresses (Intel 64 and IA-32 SDM Vol. 4)
@@ -75,15 +77,17 @@ pub struct CpuTelemetrySample {
     pub power_w: Option<f32>,
     pub power_source: u32,
     pub diag_code: u32,
+    pub thermal_throttle: bool,
+    pub prochot_active: bool,
 }
 
 pub fn detect_cpuid() -> CpuIdInfo {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
-        #[cfg(target_arch = "x86_64")]
-        use core::arch::x86_64::__cpuid;
         #[cfg(target_arch = "x86")]
         use core::arch::x86::__cpuid;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::__cpuid;
 
         let leaf0 = __cpuid(0);
         let mut vendor_bytes = [0u8; 12];
@@ -102,7 +106,11 @@ pub fn detect_cpuid() -> CpuIdInfo {
             let ext_fam = (leaf1.eax >> 20) & 0xFF;
             let base_mod = (leaf1.eax >> 4) & 0xF;
             let ext_mod = (leaf1.eax >> 16) & 0xF;
-            let family = if base_fam == 0xF { base_fam + ext_fam } else { base_fam };
+            let family = if base_fam == 0xF {
+                base_fam + ext_fam
+            } else {
+                base_fam
+            };
             let model = if base_fam == 0x6 || base_fam == 0xF {
                 (ext_mod << 4) | base_mod
             } else {
@@ -116,7 +124,10 @@ pub fn detect_cpuid() -> CpuIdInfo {
         let max_ext = __cpuid(0x8000_0000).eax;
         let mut brand_raw = [0u8; 48];
         if max_ext >= 0x8000_0004 {
-            for (idx, leaf) in [0x8000_0002_u32, 0x8000_0003_u32, 0x8000_0004_u32].into_iter().enumerate() {
+            for (idx, leaf) in [0x8000_0002_u32, 0x8000_0003_u32, 0x8000_0004_u32]
+                .into_iter()
+                .enumerate()
+            {
                 let r = __cpuid(leaf);
                 let base = idx * 16;
                 brand_raw[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
@@ -164,13 +175,26 @@ pub fn decode_intel_dts_temp(therm_status_msr: u64, tjmax: f32) -> Option<f32> {
     (5.0..=130.0).contains(&temp).then_some(temp)
 }
 
+/// Decodes Intel `IA32_THERM_STATUS` / `IA32_PACKAGE_THERM_STATUS` live throttle bits
+/// (bit 0 = Thermal Status, bit 2 = PROCHOT# / ForcePR status).
+pub fn decode_intel_thermal_flags(therm_status_msr: u64) -> (bool, bool) {
+    let thermal = (therm_status_msr & 1) != 0;
+    let prochot = (therm_status_msr & (1 << 2)) != 0;
+    (thermal, prochot)
+}
+
 pub fn decode_rapl_energy_unit_j(unit_msr: u64) -> Option<f64> {
     let esu = ((unit_msr >> 8) & 0x1F) as i32;
     let unit = 0.5_f64.powi(esu);
     (unit.is_finite() && (1e-7..=1.0).contains(&unit)).then_some(unit)
 }
 
-pub fn decode_rapl_watts_delta(prev_raw: u32, cur_raw: u32, unit_j: f64, dt_secs: f64) -> Option<f32> {
+pub fn decode_rapl_watts_delta(
+    prev_raw: u32,
+    cur_raw: u32,
+    unit_j: f64,
+    dt_secs: f64,
+) -> Option<f32> {
     if !(0.2..=30.0).contains(&dt_secs) || !unit_j.is_finite() || unit_j <= 0.0 {
         return None;
     }
@@ -209,7 +233,11 @@ pub fn decode_amd_smn_tctl(reg_val: u32, tctl_offset_c: f32) -> Option<f32> {
         return None;
     }
     let raw = ((reg_val >> 21) & 0x7FF) as f32 * 0.125;
-    let range_offset = if (reg_val & (1u32 << 19)) != 0 { 49.0 } else { 0.0 };
+    let range_offset = if (reg_val & (1u32 << 19)) != 0 {
+        49.0
+    } else {
+        0.0
+    };
     let temp = raw - range_offset - tctl_offset_c;
     (5.0..=130.0).contains(&temp).then_some(temp)
 }
@@ -273,15 +301,8 @@ fn find_file_in_dirs(dirs: &[PathBuf], file_name: &str) -> Option<PathBuf> {
 
 type PawnIoOpenFn = unsafe extern "C" fn(*mut HANDLE) -> HRESULT;
 type PawnIoLoadFn = unsafe extern "C" fn(HANDLE, *const u8, usize) -> HRESULT;
-type PawnIoExecuteFn = unsafe extern "C" fn(
-    HANDLE,
-    PCSTR,
-    *const u64,
-    usize,
-    *mut u64,
-    usize,
-    *mut usize,
-) -> HRESULT;
+type PawnIoExecuteFn =
+    unsafe extern "C" fn(HANDLE, PCSTR, *const u64, usize, *mut u64, usize, *mut usize) -> HRESULT;
 type PawnIoCloseFn = unsafe extern "C" fn(HANDLE) -> HRESULT;
 
 struct PawnIoHandle {
@@ -349,7 +370,9 @@ impl PawnIoHandle {
             (
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, PawnIoOpenFn>(p_open),
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, PawnIoLoadFn>(p_load),
-                std::mem::transmute::<unsafe extern "system" fn() -> isize, PawnIoExecuteFn>(p_exec),
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, PawnIoExecuteFn>(
+                    p_exec,
+                ),
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, PawnIoCloseFn>(p_close),
             )
         };
@@ -419,27 +442,20 @@ impl PawnIoHandle {
     fn exec1(&self, fn_name: PCSTR, arg: u64) -> Option<u64> {
         let mut out = [0u64; 1];
         let mut ret = 0usize;
-        let hr = unsafe {
-            (self.execute)(
-                self.handle,
-                fn_name,
-                &arg,
-                1,
-                out.as_mut_ptr(),
-                1,
-                &mut ret,
-            )
-        };
+        let hr =
+            unsafe { (self.execute)(self.handle, fn_name, &arg, 1, out.as_mut_ptr(), 1, &mut ret) };
         (hr.is_ok() && ret >= 1).then_some(out[0])
     }
 
     fn prime(&mut self) {
         match self.vendor {
             CpuVendor::Intel => {
-                if let Some(target) = self.exec1(s!("ioctl_read_msr"), MSR_IA32_TEMPERATURE_TARGET) {
+                if let Some(target) = self.exec1(s!("ioctl_read_msr"), MSR_IA32_TEMPERATURE_TARGET)
+                {
                     self.intel_tjmax = Some(decode_intel_tjmax(target));
                 }
-                if let Some(unit_msr) = self.exec1(s!("ioctl_read_msr"), MSR_INTEL_RAPL_POWER_UNIT) {
+                if let Some(unit_msr) = self.exec1(s!("ioctl_read_msr"), MSR_INTEL_RAPL_POWER_UNIT)
+                {
                     self.rapl_unit_j = decode_rapl_energy_unit_j(unit_msr);
                 }
             }
@@ -452,31 +468,52 @@ impl PawnIoHandle {
         }
     }
 
-    fn sample(&mut self) -> (Option<f32>, u32, Option<f32>, u32) {
+    fn sample(&mut self) -> (Option<f32>, u32, Option<f32>, u32, bool, bool) {
         match self.vendor {
             CpuVendor::Intel => {
                 if self.intel_tjmax.is_none() {
-                    if let Some(target) = self.exec1(s!("ioctl_read_msr"), MSR_IA32_TEMPERATURE_TARGET) {
+                    if let Some(target) =
+                        self.exec1(s!("ioctl_read_msr"), MSR_IA32_TEMPERATURE_TARGET)
+                    {
                         self.intel_tjmax = Some(decode_intel_tjmax(target));
                     }
                 }
                 if self.rapl_unit_j.is_none() {
-                    if let Some(unit_msr) = self.exec1(s!("ioctl_read_msr"), MSR_INTEL_RAPL_POWER_UNIT) {
+                    if let Some(unit_msr) =
+                        self.exec1(s!("ioctl_read_msr"), MSR_INTEL_RAPL_POWER_UNIT)
+                    {
                         self.rapl_unit_j = decode_rapl_energy_unit_j(unit_msr);
                     }
                 }
                 let tjmax = self.intel_tjmax.unwrap_or(100.0);
-                let temp = self
-                    .exec1(s!("ioctl_read_msr"), MSR_IA32_PACKAGE_THERM_STATUS)
+                let pkg_msr = self.exec1(s!("ioctl_read_msr"), MSR_IA32_PACKAGE_THERM_STATUS);
+                let core_msr = if pkg_msr
                     .and_then(|v| decode_intel_dts_temp(v, tjmax))
-                    .or_else(|| {
-                        self.exec1(s!("ioctl_read_msr"), MSR_IA32_THERM_STATUS)
-                            .and_then(|v| decode_intel_dts_temp(v, tjmax))
-                    });
-                let temp_src = if temp.is_some() { TEMP_SRC_PAWNIO_INTEL_MSR } else { 0 };
+                    .is_some()
+                {
+                    None
+                } else {
+                    self.exec1(s!("ioctl_read_msr"), MSR_IA32_THERM_STATUS)
+                };
+                let temp = pkg_msr
+                    .and_then(|v| decode_intel_dts_temp(v, tjmax))
+                    .or_else(|| core_msr.and_then(|v| decode_intel_dts_temp(v, tjmax)));
+                let (thermal, prochot) = pkg_msr
+                    .or(core_msr)
+                    .map(decode_intel_thermal_flags)
+                    .unwrap_or((false, false));
+                let temp_src = if temp.is_some() {
+                    TEMP_SRC_PAWNIO_INTEL_MSR
+                } else {
+                    0
+                };
                 let power = self.sample_rapl_msr(MSR_INTEL_PKG_ENERGY_STATUS);
-                let power_src = if power.is_some() { POWER_SRC_PAWNIO_RAPL } else { 0 };
-                (temp, temp_src, power, power_src)
+                let power_src = if power.is_some() {
+                    POWER_SRC_PAWNIO_RAPL
+                } else {
+                    0
+                };
+                (temp, temp_src, power, power_src, thermal, prochot)
             }
             CpuVendor::Amd => {
                 let temp = if self.has_smn {
@@ -485,16 +522,24 @@ impl PawnIoHandle {
                 } else {
                     None
                 };
-                let temp_src = if temp.is_some() { TEMP_SRC_PAWNIO_AMD_SMU } else { 0 };
+                let temp_src = if temp.is_some() {
+                    TEMP_SRC_PAWNIO_AMD_SMU
+                } else {
+                    0
+                };
                 let power = if self.has_msr {
                     self.sample_rapl_msr(MSR_AMD_PKG_ENERGY_STAT)
                 } else {
                     None
                 };
-                let power_src = if power.is_some() { POWER_SRC_PAWNIO_RAPL } else { 0 };
-                (temp, temp_src, power, power_src)
+                let power_src = if power.is_some() {
+                    POWER_SRC_PAWNIO_RAPL
+                } else {
+                    0
+                };
+                (temp, temp_src, power, power_src, false, false)
             }
-            CpuVendor::Other => (None, 0, None, 0),
+            CpuVendor::Other => (None, 0, None, 0, false, false),
         }
     }
 
@@ -584,16 +629,24 @@ impl IntelPowerGadgetHandle {
             };
             (
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgInitFn>(p_init),
-                std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgReadSampleFn>(p_read),
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgReadSampleFn>(
+                    p_read,
+                ),
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetTempFn>(p_temp),
-                GetProcAddress(lib, s!("GetNumMsrs"))
-                    .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetNumMsrsFn>(p)),
-                GetProcAddress(lib, s!("GetMsrName"))
-                    .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetMsrNameFn>(p)),
-                GetProcAddress(lib, s!("GetMsrFunc"))
-                    .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetMsrFuncFn>(p)),
-                GetProcAddress(lib, s!("GetPowerData"))
-                    .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetPowerDataFn>(p)),
+                GetProcAddress(lib, s!("GetNumMsrs")).map(|p| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetNumMsrsFn>(p)
+                }),
+                GetProcAddress(lib, s!("GetMsrName")).map(|p| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetMsrNameFn>(p)
+                }),
+                GetProcAddress(lib, s!("GetMsrFunc")).map(|p| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetMsrFuncFn>(p)
+                }),
+                GetProcAddress(lib, s!("GetPowerData")).map(|p| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgGetPowerDataFn>(
+                        p,
+                    )
+                }),
             )
         };
         if !unsafe { init_fn() } || !unsafe { read_fn() } {
@@ -603,13 +656,17 @@ impl IntelPowerGadgetHandle {
             return None;
         }
         let mut pkg_msr_ix = None;
-        if let (Some(n_fn), Some(name_fn), Some(func_fn)) = (num_msrs_fn, msr_name_fn, msr_func_fn) {
+        if let (Some(n_fn), Some(name_fn), Some(func_fn)) = (num_msrs_fn, msr_name_fn, msr_func_fn)
+        {
             let mut n = 0i32;
             if unsafe { n_fn(&mut n) } {
                 for idx in 0..n.clamp(0, 64) {
                     let mut func_ty = -1i32;
                     let mut name_buf = [0 as c_char; 64];
-                    if unsafe { func_fn(idx, &mut func_ty) } && func_ty == 1 && unsafe { name_fn(idx, name_buf.as_mut_ptr()) } {
+                    if unsafe { func_fn(idx, &mut func_ty) }
+                        && func_ty == 1
+                        && unsafe { name_fn(idx, name_buf.as_mut_ptr()) }
+                    {
                         let name = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }
                             .to_string_lossy()
                             .to_ascii_lowercase();
@@ -709,20 +766,29 @@ impl CpuTelemetryReader {
     pub fn sample(&mut self) -> CpuTelemetrySample {
         if self.pawnio.is_none()
             && self.ipg.is_none()
-            && self.last_probe_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            && self
+                .last_probe_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
         {
             self.probe_providers();
         }
 
         if let Some(pawn) = self.pawnio.as_mut() {
-            let (temp_c, temp_source, power_w, power_source) = pawn.sample();
+            let (temp_c, temp_source, power_w, power_source, thermal_throttle, prochot_active) =
+                pawn.sample();
             if temp_c.is_some() || power_w.is_some() {
                 return CpuTelemetrySample {
                     temp_c,
                     temp_source,
                     power_w,
                     power_source,
-                    diag_code: if temp_c.is_some() { DIAG_NONE } else { DIAG_PAWNIO_MODULES_MISSING },
+                    diag_code: if temp_c.is_some() {
+                        DIAG_NONE
+                    } else {
+                        DIAG_PAWNIO_MODULES_MISSING
+                    },
+                    thermal_throttle,
+                    prochot_active,
                 };
             }
             // Drop dead/stale PawnIO handle if both temperature & power vanish (e.g. sleep/wake) so probe retries cleanly.
@@ -734,10 +800,20 @@ impl CpuTelemetryReader {
             if temp_c.is_some() || power_w.is_some() {
                 return CpuTelemetrySample {
                     temp_c,
-                    temp_source: if temp_c.is_some() { TEMP_SRC_INTEL_POWER_GADGET } else { 0 },
+                    temp_source: if temp_c.is_some() {
+                        TEMP_SRC_INTEL_POWER_GADGET
+                    } else {
+                        0
+                    },
                     power_w,
-                    power_source: if power_w.is_some() { POWER_SRC_INTEL_POWER_GADGET } else { 0 },
+                    power_source: if power_w.is_some() {
+                        POWER_SRC_INTEL_POWER_GADGET
+                    } else {
+                        0
+                    },
                     diag_code: DIAG_NONE,
+                    thermal_throttle: false,
+                    prochot_active: false,
                 };
             }
         }
@@ -786,9 +862,18 @@ mod tests {
         assert_eq!(decode_amd_smn_tctl(reg_range, 0.0), Some(26.0));
 
         // Ryzen 7 1800X (Family 0x17) applies 20°C Tctl->Tdie offset; Ryzen 5 5600H (Family 0x19) = 0°C
-        assert_eq!(amd_tctl_offset_c(0x17, "AMD Ryzen 7 1800X Eight-Core Processor"), 20.0);
-        assert_eq!(amd_tctl_offset_c(0x17, "AMD Ryzen Threadripper 1950X"), 27.0);
-        assert_eq!(amd_tctl_offset_c(0x19, "AMD Ryzen 5 5600H with Radeon Graphics"), 0.0);
+        assert_eq!(
+            amd_tctl_offset_c(0x17, "AMD Ryzen 7 1800X Eight-Core Processor"),
+            20.0
+        );
+        assert_eq!(
+            amd_tctl_offset_c(0x17, "AMD Ryzen Threadripper 1950X"),
+            27.0
+        );
+        assert_eq!(
+            amd_tctl_offset_c(0x19, "AMD Ryzen 5 5600H with Radeon Graphics"),
+            0.0
+        );
         assert_eq!(decode_amd_smn_tctl(reg_74c, 20.0), Some(54.0));
         assert_eq!(decode_amd_smn_tctl(u32::MAX, 0.0), None);
     }
@@ -799,7 +884,9 @@ mod tests {
         let unit_msr = 14u64 << 8;
         let unit_j = decode_rapl_energy_unit_j(unit_msr).unwrap();
         let expected_ticks = (15.0 * 2.0 / unit_j).round() as u32;
-        let watts = decode_rapl_watts_delta(u32::MAX - 99, expected_ticks.wrapping_sub(100), unit_j, 2.0).unwrap();
+        let watts =
+            decode_rapl_watts_delta(u32::MAX - 99, expected_ticks.wrapping_sub(100), unit_j, 2.0)
+                .unwrap();
         assert!((watts - 15.0).abs() < 0.05);
     }
 

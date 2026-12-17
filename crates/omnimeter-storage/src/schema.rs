@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{params, Connection, OpenFlags};
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ pub(crate) fn table_has_column(c: &Connection, table: &str, column: &str) -> boo
         .map(|rows| rows.flatten().any(|col| col == column))
         .unwrap_or(false)
 }
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     let mut c = Connection::open(path)?;
@@ -143,7 +143,55 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             PRIMARY KEY(ts, app, context)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS meta(
             k TEXT PRIMARY KEY,
-            v TEXT NOT NULL);",
+            v TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS srum_app_day(
+            day TEXT NOT NULL,
+            app_key TEXT NOT NULL,
+            app_name TEXT NOT NULL,
+            rx_bytes INTEGER NOT NULL DEFAULT 0,
+            tx_bytes INTEGER NOT NULL DEFAULT 0,
+            screen_secs INTEGER NOT NULL DEFAULT 0,
+            energy_mwh INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(day, app_key)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS battery_day(
+            day TEXT PRIMARY KEY,
+            min_health_pct REAL NOT NULL DEFAULT 0,
+            avg_health_pct REAL NOT NULL DEFAULT 0,
+            full_mwh INTEGER NOT NULL DEFAULT 0,
+            design_mwh INTEGER NOT NULL DEFAULT 0,
+            max_cycles INTEGER NOT NULL DEFAULT 0,
+            avg_discharge_w REAL NOT NULL DEFAULT 0,
+            samples INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS network_day(
+            day TEXT NOT NULL,
+            network_key TEXT NOT NULL,
+            is_wifi INTEGER NOT NULL DEFAULT 0,
+            rx INTEGER NOT NULL DEFAULT 0,
+            tx INTEGER NOT NULL DEFAULT 0,
+            wan_rx INTEGER NOT NULL DEFAULT 0,
+            wan_tx INTEGER NOT NULL DEFAULT 0,
+            metered_secs INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(day, network_key)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS outage_events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL DEFAULT 0,
+            target TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            loss_pct REAL NOT NULL DEFAULT 0,
+            detail TEXT NOT NULL DEFAULT '');
+         CREATE INDEX IF NOT EXISTS idx_outage_events_ts ON outage_events(start_ts DESC);
+         CREATE TABLE IF NOT EXISTS battery_sleep_sessions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sleep_ts INTEGER NOT NULL,
+            wake_ts INTEGER NOT NULL,
+            duration_secs INTEGER NOT NULL DEFAULT 0,
+            start_mwh INTEGER NOT NULL DEFAULT 0,
+            end_mwh INTEGER NOT NULL DEFAULT 0,
+            start_pct REAL NOT NULL DEFAULT 0,
+            end_pct REAL NOT NULL DEFAULT 0,
+            avg_drain_w REAL NOT NULL DEFAULT 0);
+         CREATE INDEX IF NOT EXISTS idx_battery_sleep_ts ON battery_sleep_sessions(sleep_ts DESC);",
     )?;
     c.execute(
         "INSERT OR IGNORE INTO focus_completion(ts) SELECT ts FROM alert_events WHERE kind='focus_done'",
@@ -156,16 +204,24 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
         )?;
     }
     for (tbl, col) in [
+        ("minute", "coverage_secs"),
+        ("minute", "temp_samples"),
+        ("minute", "ping_samples"),
+        ("minute", "valid_mask"),
         ("focus_day", "visible_secs"),
         ("focus_day", "bg_work_secs"),
+        ("focus_day", "remote_secs"),
         ("focus_hour", "visible_secs"),
         ("focus_hour", "bg_work_secs"),
+        ("focus_hour", "remote_secs"),
         ("app_focus_day", "visible_secs"),
         ("app_focus_day", "bg_work_secs"),
         ("app_focus_day", "minimized_secs"),
+        ("app_focus_day", "remote_secs"),
         ("app_focus_hour", "visible_secs"),
         ("app_focus_hour", "bg_work_secs"),
         ("app_focus_hour", "minimized_secs"),
+        ("app_focus_hour", "remote_secs"),
         ("context_focus_day", "visible_secs"),
         ("context_focus_day", "bg_audio_secs"),
         ("context_focus_day", "foreground_secs"),
@@ -174,7 +230,18 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
         ("context_focus_hour", "foreground_secs"),
     ] {
         if !table_has_column(&c, tbl, col) {
-            c.execute(&format!("ALTER TABLE {tbl} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"), [])?;
+            c.execute(
+                &format!("ALTER TABLE {tbl} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"),
+                [],
+            )?;
+        }
+    }
+    for col in ["loss_pct", "dns_avg_ms"] {
+        if !table_has_column(&c, "minute", col) {
+            c.execute(
+                &format!("ALTER TABLE minute ADD COLUMN {col} REAL NOT NULL DEFAULT 0"),
+                [],
+            )?;
         }
     }
     let has_device_rows: bool = c
@@ -185,7 +252,11 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
         )
         .unwrap_or(false);
     let already_deduped: bool = c
-        .query_row("SELECT v = '1' FROM meta WHERE k = 'app_dedup_v1'", [], |r| r.get(0))
+        .query_row(
+            "SELECT v = '1' FROM meta WHERE k = 'app_dedup_v1'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(false);
     if has_device_rows || !already_deduped {
         merge_duplicate_apps_with(&mut c, omnimeter_core::sys::canonical_app_key)?;
@@ -194,14 +265,30 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             [],
         );
     }
+    if table_has_column(&c, "minute", "coverage_secs")
+        && !c
+            .query_row(
+                "SELECT v = '1' FROM meta WHERE k = 'minute_cov_v3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    {
+        let _ = c.execute_batch(
+            "UPDATE minute SET
+                coverage_secs = COALESCE((SELECT samples FROM minute_samples WHERE ts=minute.ts), 60),
+                temp_samples = CASE WHEN max_temp_c > 0 THEN COALESCE((SELECT samples FROM minute_samples WHERE ts=minute.ts), 1) ELSE 0 END,
+                ping_samples = CASE WHEN ping_avg_ms > 0 THEN 1 ELSE 0 END
+             WHERE coverage_secs = 0;
+             INSERT OR REPLACE INTO meta(k, v) VALUES('minute_cov_v3', '1');",
+        );
+    }
     let _ = c.execute_batch(&format!("PRAGMA user_version={CURRENT_SCHEMA_VERSION};"));
     Ok(c)
 }
 
 fn is_raw_exe_name(name: &str) -> bool {
-    name.is_empty()
-        || name.starts_with('\\')
-        || name.to_ascii_lowercase().ends_with(".exe")
+    name.is_empty() || name.starts_with('\\') || name.to_ascii_lowercase().ends_with(".exe")
 }
 
 fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<()> {
@@ -242,7 +329,10 @@ fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<
         } else {
             &dst_name
         };
-        let better_file = if (dst_file.is_empty() || dst_file.starts_with('\\')) && !src_file.starts_with('\\') && !src_file.is_empty() {
+        let better_file = if (dst_file.is_empty() || dst_file.starts_with('\\'))
+            && !src_file.starts_with('\\')
+            && !src_file.is_empty()
+        {
             &src_file
         } else {
             &dst_file
@@ -381,12 +471,19 @@ pub fn merge_duplicate_apps_with(
     for (id, key) in &current_rows {
         if key.contains('\\') && key.to_ascii_lowercase().ends_with(".exe") {
             if let Some(fname) = key.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()) {
-                by_exe.entry(fname.to_ascii_lowercase()).or_default().push(*id);
+                by_exe
+                    .entry(fname.to_ascii_lowercase())
+                    .or_default()
+                    .push(*id);
             }
         }
     }
     for (id, key) in &current_rows {
-        if !key.contains('\\') && !key.contains('/') && !key.contains(':') && key.to_ascii_lowercase().ends_with(".exe") {
+        if !key.contains('\\')
+            && !key.contains('/')
+            && !key.contains(':')
+            && key.to_ascii_lowercase().ends_with(".exe")
+        {
             if let Some(targets) = by_exe.get(&key.to_ascii_lowercase()) {
                 if targets.len() == 1 {
                     merge_app_ids(&tx, *id, targets[0])?;
@@ -419,4 +516,3 @@ pub fn set_meta(c: &Connection, key: &str, value: &str) -> rusqlite::Result<()> 
     )?;
     Ok(())
 }
-

@@ -9,29 +9,31 @@
 
 #![windows_subsystem = "windows"]
 
+mod actions;
+mod activity_table;
 mod app_icons;
 mod brand;
 mod charts;
-mod series;
 mod hud;
+mod loaders;
 mod pages;
+mod palette_host;
 mod pill_preview;
+mod series;
+mod service;
 mod shader_fx;
+mod shell;
 mod smooth_scroll;
 mod theme_engine;
-mod actions;
-mod activity_table;
-mod loaders;
-mod palette_host;
-mod service;
-mod shell;
 mod ui;
 
 pub(crate) use activity_table::{
     ActivityTabMode, ActivityTable, AppSortCol, ChartPoint, HistScale, HistoryMetric, PinnedSpike,
     SocketFilter,
 };
-pub(crate) use service::{is_telemetry_service_running, manage_service_elevated, start_service_elevated};
+pub(crate) use service::{
+    is_telemetry_service_running, manage_service_elevated, start_service_elevated,
+};
 pub(crate) use ui::{
     hairline_panel, inset_well, interactive_card, meta_chip, page_header_for, page_spacing,
     STUDIO_CONTENT_MAX,
@@ -49,12 +51,17 @@ use gpui_kit::{
     actions, px, size, Bounds, Entity, FocusHandle, KeyBinding, Pixels, RenderImage, Subscription,
     WindowBounds, WindowKind, WindowOptions,
 };
-use hud::{AppGroupSummary, CloseHud, PaletteInspect, PendingKill, RaycastHud, TogglePalette, HUD_WINDOW_TITLE};
+use hud::{
+    AppGroupSummary, CloseHud, PaletteInspect, PendingKill, RaycastHud, TogglePalette,
+    HUD_WINDOW_TITLE,
+};
 use omnimeter_core::config::{self, Config};
 use omnimeter_ipc::control::{self, ControlCommand, StudioNavRequest};
 use omnimeter_ipc::shm::{BusReader, BusSnapshot, StudioPage};
 use omnimeter_sensors::network::Adapter;
-use omnimeter_sensors::processes::{self, OmniSelfCost, ProcessEntry, ProcessMonitor, ServiceEntry};
+use omnimeter_sensors::processes::{
+    self, OmniSelfCost, ProcessEntry, ProcessMonitor, ServiceEntry,
+};
 use omnimeter_sensors::sockets::TcpSocketRow;
 use omnimeter_storage::{self as tsdb, AppHistoryRow, PeriodRow};
 use shell::{restored_studio_bounds, set_windows_icon};
@@ -68,7 +75,8 @@ use windows::core::HSTRING;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
 
-pub(crate) static STUDIO_NAVIGATION: std::sync::Mutex<Option<StudioNavRequest>> = std::sync::Mutex::new(None);
+pub(crate) static STUDIO_NAVIGATION: std::sync::Mutex<Option<StudioNavRequest>> =
+    std::sync::Mutex::new(None);
 
 actions!(
     omnimeter_studio,
@@ -89,7 +97,9 @@ actions!(
 );
 
 pub(crate) fn config_file_mtime() -> Option<SystemTime> {
-    std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok()
+    std::fs::metadata(config::config_path())
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 pub(crate) fn shutdown_all_processes() {
@@ -180,6 +190,12 @@ pub(crate) struct OmniStudio {
     pub(crate) dns_result: Option<(String, Vec<String>, f32)>,
     pub(crate) dns_busy: bool,
     pub(crate) dns_error: Option<String>,
+    pub(crate) speedtest_busy: bool,
+    pub(crate) speedtest_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) speedtest_result: Option<(u64, f64, f64)>,
+    pub(crate) speedtest_error: Option<String>,
+    pub(crate) net_breakdown: Vec<tsdb::NetworkDayRow>,
+    pub(crate) recent_outages: Vec<tsdb::OutageEventRow>,
     pub(crate) socket_limit: usize,
     pub(crate) socket_filter: SocketFilter,
     pub(crate) selected_socket: Option<TcpSocketRow>,
@@ -214,6 +230,15 @@ pub(crate) struct OmniStudio {
     pub(crate) history_loaded_period: Option<(HistScale, NaiveDate)>,
     pub(crate) screen_trend_loading: bool,
     pub(crate) screen_loaded_period: Option<(HistScale, NaiveDate)>,
+    pub(crate) history_db_error: Option<String>,
+    pub(crate) st_db_error: Option<String>,
+    pub(crate) hist_prev_comparison: Option<(u64, u64, u64, u64)>,
+    pub(crate) battery_history: Vec<tsdb::BatteryDayRow>,
+    pub(crate) battery_sleep_sessions: Vec<tsdb::BatterySleepSessionRow>,
+    pub(crate) srum_rows: Vec<omnimeter_core::srum::SrumAppDayRecord>,
+    pub(crate) srum_totals: (u64, u64),
+    pub(crate) srum_busy: bool,
+    pub(crate) db_stats: tsdb::DbStats,
     pub(crate) hist_category_filter: Option<config::AppCategory>,
     pub(crate) captured_period_bytes: u64,
     pub(crate) st_scale: HistScale,
@@ -233,6 +258,8 @@ pub(crate) struct OmniStudio {
     pub(crate) st_today_apps: Vec<tsdb::AppFocusRow>,
     pub(crate) st_today_contexts: Vec<tsdb::ContextFocusRow>,
     pub(crate) st_day_total: tsdb::FocusDayTotals,
+    pub(crate) st_weekly_digest: tsdb::FocusWeeklyDigest,
+    pub(crate) st_weekly_digest_loaded: bool,
     pub(crate) st_db_today: (String, u64, u64, u64, u64),
     pub(crate) st_refreshed_at: Instant,
     pub(crate) st_busy: bool,
@@ -240,6 +267,7 @@ pub(crate) struct OmniStudio {
     pub(crate) st_state_filter: usize,
     pub(crate) st_apps_tab: usize,
     pub(crate) st_category_filter: Option<config::AppCategory>,
+    pub(crate) st_custom_category_filter: Option<String>,
     pub(crate) st_ctx_group_mode: usize,
     pub(crate) st_ctx_app_filter: Option<(String, String)>,
     pub(crate) st_ctx_collapsed: std::collections::HashSet<String>,
@@ -247,8 +275,28 @@ pub(crate) struct OmniStudio {
     pub(crate) st_show_rules: bool,
     pub(crate) st_rule_is_site: bool,
     pub(crate) st_rule_cat: config::AppCategory,
+    pub(crate) st_rule_custom_cat: Option<String>,
     pub(crate) st_rule_input: Entity<InputState>,
+    pub(crate) st_custom_cat_input: Entity<InputState>,
+    pub(crate) privacy_rule_input: Entity<InputState>,
+    pub(crate) privacy_rule_is_domain: bool,
+    pub(crate) net_quota_ssid_input: Entity<InputState>,
+    pub(crate) net_quota_gb_input: Entity<InputState>,
+    pub(crate) lan_cidr_input: Entity<InputState>,
     pub(crate) update_repo_input: Entity<InputState>,
+    pub(crate) settings_search_input: Entity<InputState>,
+    pub(crate) backup_pass_input: Entity<InputState>,
+    pub(crate) overview_customizing: bool,
+    pub(crate) hist_zoom_slice: usize,
+    pub(crate) hist_compare_open: bool,
+    pub(crate) hist_cmp_a: (chrono::NaiveDate, chrono::NaiveDate),
+    pub(crate) hist_cmp_b: (chrono::NaiveDate, chrono::NaiveDate),
+    pub(crate) hist_cmp_result: Option<tsdb::RangeComparison>,
+    pub(crate) hist_cmp_busy: bool,
+    pub(crate) custom_db_dir: Option<std::path::PathBuf>,
+    pub(crate) export_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) export_busy: bool,
+    pub(crate) export_progress_label: Option<String>,
     pub(crate) update_release_url: Option<String>,
     pub(crate) auto_backup_status: Option<(i64, String, String)>,
     pub(crate) auto_export_status: Option<(i64, String, String)>,
@@ -312,7 +360,8 @@ pub(crate) struct OmniStudio {
     pub(crate) selected_service: Option<String>,
     pub(crate) selected_app_group: Option<String>,
     pub(crate) pending_kill: Option<PendingKill>,
-    pub(crate) pending_service_action: Option<(String, omnimeter_sensors::processes::ServiceAction)>,
+    pub(crate) pending_service_action:
+        Option<(String, omnimeter_sensors::processes::ServiceAction)>,
     pub(crate) palette_inspect: Option<PaletteInspect>,
     pub(crate) alert_events: Vec<tsdb::AlertEventRow>,
     pub(crate) alert_events_loaded: bool,
@@ -326,7 +375,10 @@ pub(crate) struct OmniStudio {
     pub(crate) pill_backdrop_dark: bool,
     pub(crate) pill_preview_zoom: f32,
     pub(crate) pill_studio_tab: usize,
-    pub(crate) chip_move_handles: HashMap<omnimeter_core::config::MetricChip, (gpui_kit::FocusHandle, gpui_kit::FocusHandle)>,
+    pub(crate) pill_rule_preset: config::PillProfilePreset,
+    pub(crate) pill_rule_app_input: Entity<InputState>,
+    pub(crate) chip_move_handles:
+        HashMap<omnimeter_core::config::MetricChip, (gpui_kit::FocusHandle, gpui_kit::FocusHandle)>,
     pub(crate) pill_radius_slider: Entity<SliderState>,
     pub(crate) applied_pill_radius: u8,
     pub(crate) custom_accent_hue_slider: Entity<SliderState>,
@@ -394,34 +446,41 @@ fn main() {
     };
 
     let instance_lock = if !is_hud {
-        omnimeter_ipc::locking::SharedLock::new(&format!("Local\\OmniMeter.Studio{}",omnimeter_ipc::instance_suffix()))
-    } else { None };
+        omnimeter_ipc::locking::SharedLock::new(&format!(
+            "Local\\OmniMeter.Studio{}",
+            omnimeter_ipc::instance_suffix()
+        ))
+    } else {
+        None
+    };
     let _instance_guard = if !is_hud {
-        let Some(lock)=instance_lock.as_ref() else {
+        let Some(lock) = instance_lock.as_ref() else {
             omnimeter_core::sys::log("Could not open Studio instance lock");
             return;
         };
         match lock.acquire() {
-            Some(guard)=>Some(guard),
-            None=>{
+            Some(guard) => Some(guard),
+            None => {
                 for _ in 0..20 {
-                    if control::request_studio_target(&initial_req).is_ok_and(|r| r.ok) { return; }
+                    if control::request_studio_target(&initial_req).is_ok_and(|r| r.ok) {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 omnimeter_core::sys::log("Existing Studio did not accept navigation");
                 return;
             }
         }
-    } else { None };
+    } else {
+        None
+    };
     if !is_hud {
-        control::spawn_studio_target_server(|req| {
-            match STUDIO_NAVIGATION.lock() {
-                Ok(mut pending) => {
-                    *pending = Some(req);
-                    control::ControlReply::ok("Studio navigation requested")
-                }
-                Err(_) => control::ControlReply::err("Studio navigation unavailable"),
+        control::spawn_studio_target_server(|req| match STUDIO_NAVIGATION.lock() {
+            Ok(mut pending) => {
+                *pending = Some(req);
+                control::ControlReply::ok("Studio navigation requested")
             }
+            Err(_) => control::ControlReply::err("Studio navigation unavailable"),
         });
     }
 
@@ -495,7 +554,9 @@ fn main() {
                 });
                 let close_view = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
-                    close_view.update(cx, |view, cx| view.start_close(window, cx)).is_err()
+                    close_view
+                        .update(cx, |view, cx| view.start_close(window, cx))
+                        .is_err()
                 });
                 let weak = view.downgrade();
                 cx.spawn(async move |cx| {
@@ -503,7 +564,9 @@ fn main() {
                     let mut cursor = None;
                     loop {
                         Timer::after(Duration::from_millis(350)).await;
-                        if reader.is_none() { reader = BusReader::open(); }
+                        if reader.is_none() {
+                            reader = BusReader::open();
+                        }
                         if let Some(r) = &reader {
                             if r.is_shutting_down() {
                                 cx.update(|cx| cx.quit());
@@ -512,7 +575,10 @@ fn main() {
                             let mut next = BusSnapshot::default();
                             if let Ok(true) = r.read_if_changed(cursor, &mut next) {
                                 cursor = Some((next.generation, next.head));
-                                if weak.update(cx, |v, cx| v.update_snapshot(next, cx)).is_err() {
+                                if weak
+                                    .update(cx, |v, cx| v.update_snapshot(next, cx))
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -542,7 +608,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    
+
     use crate::shell::clamp_rect_to_displays;
 
     #[test]
@@ -574,6 +640,4 @@ mod tests {
         let tiny = clamp_rect_to_displays((40, 40, 1240, 820), &tiny_displays).unwrap();
         assert_eq!(tiny, (0, 0, 900, 480));
     }
-
 }
-

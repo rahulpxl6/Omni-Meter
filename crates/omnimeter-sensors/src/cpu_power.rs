@@ -89,12 +89,8 @@ impl CpuPowerSampler {
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
             .filter(|&dt| (0.2..=30.0).contains(&dt));
 
-        let reading = compute_reading_from_maps(
-            &energy_map,
-            &power_map,
-            &self.prev_energy,
-            dt_secs,
-        );
+        let reading =
+            compute_reading_from_maps(&energy_map, &power_map, &self.prev_energy, dt_secs);
 
         if !energy_map.is_empty() {
             self.prev_energy = energy_map;
@@ -137,7 +133,8 @@ fn read_counter_array(counter: isize) -> HashMap<String, f64> {
     unsafe {
         let mut buf_sz = 0u32;
         let mut count = 0u32;
-        let _ = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut count, None);
+        let _ =
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut count, None);
         if buf_sz == 0 {
             return out;
         }
@@ -146,7 +143,13 @@ fn read_counter_array(counter: isize) -> HashMap<String, f64> {
             let mut sz = raw.len() as u32;
             count = 0;
             let ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            let status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut sz, &mut count, Some(ptr));
+            let status = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut sz,
+                &mut count,
+                Some(ptr),
+            );
             if status == 0 {
                 for item in std::slice::from_raw_parts(ptr, count as usize) {
                     if item.FmtValue.CStatus > 1 || item.szName.is_null() {
@@ -156,7 +159,12 @@ fn read_counter_array(counter: isize) -> HashMap<String, f64> {
                     if !val.is_finite() {
                         continue;
                     }
-                    let inst = item.szName.to_string().unwrap_or_default().trim().to_ascii_lowercase();
+                    let inst = item
+                        .szName
+                        .to_string()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
                     if !inst.is_empty() {
                         out.insert(inst, val);
                     }
@@ -308,15 +316,39 @@ mod tests {
 
     #[test]
     fn classifies_intel_and_amd_rapl_instances_without_double_counting() {
-        assert_eq!(classify_energy_instance("rapl_package0_pkg"), RaplDomain::Package);
-        assert_eq!(classify_energy_instance("RAPL_Package0_PKG"), RaplDomain::Package);
+        assert_eq!(
+            classify_energy_instance("rapl_package0_pkg"),
+            RaplDomain::Package
+        );
+        assert_eq!(
+            classify_energy_instance("RAPL_Package0_PKG"),
+            RaplDomain::Package
+        );
         assert_eq!(classify_energy_instance("Package_0"), RaplDomain::Package);
-        assert_eq!(classify_energy_instance("RAPL_Package0_CORES"), RaplDomain::Cores);
-        assert_eq!(classify_energy_instance("RAPL_Package0_PP0"), RaplDomain::Cores);
-        assert_eq!(classify_energy_instance("rapl_package0_core0_core"), RaplDomain::SingleCore);
-        assert_eq!(classify_energy_instance("rapl_package0_core5_core"), RaplDomain::SingleCore);
-        assert_eq!(classify_energy_instance("RAPL_Package0_PP1"), RaplDomain::Ignored);
-        assert_eq!(classify_energy_instance("RAPL_Package0_DRAM"), RaplDomain::Ignored);
+        assert_eq!(
+            classify_energy_instance("RAPL_Package0_CORES"),
+            RaplDomain::Cores
+        );
+        assert_eq!(
+            classify_energy_instance("RAPL_Package0_PP0"),
+            RaplDomain::Cores
+        );
+        assert_eq!(
+            classify_energy_instance("rapl_package0_core0_core"),
+            RaplDomain::SingleCore
+        );
+        assert_eq!(
+            classify_energy_instance("rapl_package0_core5_core"),
+            RaplDomain::SingleCore
+        );
+        assert_eq!(
+            classify_energy_instance("RAPL_Package0_PP1"),
+            RaplDomain::Ignored
+        );
+        assert_eq!(
+            classify_energy_instance("RAPL_Package0_DRAM"),
+            RaplDomain::Ignored
+        );
         assert_eq!(classify_energy_instance("_Total"), RaplDomain::Ignored);
     }
 

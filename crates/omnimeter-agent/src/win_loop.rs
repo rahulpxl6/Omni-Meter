@@ -7,8 +7,9 @@ use crate::{
     PBT_APMSUSPEND_U, TASKBAR_CREATED, TIMER_ANIM, TIMER_TICK, WM_APP_ALERT_CLICK,
     WM_APP_CLEAR_DONE, WM_APP_FLUSH_NOW, WM_APP_HISTORY_IMPORTED, WM_APP_QUIT, WM_APP_RELOAD,
     WM_APP_RESYNC_ADAPTERS, WM_APP_SAMPLE, WM_APP_START_FOCUS, WM_APP_STOP_FOCUS,
-    WM_APP_TASKBAR_LAYOUT, WM_APP_TEST_ALERT, WM_APP_TOGGLE_OSD, WM_APP_TOGGLE_TRACKING,
-    WM_APP_TRAY, WM_APP_WIDGET, WM_WTSSESSION_CHANGE_U, WTS_SESSION_LOCK_U, WTS_SESSION_UNLOCK_U,
+    WM_APP_TASKBAR_LAYOUT, WM_APP_TEST_ALERT, WM_APP_TOGGLE_OSD, WM_APP_TOGGLE_PRIVACY_PAUSE,
+    WM_APP_TOGGLE_TRACKING, WM_APP_TRAY, WM_APP_WIDGET, WM_WTSSESSION_CHANGE_U, WTS_SESSION_LOCK_U,
+    WTS_SESSION_UNLOCK_U,
 };
 use chrono::Local;
 use omnimeter_core::config::{
@@ -17,7 +18,7 @@ use omnimeter_core::config::{
 };
 use omnimeter_core::format;
 use omnimeter_core::{i18n, sys};
-use omnimeter_ipc::shm::StudioPage;
+use omnimeter_ipc::shm::{StudioPage, VALID_BATTERY};
 use omnimeter_storage::MinuteRecord;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -26,7 +27,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+pub(crate) unsafe extern "system" fn main_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     match msg {
         WM_APP_HISTORY_IMPORTED => {
             with(|a| a.load_totals());
@@ -58,6 +64,17 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                     a.ping_samples.clear();
                     a.cpu_sum = 0.0;
                     a.cpu_samples = 0;
+                    a.dns_sum = 0.0;
+                    a.dns_samples = 0;
+                    a.loss_sum = 0.0;
+                    a.loss_samples = 0;
+                    a.net_today = (0, 0);
+                    a.net_period_before = (0, 0);
+                    a.net_period_meta = None;
+                    a.daily_baseline_bytes = None;
+                    a.daily_baseline_day.clear();
+                    a.active_outage_start = None;
+                    a.active_outage_miss_streak = 0;
                     a.load_totals();
                 }
             });
@@ -83,7 +100,10 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                     return;
                 }
                 let now = Instant::now();
-                let dt = now.duration_since(a.last_frame).as_secs_f32().clamp(0.0, 0.05);
+                let dt = now
+                    .duration_since(a.last_frame)
+                    .as_secs_f32()
+                    .clamp(0.0, 0.05);
                 a.last_frame = now;
                 let heat = a.cfg.heat.clone();
                 let eff_dark = a.pill_surface_dark();
@@ -164,24 +184,45 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 }),
                 widget::EV_DPI_CHANGED => with(|a| a.render_all()),
                 widget::EV_DOUBLE_CLICK => with(|a| {
-                    let chip = a.widgets.iter().find(|w| w.hwnd == src_hwnd).and_then(|w| w.chip);
+                    let chip = a
+                        .widgets
+                        .iter()
+                        .find(|w| w.hwnd == src_hwnd)
+                        .and_then(|w| w.chip);
                     let page = match chip {
                         Some(MetricChip::Ping) => StudioPage::Diagnostics,
-                        Some(MetricChip::Cpu | MetricChip::Ram | MetricChip::Gpu | MetricChip::Disk | MetricChip::Battery) => StudioPage::Hardware,
+                        Some(
+                            MetricChip::Cpu
+                            | MetricChip::Ram
+                            | MetricChip::Gpu
+                            | MetricChip::Disk
+                            | MetricChip::Battery,
+                        ) => StudioPage::Hardware,
                         _ => StudioPage::Overview,
                     };
                     a.open_studio(page, false);
                 }),
                 widget::EV_SINGLE_CLICK => with(|a| {
-                    let chip = a.widgets.iter().find(|w| w.hwnd == src_hwnd).and_then(|w| w.chip);
+                    let chip = a
+                        .widgets
+                        .iter()
+                        .find(|w| w.hwnd == src_hwnd)
+                        .and_then(|w| w.chip);
                     match a.cfg.pill_click_action {
-                        PillClickAction::HudOnSingleStudioOnDouble | PillClickAction::InstantHud => {
+                        PillClickAction::HudOnSingleStudioOnDouble
+                        | PillClickAction::InstantHud => {
                             a.open_studio(StudioPage::Overview, true);
                         }
                         PillClickAction::InstantStudio => {
                             let page = match chip {
                                 Some(MetricChip::Ping) => StudioPage::Diagnostics,
-                                Some(MetricChip::Cpu | MetricChip::Ram | MetricChip::Gpu | MetricChip::Disk | MetricChip::Battery) => StudioPage::Hardware,
+                                Some(
+                                    MetricChip::Cpu
+                                    | MetricChip::Ram
+                                    | MetricChip::Gpu
+                                    | MetricChip::Disk
+                                    | MetricChip::Battery,
+                                ) => StudioPage::Hardware,
                                 _ => StudioPage::Overview,
                             };
                             a.open_studio(page, false);
@@ -216,12 +257,19 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                     Some(())
                 }
                 widget::EV_MOVED => with(|a| {
-                    if let Some(w) = a.widgets.iter().find(|w| w.hwnd == src_hwnd).or(a.widgets.first()) {
+                    if let Some(w) = a
+                        .widgets
+                        .iter()
+                        .find(|w| w.hwnd == src_hwnd)
+                        .or(a.widgets.first())
+                    {
                         if w.floating {
                             let r = w.screen_rect();
-                            let original=a.cfg.clone();
+                            let original = a.cfg.clone();
                             if let Some(chip) = w.chip {
-                                a.cfg.separate_positions.insert(chip.key().to_string(), (r.left, r.top));
+                                a.cfg
+                                    .separate_positions
+                                    .insert(chip.key().to_string(), (r.left, r.top));
                             } else {
                                 a.cfg.floating_pos = Some((r.left, r.top));
                             }
@@ -258,8 +306,9 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             with(|a| {
                 let mins = (wp.0 as u32).clamp(1, 240);
                 a.wellbeing.focus_total_secs = mins.saturating_mul(60);
-                a.wellbeing.focus_until =
-                    Some(Instant::now() + Duration::from_secs(u64::from(a.wellbeing.focus_total_secs)));
+                a.wellbeing.focus_until = Some(
+                    Instant::now() + Duration::from_secs(u64::from(a.wellbeing.focus_total_secs)),
+                );
                 a.sampler.request(&a.cfg);
                 a.render_all();
             });
@@ -286,9 +335,21 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             });
             LRESULT(0)
         }
+        WM_APP_TOGGLE_PRIVACY_PAUSE => {
+            with(|a| {
+                let original = a.cfg.clone();
+                let mut edited = original.clone();
+                edited.privacy_pause = !edited.privacy_pause;
+                if config::save_changes(&original, &edited).is_ok() {
+                    a.reload_cfg_from_disk(false);
+                    a.sampler.request(&a.cfg);
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_TOGGLE_OSD => {
             with(|a| {
-                let original=a.cfg.clone();
+                let original = a.cfg.clone();
                 a.cfg.show_osd = !a.cfg.show_osd;
                 a.persist_settings(&original);
                 a.render_all();
@@ -306,8 +367,7 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 );
                 let line2 = format!(
                     "Ping {:.0} ms · Target {}",
-                    sample.ping_ms,
-                    a.cfg.ping_target,
+                    sample.ping_ms, a.cfg.ping_target,
                 );
                 a.tray.notify_card(
                     "Telemetry Health Check",
@@ -367,13 +427,27 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         }
         WM_POWERBROADCAST if wp.0 == PBT_APMSUSPEND_U => {
             with(|a| {
+                a.flush_battery();
                 a.flush_bucket();
+                if (a.last_sample.valid_mask & VALID_BATTERY) != 0
+                    && a.last_sample.battery_remaining_mwh > 0
+                {
+                    a.sleep_snapshot = Some((
+                        chrono::Utc::now().timestamp(),
+                        a.last_sample.battery_remaining_mwh,
+                        a.last_sample.battery_pct,
+                    ));
+                    a.sleep_resume_pending = false;
+                }
                 a.throttled.store(true, Ordering::Release);
             });
             LRESULT(1)
         }
         WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => {
             with(|a| {
+                if a.sleep_snapshot.is_some() {
+                    a.sleep_resume_pending = true;
+                }
                 a.spark_down.clear();
                 a.last_frame = Instant::now();
                 a.wellbeing.last_tick_at = Instant::now();
@@ -404,27 +478,29 @@ pub(crate) unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM,
 }
 
 fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
-    let Some((mut cfg, shortcut_registered, osd_shortcut_registered, focus_active, is_desktop_ac)) = with(|a| {
-        a.menu_open = true;
-        for w in &mut a.widgets {
-            w.suspend_topmost();
-        }
-        if let Some(o) = a.osd.as_mut() {
-            o.suspend_topmost();
-        }
-        let has_bat = (a.last_sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0;
-        let is_desktop_ac = a.chassis_kind.is_desktop() && !has_bat;
-        (
-            a.cfg.clone(),
-            a.palette_shortcut_registered,
-            a.osd_shortcut_registered,
-            a.wellbeing.focus_until.is_some_and(|u| u > Instant::now()),
-            is_desktop_ac,
-        )
-    }) else {
+    let Some((mut cfg, shortcut_registered, osd_shortcut_registered, focus_active, is_desktop_ac)) =
+        with(|a| {
+            a.menu_open = true;
+            for w in &mut a.widgets {
+                w.suspend_topmost();
+            }
+            if let Some(o) = a.osd.as_mut() {
+                o.suspend_topmost();
+            }
+            let has_bat = (a.last_sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY) != 0;
+            let is_desktop_ac = a.chassis_kind.is_desktop() && !has_bat;
+            (
+                a.cfg.clone(),
+                a.palette_shortcut_registered,
+                a.osd_shortcut_registered,
+                a.wellbeing.focus_until.is_some_and(|u| u > Instant::now()),
+                is_desktop_ac,
+            )
+        })
+    else {
         return;
     };
-    let original=cfg.clone();
+    let original = cfg.clone();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             with(|a| {
@@ -475,7 +551,18 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         } else {
             add_to(menu, 8, "Start Focus Session", None);
         }
-        add_to(menu, 4, "Pause Screen Time Tracking", Some(cfg.wellbeing.paused));
+        add_to(
+            menu,
+            4,
+            "Pause Screen Time Tracking",
+            Some(cfg.wellbeing.paused),
+        );
+        add_to(
+            menu,
+            44,
+            "Privacy Pause (Suspend All Logging)",
+            Some(cfg.privacy_pause),
+        );
 
         let pill_menu = add_sub(menu, "Pill quick settings").unwrap_or(menu);
         if let Some(sub_chips) = add_sub(pill_menu, "Visible metrics") {
@@ -501,9 +588,24 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         }
 
         if let Some(sub_place) = add_sub(pill_menu, "Placement") {
-            add_to(sub_place, 30, "Taskbar Right", Some(cfg.placement == Placement::TaskbarRight));
-            add_to(sub_place, 31, "Taskbar Left", Some(cfg.placement == Placement::TaskbarLeft));
-            add_to(sub_place, 32, "Floating Desk Gadget", Some(cfg.placement == Placement::Floating));
+            add_to(
+                sub_place,
+                30,
+                "Taskbar Right",
+                Some(cfg.placement == Placement::TaskbarRight),
+            );
+            add_to(
+                sub_place,
+                31,
+                "Taskbar Left",
+                Some(cfg.placement == Placement::TaskbarLeft),
+            );
+            add_to(
+                sub_place,
+                32,
+                "Floating Desk Gadget",
+                Some(cfg.placement == Placement::Floating),
+            );
         }
 
         if let Some(sub_units) = add_sub(pill_menu, "Speed & data units") {
@@ -512,30 +614,75 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             } else {
                 "Bytes per second (KiB/s, MiB/s)"
             };
-            add_to(sub_units, 40, bytes_lbl, Some(cfg.unit == format::UnitMode::Bytes));
-            add_to(sub_units, 41, "Bits per second (Kbps, Mbps)", Some(cfg.unit == format::UnitMode::Bits));
+            add_to(
+                sub_units,
+                40,
+                bytes_lbl,
+                Some(cfg.unit == format::UnitMode::Bytes),
+            );
+            add_to(
+                sub_units,
+                41,
+                "Bits per second (Kbps, Mbps)",
+                Some(cfg.unit == format::UnitMode::Bits),
+            );
             let _ = AppendMenuW(sub_units, MF_SEPARATOR, 0, None);
-            add_to(sub_units, 42, "Decimal GB / MB / KB (1000³)", Some(cfg.limits.decimal_gb));
-            add_to(sub_units, 43, "Binary GiB / MiB / KiB (1024³)", Some(!cfg.limits.decimal_gb));
+            add_to(
+                sub_units,
+                42,
+                "Decimal GB / MB / KB (1000³)",
+                Some(cfg.limits.decimal_gb),
+            );
+            add_to(
+                sub_units,
+                43,
+                "Binary GiB / MiB / KiB (1024³)",
+                Some(!cfg.limits.decimal_gb),
+            );
         }
 
-        add_to(pill_menu, 6, "Separate pills", Some(cfg.pill_grouping == PillGrouping::Separate));
+        add_to(
+            pill_menu,
+            6,
+            "Separate pills",
+            Some(cfg.pill_grouping == PillGrouping::Separate),
+        );
         if cfg.placement == Placement::Floating {
-            add_to(pill_menu, 7, "Always on top", Some(cfg.floating_always_on_top));
+            add_to(
+                pill_menu,
+                7,
+                "Always on top",
+                Some(cfg.floating_always_on_top),
+            );
         } else {
-            add_to(pill_menu, 5, "Show on all taskbars", Some(cfg.multi_monitor == MultiMonitorMode::AllTaskbars));
+            add_to(
+                pill_menu,
+                5,
+                "Show on all taskbars",
+                Some(cfg.multi_monitor == MultiMonitorMode::AllTaskbars),
+            );
         }
         add_to(menu, 3, "Desktop Performance Overlay", Some(cfg.show_osd));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add_to(menu, 9, "Exit OmniMeter", None);
 
-        let pt = anchor.filter(|point| (point.x, point.y) != (-1, -1)).unwrap_or_else(|| {
-            let mut cursor = POINT::default();
-            let _ = GetCursorPos(&mut cursor);
-            cursor
-        });
+        let pt = anchor
+            .filter(|point| (point.x, point.y) != (-1, -1))
+            .unwrap_or_else(|| {
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
+                cursor
+            });
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         with(|a| {
@@ -578,12 +725,16 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             4 => {
                 let _ = PostMessageW(hwnd, WM_APP_TOGGLE_TRACKING, WPARAM(0), LPARAM(0));
             }
+            44 => {
+                let _ = PostMessageW(hwnd, WM_APP_TOGGLE_PRIVACY_PAUSE, WPARAM(0), LPARAM(0));
+            }
             8 => {
                 if focus_active {
                     let _ = PostMessageW(hwnd, WM_APP_STOP_FOCUS, WPARAM(0), LPARAM(0));
                 } else {
                     let mins = cfg.wellbeing.focus_minutes.clamp(1, 240);
-                    let _ = PostMessageW(hwnd, WM_APP_START_FOCUS, WPARAM(mins as usize), LPARAM(0));
+                    let _ =
+                        PostMessageW(hwnd, WM_APP_START_FOCUS, WPARAM(mins as usize), LPARAM(0));
                 }
             }
             id @ 20..=27 => {
@@ -657,18 +808,21 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
                 };
                 dirty_cfg = true;
             }
-            16 => { with(|a| a.open_studio(StudioPage::Hardware, false)); }
+            16 => {
+                with(|a| a.open_studio(StudioPage::Hardware, false));
+            }
             9 => {
                 let _ = PostMessageW(hwnd, WM_APP_QUIT, WPARAM(0), LPARAM(0));
             }
             _ => {}
         }
         if dirty_cfg {
-            match config::save_changes(&original,&cfg) {
-                Ok(_) => { let _ = PostMessageW(hwnd, WM_APP_RELOAD, WPARAM(0), LPARAM(0)); }
+            match config::save_changes(&original, &cfg) {
+                Ok(_) => {
+                    let _ = PostMessageW(hwnd, WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+                }
                 Err(error) => sys::log(&format!("Settings were not saved: {error}")),
             }
         }
     }
 }
-

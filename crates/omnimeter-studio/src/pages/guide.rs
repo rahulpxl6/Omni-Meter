@@ -51,7 +51,9 @@ fn decode_preview_png(bytes: &[u8], max_w: u32) -> Option<(Arc<RenderImage>, u32
         pixel.0 = [premultiply(b), premultiply(g), premultiply(r), a];
     }
     Some((
-        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)])),
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            pixels
+        )])),
         rw,
         rh,
     ))
@@ -98,7 +100,10 @@ impl AtlasImage {
                 cached_png!("../../../../assets/screenshots/pill-stacked.png", 420)
             }
             Self::PillCapsuleInline => {
-                cached_png!("../../../../assets/screenshots/pill-capsule-inline.png", 420)
+                cached_png!(
+                    "../../../../assets/screenshots/pill-capsule-inline.png",
+                    420
+                )
             }
         }
     }
@@ -137,7 +142,7 @@ pub(crate) const TOUR_STEPS: [TourStep; 9] = [
         bullets: &[
             "Switch resolution windows across 1m, 5m, 15m, and 1h using live memory + SQLite history.",
             "Click or drag across the throughput chart (or use Left/Right + Enter) to pin a spike and see which apps moved data then.",
-            "Use Trim Standby RAM to gently reclaim cached standby pages without terminating running apps.",
+            "Use Trim Working Sets (EmptyWorkingSet) when needed to shed idle process pages without closing apps.",
         ],
         tip: "Press Space on Live Monitor or Apps & Processes to pause and inspect frozen spikes.",
     },
@@ -163,7 +168,7 @@ pub(crate) const TOUR_STEPS: [TourStep; 9] = [
         bullets: &[
             "Adapts automatically to your chassis: shows Direct AC & package power on Desktops, or full Battery Longevity Advisor & cycles on Laptops.",
             "CPU/GPU/SoC/NVMe gauges adapt to available hardware sensors (Windows Energy Meter, AMD driver, PawnIO, or LHM).",
-            "Memory Composition distinguishes Active Working Set from Standby cache, Hardware Reserved, and Commit Charge.",
+            "Memory Composition separates Active Working Set from Standby cache, Hardware Reserved, and Commit Charge alongside Deterministic Health Analysis.",
         ],
         tip: "If CPU temperature shows Unavailable on strict systems, check Guide -> Quick Start for sensor permissions.",
     },
@@ -172,7 +177,7 @@ pub(crate) const TOUR_STEPS: [TourStep; 9] = [
         icon: IconName::CalendarDays,
         badge: "Ctrl+4 · Usage History",
         title: "Month Heatmap & Hour Drilldown",
-        summary: "Explore long-term network throughput and Process I/O across Day, Week, Month, and 30-Day views.",
+        summary: "Explore long-term network throughput, Process I/O, Day/Week/Month views, and optional Windows OS SRUM Baseline imports.",
         bullets: &[
             "Toggle Download, Upload, or Process I/O per app to separate internet transfers from local disk/pipe reads & writes.",
             "Click any bar in Day view or any tile in the Month Calendar to drill straight into what apps ran in that slot.",
@@ -366,19 +371,18 @@ impl OmniStudio {
         cx.notify();
     }
 
-    pub(crate) fn render_tour_overlay(
-        &self,
-        vw: f32,
-        vh: f32,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn render_tour_overlay(&self, vw: f32, vh: f32, cx: &Context<Self>) -> AnyElement {
         let step_ix = self.tour_step.min(TOUR_STEPS.len() - 1);
         let step = &TOUR_STEPS[step_ix];
         let total = TOUR_STEPS.len();
         let is_first = step_ix == 0;
         let is_last = step_ix + 1 == total;
         let compact = vw < 680.0 || vh < 580.0;
-        let card_w = if vw < 520.0 { (vw - 24.0).max(300.0) } else { 468.0 };
+        let card_w = if vw < 520.0 {
+            (vw - 24.0).max(300.0)
+        } else {
+            468.0
+        };
 
         div()
             .id("tour-overlay-backdrop")
@@ -400,7 +404,9 @@ impl OmniStudio {
                     .when(compact, |el| {
                         el.bottom(px(12.)).right(px(12.)).left(px(12.))
                     })
-                    .when(!compact, |el| el.bottom(px(22.)).right(px(22.)).w(px(card_w)))
+                    .when(!compact, |el| {
+                        el.bottom(px(22.)).right(px(22.)).w(px(card_w))
+                    })
                     .rounded_2xl()
                     .border_1()
                     .border_color(cx.theme().primary.opacity(0.55))
@@ -466,11 +472,11 @@ impl OmniStudio {
                             .text_color(cx.theme().foreground)
                             .child(step.summary),
                     )
-                    .child(
-                        inset_well(cx)
-                            .p_2p5()
-                            .child(bullet_list(step.bullets, cx.theme().primary, cx)),
-                    )
+                    .child(inset_well(cx).p_2p5().child(bullet_list(
+                        step.bullets,
+                        cx.theme().primary,
+                        cx,
+                    )))
                     .child(
                         h_flex()
                             .w_full()
@@ -502,25 +508,30 @@ impl OmniStudio {
                             .pt_1()
                             .border_t_1()
                             .border_color(cx.theme().border.opacity(0.6))
-                            .child(h_flex().gap_1().items_center().children((0..total).map(|i| {
-                                let active = i == step_ix;
-                                div()
-                                    .id(("tour-dot", i))
-                                    .role(Role::Button)
-                                    .focusable()
-                                    .cursor_pointer()
-                                    .h(px(7.))
-                                    .w(px(if active { 18. } else { 7. }))
-                                    .rounded_full()
-                                    .bg(if active {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().border
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.go_tour_step(i, cx);
-                                    }))
-                            })))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .children((0..total).map(|i| {
+                                        let active = i == step_ix;
+                                        div()
+                                            .id(("tour-dot", i))
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .cursor_pointer()
+                                            .h(px(7.))
+                                            .w(px(if active { 18. } else { 7. }))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                cx.theme().primary
+                                            } else {
+                                                cx.theme().border
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.go_tour_step(i, cx);
+                                            }))
+                                    })),
+                            )
                             .child(
                                 h_flex()
                                     .gap_1p5()
@@ -637,12 +648,7 @@ impl OmniStudio {
             })
     }
 
-    fn render_guide_setup(
-        &self,
-        _vw: f32,
-        eff_vw: f32,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    fn render_guide_setup(&self, _vw: f32, eff_vw: f32, cx: &Context<Self>) -> impl IntoElement {
         let hairline = cx.theme().border.opacity(0.65);
         let fresh = self.snap.is_fresh();
         let latest = self.snap.latest().unwrap_or_default();
@@ -650,8 +656,8 @@ impl OmniStudio {
         let hk_status = if fresh { latest.hotkey_status } else { 0 };
         let pal_conflict = self.cfg.palette_shortcut != PaletteShortcut::Off
             && (hk_status & HOTKEY_PALETTE_UNAVAILABLE) != 0;
-        let osd_conflict = self.cfg.osd_shortcut != OsdShortcut::Off
-            && (hk_status & HOTKEY_OSD_UNAVAILABLE) != 0;
+        let osd_conflict =
+            self.cfg.osd_shortcut != OsdShortcut::Off && (hk_status & HOTKEY_OSD_UNAVAILABLE) != 0;
         let two_col = eff_vw >= 820.0;
 
         let temp_diag_note = if thermal_ok {
@@ -894,7 +900,7 @@ impl OmniStudio {
                             .child(self.guide_check_row(
                                 "guide-chk-svc",
                                 IconName::Server,
-                                "Elevated Telemetry Service (ETW Internet & Standby Trim)",
+                                "Elevated Telemetry Service (ETW Internet & Working-Set Trim)",
                                 if self.svc_running {
                                     "Running"
                                 } else if self.svc_installed {
@@ -909,7 +915,7 @@ impl OmniStudio {
                                 } else {
                                     cx.theme().muted_foreground
                                 },
-                                "Windows requires Administrator/ETW kernel session rights to attribute internet TCP/UDP packets to each app and trim system standby pages. Install/start once via UAC — standard tasks never prompt again.",
+                                "Windows requires LocalService/ETW kernel session rights to attribute internet TCP/UDP packets to each app. Per-SSID quotas, custom LAN CIDRs, and working-set trimming run safely without ongoing UAC prompts.",
                                 true,
                                 hairline,
                                 if self.svc_running {
@@ -1305,7 +1311,7 @@ impl OmniStudio {
                 img: AtlasImage::CommandHud,
                 points: &[
                     "Search any page, running process (`end <app>`), Windows Service, or quick action.",
-                    "Start/stop Focus sessions, ping targets, switch Pill presets, or trim Standby RAM.",
+                    "Start/stop Focus sessions, ping targets, switch Operating Modes, or trim idle process working sets.",
                     "Configure global summon hotkey and compact/classic dimensions in Preferences.",
                 ],
             },
@@ -1313,25 +1319,26 @@ impl OmniStudio {
 
         let cols = if eff_vw >= 840.0 { 2 } else { 1 };
         let img_w = if cols == 2 { 480.0 } else { 680.0 };
-        let open_btn_page = |pg: StudioPage, sec: Option<&'static str>, id: &'static str, cx: &Context<Self>| {
-            Button::new(id)
-                .xsmall()
-                .outline()
-                .icon(IconName::ArrowUpRight)
-                .label("Open")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.push_nav_return("Visual Guide", cx);
-                    if let Some(s) = sec {
-                        this.apply_nav_section(&omnimeter_ipc::control::StudioNavRequest {
-                            page: pg,
-                            filter_pid: None,
-                            section: Some(s.into()),
-                        });
-                    }
-                    this.navigate_to_page(pg, cx);
-                    cx.notify();
-                }))
-        };
+        let open_btn_page =
+            |pg: StudioPage, sec: Option<&'static str>, id: &'static str, cx: &Context<Self>| {
+                Button::new(id)
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::ArrowUpRight)
+                    .label("Open")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.push_nav_return("Visual Guide", cx);
+                        if let Some(s) = sec {
+                            this.apply_nav_section(&omnimeter_ipc::control::StudioNavRequest {
+                                page: pg,
+                                filter_pid: None,
+                                section: Some(s.into()),
+                            });
+                        }
+                        this.navigate_to_page(pg, cx);
+                        cx.notify();
+                    }))
+            };
 
         v_flex()
             .gap_4()
@@ -1564,12 +1571,12 @@ impl OmniStudio {
                 id: "rec-ram",
                 icon: IconName::MemoryStick,
                 accent_kind: 1,
-                title: "Inspect memory composition & reclaim Standby cache",
-                goal: "Relieve sluggish RAM pressure without killing open apps.",
+                title: "Inspect memory pressure & trim process working sets",
+                goal: "Inspect memory composition without terminating open applications.",
                 steps: &[
-                    "Check System & Health (Ctrl+3) -> Memory Composition to see Active Working Set vs. Standby Cache.",
+                    "Check System & Health (Ctrl+3) -> Deterministic Bottleneck Advisor and Memory Composition for commit pressure.",
                     "Open Apps & Processes (Ctrl+2) sorted by Memory or Process I/O to inspect heavy apps.",
-                    "Press Ctrl+K (Command Palette / HUD) and run 'Trim Standby RAM' to release idle OS standby lists.",
+                    "Press Ctrl+K (or Ctrl+Alt+Space globally) and run 'Trim process working sets' via EmptyWorkingSet.",
                 ],
                 target_page: StudioPage::Hardware,
                 target_sec: None,
@@ -1791,13 +1798,34 @@ impl OmniStudio {
         let hairline = cx.theme().border.opacity(0.65);
         let shortcuts = [
             ("F1 / Ctrl+9", "Open Visual Guide & Docs (quick reference)"),
-            ("Ctrl+K", "Open Command Palette (search pages, processes, services & actions)"),
-            ("Ctrl+Alt+Space", "Global Raycast Command HUD hotkey from anywhere in Windows (configurable)"),
-            ("Ctrl+1 .. Ctrl+8", "Jump directly across Live Monitor through Screen Time"),
-            ("Ctrl+F", "Focus search box on Apps & Processes or Network & Ping sockets"),
-            ("Space", "Pause or resume live feed (on Live Monitor / Apps & Processes)"),
-            ("Left / Right + Enter", "Scrub throughput or hourly usage bars & pin breakdown"),
-            ("Esc", "Close active modal/tour, clear search filter, or unpin selected bar/process"),
+            (
+                "Ctrl+K",
+                "Open Command Palette (search pages, processes, services & actions)",
+            ),
+            (
+                "Ctrl+Alt+Space",
+                "Global Raycast Command HUD hotkey from anywhere in Windows (configurable)",
+            ),
+            (
+                "Ctrl+1 .. Ctrl+8",
+                "Jump directly across Live Monitor through Screen Time",
+            ),
+            (
+                "Ctrl+F",
+                "Focus search box on Apps & Processes or Network & Ping sockets",
+            ),
+            (
+                "Space",
+                "Pause or resume live feed (on Live Monitor / Apps & Processes)",
+            ),
+            (
+                "Left / Right + Enter",
+                "Scrub throughput or hourly usage bars & pin breakdown",
+            ),
+            (
+                "Esc",
+                "Close active modal/tour, clear search filter, or unpin selected bar/process",
+            ),
         ];
         let mouse_tips = [
             ("Tray / Pill Left Click", "Opens or focuses OmniMeter Studio directly."),
@@ -1817,8 +1845,8 @@ impl OmniStudio {
                 "Total Windows OS file, pipe, and IPC read+write bytes performed by a process — helpful for spotting disk/cache spikes distinct from internet downloads.",
             ),
             (
-                "Working Set vs. Standby RAM",
-                "In-Use Working Set is actively mapped app memory. Standby holds clean cached pages Windows can free automatically (or immediately via Trim Standby RAM).",
+                "Working Set vs. Standby Cache",
+                "In-Use Working Set is actively mapped app memory (reducible per-process via EmptyWorkingSet). Standby holds clean cached pages managed automatically by Windows.",
             ),
             (
                 "Units (MB/GB vs. MiB/GiB & Bits/s)",
@@ -1836,7 +1864,13 @@ impl OmniStudio {
                 div()
                     .w_full()
                     .grid()
-                    .map(|g| if eff_vw >= 840.0 { g.grid_cols(2) } else { g.grid_cols(1) })
+                    .map(|g| {
+                        if eff_vw >= 840.0 {
+                            g.grid_cols(2)
+                        } else {
+                            g.grid_cols(1)
+                        }
+                    })
                     .gap_4()
                     .child(
                         hairline_panel(cx)
@@ -1849,27 +1883,35 @@ impl OmniStudio {
                                     .border_color(hairline)
                                     .gap_2()
                                     .items_center()
-                                    .child(accent_icon(IconName::SlidersHorizontal, cx.theme().primary, 26.0))
-                                    .child(div().text_sm().font_semibold().child("Keyboard Shortcuts")),
-                            )
-                            .children(shortcuts.into_iter().enumerate().map(|(i, (keys, desc))| {
-                                h_flex()
-                                    .px_4()
-                                    .py_2p5()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_3()
-                                    .when(i < 7, |r| r.border_b_1().border_color(hairline))
+                                    .child(accent_icon(
+                                        IconName::SlidersHorizontal,
+                                        cx.theme().primary,
+                                        26.0,
+                                    ))
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(desc),
-                                    )
-                                    .child(guide_kbd(keys, cx))
-                            })),
+                                        div().text_sm().font_semibold().child("Keyboard Shortcuts"),
+                                    ),
+                            )
+                            .children(shortcuts.into_iter().enumerate().map(
+                                |(i, (keys, desc))| {
+                                    h_flex()
+                                        .px_4()
+                                        .py_2p5()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_3()
+                                        .when(i < 7, |r| r.border_b_1().border_color(hairline))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(desc),
+                                        )
+                                        .child(guide_kbd(keys, cx))
+                                },
+                            )),
                     )
                     .child(
                         hairline_panel(cx)
@@ -1882,18 +1924,40 @@ impl OmniStudio {
                                     .border_color(hairline)
                                     .gap_2()
                                     .items_center()
-                                    .child(accent_icon(IconName::Crosshair, cx.theme().chart_2, 26.0))
-                                    .child(div().text_sm().font_semibold().child("Mouse, Pill & Chart Interactions")),
+                                    .child(accent_icon(
+                                        IconName::Crosshair,
+                                        cx.theme().chart_2,
+                                        26.0,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child("Mouse, Pill & Chart Interactions"),
+                                    ),
                             )
-                            .children(mouse_tips.into_iter().enumerate().map(|(i, (act, desc))| {
-                                v_flex()
-                                    .px_4()
-                                    .py_2p5()
-                                    .gap_0p5()
-                                    .when(i < 5, |r| r.border_b_1().border_color(hairline))
-                                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(act))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(desc))
-                            })),
+                            .children(mouse_tips.into_iter().enumerate().map(
+                                |(i, (act, desc))| {
+                                    v_flex()
+                                        .px_4()
+                                        .py_2p5()
+                                        .gap_0p5()
+                                        .when(i < 5, |r| r.border_b_1().border_color(hairline))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .child(act),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(desc),
+                                        )
+                                },
+                            )),
                     ),
             )
             .child(
@@ -1908,7 +1972,12 @@ impl OmniStudio {
                             .gap_2()
                             .items_center()
                             .child(accent_icon(IconName::Info, cx.theme().chart_1, 26.0))
-                            .child(div().text_sm().font_semibold().child("Telemetry & Metric Glossary")),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("Telemetry & Metric Glossary"),
+                            ),
                     )
                     .children(glossary.into_iter().enumerate().map(|(i, (term, def))| {
                         h_flex()

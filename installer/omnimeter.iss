@@ -2,7 +2,7 @@
 ; Keep AppId stable so new packages seamlessly upgrade existing installations.
 
 #ifndef AppVersion
-  #define AppVersion "2.3.0"
+  #define AppVersion "2.4.0"
 #endif
 
 #ifndef BinaryDir
@@ -53,7 +53,7 @@ RestartApplications=no
 #endif
 
 [Tasks]
-Name: "telemetry"; Description: "Install or update the Telemetry Service for per-app network, disk & FPS tracking (asks for admin)"
+Name: "telemetry"; Description: "Install or update the Telemetry Service for per-app internet & frame timing tracking (asks for admin)"
 Name: "desktopicon"; Description: "Create a Desktop shortcut for OmniMeter Studio"; Flags: unchecked
 
 [Files]
@@ -71,7 +71,7 @@ Filename: "{app}\omnimeter.exe"; Description: "Launch OmniMeter"; Flags: nowait 
 Filename: "{app}\omnimeter.exe"; Parameters: "{param:launch|--background}"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
-Filename: "{app}\omnimeter-service.exe"; Parameters: "--uninstall"; Verb: "runas"; Flags: shellexec waituntilterminated runhidden; RunOnceId: "RemoveOmniMeterService"; Check: TelemetryInstalled
+Filename: "{commonpf64}\OmniMeter\omnimeter-service.exe"; Parameters: "--uninstall"; Verb: "runas"; Flags: shellexec waituntilterminated runhidden; RunOnceId: "RemoveOmniMeterService"; Check: TelemetryInstalled
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "OmniMeter"; Flags: uninsdeletevalue dontcreatekey
@@ -153,6 +153,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ServiceResult: Integer;
   LegacyLink: String;
+  SvcSource: String;
 begin
   if CurStep = ssPostInstall then begin
     LegacyLink := ExpandConstant('{autoprograms}\OmniMeter.lnk');
@@ -160,12 +161,21 @@ begin
       DeleteFile(LegacyLink);
 
     if WizardIsTaskSelected('telemetry') then begin
-      if not RunPossiblyElevated(ExpandConstant('{app}\omnimeter-service.exe'), '--install', WizardSilent, ServiceResult) then
-        SuppressibleMsgBox('OmniMeter was installed, but the telemetry service upgrade could not start. Windows error: ' +
-          IntToStr(ServiceResult) + '.', mbInformation, MB_OK, IDOK)
-      else if ServiceResult <> 0 then
-        SuppressibleMsgBox('OmniMeter was installed, but the telemetry service reported error ' +
-          IntToStr(ServiceResult) + '. Per-app capture may be unavailable.', mbInformation, MB_OK, IDOK);
+      SvcSource := ExpandConstant('{app}\omnimeter-service.exe');
+      if (not IsAdmin) and WizardSilent then begin
+        // Elevated winget/quiet runs already have IsAdmin=True; unelevated silent runs try UAC cleanly too.
+        if not ShellExec('runas', SvcSource, '--install', '', SW_HIDE, ewWaitUntilTerminated, ServiceResult) then
+          Log('Silent telemetry service install could not elevate: error ' + IntToStr(ServiceResult))
+        else if ServiceResult <> 0 then
+          Log('Silent telemetry service install exited with ' + IntToStr(ServiceResult));
+      end else begin
+        if not RunPossiblyElevated(SvcSource, '--install', False, ServiceResult) then
+          SuppressibleMsgBox('OmniMeter was installed, but the telemetry service upgrade could not start. Windows error: ' +
+            IntToStr(ServiceResult) + '.', mbInformation, MB_OK, IDOK)
+        else if ServiceResult <> 0 then
+          SuppressibleMsgBox('OmniMeter was installed, but the telemetry service reported error ' +
+            IntToStr(ServiceResult) + '. Per-app capture may be unavailable.', mbInformation, MB_OK, IDOK);
+      end;
     end;
 
     // Refresh Windows shell icon cache so updated EXEs & shortcuts show the current App Icon immediately.
@@ -175,7 +185,9 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningOmniMeter(True, WizardSilent);
+  // Only stop user-mode executables before replacing files in {app};
+  // `omnimeter-service.exe --install` stops, updates ACLs/binary, and restarts Program Files cleanly in one UAC prompt.
+  StopRunningOmniMeter(False, WizardSilent);
   Result := '';
 end;
 

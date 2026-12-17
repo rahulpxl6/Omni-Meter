@@ -17,8 +17,10 @@ import {
   Wifi,
 } from "lucide-react";
 import { SpotlightCard } from "@/components/SpotlightCard";
+import { useViewDensity } from "@/components/ViewDensityProvider";
 
 export function TelemetryBento() {
+  const { isSimple } = useViewDensity();
   const [trimmed, setTrimmed] = useState(false);
   const [chassisMode, setChassisMode] = useState<"desktop" | "laptop">("desktop");
   const [wanIsolated, setWanIsolated] = useState(true);
@@ -41,8 +43,9 @@ export function TelemetryBento() {
               Beyond Basic Graphs: Built for Real Windows Workloads
             </h2>
             <p className="max-w-2xl text-sm text-[#98a0ad] sm:text-base">
-              Interactive subsystem previews from across OmniMeter Studio — memory standby reclaim,
-              chassis hardware awareness, kernel ETW routing, and dual-source integrity.
+              {isSimple
+                ? "Try key features directly: reclaim standby memory, switch between desktop towers and laptops, separate internet from local LAN transfers, and keep private backups."
+                : "Interactive subsystem previews from across OmniMeter Studio — working-set trim, SMBIOS chassis adaptation, session-isolated ETW routing, 1% Low FPS OSD v2, and encrypted backups."}
             </p>
           </div>
           <div className="font-mono text-[11px] text-[#98a0ad]">
@@ -61,15 +64,15 @@ export function TelemetryBento() {
                 <div className="space-y-1.5">
                   <div className="inline-flex items-center gap-2 font-mono text-[10.5px] text-[#38bdf8]">
                     <MemoryStick className="h-3.5 w-3.5" />
-                    <span>MEMORY COMPOSITION + STANDBY TRIM</span>
+                    <span>MEMORY COMPOSITION + WORKING-SET TRIM</span>
                   </div>
                   <h3 className="text-lg font-semibold text-white">
-                    Reclaim Idle Standby RAM in One Click
+                    Trim Idle Process Working Sets in One Click
                   </h3>
                   <p className="text-xs leading-relaxed text-[#98a0ad]">
                     Separates Active Working Set from OS Standby cache and Commit Charge — run{" "}
-                    <code className="font-mono text-white">Trim Standby RAM</code> cleanly without
-                    closing active apps.
+                    <code className="font-mono text-white">Trim Working Sets</code> via{" "}
+                    <code className="font-mono text-white">EmptyWorkingSet</code> without closing active apps.
                   </p>
                 </div>
 
@@ -82,7 +85,7 @@ export function TelemetryBento() {
                       : "border-[#38bdf8]/40 bg-[#38bdf8]/15 text-white hover:bg-[#38bdf8]/25"
                   }`}
                 >
-                  {trimmed ? "Reclaimed 4.3 GB" : "Trim Standby RAM"}
+                  {trimmed ? "Trimmed 4.3 GB" : "Trim Working Sets"}
                 </button>
               </div>
 
@@ -301,22 +304,22 @@ export function TelemetryBento() {
               </div>
               <div className="flex flex-wrap gap-1.5 font-mono text-[10px] text-[#d1d5db]">
                 <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/50 px-2 py-1">
-                  <Database className="h-3 w-3 text-[#34d399]" /> 16-Table SQLite WAL
+                  <Database className="h-3 w-3 text-[#34d399]" /> 21-Table SQLite WAL (v5)
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/50 px-2 py-1">
-                  <Sliders className="h-3 w-3 text-[#38bdf8]" /> F1 Visual Guide + Tour
+                  <Sliders className="h-3 w-3 text-[#38bdf8]" /> F1 Tour &amp; Ctrl+F Prefs
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/50 px-2 py-1">
-                  <Shield className="h-3 w-3 text-[#f87171]" /> CSV / JSON Auto-Export
+                  <Shield className="h-3 w-3 text-[#f87171]" /> Encrypted .ombak &amp; Pause
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/50 px-2 py-1">
-                  <Sparkles className="h-3 w-3 text-[#fbbf24]" /> Dual Update Feed
+                  <Sparkles className="h-3 w-3 text-[#fbbf24]" /> OSD v2 · 1% Low FPS
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/50 px-2 py-1">
                   <CheckCircle2 className="h-3 w-3 text-[#34d399]" /> Zero Cloud
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/50 px-2 py-1">
-                  <Activity className="h-3 w-3 text-[#38bdf8]" /> 100%–225% DPI Sync
+                  <Activity className="h-3 w-3 text-[#38bdf8]" /> Range A vs B Compare
                 </span>
               </div>
             </div>

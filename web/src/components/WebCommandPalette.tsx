@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { LATEST_RELEASE } from "@/data/release";
+import { useViewDensity } from "@/components/ViewDensityProvider";
 import type { ShaderMode } from "@/components/shaders/ThermalDitherCanvas";
 
 interface PaletteCommand {
@@ -29,6 +30,7 @@ interface PaletteCommand {
 
 export function WebCommandPalette() {
   const router = useRouter();
+  const { isSimple, toggleDensity } = useViewDensity();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [copied, setCopied] = useState(false);
@@ -63,7 +65,7 @@ export function WebCommandPalette() {
         id: "download",
         group: "Release",
         label: `Download ${LATEST_RELEASE.installerName}`,
-        hint: "Windows 11 x64",
+        hint: "Windows 11 / 10 x64",
         keywords: "download installer setup exe release windows",
         icon: <Download className="h-4 w-4 text-[#f87171]" />,
         run: () => {
@@ -113,9 +115,9 @@ export function WebCommandPalette() {
       {
         id: "capabilities",
         group: "Sections",
-        label: "Jump to Capabilities & Standby Trim Bento",
+        label: "Jump to Capabilities & Working-Set Trim Bento",
         hint: "Interactive",
-        keywords: "bento ram trim standby smbios desktop laptop etw ping",
+        keywords: "bento ram trim working set smbios desktop laptop etw ping",
         icon: <Sparkles className="h-4 w-4 text-[#38bdf8]" />,
         run: () => {
           setOpen(false);
@@ -151,11 +153,25 @@ export function WebCommandPalette() {
         group: "Navigation",
         label: "Open Release History & Changelog",
         hint: "/changelog",
-        keywords: "changelog version notes 2.3.0 2.2.0 2.0.5 2.0.4",
+        keywords: "changelog version notes 2.4.0 2.3.0 2.2.0 2.0.5 2.0.4",
         icon: <History className="h-4 w-4 text-[#f87171]" />,
         run: () => {
           setOpen(false);
           router.push("/changelog");
+        },
+      },
+      {
+        id: "density-toggle",
+        group: "Preferences",
+        label: isSimple
+          ? "Switch to Technical View Density"
+          : "Switch to Simple View Density",
+        hint: isSimple ? "Currently Simple" : "Currently Technical",
+        keywords: "density simple technical view jargon plain mode",
+        icon: <Palette className="h-4 w-4 text-[#34d399]" />,
+        run: () => {
+          toggleDensity();
+          setOpen(false);
         },
       },
       {
@@ -186,7 +202,7 @@ export function WebCommandPalette() {
         run: () => setShader("paper"),
       },
     ],
-    [router]
+    [router, isSimple, toggleDensity]
   );
 
   const filtered = useMemo(() => {

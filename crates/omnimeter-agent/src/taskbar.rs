@@ -7,14 +7,16 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, SetWinEventHook, TreeScope_Descendants,
-    UnhookWinEvent, HWINEVENTHOOK, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UnhookWinEvent, HWINEVENTHOOK,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
@@ -60,18 +62,28 @@ impl TaskbarInfo {
         let px = |dip: i32| (dip as f32 * self.scale()).round() as i32;
         let gap = px(10);
         let left = self.rect.left + gap;
-        let right = self.tray_left.or(self.tray.map(|r| r.left))
+        let right = self
+            .tray_left
+            .or(self.tray.map(|r| r.left))
             .unwrap_or(self.rect.right - px(if self.primary { 260 } else { 190 }))
-            .min(self.rect.right) - gap;
+            .min(self.rect.right)
+            - gap;
         if width <= 0 || width > right - left || (self.primary && self.buttons.is_empty()) {
             return None;
         }
 
         let prefer_left = placement == Placement::TaskbarLeft;
-        let ideal = if prefer_left { left + px(offset_dip) } else { right - width - px(offset_dip) };
-        let mut occupied: Vec<_> = self.buttons.iter()
+        let ideal = if prefer_left {
+            left + px(offset_dip)
+        } else {
+            right - width - px(offset_dip)
+        };
+        let mut occupied: Vec<_> = self
+            .buttons
+            .iter()
             .filter(|r| r.right > left && r.left < right)
-            .map(|r| (r.left - gap, r.right + gap)).collect();
+            .map(|r| (r.left - gap, r.right + gap))
+            .collect();
         occupied.sort_unstable();
         let mut cursor = left;
         let mut best = None;
@@ -85,7 +97,12 @@ impl TaskbarInfo {
             }
             cursor = cursor.max(end);
         }
-        best.map(|x| RECT { left: x, right: x + width, top: self.rect.top, bottom: self.rect.bottom })
+        best.map(|x| RECT {
+            left: x,
+            right: x + width,
+            top: self.rect.top,
+            bottom: self.rect.bottom,
+        })
     }
 }
 
@@ -112,7 +129,9 @@ fn monitor_rect_of(hwnd: HWND) -> Option<RECT> {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcMonitor)
+        GetMonitorInfoW(mon, &mut mi)
+            .as_bool()
+            .then_some(mi.rcMonitor)
     }
 }
 
@@ -179,7 +198,11 @@ fn query_taskbar(
     sampling: (RECT, bool),
 ) -> TaskbarInfo {
     let (rect, visible) = sampling;
-    let tray = unsafe { FindWindowExW(hwnd, None, w!("TrayNotifyWnd"), None).ok().and_then(rect_of) };
+    let tray = unsafe {
+        FindWindowExW(hwnd, None, w!("TrayNotifyWnd"), None)
+            .ok()
+            .and_then(rect_of)
+    };
     let dpi = match unsafe { GetDpiForWindow(hwnd) } {
         0 => 96,
         d => d,
@@ -215,32 +238,40 @@ fn query_taskbar(
                 let _ = cache.AddProperty(UIA_ControlTypePropertyId);
                 if let Some(cond) = true_cond {
                     if let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, cond, &cache) {
-                    if let Ok(len) = all.Length() {
-                        for i in 0..len {
-                            let Ok(e) = all.GetElement(i) else { continue };
-                            let class = e.CachedClassName().map(|s| s.to_string()).unwrap_or_default();
-                            let id = e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default();
-                            let ctype = e.CachedControlType().map(|c| c.0).unwrap_or_default();
-                            let Ok(r) = e.CachedBoundingRectangle() else { continue };
-                            let ew = r.right - r.left;
-                            let eh = r.bottom - r.top;
-                            if ew <= 4 || eh <= 8 || ew >= (tb_w * 72 / 100) {
-                                continue;
-                            }
-                            if r.bottom < rect.top - 4 || r.top > rect.bottom + 4 {
-                                continue;
-                            }
+                        if let Ok(len) = all.Length() {
+                            for i in 0..len {
+                                let Ok(e) = all.GetElement(i) else { continue };
+                                let class = e
+                                    .CachedClassName()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_default();
+                                let id = e
+                                    .CachedAutomationId()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_default();
+                                let ctype = e.CachedControlType().map(|c| c.0).unwrap_or_default();
+                                let Ok(r) = e.CachedBoundingRectangle() else {
+                                    continue;
+                                };
+                                let ew = r.right - r.left;
+                                let eh = r.bottom - r.top;
+                                if ew <= 4 || eh <= 8 || ew >= (tb_w * 72 / 100) {
+                                    continue;
+                                }
+                                if r.bottom < rect.top - 4 || r.top > rect.bottom + 4 {
+                                    continue;
+                                }
 
-                            let is_tray_el = class.starts_with("SystemTray.")
-                                || class == "TrayNotifyWnd"
-                                || id.contains("SystemTray")
-                                || id.contains("Clock")
-                                || id.contains("DateTime")
-                                || id.contains("ShowHiddenIcons")
-                                || id.contains("OverflowChevron")
-                                || id.contains("TrayChevron");
+                                let is_tray_el = class.starts_with("SystemTray.")
+                                    || class == "TrayNotifyWnd"
+                                    || id.contains("SystemTray")
+                                    || id.contains("Clock")
+                                    || id.contains("DateTime")
+                                    || id.contains("ShowHiddenIcons")
+                                    || id.contains("OverflowChevron")
+                                    || id.contains("TrayChevron");
 
-                            let is_taskbar_button = class == "Taskbar.TaskListButtonAutomationPeer"
+                                let is_taskbar_button = class == "Taskbar.TaskListButtonAutomationPeer"
                                 || class == "Taskbar.ExperienceToggleButtonAutomationPeer"
                                 || class == "Taskbar.WidgetsButtonAutomationPeer"
                                 || (class == "ToggleButton" && id.ends_with("Button"))
@@ -254,18 +285,20 @@ fn query_taskbar(
                                 // UIA Button (50000) / MenuItem (50011) controls inside taskbar bounds
                                 || ((ctype == 50000 || ctype == 50011) && ew < 320);
 
-                            if is_tray_el {
-                                next_tray_left = Some(next_tray_left.map_or(r.left, |l| l.min(r.left)));
-                            } else if is_taskbar_button {
-                                // Only push right-side button elements to tray if clearly inside right tray block
-                                if class.contains("Tray") {
-                                    next_tray_left = Some(next_tray_left.map_or(r.left, |l| l.min(r.left)));
-                                } else {
-                                    next_buttons.push(r);
+                                if is_tray_el {
+                                    next_tray_left =
+                                        Some(next_tray_left.map_or(r.left, |l| l.min(r.left)));
+                                } else if is_taskbar_button {
+                                    // Only push right-side button elements to tray if clearly inside right tray block
+                                    if class.contains("Tray") {
+                                        next_tray_left =
+                                            Some(next_tray_left.map_or(r.left, |l| l.min(r.left)));
+                                    } else {
+                                        next_buttons.push(r);
+                                    }
                                 }
                             }
                         }
-                    }
                     }
                 }
             }
@@ -285,13 +318,42 @@ static WIN_EVENT_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn is_taskbar_class_slice(slice: &[u16]) -> bool {
     const SHELL_TRAY: [u16; 13] = [
-        b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'T' as u16,
-        b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16,
+        b'S' as u16,
+        b'h' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'_' as u16,
+        b'T' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'y' as u16,
+        b'W' as u16,
+        b'n' as u16,
+        b'd' as u16,
     ];
     const SEC_TRAY: [u16; 22] = [
-        b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'S' as u16,
-        b'e' as u16, b'c' as u16, b'o' as u16, b'n' as u16, b'd' as u16, b'a' as u16, b'r' as u16,
-        b'y' as u16, b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16,
+        b'S' as u16,
+        b'h' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'_' as u16,
+        b'S' as u16,
+        b'e' as u16,
+        b'c' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        b'd' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'y' as u16,
+        b'T' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'y' as u16,
+        b'W' as u16,
+        b'n' as u16,
         b'd' as u16,
     ];
     slice == SHELL_TRAY || slice == SEC_TRAY
@@ -388,7 +450,9 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
             if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
                 return;
             }
-            let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
+            let Ok(uia) =
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            else {
                 return;
             };
             let true_cond = uia.CreateTrueCondition().ok();
@@ -454,12 +518,19 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                     discover_at = now + Duration::from_millis(1200);
                 }
 
-                let geometry: Vec<_> = entries.iter().filter_map(|&(h, primary)| {
-                    let rect = rect_of(h)?;
-                    Some((h, primary, rect, is_taskbar_onscreen(h, rect, auto_hide)))
-                }).collect();
+                let geometry: Vec<_> = entries
+                    .iter()
+                    .filter_map(|&(h, primary)| {
+                        let rect = rect_of(h)?;
+                        Some((h, primary, rect, is_taskbar_onscreen(h, rect, auto_hide)))
+                    })
+                    .collect();
                 let revealed = geometry.iter().any(|&(h, _, _, visible)| {
-                    visible && prev_list.iter().find(|p| p.hwnd == h).is_none_or(|p| !p.visible)
+                    visible
+                        && prev_list
+                            .iter()
+                            .find(|p| p.hwnd == h)
+                            .is_none_or(|p| !p.visible)
                 });
                 if revealed {
                     settle_rescan_at = Some(now + Duration::from_millis(260));
@@ -470,7 +541,12 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                 }
 
                 let needs_geometry = geometry.iter().any(|&(h, primary, _, visible)| {
-                    primary && visible && prev_list.iter().find(|p| p.hwnd == h).is_none_or(|p| p.buttons.is_empty())
+                    primary
+                        && visible
+                        && prev_list
+                            .iter()
+                            .find(|p| p.hwnd == h)
+                            .is_none_or(|p| p.buttons.is_empty())
                 });
                 let on_screen = geometry.iter().any(|&(_, _, _, visible)| visible);
                 // On the first reveal there may be no safe cached placement. Query immediately
@@ -484,10 +560,21 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                             || now.duration_since(last_uia) >= Duration::from_millis(2400))
                             && settle_rescan_at.is_none()));
                 let collect = |previous: &[TaskbarInfo], run_uia: bool| {
-                    geometry.iter().map(|&(h, primary, rect, visible)| {
-                        let prev = previous.iter().find(|p| p.hwnd == h);
-                        query_taskbar(&uia, true_cond.as_ref(), h, primary, prev, run_uia, (rect, visible))
-                    }).collect::<Vec<_>>()
+                    geometry
+                        .iter()
+                        .map(|&(h, primary, rect, visible)| {
+                            let prev = previous.iter().find(|p| p.hwnd == h);
+                            query_taskbar(
+                                &uia,
+                                true_cond.as_ref(),
+                                h,
+                                primary,
+                                prev,
+                                run_uia,
+                                (rect, visible),
+                            )
+                        })
+                        .collect::<Vec<_>>()
                 };
                 let publish = |previous: &mut Vec<TaskbarInfo>, list: Vec<TaskbarInfo>| {
                     let changed = previous.len() != list.len()
@@ -500,7 +587,10 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                         }
                         *previous = list;
                         let _ = PostMessageW(
-                            HWND(agent as *mut _), super::WM_APP_TASKBAR_LAYOUT, WPARAM(0), LPARAM(0),
+                            HWND(agent as *mut _),
+                            super::WM_APP_TASKBAR_LAYOUT,
+                            WPARAM(0),
+                            LPARAM(0),
                         );
                     }
                 };
@@ -515,10 +605,15 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                     publish(&mut prev_list, refreshed);
                 }
                 let any_tb_visible = prev_list.iter().any(|tb| tb.visible);
-                let wait_ms = if auto_hide && (any_tb_visible || pending_dirty_at.is_some()) { 60 }
-                    else if auto_hide { 350 }
-                    else if pending_dirty_at.is_some() || settle_rescan_at.is_some() { 150 }
-                    else { 1200 };
+                let wait_ms = if auto_hide && (any_tb_visible || pending_dirty_at.is_some()) {
+                    60
+                } else if auto_hide {
+                    350
+                } else if pending_dirty_at.is_some() || settle_rescan_at.is_some() {
+                    150
+                } else {
+                    1200
+                };
                 wait_for_taskbar_events(wait_ms);
             }
         });
@@ -531,23 +626,60 @@ mod tests {
 
     #[test]
     fn autohide_waits_until_the_taskbar_is_mostly_visible() {
-        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let horizontal = |top| RECT { left: 0, top, right: 1920, bottom: top + 48 };
-        assert!(!taskbar_intersection_visible(horizontal(1078), monitor, true));
-        assert!(!taskbar_intersection_visible(horizontal(1050), monitor, true));
-        assert!(taskbar_intersection_visible(horizontal(1038), monitor, true));
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let horizontal = |top| RECT {
+            left: 0,
+            top,
+            right: 1920,
+            bottom: top + 48,
+        };
+        assert!(!taskbar_intersection_visible(
+            horizontal(1078),
+            monitor,
+            true
+        ));
+        assert!(!taskbar_intersection_visible(
+            horizontal(1050),
+            monitor,
+            true
+        ));
+        assert!(taskbar_intersection_visible(
+            horizontal(1038),
+            monitor,
+            true
+        ));
 
-        let vertical = RECT { left: 1890, top: 0, right: 1938, bottom: 1080 };
+        let vertical = RECT {
+            left: 1890,
+            top: 0,
+            right: 1938,
+            bottom: 1080,
+        };
         assert!(!taskbar_intersection_visible(vertical, monitor, true));
     }
 
     #[test]
     fn dock_uses_free_intervals_for_the_whole_group() {
-        let rect = |left, right| RECT { left, top: 100, right, bottom: 148 };
+        let rect = |left, right| RECT {
+            left,
+            top: 100,
+            right,
+            bottom: 148,
+        };
         let mut tb = TaskbarInfo {
-            hwnd: HWND::default(), primary: true, rect: rect(-1000, 0),
-            tray: Some(rect(-100, 0)), dpi: 96, visible: true,
-            buttons: vec![rect(-960, -900), rect(-520, -175)], tray_left: None,
+            hwnd: HWND::default(),
+            primary: true,
+            rect: rect(-1000, 0),
+            tray: Some(rect(-100, 0)),
+            dpi: 96,
+            visible: true,
+            buttons: vec![rect(-960, -900), rect(-520, -175)],
+            tray_left: None,
         };
         for side in [Placement::TaskbarLeft, Placement::TaskbarRight] {
             for offset in [-40, 0, 160] {

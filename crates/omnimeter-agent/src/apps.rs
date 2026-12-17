@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 struct PrevFlow {
@@ -33,13 +33,38 @@ impl Default for PrevFlow {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FpsMetrics {
+    pub fps: f32,
+    pub frametime_ms: f32,
+    pub fps_1pct_low: f32,
+    pub frametime_p99_ms: f32,
+    #[allow(dead_code)]
+    pub stutters: u32,
+}
+
+impl Default for FpsMetrics {
+    fn default() -> Self {
+        Self {
+            fps: f32::NAN,
+            frametime_ms: f32::NAN,
+            fps_1pct_low: f32::NAN,
+            frametime_p99_ms: f32::NAN,
+            stutters: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AppTraffic {
     pub wan_rates: Option<[f32; 2]>,
     pub wan_bytes: ByteCounters,
     pub live: Vec<LiveApp>,
     pub history: Vec<omnimeter_storage::AppDelta>,
-    pub fps_by_pid: HashMap<u32, (f32, f32)>,
+    pub fps_by_pid: HashMap<u32, FpsMetrics>,
+    pub truncated_apps: u32,
+    pub truncated_flows: u32,
+    pub truncated_adapters: u32,
 }
 
 pub struct AppTracker {
@@ -50,11 +75,15 @@ pub struct AppTracker {
     prev: HashMap<(u32, u64, u64), PrevFlow>,
     prev_presents: HashMap<(u32, u64, u64), (u32, Instant)>,
     prev_adapters: HashMap<u64, ByteCounters>,
-    prev_sample_ms: Option<i64>,
+    prev_sample_ms: Option<u64>,
+    prev_updated_ms: Option<i64>,
     live_scope: Option<(Connection, Vec<u64>, bool)>,
     last_live: Vec<LiveApp>,
     last_wan_rates: Option<[f32; 2]>,
-    last_fps_by_pid: HashMap<u32, (f32, f32)>,
+    last_fps_by_pid: HashMap<u32, FpsMetrics>,
+    last_truncated_apps: u32,
+    last_truncated_flows: u32,
+    last_truncated_adapters: u32,
     own_session: u32,
     stale_since: Option<Instant>,
     pub state: AppsServiceState,
@@ -82,10 +111,14 @@ impl AppTracker {
             prev_presents: HashMap::new(),
             prev_adapters: HashMap::new(),
             prev_sample_ms: None,
+            prev_updated_ms: None,
             live_scope: None,
             last_live: Vec::new(),
             last_wan_rates: None,
             last_fps_by_pid: HashMap::new(),
+            last_truncated_apps: 0,
+            last_truncated_flows: 0,
+            last_truncated_adapters: 0,
             own_session,
             stale_since: None,
             state: AppsServiceState::Off,
@@ -93,7 +126,13 @@ impl AppTracker {
         }
     }
 
-    pub fn tick(&mut self, conn: &Connection, luids: &[u64], internet_only: bool) -> AppTraffic {
+    pub fn tick_with_vpn(
+        &mut self,
+        conn: &Connection,
+        luids: &[u64],
+        vpn_luids: &[u64],
+        internet_only: bool,
+    ) -> AppTraffic {
         if self.reader.is_none() && Instant::now() >= self.next_open {
             self.next_open = Instant::now() + Duration::from_secs(4);
             self.reader = ServiceReader::open();
@@ -104,17 +143,20 @@ impl AppTracker {
         };
         if !reader.read(&mut self.snap) {
             self.prev_sample_ms = None;
+            self.prev_updated_ms = None;
             self.state = AppsServiceState::Error;
             return AppTraffic::default();
         }
         if self.snap.error != 0 {
             self.prev_sample_ms = None;
+            self.prev_updated_ms = None;
             self.state = AppsServiceState::Error;
             return AppTraffic::default();
         }
         if !self.snap.is_fresh() {
             self.state = AppsServiceState::Error;
             self.prev_sample_ms = None;
+            self.prev_updated_ms = None;
             let since = *self.stale_since.get_or_insert_with(Instant::now);
             if since.elapsed() > Duration::from_secs(10) {
                 self.reader = None;
@@ -125,21 +167,48 @@ impl AppTracker {
         self.stale_since = None;
         self.state = AppsServiceState::Counting;
         self.events_lost = self.snap.events_lost;
-        self.consume_snapshot(conn, luids, internet_only)
+        self.consume_snapshot_with_vpn(conn, luids, vpn_luids, internet_only)
     }
 
-    fn consume_snapshot(&mut self, conn: &Connection, luids: &[u64], internet_only: bool) -> AppTraffic {
+    #[cfg(test)]
+    fn consume_snapshot(
+        &mut self,
+        conn: &Connection,
+        luids: &[u64],
+        internet_only: bool,
+    ) -> AppTraffic {
+        self.consume_snapshot_with_vpn(conn, luids, &[], internet_only)
+    }
+
+    fn consume_snapshot_with_vpn(
+        &mut self,
+        conn: &Connection,
+        luids: &[u64],
+        vpn_luids: &[u64],
+        internet_only: bool,
+    ) -> AppTraffic {
         let now = Instant::now();
         let same_generation = self.generation == Some(self.snap.generation);
-        let same_scope = self.live_scope.as_ref().is_some_and(|(previous, adapters, wan)| {
-            previous == conn && adapters == luids && *wan == internet_only
-        });
+        let same_scope = self
+            .live_scope
+            .as_ref()
+            .is_some_and(|(previous, adapters, wan)| {
+                previous == conn && adapters == luids && *wan == internet_only
+            });
         let updated_ms = self.snap.updated_ms;
-        if same_generation && same_scope && self.prev_sample_ms == Some(updated_ms) {
+        let mono_ms = if self.snap.monotonic_ms > 0 {
+            self.snap.monotonic_ms
+        } else {
+            updated_ms.max(0) as u64
+        };
+        if same_generation && same_scope && self.prev_sample_ms == Some(mono_ms) {
             return AppTraffic {
                 wan_rates: self.last_wan_rates,
                 live: self.last_live.clone(),
                 fps_by_pid: self.last_fps_by_pid.clone(),
+                truncated_apps: self.last_truncated_apps,
+                truncated_flows: self.last_truncated_flows,
+                truncated_adapters: self.last_truncated_adapters,
                 ..AppTraffic::default()
             };
         }
@@ -149,21 +218,42 @@ impl AppTracker {
             self.prev_adapters.clear();
         }
         self.generation = Some(self.snap.generation);
-        let previous_ms = self.prev_sample_ms.replace(updated_ms);
-        let same_adapter_selection = self.live_scope.as_ref().is_some_and(|(previous, adapters, _)| {
-            previous == conn && adapters == luids
-        });
+        let previous_mono = self.prev_sample_ms.replace(mono_ms);
+        let previous_ms = self.prev_updated_ms.replace(updated_ms);
+        let same_adapter_selection = self
+            .live_scope
+            .as_ref()
+            .is_some_and(|(previous, adapters, _)| previous == conn && adapters == luids);
         if !same_scope {
             self.live_scope = Some((conn.clone(), luids.to_vec(), internet_only));
         }
-        let elapsed = previous_ms.map_or(0, |previous| updated_ms.saturating_sub(previous));
+        let elapsed = previous_mono.map_or(0, |previous| mono_ms.saturating_sub(previous));
         let counting = same_generation && same_adapter_selection && (1..=5000).contains(&elapsed);
         // A delayed update within one archive minute still has exact cumulative bytes.
-        let same_minute = previous_ms.is_some_and(|ms| ms.div_euclid(60_000) == updated_ms.div_euclid(60_000));
-        let archive = counting || (same_generation && same_adapter_selection && elapsed > 0 && same_minute);
-        let dt = if counting { elapsed as f64 / 1000.0 } else { 1.0 };
+        let same_minute =
+            previous_ms.is_some_and(|ms| ms.div_euclid(60_000) == updated_ms.div_euclid(60_000));
+        let archive =
+            counting || (same_generation && same_adapter_selection && elapsed > 0 && same_minute);
+        let dt = if counting {
+            elapsed as f64 / 1000.0
+        } else {
+            1.0
+        };
 
         let include_unresolved = matches!(conn, Connection::All) && !luids.is_empty();
+        // When `Connection::All` monitors physical NICs while an active VPN tunnel also exposes
+        // inner flows, prefer per-app inner flows on `vpn_luids` and suppress duplicate outer
+        // encrypted carrier flows of VPN daemons on physical NICs so traffic is neither attributed
+        // to the VPN service nor double-counted.
+        let dedup_vpn_inner = !vpn_luids.is_empty()
+            && matches!(conn, Connection::All)
+            && self.snap.flows.iter().any(|f| {
+                vpn_luids.contains(&f.luid)
+                    && self
+                        .prev
+                        .get(&(f.pid, f.created, f.luid))
+                        .is_some_and(|p| f.total.rx > p.total.rx || f.total.tx > p.total.tx)
+            });
         let mut wan_rx = 0u64;
         let mut wan_tx = 0u64;
         for a in &self.snap.adapters {
@@ -180,7 +270,7 @@ impl AppTracker {
 
         let mut by_pid: HashMap<u32, LiveApp> = HashMap::new();
         let mut history = Vec::new();
-        let mut presents_by_pid: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut presents_by_pid: HashMap<u32, (u32, u32, u32, u32)> = HashMap::new();
         for f in &self.snap.flows {
             let id = (f.pid, f.created, f.luid);
             let prev_p = self.prev_presents.insert(id, (f.present_count, now));
@@ -188,11 +278,15 @@ impl AppTracker {
                 if let Some((pp, _)) = prev_p {
                     let dp = f.present_count.saturating_sub(pp);
                     if dp > 0 {
-                        let pe = presents_by_pid.entry(f.pid).or_insert((0, 0));
+                        let pe = presents_by_pid.entry(f.pid).or_insert((0, 0, 0, 0));
                         pe.0 = pe.0.saturating_add(dp);
                         if f.present_last_us > 0 {
                             pe.1 = f.present_last_us;
                         }
+                        if f.present_p99_us > pe.2 {
+                            pe.2 = f.present_p99_us;
+                        }
+                        pe.3 = pe.3.saturating_add(f.present_stutters);
                     }
                 }
             }
@@ -209,7 +303,8 @@ impl AppTracker {
             let newly_started_process = match (previous_ms, f.created) {
                 (_, 0) | (None, _) => true,
                 (Some(prev_ms), created_ft) => {
-                    let created_unix_ms = (created_ft / 10_000).saturating_sub(11_644_473_600_000) as i64;
+                    let created_unix_ms =
+                        (created_ft / 10_000).saturating_sub(11_644_473_600_000) as i64;
                     created_unix_ms.saturating_add(3_000) >= prev_ms
                 }
             };
@@ -233,11 +328,16 @@ impl AppTracker {
             };
             let ours = f.session == self.own_session || f.session == 0 || f.session == u32::MAX;
             // Fixed: unresolved luid == 0 only included in Connection::All mode.
-            let measured = luids.contains(&f.luid) || (f.luid == 0 && include_unresolved);
+            let on_vpn_inner = dedup_vpn_inner && vpn_luids.contains(&f.luid);
+            let measured =
+                luids.contains(&f.luid) || on_vpn_inner || (f.luid == 0 && include_unresolved);
             if !ours || !measured || (d_tot.rx == 0 && d_tot.tx == 0) {
                 continue;
             }
             let key = resolve_key(f);
+            if dedup_vpn_inner && !on_vpn_inner && is_vpn_tunnel_exe(&key) {
+                continue;
+            }
             history.push(omnimeter_storage::AppDelta {
                 name: std::path::Path::new(&key)
                     .file_name()
@@ -252,7 +352,9 @@ impl AppTracker {
                 wan_tx: d_net.tx,
                 ..Default::default()
             });
-            if !counting { continue; }
+            if !counting {
+                continue;
+            }
             let entry = by_pid.entry(f.pid).or_insert_with(|| LiveApp {
                 key,
                 pid: f.pid,
@@ -268,25 +370,54 @@ impl AppTracker {
         self.prev_presents
             .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(600));
 
-        let mut fps_by_pid: HashMap<u32, (f32, f32)> = HashMap::with_capacity(presents_by_pid.len());
-        for (pid, (dp, last_us)) in presents_by_pid {
+        let mut fps_by_pid: HashMap<u32, FpsMetrics> =
+            HashMap::with_capacity(presents_by_pid.len());
+        for (pid, (dp, last_us, p99_us, stutters)) in presents_by_pid {
             let fps = (dp as f64 / dt) as f32;
-            let ft_ms = if last_us > 0 {
+            let frametime_ms = if last_us > 0 {
                 last_us as f32 / 1000.0
             } else if fps > 0.1 {
                 1000.0 / fps
             } else {
                 f32::NAN
             };
-            fps_by_pid.insert(pid, (fps, ft_ms));
+            let frametime_p99_ms = if p99_us > 0 {
+                p99_us as f32 / 1000.0
+            } else {
+                f32::NAN
+            };
+            let fps_1pct_low = if p99_us > 0 {
+                let raw = 1_000_000.0 / p99_us as f32;
+                if fps.is_finite() && fps > 0.1 {
+                    raw.min(fps)
+                } else {
+                    raw
+                }
+            } else {
+                f32::NAN
+            };
+            fps_by_pid.insert(
+                pid,
+                FpsMetrics {
+                    fps,
+                    frametime_ms,
+                    fps_1pct_low,
+                    frametime_p99_ms,
+                    stutters,
+                },
+            );
         }
 
         let mut apps: Vec<LiveApp> = by_pid.into_values().collect();
+        let truncated_apps = apps.len().saturating_sub(omnimeter_ipc::shm::LIVE_APPS_CAP) as u32;
         apps.sort_by(|a, b| (b.down_bps + b.up_bps).total_cmp(&(a.down_bps + a.up_bps)));
         apps.truncate(omnimeter_ipc::shm::LIVE_APPS_CAP);
         self.last_live.clone_from(&apps);
         self.last_wan_rates = wan_speeds;
         self.last_fps_by_pid.clone_from(&fps_by_pid);
+        self.last_truncated_apps = truncated_apps;
+        self.last_truncated_flows = self.snap.truncated_flows;
+        self.last_truncated_adapters = self.snap.truncated_adapters;
         AppTraffic {
             wan_rates: wan_speeds,
             wan_bytes: ByteCounters {
@@ -296,6 +427,9 @@ impl AppTracker {
             live: apps,
             history,
             fps_by_pid,
+            truncated_apps,
+            truncated_flows: self.snap.truncated_flows,
+            truncated_adapters: self.snap.truncated_adapters,
         }
     }
 }
@@ -315,6 +449,8 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
             app.disk_read_bps = d.read_bps;
             app.disk_write_bps = d.write_bps;
             app.disk_bps = d.read_bps + d.write_bps;
+            app.hard_faults_per_sec = d.hard_faults_per_sec;
+            app.pagefile_bytes = d.pagefile_bytes;
             if d.cpu_pct.is_finite() {
                 app.cpu_pct = d.cpu_pct;
             }
@@ -334,7 +470,8 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
         });
         for d in extras {
             if traffic.live.len() >= omnimeter_ipc::shm::LIVE_APPS_CAP {
-                break;
+                traffic.truncated_apps = traffic.truncated_apps.saturating_add(1);
+                continue;
             }
             let key = if !d.path.is_empty() {
                 omnimeter_core::sys::canonical_app_key(&d.path)
@@ -345,6 +482,8 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
                 key,
                 pid: d.pid,
                 ram_bytes: d.ram_bytes,
+                pagefile_bytes: d.pagefile_bytes,
+                hard_faults_per_sec: d.hard_faults_per_sec,
                 cpu_pct: d.cpu_pct,
                 disk_bps: d.read_bps + d.write_bps,
                 disk_read_bps: d.read_bps,
@@ -370,8 +509,11 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
             format!("pid:{}", d.pid)
         };
         if let Some(&idx) = hist_idx.get(&key) {
-            traffic.history[idx].disk_read = traffic.history[idx].disk_read.saturating_add(d.read_bytes);
-            traffic.history[idx].disk_write = traffic.history[idx].disk_write.saturating_add(d.write_bytes);
+            traffic.history[idx].disk_read =
+                traffic.history[idx].disk_read.saturating_add(d.read_bytes);
+            traffic.history[idx].disk_write = traffic.history[idx]
+                .disk_write
+                .saturating_add(d.write_bytes);
         } else {
             let name = std::path::Path::new(&key)
                 .file_name()
@@ -395,6 +537,73 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
             hist_idx.insert(key, next_idx);
         }
     }
+}
+
+/// Estimates relative per-application battery share (mW) when discharging on battery from
+/// live CPU, GPU, and I/O activity weights. Explicitly a software heuristic, never direct hardware telemetry.
+pub fn estimate_app_battery_share_mw(live: &mut [LiveApp], discharge_watts: f32) {
+    if !discharge_watts.is_finite() || discharge_watts <= 0.5 || live.is_empty() {
+        for app in live {
+            app.est_battery_mw = 0.0;
+        }
+        return;
+    }
+    let weights: Vec<f32> = live
+        .iter()
+        .map(|a| {
+            let cpu = if a.cpu_pct.is_finite() {
+                a.cpu_pct.max(0.0)
+            } else {
+                0.0
+            };
+            let gpu = if a.gpu_pct.is_finite() {
+                a.gpu_pct.max(0.0)
+            } else {
+                0.0
+            };
+            let io_mb_s = ((a.disk_bps + a.down_bps + a.up_bps).max(0.0) / 1_000_000.0).min(10.0);
+            cpu + gpu * 1.35 + io_mb_s * 0.75
+        })
+        .collect();
+    // Include baseline platform/display floor (30 weight units) so an app at 5% CPU
+    // does not claim 100% of total laptop battery drain.
+    let denom = weights.iter().sum::<f32>().max(30.0);
+    let total_mw = discharge_watts * 1000.0;
+    for (app, w) in live.iter_mut().zip(weights) {
+        app.est_battery_mw = if w > 0.05 {
+            total_mw * (w / denom)
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Identifies known VPN tunnel / overlay carrier executables whose encrypted UDP/TCP
+/// outer traffic on physical NICs duplicates the inner per-app flows routed through `VpnTunnel`.
+pub fn is_vpn_tunnel_exe(key_or_path: &str) -> bool {
+    let exe = std::path::Path::new(key_or_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(key_or_path)
+        .to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "wireguard.exe"
+            | "wg.exe"
+            | "tailscaled.exe"
+            | "tailscale-ipn.exe"
+            | "openvpn.exe"
+            | "openvpn-gui.exe"
+            | "warp-svc.exe"
+            | "mullvad-daemon.exe"
+            | "protonvpnservice.exe"
+            | "nordvpn-service.exe"
+            | "expressvpnd.exe"
+            | "v2ray.exe"
+            | "xray.exe"
+            | "sing-box.exe"
+            | "clash.exe"
+    )
 }
 
 fn resolve_key(f: &FlowEntry) -> String {
@@ -445,7 +654,11 @@ fn process_ram_bytes(pid: u32) -> u64 {
         )
         .is_ok();
         let _ = CloseHandle(h);
-        if ok { pmc.WorkingSetSize as u64 } else { 0 }
+        if ok {
+            pmc.WorkingSetSize as u64
+        } else {
+            0
+        }
     }
 }
 
@@ -459,14 +672,19 @@ mod tests {
         let mut tracker = AppTracker::new();
         tracker.snap.generation = 1;
         tracker.snap.updated_ms = 1000;
+        tracker.snap.monotonic_ms = 1000;
         tracker.snap.adapters.push(AdapterCounters {
             luid: 7,
             internet: ByteCounters { rx: 100, tx: 10 },
         });
         let scope = Connection::Auto;
-        assert!(tracker.consume_snapshot(&scope, &[7], true).wan_rates.is_none());
+        assert!(tracker
+            .consume_snapshot(&scope, &[7], true)
+            .wan_rates
+            .is_none());
 
         tracker.snap.updated_ms = 3000;
+        tracker.snap.monotonic_ms = 3000;
         tracker.snap.adapters[0].internet.rx = 4100;
         let new = tracker.consume_snapshot(&scope, &[7], true);
         assert_eq!(new.wan_rates, Some([2000.0, 0.0]));
@@ -476,18 +694,29 @@ mod tests {
         assert_eq!(repeated.wan_bytes.rx, 0);
 
         tracker.snap.updated_ms = 11000;
+        tracker.snap.monotonic_ms = 11000;
         tracker.snap.adapters[0].internet.rx += 8192;
         let delayed = tracker.consume_snapshot(&scope, &[7], true);
         assert_eq!(delayed.wan_bytes.rx, 8192);
         assert!(delayed.wan_rates.is_none());
         assert_eq!(tracker.consume_snapshot(&scope, &[7], true).wan_bytes.rx, 0);
-        tracker.snap.updated_ms = 12000;
+        // Simulate NTP backward wall-clock step while monotonic clock advances by 1000ms.
+        tracker.snap.updated_ms = 9000;
+        tracker.snap.monotonic_ms = 12000;
         tracker.snap.adapters[0].internet.rx += 500;
-        assert_eq!(tracker.consume_snapshot(&scope, &[7], false).wan_bytes.rx, 500);
+        let ntp_back = tracker.consume_snapshot(&scope, &[7], false);
+        assert_eq!(ntp_back.wan_bytes.rx, 500);
+        assert!(ntp_back.wan_rates.is_some());
 
-        assert!(tracker.consume_snapshot(&scope, &[8], true).wan_rates.is_none());
-        tracker.snap.updated_ms = 4000;
-        assert!(tracker.consume_snapshot(&scope, &[], true).wan_rates.is_none());
+        assert!(tracker
+            .consume_snapshot(&scope, &[8], true)
+            .wan_rates
+            .is_none());
+        tracker.snap.monotonic_ms = 4000;
+        assert!(tracker
+            .consume_snapshot(&scope, &[], true)
+            .wan_rates
+            .is_none());
     }
 
     #[test]
@@ -542,7 +771,8 @@ mod tests {
 
     #[test]
     fn pruned_flow_of_long_running_process_seeds_baseline_without_spike() {
-        let to_filetime = |unix_ms: i64| -> u64 { ((unix_ms + 11_644_473_600_000) as u64) * 10_000 };
+        let to_filetime =
+            |unix_ms: i64| -> u64 { ((unix_ms + 11_644_473_600_000) as u64) * 10_000 };
         let make_flow = |pid, created, rx, path| {
             let mut image = [0u16; 260];
             omnimeter_ipc::set_wide(&mut image, path);
@@ -559,18 +789,124 @@ mod tests {
         let mut tracker = AppTracker::new();
         tracker.snap.generation = 1;
         tracker.snap.updated_ms = 10_000;
+        tracker.snap.monotonic_ms = 10_000;
         let scope = Connection::Auto;
         assert!(tracker.consume_snapshot(&scope, &[7], true).live.is_empty());
 
         tracker.snap.updated_ms = 11_000;
+        tracker.snap.monotonic_ms = 11_000;
         tracker.snap.flows = vec![
             // Started well before previous_ms (10_000) -> pruned flow, seed baseline only.
-            make_flow(301, to_filetime(1_000), 5_000_000_000, r"C:\App\oldproc.exe"),
+            make_flow(
+                301,
+                to_filetime(1_000),
+                5_000_000_000,
+                r"C:\App\oldproc.exe",
+            ),
             // Newly started since previous_ms -> count bytes.
             make_flow(302, to_filetime(10_500), 2048, r"C:\App\newproc.exe"),
         ];
         let out = tracker.consume_snapshot(&scope, &[7], false);
-        assert!(out.history.iter().all(|h| !h.key.contains("oldproc") || h.rx == 0));
-        assert!(out.history.iter().any(|h| h.key.contains("newproc") && h.rx == 2048));
+        assert!(out
+            .history
+            .iter()
+            .all(|h| !h.key.contains("oldproc") || h.rx == 0));
+        assert!(out
+            .history
+            .iter()
+            .any(|h| h.key.contains("newproc") && h.rx == 2048));
+    }
+
+    #[test]
+    fn connection_all_deduplicates_vpn_tunnel_carrier_and_keeps_inner_app() {
+        let make_flow = |pid, luid, rx, path| {
+            let mut image = [0u16; 260];
+            omnimeter_ipc::set_wide(&mut image, path);
+            FlowEntry {
+                pid,
+                created: 100,
+                luid,
+                total: ByteCounters { rx, tx: 0 },
+                internet: ByteCounters { rx, tx: 0 },
+                image,
+                ..Default::default()
+            }
+        };
+        let mut tracker = AppTracker::new();
+        tracker.snap.generation = 1;
+        tracker.snap.updated_ms = 10_000;
+        tracker.snap.monotonic_ms = 10_000;
+        tracker.snap.flows = vec![
+            make_flow(10, 1, 1000, r"C:\Program Files\WireGuard\wireguard.exe"),
+            make_flow(20, 99, 1000, r"C:\Apps\brave.exe"),
+        ];
+        let scope = Connection::All;
+        assert!(tracker
+            .consume_snapshot_with_vpn(&scope, &[1], &[99], true)
+            .history
+            .is_empty());
+
+        tracker.snap.updated_ms = 11_000;
+        tracker.snap.monotonic_ms = 11_000;
+        tracker.snap.flows = vec![
+            make_flow(10, 1, 11_000, r"C:\Program Files\WireGuard\wireguard.exe"),
+            make_flow(20, 99, 11_000, r"C:\Apps\brave.exe"),
+        ];
+        let out = tracker.consume_snapshot_with_vpn(&scope, &[1], &[99], true);
+        assert!(out
+            .history
+            .iter()
+            .any(|h| h.key.contains("brave") && h.rx == 10_000));
+        assert!(out.history.iter().all(|h| !h.key.contains("wireguard")));
+    }
+
+    #[test]
+    fn battery_share_heuristic_allocates_mw_only_when_discharging() {
+        let mut apps = vec![LiveApp {
+            key: "c.exe".into(),
+            cpu_pct: 20.0,
+            ..Default::default()
+        }];
+        estimate_app_battery_share_mw(&mut apps, 0.0);
+        assert_eq!(apps[0].est_battery_mw, 0.0);
+
+        estimate_app_battery_share_mw(&mut apps, 15.0);
+        // 20 / 30 * 15000 = 10000 mW
+        assert!((apps[0].est_battery_mw - 10_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn etw_present_metrics_compute_fps_and_1pct_low() {
+        let mut tracker = AppTracker::new();
+        tracker.snap.generation = 1;
+        tracker.snap.updated_ms = 10_000;
+        tracker.snap.monotonic_ms = 10_000;
+        tracker.snap.flows = vec![FlowEntry {
+            pid: 555,
+            session: tracker.own_session,
+            created: 100,
+            luid: 1,
+            present_count: 100,
+            present_last_us: 10_000,
+            present_p99_us: 20_000,
+            present_stutters: 1,
+            ..Default::default()
+        }];
+        let scope = Connection::All;
+        assert!(tracker
+            .consume_snapshot(&scope, &[1], false)
+            .fps_by_pid
+            .is_empty());
+
+        tracker.snap.updated_ms = 11_000;
+        tracker.snap.monotonic_ms = 11_000;
+        tracker.snap.flows[0].present_count = 160;
+        let out = tracker.consume_snapshot(&scope, &[1], false);
+        let m = out.fps_by_pid.get(&555).expect("fps metrics");
+        assert!((m.fps - 60.0).abs() < 0.1);
+        assert!((m.frametime_ms - 10.0).abs() < 0.01);
+        assert!((m.frametime_p99_ms - 20.0).abs() < 0.01);
+        assert!((m.fps_1pct_low - 50.0).abs() < 0.1);
+        assert_eq!(m.stutters, 1);
     }
 }

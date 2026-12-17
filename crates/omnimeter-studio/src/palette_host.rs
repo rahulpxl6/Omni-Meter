@@ -1,24 +1,18 @@
 use crate::hud::{
-    next_theme_preset,
-    PaletteAction, PaletteInspect, PaletteInspectCmd, PendingKill, HUD_WINDOW_TITLE,
+    next_theme_preset, PaletteAction, PaletteInspect, PaletteInspectCmd, PendingKill,
+    HUD_WINDOW_TITLE,
 };
 use crate::{
     is_telemetry_service_running, shutdown_all_processes, theme_engine, ActivityTabMode, OmniStudio,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    ClipboardItem, Context,
-    Entity,
-    Window,
-};
+use gpui_kit::{ClipboardItem, Context, Entity, Window};
 use omnimeter_core::config::{self};
 use omnimeter_core::format;
 use omnimeter_ipc::control::StudioNavRequest;
 use omnimeter_ipc::service_table::SERVICE_NAME_STR;
 use omnimeter_ipc::shm::StudioPage;
-use omnimeter_sensors::processes::{
-    self,
-};
+use omnimeter_sensors::processes::{self};
 use smol::Timer;
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
@@ -49,7 +43,11 @@ impl OmniStudio {
         self.open_palette_with(None, cx);
     }
 
-    pub(crate) fn open_palette_with(&mut self, inspect: Option<PaletteInspect>, cx: &mut Context<Self>) {
+    pub(crate) fn open_palette_with(
+        &mut self,
+        inspect: Option<PaletteInspect>,
+        cx: &mut Context<Self>,
+    ) {
         // Close any standalone floating Command HUD so only one palette appears at a time.
         unsafe {
             let hud_title = windows::core::HSTRING::from(HUD_WINDOW_TITLE);
@@ -160,8 +158,11 @@ impl OmniStudio {
                 this.palette_anim_last = now;
                 let duration = if this.palette_open { 0.16 } else { 0.12 };
                 let delta = dt / duration;
-                this.palette_t = if this.palette_open { (this.palette_t + delta).min(1.0) }
-                    else { (this.palette_t - delta).max(0.0) };
+                this.palette_t = if this.palette_open {
+                    (this.palette_t + delta).min(1.0)
+                } else {
+                    (this.palette_t - delta).max(0.0)
+                };
                 this.palette_animating = this.palette_t != target;
                 keep_going = this.palette_animating;
                 if !this.palette_open && !keep_going {
@@ -220,20 +221,33 @@ impl OmniStudio {
         });
     }
 
-    pub(crate) fn handle_palette_confirm(&mut self, act: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_palette_confirm(
+        &mut self,
+        act: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !matches!(&act, PaletteAction::KillAllByName(_)) {
             self.pending_kill = None;
         }
         match act {
             PaletteAction::Error(m) => {
-                self.status_toast=Some(m);
-                self.status_is_err=true;
+                self.status_toast = Some(m);
+                self.status_is_err = true;
                 self.toast_open_folder = None;
             }
             PaletteAction::Message(cmd_id)
                 if matches!(
                     cmd_id.as_str(),
-                    "trim_ram" | "toggle_osd" | "refresh_net" | "open_data" | "start_focus" | "stop_focus" | "toggle_tracking" | "toggle_site_ctx"
+                    "trim_ram"
+                        | "toggle_osd"
+                        | "refresh_net"
+                        | "open_data"
+                        | "start_focus"
+                        | "stop_focus"
+                        | "toggle_tracking"
+                        | "toggle_privacy_pause"
+                        | "toggle_site_ctx"
                 ) =>
             {
                 let quick = PaletteAction::Message(cmd_id);
@@ -337,11 +351,16 @@ impl OmniStudio {
                     self.status_is_err = false;
                     self.status_toast = Some("Stopping telemetry service...".into());
                     cx.spawn(async move |this, cx| {
-                        let res = cx.background_spawn(async {
-                            let res = processes::control_service(SERVICE_NAME_STR, processes::ServiceAction::Stop);
-                            let (inst, run) = is_telemetry_service_running();
-                            (res, inst, run)
-                        }).await;
+                        let res = cx
+                            .background_spawn(async {
+                                let res = processes::control_service(
+                                    SERVICE_NAME_STR,
+                                    processes::ServiceAction::Stop,
+                                );
+                                let (inst, run) = is_telemetry_service_running();
+                                (res, inst, run)
+                            })
+                            .await;
                         let _ = this.update(cx, |this, cx| {
                             this.service_busy = false;
                             this.svc_installed = res.1;
@@ -358,20 +377,22 @@ impl OmniStudio {
                             }
                             cx.notify();
                         });
-                    }).detach();
+                    })
+                    .detach();
                 } else {
                     self.trigger_service_action("start", cx);
                 }
             }
             PaletteAction::CycleTheme => {
                 self.cfg.theme = next_theme_preset(self.cfg.theme);
-                self.designer_preview_dark = self
-                    .cfg
-                    .theme
-                    .is_dark_with(omnimeter_core::sys::apps_are_dark(), self.cfg.custom_theme.dark);
+                self.designer_preview_dark = self.cfg.theme.is_dark_with(
+                    omnimeter_core::sys::apps_are_dark(),
+                    self.cfg.custom_theme.dark,
+                );
                 theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, Some(window), cx);
                 self.close_palette(cx);
-                let name = theme_engine::theme_swatch_for(self.cfg.theme, self.cfg.custom_theme).name;
+                let name =
+                    theme_engine::theme_swatch_for(self.cfg.theme, self.cfg.custom_theme).name;
                 self.status_toast = Some(format!("Theme switched to {name}"));
                 self.status_is_err = false;
                 self.save_and_apply(window, cx);
@@ -384,7 +405,11 @@ impl OmniStudio {
                 self.close_palette(cx);
                 self.status_toast = Some(format!(
                     "Speed units set to {}",
-                    if self.cfg.unit == format::UnitMode::Bits { "Bits/s" } else { "Bytes/s" }
+                    if self.cfg.unit == format::UnitMode::Bits {
+                        "Bits/s"
+                    } else {
+                        "Bytes/s"
+                    }
                 ));
                 self.status_is_err = false;
                 self.save_and_apply(window, cx);
@@ -397,7 +422,11 @@ impl OmniStudio {
                 self.close_palette(cx);
                 self.status_toast = Some(format!(
                     "Pill layout set to {}",
-                    if self.cfg.layout == config::MeterLayout::Stacked { "Stacked" } else { "Inline" }
+                    if self.cfg.layout == config::MeterLayout::Stacked {
+                        "Stacked"
+                    } else {
+                        "Inline"
+                    }
                 ));
                 self.status_is_err = false;
                 self.save_and_apply(window, cx);
@@ -435,7 +464,8 @@ impl OmniStudio {
             }
             PaletteAction::FindTaskToEnd => {
                 self.status_is_err = false;
-                self.status_toast = Some("Type an app name after end, then choose the matching task.".into());
+                self.status_toast =
+                    Some("Type an app name after end, then choose the matching task.".into());
                 self.palette_cmd.update(cx, |state, cx| {
                     state.set_query("end ", window, cx);
                     state.focus(window, cx);
@@ -468,16 +498,21 @@ impl OmniStudio {
                 self.pending_root_focus = true;
                 self.status_is_err = false;
                 cx.spawn(async move |this, cx| {
-                    let bin = cx.background_spawn(async move { processes::query_service_binary(&sname) }).await;
+                    let bin = cx
+                        .background_spawn(async move { processes::query_service_binary(&sname) })
+                        .await;
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(PaletteInspect::Service { entry, binary_path }) = &mut this.palette_inspect {
+                        if let Some(PaletteInspect::Service { entry, binary_path }) =
+                            &mut this.palette_inspect
+                        {
                             if entry.name == expect {
                                 *binary_path = bin;
                                 cx.notify();
                             }
                         }
                     });
-                }).detach();
+                })
+                .detach();
             }
         }
         cx.notify();
@@ -532,7 +567,12 @@ impl OmniStudio {
         .detach();
     }
 
-    pub(crate) fn handle_palette_inspect_cmd(&mut self, cmd: PaletteInspectCmd, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_palette_inspect_cmd(
+        &mut self,
+        cmd: PaletteInspectCmd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match cmd {
             PaletteInspectCmd::Back => {
                 self.palette_inspect = None;
@@ -567,7 +607,8 @@ impl OmniStudio {
                 self.activity_mode = ActivityTabMode::AllProcesses;
                 self.selected_app_group = None;
                 self.selected_service = None;
-                self.activity_search.update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
+                self.activity_search
+                    .update(cx, |inp, cx| inp.set_value(pid.to_string(), window, cx));
                 self.activity_table.update(cx, |t, cx| {
                     t.delegate_mut().set_mode(ActivityTabMode::AllProcesses);
                     t.delegate_mut().set_filter(pid.to_string());
@@ -586,12 +627,14 @@ impl OmniStudio {
                 self.status_toast = Some(format!("Updating service {name}..."));
                 let expect = name.clone();
                 cx.spawn(async move |this, cx| {
-                    let (res, svcs, bin) = cx.background_spawn(async move {
-                        let res = processes::control_service(&name, action);
-                        let svcs = processes::list_services();
-                        let bin = processes::query_service_binary(&name);
-                        (res, svcs, bin)
-                    }).await;
+                    let (res, svcs, bin) = cx
+                        .background_spawn(async move {
+                            let res = processes::control_service(&name, action);
+                            let svcs = processes::list_services();
+                            let bin = processes::query_service_binary(&name);
+                            (res, svcs, bin)
+                        })
+                        .await;
                     let _ = this.update(cx, |this, cx| {
                         this.svc_ctrl_busy = false;
                         this.svc_snapshot = svcs;
@@ -600,7 +643,9 @@ impl OmniStudio {
                                 this.status_toast = Some(msg);
                                 this.status_is_err = false;
                                 this.refresh_activity_snapshot(cx);
-                                if let Some(updated) = this.svc_snapshot.iter().find(|s| s.name == expect).cloned() {
+                                if let Some(updated) =
+                                    this.svc_snapshot.iter().find(|s| s.name == expect).cloned()
+                                {
                                     this.palette_inspect = Some(PaletteInspect::Service {
                                         entry: updated,
                                         binary_path: bin,
@@ -614,7 +659,8 @@ impl OmniStudio {
                         }
                         cx.notify();
                     });
-                }).detach();
+                })
+                .detach();
             }
         }
         cx.notify();

@@ -5,9 +5,7 @@
 //! power scheme, and installed OEM power utilities (ASUS, Lenovo, Dell, HP) to
 //! produce actionable explanations and safe, documented fixes.
 
-use omnimeter_ipc::shm::{
-    SystemSpecs, TelemetrySample, VALID_BATTERY, VALID_BATTERY_HEALTH,
-};
+use omnimeter_ipc::shm::{SystemSpecs, TelemetrySample, VALID_BATTERY, VALID_BATTERY_HEALTH};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -162,7 +160,9 @@ pub fn probe_battery_environment(specs: &SystemSpecs) -> BatteryEnvProbe {
         let mut ptr: *mut GUID = std::ptr::null_mut();
         if PowerGetActiveScheme(None, &mut ptr).is_ok() && !ptr.is_null() {
             let g = *ptr;
-            let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(ptr as *mut _));
+            let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
+                ptr as *mut _,
+            ));
             Some(g)
         } else {
             None
@@ -211,15 +211,23 @@ pub fn analyze_battery_health(
     let has_health = (sample.valid_mask & VALID_BATTERY_HEALTH) != 0;
     if !has_health {
         return BatteryScanReport {
-            has_battery: true, score: 0, grade_label: "Capacity unavailable",
-            wear_per_100_cycles: None, oem_brand: brand, oem_app_name: env.oem_app_name.clone(),
+            has_battery: true,
+            score: 0,
+            grade_label: "Capacity unavailable",
+            wear_per_100_cycles: None,
+            oem_brand: brand,
+            oem_app_name: env.oem_app_name.clone(),
             cap_status: ChargeCapStatus::Unknown,
             findings: vec![BatteryFinding {
-                id: "capacity-unavailable", severity: BatteryHealthSeverity::Advisory,
+                id: "capacity-unavailable",
+                severity: BatteryHealthSeverity::Advisory,
                 title: "Capacity readings unavailable".into(),
-                summary: "The battery has not reported both design and full-charge capacity.".into(),
-                tooltip: "OmniMeter uses those two measurements to estimate capacity retention.".into(),
-                action_label: None, action: None,
+                summary: "The battery has not reported both design and full-charge capacity."
+                    .into(),
+                tooltip: "OmniMeter uses those two measurements to estimate capacity retention."
+                    .into(),
+                action_label: None,
+                action: None,
             }],
         };
     }
@@ -230,12 +238,16 @@ pub fn analyze_battery_health(
     let soc = sample.battery_pct;
     let cycles = sample.battery_cycles;
 
-    let wear_per_100 = (has_health && cycles >= 10)
-        .then(|| (wear_pct / cycles as f32) * 100.0);
+    let wear_per_100 = (has_health && cycles >= 10).then(|| (wear_pct / cycles as f32) * 100.0);
 
-    let cap_status = if let Some(cap) = env.oem_charge_limit_pct.filter(|&c| (50..=95).contains(&c)) {
+    let cap_status = if let Some(cap) = env.oem_charge_limit_pct.filter(|&c| (50..=95).contains(&c))
+    {
         ChargeCapStatus::ConfirmedCap(cap)
-    } else if ac_online && (58.0..=83.0).contains(&soc) && !charging && sample.battery_watts.abs() < 0.6 {
+    } else if ac_online
+        && (58.0..=83.0).contains(&soc)
+        && !charging
+        && sample.battery_watts.abs() < 0.6
+    {
         ChargeCapStatus::SuspectedCap80
     } else if ac_online && soc >= 94.0 {
         ChargeCapStatus::UncappedFullOnAc
@@ -250,7 +262,10 @@ pub fn analyze_battery_health(
     };
     if cap_status == ChargeCapStatus::UncappedFullOnAc {
         score -= 10.0;
-    } else if matches!(cap_status, ChargeCapStatus::SuspectedCap80 | ChargeCapStatus::ConfirmedCap(_)) {
+    } else if matches!(
+        cap_status,
+        ChargeCapStatus::SuspectedCap80 | ChargeCapStatus::ConfirmedCap(_)
+    ) {
         score = (score + 4.0).min(100.0);
     }
     if sample.board_temp_c >= 55.0 || sample.battery_temp_c >= 36.0 {
@@ -325,7 +340,8 @@ pub fn analyze_battery_health(
                 id: "cap-80-active",
                 severity: BatteryHealthSeverity::Optimal,
                 title: format!("Charge paused at {soc:.0}% on AC"),
-                summary: "A charge limit may be active. Check the manufacturer’s battery settings.".into(),
+                summary: "A charge limit may be active. Check the manufacturer’s battery settings."
+                    .into(),
                 tooltip: "A single reading cannot identify a firmware charge limit.".into(),
                 action_label: None,
                 action: None,
@@ -485,7 +501,16 @@ pub fn execute_battery_fix(action: &BatteryFixAction, report_dir: &Path) -> Resu
 }
 
 fn shell_open(target: PCWSTR) -> Result<(), String> {
-    let res = unsafe { ShellExecuteW(None, w!("open"), target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            target,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
     if (res.0 as isize) > 32 {
         Ok(())
     } else {
@@ -637,7 +662,11 @@ pub fn detect_oem_charge_limit(brand: OemBrand) -> Option<u8> {
                     return Some(80);
                 }
             }
-            if let Some(stop) = read_reg_dword(HKEY_CURRENT_USER, r"Software\Lenovo\Vantage", "ChargeStopThreshold") {
+            if let Some(stop) = read_reg_dword(
+                HKEY_CURRENT_USER,
+                r"Software\Lenovo\Vantage",
+                "ChargeStopThreshold",
+            ) {
                 if (50..=95).contains(&stop) {
                     return Some(stop as u8);
                 }
@@ -667,13 +696,8 @@ pub fn cached_oem_charge_limit_pct(manufacturer: &str) -> u32 {
     use std::time::{Duration, Instant};
 
     static CACHE: OnceLock<Mutex<(Instant, String, u32)>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| {
-        Mutex::new((
-            Instant::now() - Duration::from_secs(120),
-            String::new(),
-            0,
-        ))
-    });
+    let lock = CACHE
+        .get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(120), String::new(), 0)));
     let Ok(mut g) = lock.lock() else {
         return 0;
     };

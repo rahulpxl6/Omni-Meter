@@ -6,9 +6,9 @@ labels: bug
 ---
 
 ## Environment
-- **OmniMeter Version:** (e.g. `2.1.0`)
-- **Windows Build:** (e.g. `Windows 11 24H2 x64`)
-- **Elevation / Service State:** Telemetry Service (`OmniMeterTelemetry`) running? Yes / No
+- **OmniMeter Version:** (e.g. `2.3.0`)
+- **Windows Build:** (e.g. `Windows 11 24H2 x64` or `Windows 10 22H2 x64`)
+- **Operating Mode & Service State:** `Eco / Balanced / Performance / Diagnostic` · Telemetry Service (`OmniMeterTelemetry`) running? Yes / No
 
 ## What Happened
 Describe the bug clearly and what you expected instead.

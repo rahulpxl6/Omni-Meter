@@ -2,10 +2,10 @@
 //!
 //! Fixes SpeedMeter's shared-memory hazards:
 //! * Pure `#[repr(C)]` POD fields only (no Rust `Option<T>` across shared memory).
-//! * Seqlock crash-recovery via `fetch_or(1)` on writer initialization.
+//! * Seqlock snapshot & ring readers (`fetch_or(1)` writer crash recovery) paired with writer-scoped mutex serialization.
 //! * Generation + monotonic `head` dirty checking so 120 FPS readers never
 //!   re-copy the 3,600-sample ring buffer when nothing changed.
-//! * 4,096-flow service table capacity (`Global\OmniMeter.Service.v1`).
+//! * Session-isolated 4,096-flow service tables (`Global\OmniMeter.Service.v3.S<session>`) & telemetry bus (`Local\OmniMeter.Bus.v11`).
 //! * Separate Named Pipe control channel (`\\.\pipe\OmniMeter.Control.v1`).
 
 pub mod control;
@@ -45,4 +45,22 @@ pub fn instance_suffix() -> &'static str {
         }
         _ => String::new(),
     })
+}
+
+/// Monotonic milliseconds elapsed since system boot (`GetTickCount64`), immune to clock adjustments.
+pub fn monotonic_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Returns the Windows session ID of the current process.
+pub fn current_session_id() -> Option<u32> {
+    let mut sid = 0u32;
+    let ok = unsafe {
+        windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+            windows::Win32::System::Threading::GetCurrentProcessId(),
+            &mut sid,
+        )
+    }
+    .is_ok();
+    ok.then_some(sid)
 }

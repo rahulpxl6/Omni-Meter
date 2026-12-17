@@ -39,6 +39,16 @@ pub enum BarShows {
     Monthly,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkQuotaRule {
+    pub daily_gb: f64,
+    pub monthly_gb: f64,
+    /// Renewal day of month (`1..=28`; `0` inherits global `Limits.month_starts`).
+    pub renewal_day: u32,
+    pub metered: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Limits {
@@ -51,8 +61,10 @@ pub struct Limits {
     pub bar: bool,
     pub bar_shows: BarShows,
     pub notify: bool,
-    /// Optional Wi-Fi SSID / connection profile quota overrides.
+    /// Optional active Wi-Fi SSID / connection profile quota key.
     pub profile_name: String,
+    /// Per-SSID / connection budgets keyed by SSID or interface name.
+    pub per_network_quotas: std::collections::BTreeMap<String, NetworkQuotaRule>,
 }
 
 impl Default for Limits {
@@ -74,6 +86,7 @@ impl Default for Limits {
             bar_shows: BarShows::Closest,
             notify: false,
             profile_name: String::new(),
+            per_network_quotas: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -83,6 +96,22 @@ impl Limits {
         self.daily.bytes_with_unit(self.decimal_gb).is_some()
             || self.weekly.bytes_with_unit(self.decimal_gb).is_some()
             || self.monthly.bytes_with_unit(self.decimal_gb).is_some()
+            || !self.per_network_quotas.is_empty()
+    }
+
+    pub fn active_network_quota(&self, ssid: &str, iface: &str) -> Option<&NetworkQuotaRule> {
+        let key = if !ssid.trim().is_empty() {
+            ssid.trim()
+        } else {
+            iface.trim()
+        };
+        if key.is_empty() {
+            return None;
+        }
+        self.per_network_quotas
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
     }
 }
 
@@ -98,6 +127,8 @@ pub struct AlertRules {
     pub sustained_secs: u32,
     pub battery_charge_alerts: bool,
     pub app_hourly_gb_limit: f64,
+    /// Alert threshold (MB/min) when unattended background apps spike traffic while idle (`0` = disabled).
+    pub idle_bg_spike_mb_per_min: f64,
 }
 
 impl Default for AlertRules {
@@ -112,6 +143,7 @@ impl Default for AlertRules {
             sustained_secs: 30,
             battery_charge_alerts: false,
             app_hourly_gb_limit: 0.0,
+            idle_bg_spike_mb_per_min: 50.0,
         }
     }
 }
@@ -150,4 +182,3 @@ impl Default for AppLimitRule {
         }
     }
 }
-

@@ -3,16 +3,20 @@
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_LARGE,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_FMT_LARGE,
 };
-use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, GetPerformanceInfo, PERFORMANCE_INFORMATION,
+};
 use windows::Win32::System::RemoteDesktop::{
     WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
 };
 use windows::Win32::System::SystemInformation::{
     GetSystemFirmwareTable, GlobalMemoryStatusEx, FIRMWARE_TABLE_PROVIDER, MEMORYSTATUSEX,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryReading {
@@ -25,16 +29,25 @@ pub struct MemoryReading {
     pub kernel_paged_bytes: u64,
     pub kernel_nonpaged_bytes: u64,
     pub speed_mts: u32,
+    pub pages_per_sec: f32,
+    pub page_reads_per_sec: f32,
 }
 
 struct StandbyCounters {
     query: isize,
     lists: [isize; 3],
+    pages_sec: isize,
+    page_reads_sec: isize,
 }
 
 impl StandbyCounters {
     fn open() -> Option<Self> {
-        let mut counters = Self { query: 0, lists: [0; 3] };
+        let mut counters = Self {
+            query: 0,
+            lists: [0; 3],
+            pages_sec: 0,
+            page_reads_sec: 0,
+        };
         let paths = [
             windows::core::w!(r"\Memory\Standby Cache Core Bytes"),
             windows::core::w!(r"\Memory\Standby Cache Normal Priority Bytes"),
@@ -49,16 +62,29 @@ impl StandbyCounters {
                     return None;
                 }
             }
+            let _ = PdhAddEnglishCounterW(
+                counters.query,
+                windows::core::w!(r"\Memory\Pages/sec"),
+                0,
+                &mut counters.pages_sec,
+            );
+            let _ = PdhAddEnglishCounterW(
+                counters.query,
+                windows::core::w!(r"\Memory\Page Reads/sec"),
+                0,
+                &mut counters.page_reads_sec,
+            );
+            let _ = PdhCollectQueryData(counters.query);
         }
         Some(counters)
     }
 
-    fn bytes(&self) -> Option<u64> {
+    fn sample(&self) -> (Option<u64>, f32, f32) {
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
-                return None;
+                return (None, 0.0, 0.0);
             }
-            self.lists.iter().try_fold(0u64, |total, &counter| {
+            let standby = self.lists.iter().try_fold(0u64, |total, &counter| {
                 let mut value = PDH_FMT_COUNTERVALUE::default();
                 if PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, None, &mut value) != 0
                     || value.CStatus > 1
@@ -66,7 +92,27 @@ impl StandbyCounters {
                     return None;
                 }
                 total.checked_add(u64::try_from(value.Anonymous.largeValue).ok()?)
-            })
+            });
+            let read_rate = |counter: isize| -> f32 {
+                if counter == 0 {
+                    return 0.0;
+                }
+                let mut value = PDH_FMT_COUNTERVALUE::default();
+                if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) == 0
+                    && value.CStatus <= 1
+                {
+                    let v = value.Anonymous.doubleValue as f32;
+                    if v.is_finite() && v >= 0.0 {
+                        return v;
+                    }
+                }
+                0.0
+            };
+            (
+                standby,
+                read_rate(self.pages_sec),
+                read_rate(self.page_reads_sec),
+            )
         }
     }
 }
@@ -74,7 +120,9 @@ impl StandbyCounters {
 impl Drop for StandbyCounters {
     fn drop(&mut self) {
         if self.query != 0 {
-            unsafe { let _ = PdhCloseQuery(self.query); }
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
         }
     }
 }
@@ -109,17 +157,22 @@ pub fn sample(cached_speed_mts: Option<u32>) -> MemoryReading {
     } else {
         (0, 0, 0, 0)
     };
+    let (standby_opt, pages_per_sec, page_reads_per_sec) = STANDBY
+        .with(|counters| counters.as_ref().map(StandbyCounters::sample))
+        .unwrap_or((None, 0.0, 0.0));
 
     MemoryReading {
         total_bytes,
         used_bytes,
         avail_bytes,
-        standby_bytes: STANDBY.with(|counters| counters.as_ref().and_then(StandbyCounters::bytes)).unwrap_or_default(),
+        standby_bytes: standby_opt.unwrap_or_default(),
         commit_bytes,
         commit_limit_bytes,
         kernel_paged_bytes,
         kernel_nonpaged_bytes,
         speed_mts: cached_speed_mts.unwrap_or_else(smbios_ram_speed_mts),
+        pages_per_sec,
+        page_reads_per_sec,
     }
 }
 
@@ -148,7 +201,9 @@ pub fn smbios_ram_speed_mts() -> u32 {
             let size_mb = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
             if size_mb != 0 && size_mb != 0xFFFF {
                 let configured = configured_speed(&data[i..i + len]);
-                if common_speed.is_some_and(|previous| previous != configured) { return 0; }
+                if common_speed.is_some_and(|previous| previous != configured) {
+                    return 0;
+                }
                 common_speed = Some(configured);
             }
         }
@@ -162,9 +217,12 @@ pub fn smbios_ram_speed_mts() -> u32 {
 }
 
 fn configured_speed(device: &[u8]) -> u32 {
-    let Some(bytes) = device.get(0x20..0x22) else { return 0 };
+    let Some(bytes) = device.get(0x20..0x22) else {
+        return 0;
+    };
     match u16::from_le_bytes([bytes[0], bytes[1]]) {
-        u16::MAX => device.get(0x58..0x5c)
+        u16::MAX => device
+            .get(0x58..0x5c)
             .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) & 0x7fff_ffff)
             .unwrap_or(0),
         speed => u32::from(speed),
@@ -181,7 +239,11 @@ pub fn trim_working_sets() -> u64 {
             if !info.is_null() && count > 0 {
                 for p in std::slice::from_raw_parts(info, count as usize) {
                     if p.ProcessId > 4 {
-                        if let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, p.ProcessId) {
+                        if let Ok(h) = OpenProcess(
+                            PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA,
+                            false,
+                            p.ProcessId,
+                        ) {
                             let _ = EmptyWorkingSet(h);
                             let _ = CloseHandle(h);
                         }

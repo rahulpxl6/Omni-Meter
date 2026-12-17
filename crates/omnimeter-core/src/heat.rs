@@ -46,7 +46,11 @@ pub const LIGHT: Ramp = Ramp {
 };
 
 pub fn ramp(dark: bool) -> &'static Ramp {
-    if dark { &DARK } else { &LIGHT }
+    if dark {
+        &DARK
+    } else {
+        &LIGHT
+    }
 }
 
 pub fn text_color(bytes_per_sec: f64, h: &Heat, dark: bool) -> Option<Rgb> {

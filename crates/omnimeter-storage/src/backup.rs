@@ -1,7 +1,7 @@
 use crate::models::io_error;
 use crate::schema::{open_readonly, table_has_column};
 use chrono::Local;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreSource {
@@ -47,21 +47,103 @@ pub fn backup_to_path(src_db: &Path, dst_path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn run_scheduled_backup(
+pub fn is_encrypted_backup_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    omnimeter_core::security::is_encrypted_backup_header(&head)
+}
+
+pub fn is_passphrase_backup_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    omnimeter_core::security::is_passphrase_backup_header(&head)
+}
+
+/// Creates an encrypted `.ombak` backup using either AES-256-GCM (when `Some(passphrase)`)
+/// or current-user Windows DPAPI (`None`).
+pub fn backup_encrypted_to_path(
+    src_db: &Path,
+    dst_path: &Path,
+    passphrase: Option<&str>,
+) -> rusqlite::Result<()> {
+    if dst_path.exists() && same_file::is_same_file(src_db, dst_path).map_err(io_error)? {
+        return Err(io_error(
+            "Choose a backup file separate from the active database",
+        ));
+    }
+    let parent = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(io_error)?;
+    let staged_plain = tempfile::Builder::new()
+        .prefix(".omnimeter-plain-")
+        .tempfile_in(parent)
+        .map_err(io_error)?;
+    let staged_path = staged_plain.path().to_path_buf();
+    let _ = staged_plain.close();
+    backup_to_path(src_db, &staged_path)?;
+    let plain_bytes = std::fs::read(&staged_path).map_err(io_error);
+    let _ = std::fs::remove_file(&staged_path);
+    let plain_bytes = plain_bytes?;
+
+    let cipher = match passphrase {
+        Some(pass) => omnimeter_core::security::encrypt_with_passphrase(&plain_bytes, pass)
+            .map_err(io_error)?,
+        None => omnimeter_core::security::dpapi_protect(&plain_bytes).map_err(io_error)?,
+    };
+
+    use std::io::Write;
+    let mut temp_enc = tempfile::Builder::new()
+        .prefix(".omnimeter-enc-")
+        .tempfile_in(parent)
+        .map_err(io_error)?;
+    temp_enc.write_all(&cipher).map_err(io_error)?;
+    temp_enc.as_file().sync_all().map_err(io_error)?;
+    temp_enc
+        .into_temp_path()
+        .persist(dst_path)
+        .map_err(io_error)?;
+    Ok(())
+}
+
+pub fn run_scheduled_backup(src_db: &Path, dir: &Path, keep: usize) -> rusqlite::Result<PathBuf> {
+    run_scheduled_backup_with_opts(src_db, dir, keep, false)
+}
+
+pub fn run_scheduled_backup_with_opts(
     src_db: &Path,
     dir: &Path,
     keep: usize,
+    encrypt_dpapi: bool,
 ) -> rusqlite::Result<PathBuf> {
     std::fs::create_dir_all(dir).map_err(io_error)?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let mut dst = dir.join(format!("omnimeter-backup-{stamp}.db"));
+    let ext = if encrypt_dpapi { "ombak" } else { "db" };
+    let mut dst = dir.join(format!("omnimeter-backup-{stamp}.{ext}"));
     let mut seq = 1u32;
     while dst.exists() {
-        dst = dir.join(format!("omnimeter-backup-{stamp}_{seq:02}.db"));
+        dst = dir.join(format!("omnimeter-backup-{stamp}_{seq:02}.{ext}"));
         seq += 1;
     }
-    backup_to_path(src_db, &dst)?;
-    let _ = prune_rotated_entries(dir, "omnimeter-backup-", Some("db"), false, keep.max(1));
+    if encrypt_dpapi {
+        backup_encrypted_to_path(src_db, &dst, None)?;
+    } else {
+        backup_to_path(src_db, &dst)?;
+    }
+    let _ = prune_rotated_entries(dir, "omnimeter-backup-", Some(ext), false, keep.max(1));
     Ok(dst)
 }
 
@@ -117,12 +199,72 @@ fn verify_integrity(db: &Connection) -> rusqlite::Result<()> {
 
 /// A merge imports whole missing local days. Existing days win as a unit, including
 /// days whose detailed rows have expired but whose rollup remains.
+/// Automatically writes a verified pre-restore safety snapshot before mutating an on-disk target DB.
 pub fn restore_from_path(
     dst: &mut Connection,
     src_path: &Path,
     replace_existing: bool,
 ) -> rusqlite::Result<RestoreSummary> {
     restore_archive(dst, src_path, replace_existing, false)
+}
+
+/// Restores either a plain SQLite backup or an encrypted `.ombak` (passphrase or Windows DPAPI).
+pub fn restore_encrypted_from_path(
+    dst: &mut Connection,
+    src_path: &Path,
+    passphrase: Option<&str>,
+    replace_existing: bool,
+) -> rusqlite::Result<RestoreSummary> {
+    let raw = std::fs::read(src_path).map_err(io_error)?;
+    if !omnimeter_core::security::is_encrypted_backup_header(&raw) {
+        return restore_from_path(dst, src_path, replace_existing);
+    }
+    let plain = if omnimeter_core::security::is_passphrase_backup_header(&raw) {
+        let pass = passphrase.unwrap_or("");
+        omnimeter_core::security::decrypt_with_passphrase(&raw, pass).map_err(io_error)?
+    } else {
+        omnimeter_core::security::dpapi_unprotect(&raw).map_err(io_error)?
+    };
+    use std::io::Write;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".omnimeter-dec-")
+        .suffix(".db")
+        .tempfile()
+        .map_err(io_error)?;
+    tmp.write_all(&plain).map_err(io_error)?;
+    tmp.as_file().sync_all().map_err(io_error)?;
+    let path = tmp.into_temp_path();
+    restore_from_path(dst, &path, replace_existing)
+}
+
+fn create_pre_restore_snapshot(dst: &Connection) -> rusqlite::Result<Option<PathBuf>> {
+    let Some(dst_str) = dst.path().filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    let dst_path = Path::new(dst_str);
+    if !dst_path.exists() {
+        return Ok(None);
+    }
+    let dir = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .join("backups");
+    std::fs::create_dir_all(&dir).map_err(io_error)?;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let mut safety = dir.join(format!("pre-restore-{stamp}.db"));
+    let mut seq = 1u32;
+    while safety.exists() {
+        safety = dir.join(format!("pre-restore-{stamp}_{seq:02}.db"));
+        seq += 1;
+    }
+    dst.execute("VACUUM INTO ?1", [safety.to_string_lossy().as_ref()])?;
+    {
+        let check = open_readonly(&safety)?;
+        verify_integrity(&check)?;
+    }
+    let _ = prune_rotated_entries(&dir, "pre-restore-", Some("db"), false, 5);
+    Ok(Some(safety))
 }
 
 fn restore_archive(
@@ -148,17 +290,21 @@ fn restore_archive(
     } else {
         RestoreSource::SpeedMeterLegacy
     };
+    let _ = create_pre_restore_snapshot(dst)?;
     let tx = dst.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if replace_existing {
         tx.execute_batch(
             "DELETE FROM minute; DELETE FROM minute_samples; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day;
              DELETE FROM alert_events; DELETE FROM focus_completion; DELETE FROM focus_hour; DELETE FROM focus_day; DELETE FROM app_focus_hour;
-             DELETE FROM app_focus_day; DELETE FROM context_focus_day; DELETE FROM context_focus_hour; DELETE FROM app;",
+             DELETE FROM app_focus_day; DELETE FROM context_focus_day; DELETE FROM context_focus_hour; DELETE FROM app;
+             DELETE FROM network_day; DELETE FROM outage_events; DELETE FROM battery_day; DELETE FROM battery_sleep_sessions; DELETE FROM srum_app_day;",
         )?;
     }
     let occupied: std::collections::HashSet<String> = tx.prepare(
         "SELECT day FROM day
          UNION SELECT day FROM app_day
+         UNION SELECT day FROM network_day
+         UNION SELECT day FROM battery_day
          UNION SELECT date(ts,'unixepoch','localtime') FROM app_hour
          UNION SELECT COALESCE(q.day,date(m.ts,'unixepoch','localtime')) FROM minute m LEFT JOIN minute_samples q USING(ts)
          UNION SELECT day FROM minute_samples
@@ -168,7 +314,10 @@ fn restore_archive(
          UNION SELECT day FROM context_focus_day
          UNION SELECT date(ts,'unixepoch','localtime') FROM context_focus_hour
          UNION SELECT date(ts,'unixepoch','localtime') FROM alert_events
-         UNION SELECT date(ts,'unixepoch','localtime') FROM focus_completion"
+         UNION SELECT date(ts,'unixepoch','localtime') FROM focus_completion
+         UNION SELECT date(start_ts,'unixepoch','localtime') FROM outage_events
+         UNION SELECT date(sleep_ts,'unixepoch','localtime') FROM battery_sleep_sessions
+         UNION SELECT day FROM srum_app_day"
     )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut id_map = std::collections::HashMap::new();
     let mut apps_imported = 0;
@@ -207,7 +356,27 @@ fn restore_archive(
         (
             "minute",
             "ts,rx,tx,peak_rx,peak_tx",
-            ",wan_rx,wan_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms",
+            ",wan_rx,wan_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,loss_pct,dns_avg_ms",
+        ),
+        (
+            "network_day",
+            "day,network_key,is_wifi,rx,tx,wan_rx,wan_tx,metered_secs",
+            "",
+        ),
+        (
+            "battery_day",
+            "day,min_health_pct,avg_health_pct,full_mwh,design_mwh,max_cycles,avg_discharge_w,samples",
+            "",
+        ),
+        (
+            "outage_events",
+            "start_ts,end_ts,target,kind,loss_pct,detail",
+            "",
+        ),
+        (
+            "battery_sleep_sessions",
+            "sleep_ts,wake_ts,duration_secs,start_mwh,end_mwh,start_pct,end_pct,avg_drain_w",
+            "",
         ),
         (
             "app_day",
@@ -232,22 +401,22 @@ fn restore_archive(
         (
             "focus_day",
             "day,active_secs,idle_secs,battery_secs,late_secs,switches,longest_streak_secs",
-            ",visible_secs,bg_work_secs",
+            ",visible_secs,bg_work_secs,remote_secs",
         ),
         (
             "focus_hour",
             "ts,day,active_secs,battery_secs,switches",
-            ",visible_secs,bg_work_secs",
+            ",visible_secs,bg_work_secs,remote_secs",
         ),
         (
             "app_focus_day",
             "day,app,active_secs,battery_secs,late_secs,switches,longest_streak_secs",
-            ",visible_secs,bg_work_secs,minimized_secs",
+            ",visible_secs,bg_work_secs,minimized_secs,remote_secs",
         ),
         (
             "app_focus_hour",
             "ts,app,active_secs",
-            ",visible_secs,bg_work_secs,minimized_secs",
+            ",visible_secs,bg_work_secs,minimized_secs,remote_secs",
         ),
         (
             "context_focus_day",
@@ -295,6 +464,10 @@ fn restore_archive(
             "day"
         } else if extended && table == "minute" {
             "COALESCE((SELECT q.day FROM minute_samples q WHERE q.ts=minute.ts),date(ts,'unixepoch','localtime'))"
+        } else if table == "outage_events" {
+            "date(start_ts,'unixepoch','localtime')"
+        } else if table == "battery_sleep_sessions" {
+            "date(sleep_ts,'unixepoch','localtime')"
         } else if basic == "ts" || basic.starts_with("ts,") {
             "date(ts,'unixepoch','localtime')"
         } else {
@@ -355,10 +528,12 @@ fn restore_archive(
 /// Imports SpeedMeter v0.4 `history.db` tables into OmniMeter TSDB v2 while
 /// cleanly remapping `app.id` foreign keys by unique `app.key`.
 #[cfg(test)]
-pub(crate) fn import_legacy_from_path(dst: &mut Connection, src_path: &Path) -> rusqlite::Result<bool> {
+pub(crate) fn import_legacy_from_path(
+    dst: &mut Connection,
+    src_path: &Path,
+) -> rusqlite::Result<bool> {
     if !src_path.exists() {
         return Ok(false);
     }
     restore_archive(dst, src_path, false, true).map(|_| true)
 }
-

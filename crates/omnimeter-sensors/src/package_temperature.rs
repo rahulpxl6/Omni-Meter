@@ -9,10 +9,12 @@ use windows::Win32::System::Wmi::{
     IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 struct LhmReading {
     temp_c: Option<f32>,
     power_w: Option<f32>,
+    fan_rpm: u32,
+    fan_label: String,
 }
 
 pub struct CpuPackageReader {
@@ -40,13 +42,14 @@ impl CpuPackageReader {
                         .as_ref()
                         .and_then(|(svc, src)| read(svc).map(|r| (r, *src)));
                     let observed = Instant::now();
+                    let empty = reading.is_none();
                     if let Ok(mut slot) = output.lock() {
                         *slot = reading.map(|(r, src)| (observed, r, src));
                     }
-                    if reading.is_none() {
+                    if empty {
                         service = None;
                     }
-                    let delay = if reading.is_some() { 2 } else { 60 };
+                    let delay = if !empty { 2 } else { 60 };
                     if stopped.recv_timeout(Duration::from_secs(delay))
                         != Err(mpsc::RecvTimeoutError::Timeout)
                     {
@@ -67,8 +70,11 @@ impl CpuPackageReader {
     }
 
     pub fn latest_with_source(&self) -> Option<(f32, i64, u32)> {
-        let (at, r, src) = (*self.value.lock().ok()?)?;
-        let temp = r.temp_c?;
+        let (at, temp, src) = {
+            let guard = self.value.lock().ok()?;
+            let (at, r, src) = guard.as_ref()?;
+            (*at, r.temp_c?, *src)
+        };
         let age = at.elapsed();
         (age < Duration::from_secs(9)).then(|| {
             (
@@ -80,8 +86,11 @@ impl CpuPackageReader {
     }
 
     pub fn latest_power_with_source(&self) -> Option<(f32, i64, u32)> {
-        let (at, r, wmi_src) = (*self.value.lock().ok()?)?;
-        let power = r.power_w?;
+        let (at, power, wmi_src) = {
+            let guard = self.value.lock().ok()?;
+            let (at, r, src) = guard.as_ref()?;
+            (*at, r.power_w?, *src)
+        };
         let age = at.elapsed();
         let power_src = if wmi_src == 2 { 5 } else { 6 };
         (age < Duration::from_secs(9)).then(|| {
@@ -91,6 +100,11 @@ impl CpuPackageReader {
                 power_src,
             )
         })
+    }
+
+    pub fn latest_fan_with_label(&self) -> Option<(u32, String)> {
+        let (at, r, _) = self.value.lock().ok()?.as_ref()?.clone();
+        (at.elapsed() < Duration::from_secs(9) && r.fan_rpm > 0).then_some((r.fan_rpm, r.fan_label))
     }
 }
 
@@ -108,15 +122,8 @@ fn connect() -> Option<(IWbemServices, u32)> {
             (r"ROOT\LibreHardwareMonitor", 2u32),
             (r"ROOT\OpenHardwareMonitor", 3u32),
         ] {
-            if let Ok(svc) = locator.ConnectServer(
-                &BSTR::from(ns),
-                None,
-                None,
-                None,
-                0,
-                None,
-                None,
-            ) {
+            if let Ok(svc) = locator.ConnectServer(&BSTR::from(ns), None, None, None, 0, None, None)
+            {
                 return Some((svc, code));
             }
         }
@@ -125,7 +132,7 @@ fn connect() -> Option<(IWbemServices, u32)> {
 }
 
 fn read(service: &IWbemServices) -> Option<LhmReading> {
-    let query = "SELECT SensorType,Parent,Name,Value FROM Sensor WHERE (SensorType='Temperature' AND (Name='CPU Package' OR Name='CPU Package (PECI)' OR Name='Core (Tctl/Tdie)' OR Name='CPU (Tctl/Tdie)' OR Name='Tctl/Tdie')) OR (SensorType='Power' AND (Name='CPU Package' OR Name='Package'))";
+    let query = "SELECT SensorType,Parent,Name,Value FROM Sensor WHERE (SensorType='Temperature' AND (Name='CPU Package' OR Name='CPU Package (PECI)' OR Name='Core (Tctl/Tdie)' OR Name='CPU (Tctl/Tdie)' OR Name='Tctl/Tdie')) OR (SensorType='Power' AND (Name='CPU Package' OR Name='Package')) OR SensorType='Fan'";
     unsafe {
         let rows = service
             .ExecQuery(
@@ -137,13 +144,20 @@ fn read(service: &IWbemServices) -> Option<LhmReading> {
             .ok()?;
         let mut temp_c = None;
         let mut power_w = None;
+        let mut fan_rpm = 0u32;
+        let mut fan_label = String::new();
         loop {
             let mut row = [None];
             let mut count = 0;
             let status = rows.Next(500, &mut row, &mut count);
             if count == 0 {
-                return if status.0 == 1 && (temp_c.is_some() || power_w.is_some()) {
-                    Some(LhmReading { temp_c, power_w })
+                return if status.0 == 1 && (temp_c.is_some() || power_w.is_some() || fan_rpm > 0) {
+                    Some(LhmReading {
+                        temp_c,
+                        power_w,
+                        fan_rpm,
+                        fan_label,
+                    })
                 } else {
                     None
                 };
@@ -154,7 +168,8 @@ fn read(service: &IWbemServices) -> Option<LhmReading> {
             let mut parent = VARIANT::default();
             let mut name = VARIANT::default();
             let mut value = VARIANT::default();
-            row.Get(w!("SensorType"), 0, &mut sensor_type, None, None).ok()?;
+            row.Get(w!("SensorType"), 0, &mut sensor_type, None, None)
+                .ok()?;
             row.Get(w!("Parent"), 0, &mut parent, None, None).ok()?;
             row.Get(w!("Name"), 0, &mut name, None, None).ok()?;
             row.Get(w!("Value"), 0, &mut value, None, None).ok()?;
@@ -166,8 +181,24 @@ fn read(service: &IWbemServices) -> Option<LhmReading> {
                 if temp_c.is_none() && (1.0..=150.0).contains(&val) {
                     temp_c = Some(val);
                 }
-            } else if sensor_type == "Power" && is_package_power(&parent, &name) && (0.05..=1000.0).contains(&val) && power_w.is_none() {
+            } else if sensor_type == "Power"
+                && is_package_power(&parent, &name)
+                && (0.05..=1000.0).contains(&val)
+                && power_w.is_none()
+            {
                 power_w = Some(val);
+            } else if sensor_type == "Fan"
+                && !parent.starts_with("/gpu")
+                && (100.0..=15000.0).contains(&val)
+            {
+                let rpm = val.round() as u32;
+                if fan_rpm == 0
+                    || (name.to_ascii_lowercase().contains("cpu")
+                        && !fan_label.to_ascii_lowercase().contains("cpu"))
+                {
+                    fan_rpm = rpm;
+                    fan_label = name;
+                }
             }
         }
     }
@@ -177,7 +208,10 @@ fn is_package(parent: &str, name: &str) -> bool {
     matches!(
         (parent, name),
         ("/intelcpu/0", "CPU Package" | "CPU Package (PECI)")
-            | ("/amdcpu/0", "Core (Tctl/Tdie)" | "CPU (Tctl/Tdie)" | "Tctl/Tdie")
+            | (
+                "/amdcpu/0",
+                "Core (Tctl/Tdie)" | "CPU (Tctl/Tdie)" | "Tctl/Tdie"
+            )
     )
 }
 

@@ -1,8 +1,9 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
 use crate::pages::{
-    archive_heading, category_color, chart_readout_slot, eff_viewport_w, info_popover,
-    pick_save_csv_path, pick_save_json_path, segmented_tabs, step_chart_focus, SegSize,
+    archive_heading, category_color, chart_readout_slot, custom_category_color, eff_viewport_w,
+    info_popover, inline_category_pill, inline_label_pill, pick_save_csv_path, pick_save_json_path,
+    segmented_tabs, step_chart_focus, SegSize,
 };
 use crate::{
     hairline_panel, meta_chip, page_header_for, page_spacing, HistScale, OmniStudio,
@@ -17,8 +18,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Role, Styled,
+    div, px, Anchor, AnyElement, Context, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Role, Styled,
 };
 use omnimeter_core::config::{self, AppCategory};
 use omnimeter_core::format;
@@ -35,7 +36,11 @@ mod rules;
 use analytics::*;
 
 impl OmniStudio {
-    pub(crate) fn render_screen_period_bar(&self, content_width: f32, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_screen_period_bar(
+        &self,
+        content_width: f32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let (pad, _) = page_spacing(content_width);
         let scales = [
             (HistScale::Day, "Day"),
@@ -43,8 +48,11 @@ impl OmniStudio {
             (HistScale::Year, "Year"),
             (HistScale::All, "All Time"),
         ];
-        let scale_ix = scales.iter().position(|(s, _)| *s == self.st_scale).unwrap_or(0);
-        let today = Local::now().date_naive();
+        let scale_ix = scales
+            .iter()
+            .position(|(s, _)| *s == self.st_scale)
+            .unwrap_or(0);
+        let today = self.cfg.wellbeing.logical_day_of(Local::now());
         let period_pill_label = match self.st_scale {
             HistScale::Day => {
                 if self.st_anchor == today {
@@ -160,7 +168,7 @@ impl OmniStudio {
                                     .accessibility_label("Next screen time period")
                                     .disabled(!can_step_next)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let now = Local::now().date_naive();
+                                        let now = this.cfg.wellbeing.logical_day_of(Local::now());
                                         let cand = match this.st_scale {
                                             HistScale::Day => {
                                                 this.st_anchor + chrono::Duration::days(1)
@@ -212,7 +220,7 @@ impl OmniStudio {
                             .label("Today")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.st_scale = HistScale::Day;
-                                this.st_anchor = Local::now().date_naive();
+                                this.st_anchor = this.cfg.wellbeing.logical_day_of(Local::now());
                                 this.st_selected_app = None;
                                 this.scroll.reset();
                                 this.st_pinned_hour = None;
@@ -227,6 +235,8 @@ impl OmniStudio {
             .child({
                 let rules_total = self.cfg.wellbeing.category_overrides.len()
                     + self.cfg.wellbeing.context_overrides.len()
+                    + self.cfg.wellbeing.custom_app_categories.len()
+                    + self.cfg.wellbeing.custom_context_categories.len()
                     + self.cfg.wellbeing.app_limits.len()
                     + self
                         .cfg
@@ -269,7 +279,11 @@ impl OmniStudio {
                             .small()
                             .icon(IconName::SlidersHorizontal)
                             .label(rules_label);
-                        let b = if self.st_show_rules { b.primary() } else { b.outline() };
+                        let b = if self.st_show_rules {
+                            b.primary()
+                        } else {
+                            b.outline()
+                        };
                         b.on_click(cx.listener(|this, _, _, cx| {
                             this.st_show_rules = !this.st_show_rules;
                             cx.notify();
@@ -305,7 +319,7 @@ impl OmniStudio {
         let scale_ix = self.st_scale as usize;
 
         let now_local = Local::now();
-        let today = now_local.date_naive();
+        let today = self.cfg.wellbeing.logical_day_of(now_local);
         let (delta_active, delta_battery, delta_visible, delta_bg_work) = today_live_focus_delta(
             fresh,
             self.snap.screen.today_secs,
@@ -377,8 +391,20 @@ impl OmniStudio {
         } else {
             live_rows.iter().map(|r| r.switches).sum()
         };
+        let total_remote: u64 = if self.st_scale == HistScale::Day && includes_today {
+            self.snap
+                .screen
+                .remote_secs
+                .max(self.st_day_total.remote_secs)
+        } else {
+            live_rows.iter().map(|r| r.remote_secs).sum()
+        };
         let longest_streak: u64 = {
-            let row_max = live_rows.iter().map(|r| r.longest_streak_secs).max().unwrap_or(0);
+            let row_max = live_rows
+                .iter()
+                .map(|r| r.longest_streak_secs)
+                .max()
+                .unwrap_or(0);
             if includes_today && fresh {
                 row_max.max(self.snap.screen.longest_streak_secs)
             } else {
@@ -390,7 +416,8 @@ impl OmniStudio {
         let bars: Vec<FocusBarPoint> = live_rows
             .iter()
             .map(|r| {
-                let (label, full_period) = format_period_bucket(self.st_scale, self.st_anchor, &r.key, use_24h);
+                let (label, full_period) =
+                    format_period_bucket(self.st_scale, self.st_anchor, &r.key, use_24h);
                 let bat = r.battery_secs.min(r.active_secs);
                 let ac = r.active_secs.saturating_sub(bat);
                 let mut parts = Vec::new();
@@ -398,7 +425,10 @@ impl OmniStudio {
                     parts.push(format!("{} switches", r.switches));
                 }
                 if r.visible_secs > 0 {
-                    parts.push(format!("{} split", format::duration_compact(r.visible_secs)));
+                    parts.push(format!(
+                        "{} split",
+                        format::duration_compact(r.visible_secs)
+                    ));
                 }
                 if r.bg_work_secs > 0 {
                     parts.push(format!(
@@ -423,10 +453,35 @@ impl OmniStudio {
             .filter(|b| b.focused_secs.max(b.visible_secs).max(b.bg_work_secs) > 0)
             .count();
 
-        let daily_limit_secs = u64::from(self.cfg.wellbeing.daily_screen_limit_mins) * 60;
-        let kpi1_sub = if self.st_scale == HistScale::Day && includes_today && daily_limit_secs > 0 {
+        let eff_daily_limit_mins = self
+            .cfg
+            .wellbeing
+            .effective_daily_limit_mins(self.st_anchor);
+        let (eff_bedtime_enabled, eff_bed_start, eff_bed_end) =
+            self.cfg.wellbeing.effective_bedtime(self.st_anchor);
+        let is_weekend_sched = self.cfg.wellbeing.weekend_schedule_enabled
+            && config::WellbeingConfig::is_weekend_date(self.st_anchor);
+        let daily_limit_secs = u64::from(eff_daily_limit_mins) * 60;
+        let kpi1_sub = if self.st_scale == HistScale::Day && includes_today && daily_limit_secs > 0
+        {
             let pct = ((total_active as f64 / daily_limit_secs as f64) * 100.0).round();
-            format!("{pct:.0}% of {} cap · {total_switches} switches", format::duration_compact(daily_limit_secs))
+            if total_remote > 0 {
+                format!(
+                    "{pct:.0}% of {} cap · RDP {}",
+                    format::duration_compact(daily_limit_secs),
+                    format::duration_compact(total_remote)
+                )
+            } else {
+                format!(
+                    "{pct:.0}% of {} cap · {total_switches} switches",
+                    format::duration_compact(daily_limit_secs)
+                )
+            }
+        } else if total_remote > 0 {
+            format!(
+                "{total_switches} switches · RDP {}",
+                format::duration_compact(total_remote)
+            )
         } else {
             format!("{total_switches} switches · {active_buckets} active")
         };
@@ -465,7 +520,8 @@ impl OmniStudio {
                 .filter(|a| {
                     (!self.cfg.wellbeing.ignore_os_shell_overlays
                         || !config::is_system_overlay_exe(&a.key))
-                        && (!self.cfg.wellbeing.exclude_self_app || !config::is_self_app_exe(&a.key))
+                        && (!self.cfg.wellbeing.exclude_self_app
+                            || !config::is_self_app_exe(&a.key))
                 })
                 .cloned()
                 .collect()
@@ -484,7 +540,9 @@ impl OmniStudio {
             normalize_and_merge_contexts(&self.st_contexts, &self.cfg.wellbeing)
         };
         let cats = aggregate_smart_categories(active_apps, &active_contexts, &self.cfg.wellbeing);
-        let cats_total: u64 = cats.iter().map(|(_, s, _)| *s).sum::<u64>().max(1);
+        let display_cats =
+            aggregate_display_categories(active_apps, &active_contexts, &self.cfg.wellbeing);
+        let cats_total: u64 = display_cats.iter().map(|r| r.secs).sum::<u64>().max(1);
         let period_breakdown = if showing_hour {
             let period_apps = filter_focus_apps(&self.st_apps);
             let period_contexts =
@@ -513,9 +571,12 @@ impl OmniStudio {
         let has_uncat_apps = active_apps
             .iter()
             .any(|a| self.cfg.wellbeing.category_for(&a.key, &a.name) == AppCategory::Other);
-        let has_uncat_ctx = active_contexts
-            .iter()
-            .any(|c| self.cfg.wellbeing.category_for_context(&c.context, &c.app_key, &c.app_name) == AppCategory::Other);
+        let has_uncat_ctx = active_contexts.iter().any(|c| {
+            self.cfg
+                .wellbeing
+                .category_for_context(&c.context, &c.app_key, &c.app_name)
+                == AppCategory::Other
+        });
         let deep_work_secs: u64 = focus_breakdown.map(|(_, d, _, _)| d).unwrap_or(0);
         let work_pct = if total_active > 0 {
             ((deep_work_secs as f64
@@ -570,7 +631,10 @@ impl OmniStudio {
         } else if fresh {
             let mins = self.snap.screen.eye_break_in_secs.div_ceil(60);
             if total_late > 0 {
-                format!("Eye {mins}m · Night {}", format::duration_compact(total_late))
+                format!(
+                    "Eye {mins}m · Night {}",
+                    format::duration_compact(total_late)
+                )
             } else {
                 format!("Eye break in {mins}m")
             }
@@ -580,7 +644,10 @@ impl OmniStudio {
         let desktop_ac = self.is_desktop_ac_pc();
         let stat_wellness = if desktop_ac {
             let well_val = if fresh && self.snap.screen.focus_active {
-                format!("Focus {}", format::countdown_secs(self.snap.screen.focus_remaining_secs))
+                format!(
+                    "Focus {}",
+                    format::countdown_secs(self.snap.screen.focus_remaining_secs)
+                )
             } else if fresh && self.snap.screen.focus_sessions_today > 0 {
                 format!("{} focus", self.snap.screen.focus_sessions_today)
             } else {
@@ -632,9 +699,17 @@ impl OmniStudio {
                             .items_center()
                             .gap_2()
                             .child(
-                                Icon::new(if focus_active { IconName::Flame } else { IconName::Zap })
-                                    .size(px(16.))
-                                    .text_color(if focus_active { cx.theme().green } else { cx.theme().primary }),
+                                Icon::new(if focus_active {
+                                    IconName::Flame
+                                } else {
+                                    IconName::Zap
+                                })
+                                .size(px(16.))
+                                .text_color(if focus_active {
+                                    cx.theme().green
+                                } else {
+                                    cx.theme().primary
+                                }),
                             )
                             .child(
                                 div()
@@ -652,13 +727,18 @@ impl OmniStudio {
                                         "Focus timer".into()
                                     }),
                             )
-                            .when(self.cfg.wellbeing.bedtime_enabled, |r| {
+                            .when(eff_bedtime_enabled, |r| {
                                 r.child(meta_chip(
                                     &format!(
-                                        "Bedtime {}",
+                                        "{} {}",
+                                        if is_weekend_sched {
+                                            "Weekend Bedtime"
+                                        } else {
+                                            "Bedtime"
+                                        },
                                         format::clock_window(
-                                            u32::from(self.cfg.wellbeing.bedtime_start_hour),
-                                            u32::from(self.cfg.wellbeing.bedtime_end_hour),
+                                            u32::from(eff_bed_start),
+                                            u32::from(eff_bed_end),
                                             use_24h,
                                         )
                                     ),
@@ -666,12 +746,33 @@ impl OmniStudio {
                                     cx,
                                 ))
                             })
-                            .when(self.cfg.wellbeing.daily_screen_limit_mins > 0, |r| {
-                                let cap_s = u64::from(self.cfg.wellbeing.daily_screen_limit_mins) * 60;
+                            .when(eff_daily_limit_mins > 0, |r| {
+                                let cap_s = u64::from(eff_daily_limit_mins) * 60;
                                 let over = self.st_scale == HistScale::Day && total_active >= cap_s;
                                 r.child(meta_chip(
-                                    &format!("Daily Cap {}", format::duration_compact(cap_s)),
+                                    &format!(
+                                        "{} {}",
+                                        if is_weekend_sched {
+                                            "Weekend Cap"
+                                        } else {
+                                            "Daily Cap"
+                                        },
+                                        format::duration_compact(cap_s)
+                                    ),
                                     if over { Some(cx.theme().red) } else { None },
+                                    cx,
+                                ))
+                            })
+                            .when(self.cfg.wellbeing.day_rollover_hour > 0, |r| {
+                                r.child(meta_chip(
+                                    &format!(
+                                        "Day starts {}",
+                                        format::clock_hour_point(
+                                            u32::from(self.cfg.wellbeing.day_rollover_hour),
+                                            use_24h,
+                                        )
+                                    ),
+                                    None,
                                     cx,
                                 ))
                             }),
@@ -684,8 +785,13 @@ impl OmniStudio {
                             .when(!focus_active, |row| {
                                 row.children([15u32, 25, 50].into_iter().map(|mins| {
                                     let is_default = mins == default_focus_mins;
-                                    let btn = Button::new(("st-focus-preset", mins as usize)).xsmall();
-                                    let btn = if is_default { btn.primary() } else { btn.outline() };
+                                    let btn =
+                                        Button::new(("st-focus-preset", mins as usize)).xsmall();
+                                    let btn = if is_default {
+                                        btn.primary()
+                                    } else {
+                                        btn.outline()
+                                    };
                                     btn.icon(IconName::Play)
                                         .label(format!("Focus {mins}m"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -721,7 +827,8 @@ impl OmniStudio {
                                     .label("Settings")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.push_nav_return("Screen Time", cx);
-                                        this.settings_section = crate::pages::SettingsSection::Wellbeing;
+                                        this.settings_section =
+                                            crate::pages::SettingsSection::Wellbeing;
                                         this.navigate_to_page(StudioPage::Settings, cx);
                                         cx.notify();
                                     })),
@@ -729,47 +836,103 @@ impl OmniStudio {
                     ),
             )
             .when(focus_active, |panel| {
-                panel.child(Progress::new("st-focus-progress").xsmall().color(cx.theme().green).value(focus_pct))
+                panel.child(
+                    Progress::new("st-focus-progress")
+                        .xsmall()
+                        .color(cx.theme().green)
+                        .value(focus_pct),
+                )
             })
-            .when(!focus_active && self.st_scale == HistScale::Day && includes_today && daily_limit_secs > 0, |panel| {
-                let cap_pct = (total_active as f32 / daily_limit_secs as f32 * 100.0).clamp(0.0, 100.0);
-                let col = if cap_pct >= 100.0 {
-                    cx.theme().red
-                } else if cap_pct >= 80.0 {
-                    cx.theme().yellow
-                } else {
-                    cx.theme().primary
-                };
-                panel.child(Progress::new("st-daily-cap-progress").xsmall().color(col).value(cap_pct))
-            });
+            .when(
+                !focus_active
+                    && self.st_scale == HistScale::Day
+                    && includes_today
+                    && daily_limit_secs > 0,
+                |panel| {
+                    let cap_pct =
+                        (total_active as f32 / daily_limit_secs as f32 * 100.0).clamp(0.0, 100.0);
+                    let col = if cap_pct >= 100.0 {
+                        cx.theme().red
+                    } else if cap_pct >= 80.0 {
+                        cx.theme().yellow
+                    } else {
+                        cx.theme().primary
+                    };
+                    panel.child(
+                        Progress::new("st-daily-cap-progress")
+                            .xsmall()
+                            .color(col)
+                            .value(cap_pct),
+                    )
+                },
+            );
 
-        let browser_context_cats: HashMap<String, HashMap<AppCategory, u64>> = if self.cfg.wellbeing.smart_context_categories {
-            let mut m: HashMap<String, HashMap<AppCategory, u64>> = HashMap::new();
-            for c in &active_contexts {
-                let ccat = self
-                    .cfg
-                    .wellbeing
-                    .category_for_context(&c.context, &c.app_key, &c.app_name);
-                *m.entry(c.app_key.to_ascii_lowercase())
-                    .or_default()
-                    .entry(ccat)
-                    .or_insert(0) += c.active_secs;
-            }
-            m
-        } else {
-            HashMap::new()
-        };
+        let browser_context_labels: HashMap<String, Vec<String>> =
+            if self.cfg.wellbeing.smart_context_categories {
+                let mut m: HashMap<String, Vec<String>> = HashMap::new();
+                for c in &active_contexts {
+                    let lbl = self.cfg.wellbeing.category_label_for_context(
+                        &c.context,
+                        &c.app_key,
+                        &c.app_name,
+                    );
+                    m.entry(c.app_key.to_ascii_lowercase())
+                        .or_default()
+                        .push(lbl);
+                }
+                m
+            } else {
+                HashMap::new()
+            };
+        let browser_context_cats: HashMap<String, HashMap<AppCategory, u64>> =
+            if self.cfg.wellbeing.smart_context_categories {
+                let mut m: HashMap<String, HashMap<AppCategory, u64>> = HashMap::new();
+                for c in &active_contexts {
+                    let ccat = self.cfg.wellbeing.category_for_context(
+                        &c.context,
+                        &c.app_key,
+                        &c.app_name,
+                    );
+                    *m.entry(c.app_key.to_ascii_lowercase())
+                        .or_default()
+                        .entry(ccat)
+                        .or_insert(0) += c.active_secs;
+                }
+                m
+            } else {
+                HashMap::new()
+            };
         let category_matched_apps: Vec<&tsdb::AppFocusRow> = active_apps
             .iter()
             .filter(|a| {
+                if let Some(ref wanted_custom) = self.st_custom_category_filter {
+                    if let Some(app_custom) = self.cfg.wellbeing.custom_category_for_app(&a.key) {
+                        return app_custom.eq_ignore_ascii_case(wanted_custom);
+                    }
+                    let base = self.cfg.wellbeing.category_for(&a.key, &a.name);
+                    if self.cfg.wellbeing.smart_context_categories
+                        && base == AppCategory::Browsers
+                        && !self.cfg.wellbeing.has_any_app_override(&a.key)
+                    {
+                        return browser_context_labels
+                            .get(&a.key.to_ascii_lowercase())
+                            .is_some_and(|lbls| {
+                                lbls.iter().any(|l| l.eq_ignore_ascii_case(wanted_custom))
+                            });
+                    }
+                    return false;
+                }
                 self.st_category_filter.is_none_or(|wanted| {
+                    if self.cfg.wellbeing.custom_category_for_app(&a.key).is_some() {
+                        return false;
+                    }
                     let base = self.cfg.wellbeing.category_for(&a.key, &a.name);
                     if base == wanted {
                         return true;
                     }
                     if self.cfg.wellbeing.smart_context_categories
                         && base == AppCategory::Browsers
-                        && !self.cfg.wellbeing.has_category_override(&a.key)
+                        && !self.cfg.wellbeing.has_any_app_override(&a.key)
                     {
                         return browser_context_cats
                             .get(&a.key.to_ascii_lowercase())
@@ -791,14 +954,29 @@ impl OmniStudio {
         let filtered_contexts: Vec<&tsdb::ContextFocusRow> = active_contexts
             .iter()
             .filter(|c| {
-                self.st_category_filter.is_none_or(|wanted| {
+                let matches_cat = if let Some(ref wanted_custom) = self.st_custom_category_filter {
                     self.cfg
                         .wellbeing
-                        .category_for_context(&c.context, &c.app_key, &c.app_name)
-                        == wanted
-                }) && self.st_ctx_app_filter.as_ref().is_none_or(|(wanted_key, _)| {
-                    c.app_key.eq_ignore_ascii_case(wanted_key)
-                })
+                        .category_label_for_context(&c.context, &c.app_key, &c.app_name)
+                        .eq_ignore_ascii_case(wanted_custom)
+                } else {
+                    self.st_category_filter.is_none_or(|wanted| {
+                        self.cfg
+                            .wellbeing
+                            .custom_category_for_context(&c.context)
+                            .is_none()
+                            && self.cfg.wellbeing.category_for_context(
+                                &c.context,
+                                &c.app_key,
+                                &c.app_name,
+                            ) == wanted
+                    })
+                };
+                matches_cat
+                    && self
+                        .st_ctx_app_filter
+                        .as_ref()
+                        .is_none_or(|(wanted_key, _)| c.app_key.eq_ignore_ascii_case(wanted_key))
             })
             .collect();
         let ctx_cat_groups = if self.st_apps_tab == 1 && self.st_ctx_group_mode == 1 {
@@ -830,11 +1008,20 @@ impl OmniStudio {
         .unwrap_or(first);
         let days_in_m = (next_m - first).num_days().max(28) as u32;
         let leading_blanks = first.weekday().num_days_from_monday() as usize;
-        let max_day_secs = live_rows.iter().map(|r| r.active_secs).max().unwrap_or(1).max(1);
+        let max_day_secs = live_rows
+            .iter()
+            .map(|r| r.active_secs)
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let mut cal_cells: Vec<Option<(u32, u64)>> = vec![None; leading_blanks];
         for day in 1..=days_in_m {
             let key = format!("{:04}-{:02}-{:02}", y, m, day);
-            let secs = live_rows.iter().find(|r| r.key == key).map(|r| r.active_secs).unwrap_or(0);
+            let secs = live_rows
+                .iter()
+                .find(|r| r.key == key)
+                .map(|r| r.active_secs)
+                .unwrap_or(0);
             cal_cells.push(Some((day, secs)));
         }
         while !cal_cells.len().is_multiple_of(7) {
@@ -887,6 +1074,7 @@ impl OmniStudio {
                                         .label("Review uncategorized")
                                         .tooltip("Filter uncategorized apps or websites so you can assign proper categories")
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.st_custom_category_filter = None;
                                             this.st_category_filter = Some(AppCategory::Other);
                                             this.st_apps_tab = if !has_uncat_apps && has_uncat_ctx { 1 } else { 0 };
                                             this.st_apps_scroll.reset();
@@ -894,7 +1082,7 @@ impl OmniStudio {
                                         })),
                                 )
                             })
-                            .when_some(self.st_category_filter, |row, _| {
+                            .when(self.st_category_filter.is_some() || self.st_custom_category_filter.is_some(), |row| {
                                 row.child(
                                     Button::new("st-cat-clear")
                                         .xsmall()
@@ -902,6 +1090,7 @@ impl OmniStudio {
                                         .label("Show all")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.st_category_filter = None;
+                                            this.st_custom_category_filter = None;
                                             cx.notify();
                                         })),
                                 )
@@ -961,7 +1150,7 @@ impl OmniStudio {
                         ),
                 )
             })
-            .when(cats.is_empty(), |p| {
+            .when(display_cats.is_empty(), |p| {
                 p.child(
                     div()
                         .flex_1()
@@ -971,19 +1160,35 @@ impl OmniStudio {
                         .child("Category breakdown appears once active screen time is recorded."),
                 )
             })
-            .when(!cats.is_empty(), |p| {
+            .when(!display_cats.is_empty(), |p| {
                 p.child(
                     v_flex()
                         .w_full()
                         .flex_1()
                         .gap_2()
-                        .children(cats.iter().enumerate().map(|(ci, &(cat, secs, cnt))| {
+                        .children(display_cats.iter().enumerate().map(|(ci, row_cat)| {
+                            let secs = row_cat.secs;
+                            let cnt = row_cat.count;
+                            let built_in_cat = row_cat.built_in;
+                            let lbl_filter = row_cat.label.clone();
+                            let lbl_key_ev = row_cat.label.clone();
                             let pct = (secs as f32 / cats_total as f32 * 100.0).clamp(0.0, 100.0);
-                            let col = category_color(cat, is_dark);
-                            let selected = self.st_category_filter == Some(cat);
+                            let col = match built_in_cat {
+                                Some(cat) => category_color(cat, is_dark),
+                                None => custom_category_color(&row_cat.label, is_dark),
+                            };
+                            let selected = match built_in_cat {
+                                Some(cat) => self.st_category_filter == Some(cat),
+                                None => self
+                                    .st_custom_category_filter
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&row_cat.label)),
+                            };
                             let hover_bg = cx.theme().secondary_hover;
                             let cat_budget = if self.st_scale == HistScale::Day && includes_today {
-                                self.cfg.wellbeing.category_limit_for(cat).map(|r| u64::from(r.daily_mins) * 60)
+                                built_in_cat
+                                    .and_then(|cat| self.cfg.wellbeing.category_limit_for(cat))
+                                    .map(|r| u64::from(r.daily_mins) * 60)
                             } else {
                                 None
                             };
@@ -998,8 +1203,13 @@ impl OmniStudio {
                                 };
                                 (format!("/ {}", format::duration_compact(cap)), b_col)
                             });
+                            let focus_ring = cx.theme().ring;
                             v_flex()
                                 .id(("st-cat-row", ci))
+                                .role(Role::Button)
+                                .aria_label(format!("Filter Screen Time by {}", row_cat.label))
+                                .focusable()
+                                .tab_stop(true)
                                 .cursor_pointer()
                                 .px_2()
                                 .py_1p5()
@@ -1007,15 +1217,53 @@ impl OmniStudio {
                                 .rounded_md()
                                 .border_1()
                                 .border_color(if selected { col } else { cx.theme().border.opacity(0.0) })
+                                .focus_visible(move |s| s.border_color(focus_ring))
                                 .when(selected, |r| r.bg(col.opacity(0.10)))
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.st_category_filter = if this.st_category_filter == Some(cat) {
-                                        None
-                                    } else {
-                                        Some(cat)
-                                    };
+                                    match built_in_cat {
+                                        Some(cat) => {
+                                            this.st_custom_category_filter = None;
+                                            this.st_category_filter = if this.st_category_filter == Some(cat) {
+                                                None
+                                            } else {
+                                                Some(cat)
+                                            };
+                                        }
+                                        None => {
+                                            this.st_category_filter = None;
+                                            let already = this
+                                                .st_custom_category_filter
+                                                .as_deref()
+                                                .is_some_and(|s| s.eq_ignore_ascii_case(&lbl_filter));
+                                            this.st_custom_category_filter = if already { None } else { Some(lbl_filter.clone()) };
+                                        }
+                                    }
                                     cx.notify();
+                                }))
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        match built_in_cat {
+                                            Some(cat) => {
+                                                this.st_custom_category_filter = None;
+                                                this.st_category_filter = if this.st_category_filter == Some(cat) {
+                                                    None
+                                                } else {
+                                                    Some(cat)
+                                                };
+                                            }
+                                            None => {
+                                                this.st_category_filter = None;
+                                                let already = this
+                                                    .st_custom_category_filter
+                                                    .as_deref()
+                                                    .is_some_and(|s| s.eq_ignore_ascii_case(&lbl_key_ev));
+                                                this.st_custom_category_filter = if already { None } else { Some(lbl_key_ev.clone()) };
+                                            }
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
                                 }))
                                 .child(
                                     h_flex()
@@ -1029,7 +1277,7 @@ impl OmniStudio {
                                                 .gap_1p5()
                                                 .min_w_0()
                                                 .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(col))
-                                                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(cat.label()))
+                                                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(row_cat.label.clone()))
                                                 .child(div().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("({cnt})"))),
                                         )
                                         .child(
@@ -1138,7 +1386,11 @@ impl OmniStudio {
                         .active_secs
                         .saturating_add(a.visible_secs)
                         .saturating_add(a.bg_work_secs);
-                    if engaged > 0 { engaged } else { a.minimized_secs }
+                    if engaged > 0 {
+                        engaged
+                    } else {
+                        a.minimized_secs
+                    }
                 })
                 .max()
                 .unwrap_or(1)
@@ -1188,6 +1440,9 @@ impl OmniStudio {
                             ))
                             .when_some(self.st_category_filter, |row, cat| {
                                 row.child(meta_chip(cat.label(), Some(category_color(cat, is_dark)), cx))
+                            })
+                            .when_some(self.st_custom_category_filter.as_ref(), |row, lbl| {
+                                row.child(meta_chip(lbl, Some(custom_category_color(lbl, is_dark)), cx))
                             })
                             .when_some(self.st_ctx_app_filter.as_ref(), |row, (_, app_lbl)| {
                                 row.when(self.st_apps_tab == 1, |r| {
@@ -1286,7 +1541,10 @@ impl OmniStudio {
                                 let bar_scale = (bar_num as f32 / max_state_metric as f32).clamp(0.0, 1.0);
                                 let row_total = row_engaged.max(1);
                                 let cat = self.cfg.wellbeing.category_for(&a.key, &a.name);
-                                let cat_col = category_color(cat, is_dark);
+                                let custom_app_cat = self.cfg.wellbeing.custom_category_for_app(&a.key);
+                                let cat_col = custom_app_cat
+                                    .map(|lbl| custom_category_color(lbl, is_dark))
+                                    .unwrap_or_else(|| category_color(cat, is_dark));
                                 let limit_rule = self.cfg.wellbeing.app_limit_for(&a.key).cloned();
                                 let net_tot = a.net_rx.saturating_add(a.net_tx);
                                 let app_icon = {
@@ -1323,6 +1581,9 @@ impl OmniStudio {
                                 }
                                 if a.minimized_secs > 0 && self.st_state_filter != 3 {
                                     sub_bits.push(format!("{} min", format::duration_compact(a.minimized_secs)));
+                                }
+                                if a.remote_secs > 0 {
+                                    sub_bits.push(format!("{} rdp", format::duration_compact(a.remote_secs)));
                                 }
                                 if net_tot > 0 && eff_viewport_w(vw, cx) >= 620.0 {
                                     sub_bits.push(format!("Net {}", format::bytes_with_unit(net_tot, dec)));
@@ -1447,7 +1708,11 @@ impl OmniStudio {
                                             .w_full()
                                             .items_center()
                                             .gap_2()
-                                            .child(super::inline_category_pill(cat, is_dark, cx))
+                                            .child(if let Some(clbl) = custom_app_cat {
+                                                inline_label_pill(clbl, cat_col, is_dark, cx)
+                                            } else {
+                                                inline_category_pill(cat, is_dark, cx)
+                                            })
                                             .when(!sub_str.is_empty(), |sub| {
                                                 sub.child(
                                                     div()
@@ -1586,6 +1851,8 @@ impl OmniStudio {
                                 let v1 = view.clone();
                                 let v2 = view.clone();
                                 let v3 = view.clone();
+                                let v4 = view.clone();
+                                let v5 = view.clone();
                                 menu.label(format!("Screen Time · {scale_scope}"))
                                     .item(
                                         PopupMenuItem::new(format!("Interval Summary CSV ({scale_scope})"))
@@ -1632,6 +1899,32 @@ impl OmniStudio {
                                                 if let Some(out) = pick_save_json_path(&def) {
                                                     let _ = v3.update(cx, |this, cx| {
                                                         this.export_screentime_async(out, 3, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .separator()
+                                    .label("Weekly Comparative Digest")
+                                    .item(
+                                        PopupMenuItem::new("Weekly Digest CSV (7d vs prior 7d)")
+                                            .icon(IconName::Calendar)
+                                            .on_click(move |_, _, cx| {
+                                                let def = format!("omnimeter-weekly-digest-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                if let Some(out) = pick_save_csv_path(&def) {
+                                                    let _ = v4.update(cx, |this, cx| {
+                                                        this.export_screentime_async(out, 4, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Weekly Digest JSON (7d vs prior 7d)")
+                                            .icon(IconName::FileText)
+                                            .on_click(move |_, _, cx| {
+                                                let def = format!("omnimeter-weekly-digest-{}.json", anchor_day.format("%Y-%m-%d"));
+                                                if let Some(out) = pick_save_json_path(&def) {
+                                                    let _ = v5.update(cx, |this, cx| {
+                                                        this.export_screentime_async(out, 5, cx);
                                                     });
                                                 }
                                             }),
@@ -1686,6 +1979,38 @@ impl OmniStudio {
                         }
                     }),
             )
+            .when_some(self.st_db_error.clone(), |page, err| {
+                page.child(
+                    hairline_panel(cx)
+                        .w_full()
+                        .p_3()
+                        .border_color(cx.theme().red.opacity(0.45))
+                        .bg(cx.theme().red.opacity(0.08))
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().red)
+                                        .child(format!("Could not read Screen Time data from SQLite: {err}")),
+                                )
+                                .child(
+                                    Button::new("st-db-retry")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Retry")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reload_screentime_async(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .when(is_today || focus_active, |page| page.child(focus_card))
             .when(self.st_show_rules, |page| {
                 page.child(self.render_st_rules_panel(
@@ -1727,6 +2052,12 @@ impl OmniStudio {
                                             .flex_wrap()
                                             .items_center()
                                             .gap_1p5()
+                                            .when(self.snap.screen.active_virtual_desktop > 0, |r| {
+                                                r.child(meta_chip(&format!("Desktop {}", self.snap.screen.active_virtual_desktop), Some(cx.theme().chart_3), cx))
+                                            })
+                                            .when(self.snap.screen.is_remote_session, |r| {
+                                                r.child(meta_chip("Remote Session (RDP)", Some(cx.theme().chart_2), cx))
+                                            })
                                             .when(focused_n > 0, |r| r.child(meta_chip(&format!("{focused_n} Focused"), Some(cx.theme().primary), cx)))
                                             .when(split_n > 0, |r| r.child(meta_chip(&format!("{split_n} Visible Split"), Some(cx.theme().chart_2), cx)))
                                             .when(bg_n > 0, |r| r.child(meta_chip(&format!("{bg_n} BG Work / Audio"), Some(cx.theme().green), cx)))
@@ -1768,6 +2099,9 @@ impl OmniStudio {
                                             }
                                             if win.net_bps >= 1024.0 {
                                                 detail_parts.push(format!("Net {}", format::speed_short_with_base(f64::from(win.net_bps), self.cfg.unit, dec)));
+                                            }
+                                            if win.virtual_desktop > 0 {
+                                                detail_parts.push(format!("Desktop {}", win.virtual_desktop));
                                             }
                                             if win.session_secs > 0 {
                                                 detail_parts.push(format!(
@@ -2094,6 +2428,226 @@ impl OmniStudio {
                     })
             });
 
+        // Weekly Comparative Wellbeing Digest (Current 7d vs Prior 7d)
+        let digest = &self.st_weekly_digest;
+        let cur_w = &digest.current;
+        let prev_w = &digest.previous;
+        if self.st_weekly_digest_loaded
+            && (cur_w.active_secs > 0
+                || cur_w.visible_secs > 0
+                || cur_w.bg_work_secs > 0
+                || prev_w.active_secs > 0)
+        {
+            let fmt_delta_secs = |cur: u64, prev: u64| -> (String, Hsla) {
+                let d = cur as i64 - prev as i64;
+                if d.abs() < 60 {
+                    ("Even vs last wk".into(), cx.theme().muted_foreground)
+                } else if d > 0 {
+                    (
+                        format!("+{} vs last wk", format::duration_compact(d as u64)),
+                        cx.theme().primary,
+                    )
+                } else {
+                    (
+                        format!("-{} vs last wk", format::duration_compact((-d) as u64)),
+                        cx.theme().green,
+                    )
+                }
+            };
+            let mut digest_cards = vec![
+                (
+                    "Focused Screen",
+                    format::duration_compact(cur_w.active_secs),
+                    fmt_delta_secs(cur_w.active_secs, prev_w.active_secs),
+                    format!("Last wk {}", format::duration_compact(prev_w.active_secs)),
+                ),
+                (
+                    "Visible Split",
+                    format::duration_compact(cur_w.visible_secs),
+                    fmt_delta_secs(cur_w.visible_secs, prev_w.visible_secs),
+                    format!("Last wk {}", format::duration_compact(prev_w.visible_secs)),
+                ),
+                (
+                    "Background Work",
+                    format::duration_compact(cur_w.bg_work_secs),
+                    fmt_delta_secs(cur_w.bg_work_secs, prev_w.bg_work_secs),
+                    format!("Last wk {}", format::duration_compact(prev_w.bg_work_secs)),
+                ),
+                (
+                    "Media Audio",
+                    format::duration_compact(cur_w.bg_audio_secs),
+                    fmt_delta_secs(cur_w.bg_audio_secs, prev_w.bg_audio_secs),
+                    format!("Last wk {}", format::duration_compact(prev_w.bg_audio_secs)),
+                ),
+                (
+                    "Idle / Away",
+                    format::duration_compact(cur_w.idle_secs),
+                    fmt_delta_secs(cur_w.idle_secs, prev_w.idle_secs),
+                    format!("Last wk {}", format::duration_compact(prev_w.idle_secs)),
+                ),
+            ];
+            if cur_w.remote_secs > 0 || prev_w.remote_secs > 0 {
+                digest_cards.push((
+                    "Remote (RDP)",
+                    format::duration_compact(cur_w.remote_secs),
+                    fmt_delta_secs(cur_w.remote_secs, prev_w.remote_secs),
+                    format!("Last wk {}", format::duration_compact(prev_w.remote_secs)),
+                ));
+            } else {
+                let sw_d = cur_w.switches as i64 - prev_w.switches as i64;
+                let sw_lbl = if sw_d == 0 {
+                    "Even".into()
+                } else if sw_d > 0 {
+                    format!("+{sw_d} vs last wk")
+                } else {
+                    format!("{sw_d} vs last wk")
+                };
+                digest_cards.push((
+                    "App Switches",
+                    format!("{}", cur_w.switches),
+                    (sw_lbl, cx.theme().muted_foreground),
+                    format!("Last wk {}", prev_w.switches),
+                ));
+            }
+            let focus_d =
+                digest.focus_sessions_current as i64 - digest.focus_sessions_previous as i64;
+            let focus_badge = format!(
+                "{} focus ({}{})",
+                digest.focus_sessions_current,
+                if focus_d >= 0 { "+" } else { "" },
+                focus_d
+            );
+            let export_stamp = cur_w.to_day.clone();
+            root = root.child(
+                hairline_panel(cx)
+                    .w_full()
+                    .p_3p5()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(archive_heading(
+                                        IconName::Calendar,
+                                        "Weekly Wellbeing Digest",
+                                        cx,
+                                    ))
+                                    .child(meta_chip(
+                                        &format!("{} .. {}", cur_w.from_day, cur_w.to_day),
+                                        None,
+                                        cx,
+                                    ))
+                                    .child(meta_chip(
+                                        &format!("{} active days", cur_w.active_days),
+                                        Some(cx.theme().primary),
+                                        cx,
+                                    ))
+                                    .child(meta_chip(&focus_badge, Some(cx.theme().green), cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child({
+                                        let stamp = export_stamp.clone();
+                                        Button::new("st-digest-csv")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Download)
+                                            .label("Digest CSV")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let def =
+                                                    format!("omnimeter-weekly-digest-{stamp}.csv");
+                                                if let Some(out) = pick_save_csv_path(&def) {
+                                                    this.export_screentime_async(out, 4, cx);
+                                                }
+                                            }))
+                                    })
+                                    .child({
+                                        let stamp = export_stamp;
+                                        Button::new("st-digest-json")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::FileText)
+                                            .label("Digest JSON")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let def =
+                                                    format!("omnimeter-weekly-digest-{stamp}.json");
+                                                if let Some(out) = pick_save_json_path(&def) {
+                                                    this.export_screentime_async(out, 5, cx);
+                                                }
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_stretch()
+                            .gap_2()
+                            .children(digest_cards.into_iter().enumerate().map(
+                                |(di, (title, val, (delta_txt, delta_col), prev_txt))| {
+                                    v_flex()
+                                        .id(("st-digest-card", di))
+                                        .flex_1()
+                                        .min_w(px(148.))
+                                        .px_3()
+                                        .py_2p5()
+                                        .gap_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(hairline)
+                                        .bg(cx.theme().secondary.opacity(0.35))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_medium()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_semibold()
+                                                .font_features(tabular_nums())
+                                                .text_color(cx.theme().foreground)
+                                                .child(val),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_medium()
+                                                        .text_color(delta_col)
+                                                        .child(delta_txt),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_features(tabular_nums())
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(prev_txt),
+                                                ),
+                                        )
+                                },
+                            )),
+                    ),
+            );
+        }
+
         // Lower Stage: Categories (left) & Calendar (under Categories in Month view) + Top Apps / Sites (right)
         let eff_vw = eff_viewport_w(vw, cx);
         let cal_card = if self.st_scale == HistScale::Month {
@@ -2117,17 +2671,28 @@ impl OmniStudio {
             let mut summary_chips = Vec::new();
             if active_days > 0 {
                 summary_chips.push((
-                    format!("{} active {}", active_days, if active_days == 1 { "day" } else { "days" }),
+                    format!(
+                        "{} active {}",
+                        active_days,
+                        if active_days == 1 { "day" } else { "days" }
+                    ),
                     None,
                 ));
                 summary_chips.push((
-                    format!("Avg {}/day", format::duration_compact(sum_secs / active_days)),
+                    format!(
+                        "Avg {}/day",
+                        format::duration_compact(sum_secs / active_days)
+                    ),
                     None,
                 ));
                 if let Some((pd, ps)) = peak_day {
                     if let Some(dt) = NaiveDate::from_ymd_opt(y, m, pd) {
                         summary_chips.push((
-                            format!("Peak {} · {}", dt.format("%b %d"), format::duration_compact(ps)),
+                            format!(
+                                "Peak {} · {}",
+                                dt.format("%b %d"),
+                                format::duration_compact(ps)
+                            ),
                             Some(cx.theme().chart_3),
                         ));
                     }
@@ -2143,7 +2708,8 @@ impl OmniStudio {
                                 let key = format!("{y:04}-{m:02}-{day:02}");
                                 let is_future = key > today_key;
                                 let recorded = live_rows.iter().any(|row| row.key == key);
-                                let is_today = y == today.year() && m == today.month() && day == today.day();
+                                let is_today =
+                                    y == today.year() && m == today.month() && day == today.day();
                                 let is_peak = peak_num == Some(day);
                                 let tooltip = NaiveDate::from_ymd_opt(y, m, day)
                                     .map(|dt| {
@@ -2261,7 +2827,11 @@ impl OmniStudio {
                         .w_full()
                         .items_start()
                         .gap(gap)
-                        .child(cat_panel.w(px((eff_vw * 0.34).clamp(270., 380.))).flex_shrink_0())
+                        .child(
+                            cat_panel
+                                .w(px((eff_vw * 0.34).clamp(270., 380.)))
+                                .flex_shrink_0(),
+                        )
                         .child(apps_panel.flex_1().min_w_0()),
                 );
             }
@@ -2275,4 +2845,3 @@ impl OmniStudio {
         root.into_any_element()
     }
 }
-

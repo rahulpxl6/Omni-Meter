@@ -5,6 +5,14 @@ use crate::memory::smbios_ram_speed_mts;
 use crate::power::PowerReading;
 use omnimeter_ipc::shm::{ChassisKind, SystemSpecs};
 use windows::core::{GUID, HSTRING, PWSTR};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    QDC_ONLY_ACTIVE_PATHS,
+};
 use windows::Win32::Foundation::LocalFree;
 use windows::Win32::Foundation::HLOCAL;
 use windows::Win32::System::Power::{PowerGetActiveScheme, PowerReadFriendlyName};
@@ -104,6 +112,127 @@ pub fn refresh_dynamic_specs(specs: &mut SystemSpecs, power: &PowerReading) {
     specs.battery_name = battery_label(power, specs.chassis_kind);
 }
 
+/// Enumerates active displays via Windows DisplayConfig (resolution, refresh Hz, bpc, and HDR state).
+pub fn collect_displays() -> Vec<omnimeter_ipc::shm::LiveDisplay> {
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    if unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    }
+    .0 != 0
+        || path_count == 0
+    {
+        return Vec::new();
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    }
+    .0 != 0
+    {
+        return Vec::new();
+    }
+    paths.truncate(path_count as usize);
+    modes.truncate(mode_count as usize);
+
+    let mut out = Vec::with_capacity(paths.len().min(omnimeter_ipc::shm::MAX_DISPLAYS));
+    for p in &paths {
+        let mut target_name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: p.targetInfo.adapterId,
+                id: p.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        let name = if unsafe { DisplayConfigGetDeviceInfo(&mut target_name.header) } == 0 {
+            let s = omnimeter_core::sys::from_wide(&target_name.monitorFriendlyDeviceName);
+            if s.is_empty() {
+                "Monitor".to_string()
+            } else {
+                s
+            }
+        } else {
+            "Monitor".to_string()
+        };
+
+        let mut width_px = 0u32;
+        let mut height_px = 0u32;
+        let mut is_primary = false;
+        let src_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        if let Some(m) = modes.get(src_idx) {
+            if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let sm = unsafe { m.Anonymous.sourceMode };
+                width_px = sm.width;
+                height_px = sm.height;
+                is_primary = sm.position.x == 0 && sm.position.y == 0;
+            }
+        }
+
+        let mut refresh_millihz = if p.targetInfo.refreshRate.Denominator > 0 {
+            ((u64::from(p.targetInfo.refreshRate.Numerator) * 1000)
+                / u64::from(p.targetInfo.refreshRate.Denominator)) as u32
+        } else {
+            0
+        };
+        if refresh_millihz == 0 {
+            let tgt_idx = unsafe { p.targetInfo.Anonymous.modeInfoIdx } as usize;
+            if let Some(m) = modes.get(tgt_idx) {
+                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
+                    let vs = unsafe { m.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq };
+                    if vs.Denominator > 0 {
+                        refresh_millihz =
+                            ((u64::from(vs.Numerator) * 1000) / u64::from(vs.Denominator)) as u32;
+                    }
+                }
+            }
+        }
+
+        let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: p.targetInfo.adapterId,
+                id: p.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        let (hdr_supported, hdr_enabled, bpc) =
+            if unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0 {
+                let flags = unsafe { color.Anonymous.value };
+                (
+                    (flags & 0x1) != 0,
+                    (flags & 0x2) != 0,
+                    color.bitsPerColorChannel.min(255) as u8,
+                )
+            } else {
+                (false, false, 8)
+            };
+
+        out.push(omnimeter_ipc::shm::LiveDisplay {
+            name,
+            width_px,
+            height_px,
+            refresh_millihz,
+            bpc,
+            hdr_supported,
+            hdr_enabled,
+            is_primary,
+        });
+    }
+    out.sort_by_key(|d| (!d.is_primary, std::cmp::Reverse(d.width_px * d.height_px)));
+    out
+}
+
 fn battery_label(power: &PowerReading, chassis: ChassisKind) -> String {
     if power.has_battery {
         match (power.device_name.is_empty(), power.chemistry.is_empty()) {
@@ -187,10 +316,7 @@ fn active_power_plan() -> String {
             .0 == 0
             {
                 let (chunks, _) = buf[..bytes as usize].as_chunks::<2>();
-                let wide: Vec<u16> = chunks
-                    .iter()
-                    .map(|&c| u16::from_le_bytes(c))
-                    .collect();
+                let wide: Vec<u16> = chunks.iter().map(|&c| u16::from_le_bytes(c)).collect();
                 name = omnimeter_core::sys::from_wide(&wide);
             }
         }
@@ -254,7 +380,11 @@ pub fn detect_smbios_chassis() -> (ChassisKind, String) {
 fn read_smbios_info() -> (String, ChassisKind, String) {
     let speed = smbios_ram_speed_mts();
     let Some(buf) = read_smbios_raw() else {
-        let ram = if speed > 0 { format!("{speed} MT/s") } else { String::new() };
+        let ram = if speed > 0 {
+            format!("{speed} MT/s")
+        } else {
+            String::new()
+        };
         return (ram, ChassisKind::Unknown, String::new());
     };
     parse_smbios_tables(&buf[8..], speed)
@@ -397,16 +527,17 @@ fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
     }
 
     let phys = classes.len() as u32;
-    let (p_cores, e_cores) = if let (Some(&hi), Some(&lo)) = (classes.iter().max(), classes.iter().min()) {
-        if hi == lo {
-            (phys, 0)
+    let (p_cores, e_cores) =
+        if let (Some(&hi), Some(&lo)) = (classes.iter().max(), classes.iter().min()) {
+            if hi == lo {
+                (phys, 0)
+            } else {
+                let p = classes.iter().filter(|&&c| c == hi).count() as u32;
+                (p, phys - p)
+            }
         } else {
-            let p = classes.iter().filter(|&&c| c == hi).count() as u32;
-            (p, phys - p)
-        }
-    } else {
-        (phys, 0)
-    };
+            (phys, 0)
+        };
 
     (
         phys,
@@ -428,9 +559,8 @@ fn reg_string(root: HKEY, subkey: &str, name: &str) -> Option<String> {
     }
     let mut ty = REG_SZ;
     let mut bytes = 0u32;
-    let _ = unsafe {
-        RegQueryValueExW(hkey, &val_name, None, Some(&mut ty), None, Some(&mut bytes))
-    };
+    let _ =
+        unsafe { RegQueryValueExW(hkey, &val_name, None, Some(&mut ty), None, Some(&mut bytes)) };
     let res = if (2..=4096).contains(&bytes) {
         let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         if unsafe {
@@ -494,11 +624,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collects_device_specs_without_error() {
+    fn collects_device_specs_and_displays_without_error() {
         let s = collect_static_specs(&PowerReading::default());
         assert!(!s.cpu_brand.is_empty());
         assert!(s.cpu_threads >= 1);
         assert!(s.uptime_secs > 0);
+        let displays = collect_displays();
+        for d in displays {
+            assert!(d.width_px > 0 && d.height_px > 0);
+        }
     }
 
     #[test]
@@ -506,10 +640,9 @@ mod tests {
         // Synthetic SMBIOS stream: Type 3 Mini Tower with lock bit (0x86) + Type 17 16GiB DDR5 DIMM.
         let mut smbios = vec![
             3, 9, 0x01, 0x00, // Type 3, len 9, handle 1
-            1,                // Manufacturer str
-            0x86,             // Type = Mini Tower (0x06) + lock bit 7 (0x80)
-            0, 0, 0,
-            0, 0,             // end of strings
+            1,    // Manufacturer str
+            0x86, // Type = Mini Tower (0x06) + lock bit 7 (0x80)
+            0, 0, 0, 0, 0, // end of strings
         ];
         let mut type17 = vec![0u8; 0x20];
         type17[0] = 17;
@@ -525,8 +658,14 @@ mod tests {
         assert_eq!(label, "Mini Tower");
         assert!(ram.contains("DDR5-6000 DIMM · 1/1 slots"), "got {ram}");
 
-        assert_eq!(decode_smbios_chassis(0x0A), (ChassisKind::Laptop, "Notebook"));
+        assert_eq!(
+            decode_smbios_chassis(0x0A),
+            (ChassisKind::Laptop, "Notebook")
+        );
         assert_eq!(decode_smbios_chassis(0x1E), (ChassisKind::Tablet, "Tablet"));
-        assert_eq!(decode_smbios_chassis(0x23), (ChassisKind::Desktop, "Mini PC"));
+        assert_eq!(
+            decode_smbios_chassis(0x23),
+            (ChassisKind::Desktop, "Mini PC")
+        );
     }
 }

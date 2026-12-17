@@ -1,6 +1,6 @@
 //! Daily, weekly, and monthly data allowances with atomic persistence.
 
-use crate::config::{data_dir, write_atomic, BarShows, Limits};
+use crate::config::{data_dir, write_atomic, BarShows, Limit, Limits, NetworkQuotaRule};
 use crate::format;
 use chrono::{Datelike, Duration, NaiveDate};
 use std::collections::HashMap;
@@ -97,7 +97,11 @@ pub fn limit_text_with_unit(bytes: u64, decimal_gb: bool) -> String {
 }
 
 pub fn counted(cfg: &Limits, (rx, tx): (u64, u64)) -> u64 {
-    if cfg.download_only { rx } else { rx.saturating_add(tx) }
+    if cfg.download_only {
+        rx
+    } else {
+        rx.saturating_add(tx)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,7 +144,13 @@ impl Usage {
     }
 }
 
-pub fn usages(cfg: &Limits, today: NaiveDate, day: (u64, u64), week: (u64, u64), month: (u64, u64)) -> Vec<Usage> {
+pub fn usages(
+    cfg: &Limits,
+    today: NaiveDate,
+    day: (u64, u64),
+    week: (u64, u64),
+    month: (u64, u64),
+) -> Vec<Usage> {
     let mut out = Vec::new();
     for (period, limit, used) in [
         (Period::Day, cfg.daily, day),
@@ -160,8 +170,90 @@ pub fn usages(cfg: &Limits, today: NaiveDate, day: (u64, u64), week: (u64, u64),
     out
 }
 
+pub fn network_rule_usages(
+    cfg: &Limits,
+    rule: &NetworkQuotaRule,
+    today: NaiveDate,
+    day: (u64, u64),
+    month: (u64, u64),
+) -> Vec<Usage> {
+    let start_day = if rule.renewal_day > 0 {
+        rule.renewal_day
+    } else {
+        cfg.month_starts
+    };
+    let mut out = Vec::new();
+    for (period, gb, used) in [
+        (Period::Day, rule.daily_gb, day),
+        (Period::Month, rule.monthly_gb, month),
+    ] {
+        let lim = Limit { on: gb > 0.0, gb };
+        if let Some(bytes) = lim.bytes_with_unit(cfg.decimal_gb) {
+            out.push(Usage {
+                period,
+                used: counted(cfg, used),
+                limit: bytes,
+                resets: next_start(period, today, start_day),
+                start: period_start(period, today, start_day),
+            });
+        }
+    }
+    out
+}
+
+/// Estimates seconds remaining until `limit_bytes` is reached at `bytes_per_sec`.
+/// Returns `Some(0)` if already at/over quota, or `None` if rate is below 1 KB/s or invalid.
+pub fn quota_eta_secs(used_bytes: u64, limit_bytes: u64, bytes_per_sec: f64) -> Option<u64> {
+    if limit_bytes == 0 || !bytes_per_sec.is_finite() {
+        return None;
+    }
+    if used_bytes >= limit_bytes {
+        return Some(0);
+    }
+    if bytes_per_sec < 1024.0 {
+        return None;
+    }
+    let secs = ((limit_bytes - used_bytes) as f64 / bytes_per_sec).round();
+    if (0.0..=366.0 * 86_400.0).contains(&secs) {
+        Some(secs as u64)
+    } else {
+        None
+    }
+}
+
+pub fn format_eta(secs: u64) -> String {
+    if secs == 0 {
+        return "Quota reached".into();
+    }
+    if secs < 60 {
+        return "< 1m left".into();
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("~{mins}m left");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        return if rem_mins > 0 {
+            format!("~{hours}h {rem_mins}m left")
+        } else {
+            format!("~{hours}h left")
+        };
+    }
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours > 0 {
+        format!("~{days}d {rem_hours}h left")
+    } else {
+        format!("~{days}d left")
+    }
+}
+
 pub fn tightest(list: &[Usage]) -> Option<Usage> {
-    list.iter().copied().max_by(|a, b| a.fraction().total_cmp(&b.fraction()))
+    list.iter()
+        .copied()
+        .max_by(|a, b| a.fraction().total_cmp(&b.fraction()))
 }
 
 pub fn for_bar(cfg: &Limits, list: &[Usage]) -> Option<Usage> {
@@ -174,7 +266,9 @@ pub fn for_bar(cfg: &Limits, list: &[Usage]) -> Option<Usage> {
         BarShows::Weekly => Some(Period::Week),
         BarShows::Monthly => Some(Period::Month),
     };
-    picked.and_then(|p| list.iter().find(|u| u.period == p).copied()).or_else(|| tightest(list))
+    picked
+        .and_then(|p| list.iter().find(|u| u.period == p).copied())
+        .or_else(|| tightest(list))
 }
 
 pub fn level(fraction: f64) -> u32 {
@@ -272,20 +366,29 @@ mod tests {
     fn levels_and_periods() {
         let gb = 1024u64.pow(3);
         let cfg = Limits {
-            monthly: Limit { on: true, gb: 100.0 },
+            monthly: Limit {
+                on: true,
+                gb: 100.0,
+            },
             ..Default::default()
         };
         let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
         let list = usages(&cfg, d, (gb, 0), (0, 0), (105 * gb, 0));
         assert_eq!(level(list[0].fraction()), 100);
-        assert_eq!(month_start(d, 28), NaiveDate::from_ymd_opt(2026, 10, 28).unwrap());
+        assert_eq!(
+            month_start(d, 28),
+            NaiveDate::from_ymd_opt(2026, 10, 28).unwrap()
+        );
     }
 
     #[test]
     fn decimal_gb_formats_consistently() {
         let dec_cfg = Limits {
             decimal_gb: true,
-            monthly: Limit { on: true, gb: 100.0 },
+            monthly: Limit {
+                on: true,
+                gb: 100.0,
+            },
             ..Default::default()
         };
         let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
@@ -293,6 +396,41 @@ mod tests {
         assert_eq!(limit_text_with_unit(list[0].limit, true), "100 GB");
         assert_eq!(list[0].summary_with_unit(true), "45.00 GB of 100 GB (45%)");
         let (_, body) = message_with_unit(&list[0], 80, true);
-        assert!(body.contains("100 GB"), "expected decimal GB in message: {body}");
+        assert!(
+            body.contains("100 GB"),
+            "expected decimal GB in message: {body}"
+        );
+    }
+
+    #[test]
+    fn quota_eta_and_network_rule_usages_behave_accurately() {
+        let cfg = Limits {
+            decimal_gb: true,
+            ..Default::default()
+        };
+        let rule = NetworkQuotaRule {
+            daily_gb: 2.0,
+            monthly_gb: 30.0,
+            renewal_day: 15,
+            metered: true,
+        };
+        let d = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let list = network_rule_usages(&cfg, &rule, d, (1_000_000_000, 0), (15_000_000_000, 0));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].percent(), 50);
+        assert_eq!(
+            list[1].start,
+            NaiveDate::from_ymd_opt(2026, 11, 15).unwrap()
+        );
+        assert_eq!(
+            quota_eta_secs(1_000_000_000, 2_000_000_000, 1_000_000.0),
+            Some(1000)
+        );
+        assert_eq!(
+            quota_eta_secs(2_500_000_000, 2_000_000_000, 1_000_000.0),
+            Some(0)
+        );
+        assert_eq!(quota_eta_secs(1_000_000_000, 2_000_000_000, 50.0), None);
+        assert_eq!(format_eta(3660), "~1h 1m left");
     }
 }

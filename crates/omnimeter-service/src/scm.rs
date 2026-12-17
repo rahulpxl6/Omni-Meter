@@ -5,7 +5,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, NO_ERROR};
+use windows::Win32::Foundation::{
+    GetLastError, LocalFree, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, HLOCAL, NO_ERROR,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows::Win32::System::Services::*;
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
@@ -13,7 +27,7 @@ static STATUS: AtomicIsize = AtomicIsize::new(0);
 static CHECKPOINT: AtomicU32 = AtomicU32::new(1);
 
 const DISPLAY: PCWSTR = w!("OmniMeter Telemetry Service");
-const DESCRIPTION: &str = "Collects per-process network, disk, and frame timing telemetry for OmniMeter. \
+const DESCRIPTION: &str = "Collects session-isolated per-process internet and DXGI Present timing telemetry for OmniMeter. \
 Runs as Local Service with minimal privileges and exposes read-only byte counters.";
 
 fn report(state: SERVICE_STATUS_CURRENT_STATE, exit: u32) {
@@ -65,7 +79,9 @@ fn mark_running() {
 }
 
 unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
-    let Ok(h) = RegisterServiceCtrlHandlerExW(SERVICE_NAME, Some(handler), None) else { return };
+    let Ok(h) = RegisterServiceCtrlHandlerExW(SERVICE_NAME, Some(handler), None) else {
+        return;
+    };
     STATUS.store(h.0 as isize, Ordering::Release);
     report(SERVICE_START_PENDING, 0);
     let exit = crate::run(&STOP, None, Some(mark_running));
@@ -104,17 +120,102 @@ fn err_code(e: &windows::core::Error) -> u32 {
     (e.code().0 as u32) & 0xFFFF
 }
 
-fn stop_and_wait(svc: &Handle) {
+fn stop_and_wait(svc: &Handle) -> Result<(), u32> {
     unsafe {
         let mut st = SERVICE_STATUS::default();
-        let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
+        if QueryServiceStatus(svc.0, &mut st).is_ok() && st.dwCurrentState == SERVICE_STOPPED {
+            return Ok(());
+        }
+        let ctrl_until = Instant::now() + Duration::from_secs(6);
+        loop {
+            match ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) {
+                Ok(()) => break,
+                Err(e) if err_code(&e) == ERROR_SERVICE_NOT_ACTIVE.0 => return Ok(()),
+                Err(e)
+                    if err_code(&e) == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.0
+                        && Instant::now() < ctrl_until =>
+                {
+                    if QueryServiceStatus(svc.0, &mut st).is_ok()
+                        && st.dwCurrentState == SERVICE_STOPPED
+                    {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(err_code(&e)),
+            }
+        }
         let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {
-            if QueryServiceStatus(svc.0, &mut st).is_err() || st.dwCurrentState == SERVICE_STOPPED {
-                break;
+            QueryServiceStatus(svc.0, &mut st).map_err(|e| err_code(&e))?;
+            if st.dwCurrentState == SERVICE_STOPPED {
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        Err(1460) // ERROR_TIMEOUT
+    }
+}
+
+fn harden_path_acl(path: &std::path::Path) -> Result<(), u32> {
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;LS)(A;OICI;GRGX;;;AU)"),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| err_code(&e))?;
+        let wp = HSTRING::from(path.as_os_str());
+        let res = SetFileSecurityW(&wp, DACL_SECURITY_INFORMATION, sd);
+        let _ = LocalFree(HLOCAL(sd.0));
+        if res.as_bool() {
+            Ok(())
+        } else {
+            Err(GetLastError().0)
+        }
+    }
+}
+
+pub fn configure_lan_policy(include_cgnat: bool, cidrs: &str) -> u32 {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\OmniMeter\\Telemetry"),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+        .0 != 0
+        {
+            return GetLastError().0;
+        }
+        let val = u32::from(include_cgnat);
+        let r1 = RegSetValueExW(
+            key,
+            w!("TreatCgnatAsLan"),
+            0,
+            REG_DWORD,
+            Some(&val.to_le_bytes()),
+        );
+        let wide: Vec<u16> = cidrs
+            .trim()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+        let r2 = RegSetValueExW(key, w!("LanCidrs"), 0, REG_SZ, Some(bytes));
+        let _ = RegCloseKey(key);
+        if r1.0 != 0 {
+            return r1.0;
+        }
+        r2.0
     }
 }
 
@@ -172,28 +273,89 @@ impl Handle {
     }
 }
 
+fn has_valid_pe_headers(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if !(64..4096).contains(&pe_off) || f.seek(std::io::SeekFrom::Start(pe_off)).is_err() {
+        return false;
+    }
+    let mut sig = [0u8; 4];
+    f.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0"
+}
+
 fn try_install() -> Result<(), u32> {
     unsafe {
         let scm = Handle(
-            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
-                .map_err(|e| err_code(&e))?,
+            OpenSCManagerW(
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+            )
+            .map_err(|e| err_code(&e))?,
         );
-        let existing = OpenServiceW(scm.0, SERVICE_NAME, SERVICE_ALL_ACCESS).ok().map(Handle);
+        let existing = OpenServiceW(scm.0, SERVICE_NAME, SERVICE_ALL_ACCESS)
+            .ok()
+            .map(Handle);
         if let Some(svc) = &existing {
-            stop_and_wait(svc);
+            stop_and_wait(svc)?;
         }
         let dir = install_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
+        harden_path_acl(&dir)?;
         let target = dir.join(SERVICE_EXE);
+        let backup = dir.join("omnimeter-service.exe.bak");
+        let staged = dir.join("omnimeter-service.exe.new");
         let source = std::env::current_exe().map_err(|_| 2u32)?;
+        if !has_valid_pe_headers(&source) {
+            return Err(193);
+        }
+        let mut replaced_from_backup = false;
         if source.canonicalize().ok() != target.canonicalize().ok() {
+            std::fs::copy(&source, &staged).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
+            harden_path_acl(&staged)?;
+            if target.exists() {
+                let _ = std::fs::copy(&target, &backup);
+                replaced_from_backup = backup.exists();
+            }
+            let src_w = HSTRING::from(staged.as_os_str());
+            let dst_w = HSTRING::from(target.as_os_str());
+            let mut moved = false;
+            let mut last_err = 5u32;
             for tries in 0..20 {
-                match std::fs::copy(&source, &target) {
-                    Ok(_) => break,
-                    Err(_) if tries < 19 => std::thread::sleep(Duration::from_millis(250)),
-                    Err(e) => return Err(e.raw_os_error().unwrap_or(5) as u32),
+                if MoveFileExW(
+                    &src_w,
+                    &dst_w,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+                .is_ok()
+                {
+                    moved = true;
+                    break;
+                }
+                last_err = windows::Win32::Foundation::GetLastError().0;
+                if tries < 19 {
+                    std::thread::sleep(Duration::from_millis(250));
                 }
             }
+            if !moved {
+                let _ = std::fs::remove_file(&staged);
+                let _ = std::fs::remove_file(&backup);
+                return Err(last_err);
+            }
+            harden_path_acl(&target)?;
         }
         let command = HSTRING::from(format!("\"{}\"", target.display()));
         let svc = match existing {
@@ -234,13 +396,32 @@ fn try_install() -> Result<(), u32> {
             ),
         };
 
-        let mut desc: Vec<u16> = DESCRIPTION.encode_utf16().chain(std::iter::once(0)).collect();
-        let info = SERVICE_DESCRIPTIONW { lpDescription: PWSTR(desc.as_mut_ptr()) };
-        let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, Some(&info as *const _ as *const _));
+        let mut desc: Vec<u16> = DESCRIPTION
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let info = SERVICE_DESCRIPTIONW {
+            lpDescription: PWSTR(desc.as_mut_ptr()),
+        };
+        ChangeServiceConfig2W(
+            svc.0,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some(&info as *const _ as *const _),
+        )
+        .map_err(|e| err_code(&e))?;
 
-        let mut privs: Vec<u16> = "SeCreateGlobalPrivilege\0SeChangeNotifyPrivilege\0\0".encode_utf16().collect();
-        let pinfo = SERVICE_REQUIRED_PRIVILEGES_INFOW { pmszRequiredPrivileges: PWSTR(privs.as_mut_ptr()) };
-        let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, Some(&pinfo as *const _ as *const _));
+        let mut privs: Vec<u16> = "SeCreateGlobalPrivilege\0SeChangeNotifyPrivilege\0\0"
+            .encode_utf16()
+            .collect();
+        let pinfo = SERVICE_REQUIRED_PRIVILEGES_INFOW {
+            pmszRequiredPrivileges: PWSTR(privs.as_mut_ptr()),
+        };
+        ChangeServiceConfig2W(
+            svc.0,
+            SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+            Some(&pinfo as *const _ as *const _),
+        )
+        .map_err(|e| err_code(&e))?;
 
         let mut actions = [
             SC_ACTION {
@@ -263,22 +444,48 @@ fn try_install() -> Result<(), u32> {
             cActions: actions.len() as u32,
             lpsaActions: actions.as_mut_ptr(),
         };
-        let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some(&fail_cfg as *const _ as *const _));
+        ChangeServiceConfig2W(
+            svc.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(&fail_cfg as *const _ as *const _),
+        )
+        .map_err(|e| err_code(&e))?;
 
-        StartServiceW(svc.0, None).map_err(|e| err_code(&e))?;
+        if let Err(e) = StartServiceW(svc.0, None) {
+            let code = err_code(&e);
+            if replaced_from_backup && backup.exists() {
+                let bak_w = HSTRING::from(backup.as_os_str());
+                let dst_w = HSTRING::from(target.as_os_str());
+                let _ = MoveFileExW(
+                    &bak_w,
+                    &dst_w,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                );
+            }
+            return Err(code);
+        }
+        let _ = std::fs::remove_file(&backup);
         Ok(())
     }
 }
 
 pub fn uninstall() -> u32 {
     unsafe {
-        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map(Handle) else {
+        let Ok(scm) =
+            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map(Handle)
+        else {
             return 5;
         };
-        match OpenServiceW(scm.0, SERVICE_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS | 0x0001_0000) {
+        match OpenServiceW(
+            scm.0,
+            SERVICE_NAME,
+            SERVICE_STOP | SERVICE_QUERY_STATUS | 0x0001_0000,
+        ) {
             Ok(h) => {
                 let svc = Handle(h);
-                stop_and_wait(&svc);
+                if let Err(code) = stop_and_wait(&svc) {
+                    return code;
+                }
                 if let Err(e) = DeleteService(svc.0) {
                     return err_code(&e);
                 }
@@ -295,6 +502,11 @@ pub fn uninstall() -> u32 {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+    if target.exists() {
+        return 5;
+    }
+    let _ = std::fs::remove_file(dir.join("omnimeter-service.exe.bak"));
+    let _ = std::fs::remove_file(dir.join("omnimeter-service.exe.new"));
     let _ = std::fs::remove_dir(&dir);
     0
 }

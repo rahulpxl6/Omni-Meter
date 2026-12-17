@@ -1,24 +1,39 @@
-//! Service aggregator & shared-table publisher (`Global\OmniMeter.Service.v1`).
+//! Service aggregator & per-session shared-table publisher (`Global\OmniMeter.Service.v4.S<session>`).
 
 use omnimeter_ipc::service_table::{
-    write_image, AdapterCounters, ByteCounters, FlowEntry, ServiceMapping, ServiceTable,
-    ADAPTER_CAPACITY, SERVICE_CAPACITY, SERVICE_MAGIC, SERVICE_MAPPING, SERVICE_VERSION,
+    service_writer_lock_name, session_mapping_name, write_image, AdapterCounters, ByteCounters,
+    FlowEntry, ServiceMapping, ServiceTable, ADAPTER_CAPACITY, SERVICE_CAPACITY, SERVICE_MAGIC,
+    SERVICE_VERSION,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{fence, Ordering};
 use std::time::{Duration, Instant};
-use windows::core::w;
-use windows::Win32::Foundation::{LocalFree, BOOL, ERROR_BUFFER_OVERFLOW, HLOCAL, INVALID_HANDLE_VALUE, NO_ERROR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    LocalFree, BOOL, ERROR_BUFFER_OVERFLOW, HLOCAL, INVALID_HANDLE_VALUE, NO_ERROR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
 };
-use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
-use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    LookupAccountNameW, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SID_NAME_USE,
+};
 use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, PAGE_READWRITE};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+    REG_SZ,
+};
 use windows::Win32::System::RemoteDesktop::{
-    WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+    WTSActive, WTSConnected, WTSDisconnected, WTSDomainName, WTSEnumerateProcessesW,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+    WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTS_SESSION_INFOW,
 };
 
 const KEEP_ENDED: Duration = Duration::from_secs(120);
@@ -56,14 +71,77 @@ struct Proc {
     ended: Option<Instant>,
 }
 
+const PRESENT_RING_CAP: usize = 64;
+const PRESENT_STUTTER_MIN_US: u32 = 25_000;
+
+fn compute_present_p99_us(deltas: &VecDeque<u32>, fallback_us: u32) -> u32 {
+    if deltas.len() < 4 {
+        return fallback_us;
+    }
+    let mut buf = [0u32; PRESENT_RING_CAP];
+    let n = deltas.len().min(PRESENT_RING_CAP);
+    for (dst, &src) in buf[..n].iter_mut().zip(deltas.iter()) {
+        *dst = src;
+    }
+    buf[..n].sort_unstable();
+    let idx = (n * 99).div_ceil(100).saturating_sub(1).min(n - 1);
+    buf[idx]
+}
+
+fn compute_present_median_us(deltas: &VecDeque<u32>) -> u32 {
+    let n = deltas.len().min(PRESENT_RING_CAP);
+    if n == 0 {
+        return 0;
+    }
+    let mut buf = [0u32; PRESENT_RING_CAP];
+    for (dst, &src) in buf[..n].iter_mut().zip(deltas.iter()) {
+        *dst = src;
+    }
+    buf[..n].sort_unstable();
+    buf[n / 2]
+}
+
 #[derive(Default)]
 struct Flow {
     total: ByteCounters,
     internet: ByteCounters,
     present_count: u32,
     present_last_us: u32,
+    present_p99_us: u32,
+    present_stutters: u32,
+    present_deltas: VecDeque<u32>,
     last_present_ts_us: i64,
     last: Option<Instant>,
+}
+
+impl Flow {
+    fn record_present_delta(&mut self, delta: u32) {
+        if delta > 1_000_000 {
+            self.present_deltas.clear();
+            self.present_last_us = 0;
+            self.present_p99_us = 0;
+            return;
+        }
+        if delta == 0 {
+            return;
+        }
+        if self.present_deltas.len() >= 8 {
+            let median = compute_present_median_us(&self.present_deltas);
+            if median > 0 && delta > median.saturating_mul(2).max(PRESENT_STUTTER_MIN_US) {
+                self.present_stutters = self.present_stutters.saturating_add(1);
+            }
+        }
+        self.present_last_us = if self.present_last_us == 0 {
+            delta
+        } else {
+            ((self.present_last_us as u64 * 3 + delta as u64) / 4) as u32
+        };
+        if self.present_deltas.len() >= PRESENT_RING_CAP {
+            self.present_deltas.pop_front();
+        }
+        self.present_deltas.push_back(delta);
+        self.present_p99_us = compute_present_p99_us(&self.present_deltas, self.present_last_us);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,18 +174,24 @@ impl Addr {
 
     fn is_link_scoped(self) -> bool {
         match self {
-            Addr::V4([169, 254, ..] | [224, 0, 0, _] | [239, 255, ..] | [255, 255, 255, 255]) => true,
+            Addr::V4([169, 254, ..] | [224, 0, 0, _] | [239, 255, ..] | [255, 255, 255, 255]) => {
+                true
+            }
             Addr::V4(_) => false,
-            Addr::V6(a) => (a[0] == 0xfe && a[1] & 0xc0 == 0x80) || (a[0] == 0xff && matches!(a[1] & 0x0f, 1 | 2)),
+            Addr::V6(a) => {
+                (a[0] == 0xfe && a[1] & 0xc0 == 0x80)
+                    || (a[0] == 0xff && matches!(a[1] & 0x0f, 1 | 2))
+            }
         }
     }
 
-    /// Private RFC1918, WSL2/Docker virtual switches, mesh/CGNAT (`100.64/10`), and IPv6 ULA (`fc00::/7`).
-    fn is_private_lan(self) -> bool {
+    /// RFC1918 private LAN, WSL2/Docker virtual switches, and IPv6 ULA (`fc00::/7`).
+    /// CGNAT (`100.64.0.0/10`) is NOT unconditionally treated as LAN because cellular/Starlink ISPs use it for WAN.
+    fn is_private_lan(self, treat_cgnat_as_lan: bool) -> bool {
         match self {
             Addr::V4([10, ..]) | Addr::V4([192, 168, ..]) => true,
             Addr::V4([172, b, ..]) => (16..=31).contains(&b),
-            Addr::V4([100, b, ..]) => (64..=127).contains(&b),
+            Addr::V4([100, b, ..]) => treat_cgnat_as_lan && (64..=127).contains(&b),
             Addr::V6(a) => (a[0] & 0xfe) == 0xfc,
             _ => false,
         }
@@ -115,13 +199,137 @@ impl Addr {
 
     fn same_subnet(self, peer: Self, prefix: u8) -> bool {
         match (self, peer) {
+            (Addr::V4(a), Addr::V4(b)) if prefix == 0 => {
+                let _ = (a, b);
+                true
+            }
             (Addr::V4(a), Addr::V4(b)) if (1..=32).contains(&prefix) => {
                 (u32::from_be_bytes(a) ^ u32::from_be_bytes(b)) >> (32 - prefix) == 0
+            }
+            (Addr::V6(a), Addr::V6(b)) if prefix == 0 => {
+                let _ = (a, b);
+                true
             }
             (Addr::V6(a), Addr::V6(b)) if (1..=128).contains(&prefix) => {
                 (u128::from_be_bytes(a) ^ u128::from_be_bytes(b)) >> (128 - prefix) == 0
             }
             _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CidrRule {
+    addr: Addr,
+    prefix: u8,
+}
+
+impl CidrRule {
+    fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        let (ip_str, prefix) = match trimmed.split_once('/') {
+            Some((ip, p)) => (ip.trim(), Some(p.trim().parse::<u8>().ok()?)),
+            None => (trimmed, None),
+        };
+        let parsed: std::net::IpAddr = ip_str.parse().ok()?;
+        match parsed {
+            std::net::IpAddr::V4(v4) => {
+                let p = prefix.unwrap_or(32);
+                (p <= 32).then_some(Self {
+                    addr: Addr::V4(v4.octets()),
+                    prefix: p,
+                })
+            }
+            std::net::IpAddr::V6(v6) => {
+                let p = prefix.unwrap_or(128);
+                (p <= 128).then_some(Self {
+                    addr: Addr::V6(v6.octets()),
+                    prefix: p,
+                })
+            }
+        }
+    }
+
+    fn matches(self, peer: Addr) -> bool {
+        self.addr.same_subnet(peer, self.prefix)
+    }
+}
+
+#[derive(Default)]
+struct LanPolicy {
+    treat_cgnat_as_lan: bool,
+    extra_cidrs: Vec<CidrRule>,
+    refreshed: Option<Instant>,
+}
+
+impl LanPolicy {
+    fn refresh_if_due(&mut self) {
+        if self
+            .refreshed
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+        {
+            return;
+        }
+        self.refreshed = Some(Instant::now());
+        self.treat_cgnat_as_lan = false;
+        self.extra_cidrs.clear();
+        unsafe {
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                w!("SOFTWARE\\OmniMeter\\Telemetry"),
+                0,
+                KEY_READ,
+                &mut key,
+            )
+            .is_err()
+            {
+                return;
+            }
+            let mut kind = 0u32;
+            let mut val = 0u32;
+            let mut sz = 4u32;
+            if RegQueryValueExW(
+                key,
+                w!("TreatCgnatAsLan"),
+                None,
+                Some(&mut kind as *mut u32 as *mut _),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut sz),
+            )
+            .is_ok()
+                && kind == REG_DWORD.0
+            {
+                self.treat_cgnat_as_lan = val != 0;
+            }
+            let mut kind = 0u32;
+            let mut buf = [0u16; 1024];
+            let mut sz = (buf.len() * 2) as u32;
+            if RegQueryValueExW(
+                key,
+                w!("LanCidrs"),
+                None,
+                Some(&mut kind as *mut u32 as *mut _),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut sz),
+            )
+            .is_ok()
+                && kind == REG_SZ.0
+            {
+                let u16_len = (sz as usize / 2).min(buf.len());
+                let raw = String::from_utf16_lossy(
+                    &buf[..buf[..u16_len]
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(u16_len)],
+                );
+                for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+                    if let Some(rule) = CidrRule::parse(part) {
+                        self.extra_cidrs.push(rule);
+                    }
+                }
+            }
+            let _ = RegCloseKey(key);
         }
     }
 }
@@ -133,21 +341,42 @@ struct Adapters {
 }
 
 impl Adapters {
-    fn classify(&mut self, first: Addr, second: Option<Addr>) -> (u64, bool) {
+    fn classify(
+        &mut self,
+        first: Addr,
+        second: Option<Addr>,
+        received: bool,
+        policy: &LanPolicy,
+    ) -> (u64, bool) {
         let find = |map: &HashMap<Addr, u64>| {
-            map.get(&first)
-                .map(|&luid| (luid, second))
-                .or_else(|| second.and_then(|addr| map.get(&addr)).map(|&luid| (luid, Some(first))))
+            if received {
+                second
+                    .and_then(|addr| map.get(&addr).map(|&luid| (luid, Some(first))))
+                    .or_else(|| map.get(&first).map(|&luid| (luid, second)))
+            } else {
+                map.get(&first).map(|&luid| (luid, second)).or_else(|| {
+                    second
+                        .and_then(|addr| map.get(&addr))
+                        .map(|&luid| (luid, Some(first)))
+                })
+            }
         };
         let mut endpoints = find(&self.by_addr);
-        if endpoints.is_none() && self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+        if endpoints.is_none()
+            && self
+                .refreshed
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+        {
             self.refresh();
             endpoints = find(&self.by_addr);
         }
-        let (luid, peer) = endpoints.unwrap_or((0, second));
+        // On inbound Recv where local adapter lookup misses, `first` (`saddr`) is the remote sender.
+        let fallback_peer = if received { Some(first) } else { second };
+        let (luid, peer) = endpoints.unwrap_or((0, fallback_peer));
         let lan = peer.is_some_and(|peer| {
             peer.is_link_scoped()
-                || peer.is_private_lan()
+                || peer.is_private_lan(policy.treat_cgnat_as_lan)
+                || policy.extra_cidrs.iter().any(|r| r.matches(peer))
                 || self.by_addr.contains_key(&peer)
                 || self
                     .subnets
@@ -226,11 +455,14 @@ pub struct Counters {
     flows: HashMap<(u32, u64, u64), Flow>,
     adapter_internet: HashMap<u64, ByteCounters>,
     adapters: Adapters,
+    lan_policy: LanPolicy,
     names_checked: Option<Instant>,
 }
 
 impl Counters {
     pub fn new() -> Self {
+        let mut policy = LanPolicy::default();
+        policy.refresh_if_due();
         let mut c = Self {
             procs: HashMap::new(),
             flows: HashMap::new(),
@@ -240,6 +472,7 @@ impl Counters {
                 subnets: HashMap::new(),
                 refreshed: None,
             },
+            lan_policy: policy,
             names_checked: None,
         };
         c.adapters.refresh();
@@ -248,8 +481,21 @@ impl Counters {
 
     pub fn apply(&mut self, ev: RawEvent) {
         match ev {
-            RawEvent::ProcSeen { pid, created, session, image } => {
-                self.procs.insert(pid, Proc { created, session, image, ended: None });
+            RawEvent::ProcSeen {
+                pid,
+                created,
+                session,
+                image,
+            } => {
+                self.procs.insert(
+                    pid,
+                    Proc {
+                        created,
+                        session,
+                        image,
+                        ended: None,
+                    },
+                );
                 if created != 0 {
                     let orphan_keys: Vec<_> = self
                         .flows
@@ -264,11 +510,26 @@ impl Counters {
                             target.total.tx += orphan.total.tx;
                             target.internet.rx += orphan.internet.rx;
                             target.internet.tx += orphan.internet.tx;
-                            target.present_count = target.present_count.saturating_add(orphan.present_count);
+                            target.present_count =
+                                target.present_count.saturating_add(orphan.present_count);
+                            target.present_stutters = target
+                                .present_stutters
+                                .saturating_add(orphan.present_stutters);
+                            for d in orphan.present_deltas {
+                                if target.present_deltas.len() >= PRESENT_RING_CAP {
+                                    target.present_deltas.pop_front();
+                                }
+                                target.present_deltas.push_back(d);
+                            }
                             if orphan.present_last_us > 0 {
                                 target.present_last_us = orphan.present_last_us;
                             }
-                            target.last_present_ts_us = target.last_present_ts_us.max(orphan.last_present_ts_us);
+                            target.present_p99_us = compute_present_p99_us(
+                                &target.present_deltas,
+                                target.present_last_us.max(orphan.present_p99_us),
+                            );
+                            target.last_present_ts_us =
+                                target.last_present_ts_us.max(orphan.last_present_ts_us);
                             target.last = match (target.last, orphan.last) {
                                 (Some(a), Some(b)) => Some(a.max(b)),
                                 (a, b) => a.or(b),
@@ -293,18 +554,20 @@ impl Counters {
                 f.present_count = f.present_count.saturating_add(1);
                 if f.last_present_ts_us > 0 && timestamp_us > f.last_present_ts_us {
                     let delta = (timestamp_us - f.last_present_ts_us).min(2_000_000) as u32;
-                    if delta > 0 {
-                        f.present_last_us = if f.present_last_us == 0 {
-                            delta
-                        } else {
-                            ((f.present_last_us as u64 * 3 + delta as u64) / 4) as u32
-                        };
-                    }
+                    f.record_present_delta(delta);
                 }
                 f.last_present_ts_us = timestamp_us;
                 f.last = Some(Instant::now());
             }
-            RawEvent::Net { pid, bytes, received, local_len, local, remote_len, remote } => {
+            RawEvent::Net {
+                pid,
+                bytes,
+                received,
+                local_len,
+                local,
+                remote_len,
+                remote,
+            } => {
                 let (Some(l), r) = (
                     Addr::from_bytes(&local[..local_len as usize]),
                     Addr::from_bytes(&remote[..remote_len as usize]),
@@ -314,7 +577,7 @@ impl Counters {
                 if l.is_loopback() || r.is_some_and(|x| x.is_loopback()) {
                     return;
                 }
-                let (luid, is_lan) = self.adapters.classify(l, r);
+                let (luid, is_lan) = self.adapters.classify(l, r, received, &self.lan_policy);
                 if !self.procs.contains_key(&pid) {
                     self.learn_names(pid);
                 }
@@ -323,7 +586,10 @@ impl Counters {
                 f.total.record(bytes, received);
                 if !is_lan {
                     f.internet.record(bytes, received);
-                    self.adapter_internet.entry(luid).or_default().record(bytes, received);
+                    self.adapter_internet
+                        .entry(luid)
+                        .or_default()
+                        .record(bytes, received);
                 }
                 f.last = Some(Instant::now());
             }
@@ -332,14 +598,19 @@ impl Counters {
 
     fn learn_names(&mut self, pid: u32) {
         let _ = pid;
-        if self.names_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        if self
+            .names_checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
             return;
         }
         self.names_checked = Some(Instant::now());
         unsafe {
             let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
             let mut count = 0u32;
-            if WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count).is_ok() {
+            if WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count)
+                .is_ok()
+            {
                 if !info.is_null() && count > 0 {
                     for p in std::slice::from_raw_parts(info, count as usize) {
                         self.procs.entry(p.ProcessId).or_insert_with(|| Proc {
@@ -360,31 +631,48 @@ impl Counters {
     pub fn publish(&mut self, out: &mut Publisher, health: &crate::etw::Shared) {
         let procs = &self.procs;
         let current = |pid: &u32, created: &u64| {
-            procs.get(pid)
-                .is_some_and(|p| p.created == *created && p.ended.is_none_or(|t| t.elapsed() < KEEP_ENDED))
+            procs.get(pid).is_some_and(|p| {
+                p.created == *created && p.ended.is_none_or(|t| t.elapsed() < KEEP_ENDED)
+            })
         };
         self.flows.retain(|(pid, created, _), f| {
             current(pid, created) || f.last.is_some_and(|t| t.elapsed() < KEEP_ENDED)
         });
-        self.procs.retain(|_, p| p.ended.is_none_or(|t| t.elapsed() < KEEP_ENDED));
-        if self.adapters.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+        self.procs
+            .retain(|_, p| p.ended.is_none_or(|t| t.elapsed() < KEEP_ENDED));
+        if self
+            .adapters
+            .refreshed
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+        {
             self.adapters.refresh();
         }
+        self.lan_policy.refresh_if_due();
 
-        let mut flows: Vec<(&(u32, u64, u64), &Flow)> = self.flows.iter().collect();
-        if flows.len() > SERVICE_CAPACITY {
-            flows.sort_by_key(|entry| std::cmp::Reverse(entry.1.last));
-            flows.truncate(SERVICE_CAPACITY);
+        // Prune adapter buckets that are no longer active and have zero recorded internet traffic.
+        let active_luids: HashSet<u64> = self.adapters.by_addr.values().copied().collect();
+        self.adapter_internet.retain(|luid, c| {
+            active_luids.contains(luid) || (c.rx == 0 && c.tx == 0 && *luid == 0)
+        });
+
+        let mut adapter_list: Vec<(u64, ByteCounters)> = self
+            .adapter_internet
+            .iter()
+            .map(|(&l, &c)| (l, c))
+            .collect();
+        let total_adapters = adapter_list.len();
+        if adapter_list.len() > ADAPTER_CAPACITY {
+            adapter_list.sort_by_key(|&(_, c)| std::cmp::Reverse(c.rx.saturating_add(c.tx)));
+            adapter_list.truncate(ADAPTER_CAPACITY);
         }
+        let truncated_adapters = total_adapters.saturating_sub(adapter_list.len()) as u32;
 
-        let Some(_guard) = out.lock.acquire() else { return; };
-        let table = unsafe { &mut *out.mapping.ptr::<ServiceTable>() };
-        table.header.seq.fetch_add(1, Ordering::AcqRel);
-        fence(Ordering::Release);
-        for (i, ((pid, created, luid), f)) in flows.iter().enumerate() {
+        // Materialize enriched FlowEntry rows once, then publish strictly session-filtered views.
+        let mut all_entries: Vec<(u32, Option<Instant>, FlowEntry)> =
+            Vec::with_capacity(self.flows.len());
+        for ((pid, created, luid), f) in &self.flows {
             let proc_ = self.procs.get(pid).filter(|p| p.created == *created);
-            let e = &mut table.flows[i];
-            *e = FlowEntry {
+            let mut e = FlowEntry {
                 pid: *pid,
                 created: *created,
                 luid: *luid,
@@ -392,6 +680,8 @@ impl Counters {
                 internet: f.internet,
                 present_count: f.present_count,
                 present_last_us: f.present_last_us,
+                present_p99_us: f.present_p99_us,
+                present_stutters: f.present_stutters,
                 ..Default::default()
             };
             match proc_ {
@@ -405,73 +695,292 @@ impl Counters {
                 }
                 None => {}
             }
+            all_entries.push((e.session, f.last, e));
         }
-        let mut adapter_list: Vec<(u64, ByteCounters)> =
-            self.adapter_internet.iter().map(|(&l, &c)| (l, c)).collect();
-        if adapter_list.len() > ADAPTER_CAPACITY {
-            adapter_list.sort_by_key(|&(_, c)| std::cmp::Reverse(c.rx.saturating_add(c.tx)));
-            adapter_list.truncate(ADAPTER_CAPACITY);
+
+        let Some(_guard) = out.lock.acquire() else {
+            return;
+        };
+        Publisher::sync_sessions_fields(
+            &mut out.mappings,
+            &mut out.sessions_checked,
+            out.generation,
+        );
+        out.generation = out.generation.saturating_add(1).max(1);
+        let generation = out.generation;
+        let updated_ms = chrono::Utc::now().timestamp_millis();
+        let monotonic_ms = omnimeter_ipc::monotonic_ms();
+        let error = u32::from(!health.active.load(Ordering::Acquire));
+        let err_str = health.error();
+        let events_lost = health.latest_lost.load(Ordering::Relaxed);
+        let counted = health.counted.load(Ordering::Relaxed);
+
+        for (&session_id, smap) in &out.mappings {
+            let mut session_flows: Vec<(Option<Instant>, FlowEntry)> = all_entries
+                .iter()
+                .filter(|(s, _, e)| *s == session_id || e.pid == 0 || e.pid == 4)
+                .map(|&(_, last, e)| (last, e))
+                .collect();
+            let total_session_flows = session_flows.len();
+            if session_flows.len() > SERVICE_CAPACITY {
+                session_flows.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+                session_flows.truncate(SERVICE_CAPACITY);
+            }
+            let truncated_flows = total_session_flows.saturating_sub(session_flows.len()) as u32;
+
+            let table = unsafe { &mut *smap.mapping.ptr::<ServiceTable>() };
+            table.header.seq.fetch_add(1, Ordering::AcqRel);
+            fence(Ordering::Release);
+            for (dst, (_, src)) in table.flows[..session_flows.len()]
+                .iter_mut()
+                .zip(session_flows.iter())
+            {
+                *dst = *src;
+            }
+            let ac = adapter_list.len();
+            for (slot, &(luid, internet)) in table.adapters[..ac].iter_mut().zip(&adapter_list) {
+                *slot = AdapterCounters { luid, internet };
+            }
+            table.header.magic = SERVICE_MAGIC;
+            table.header.version = SERVICE_VERSION;
+            table.header.generation = generation;
+            table.header.error = error;
+            omnimeter_ipc::set_wide(&mut table.header.error_text, &err_str);
+            table.header.events_lost = events_lost;
+            table.header.counted = counted;
+            table.header.flow_count = session_flows.len() as u32;
+            table.header.adapter_count = ac as u32;
+            table.header.truncated_flows = truncated_flows;
+            table.header.truncated_adapters = truncated_adapters;
+            table.header.updated_ms = updated_ms;
+            table.header.monotonic_ms = monotonic_ms;
+            fence(Ordering::Release);
+            table.header.seq.fetch_add(1, Ordering::AcqRel);
         }
-        let ac = adapter_list.len();
-        for (slot, (luid, internet)) in table.adapters[..ac].iter_mut().zip(adapter_list) {
-            *slot = AdapterCounters { luid, internet };
-        }
-        table.header.error = u32::from(!health.active.load(Ordering::Acquire));
-        omnimeter_ipc::set_wide(&mut table.header.error_text, &health.error());
-        table.header.events_lost = health.latest_lost.load(Ordering::Relaxed);
-        table.header.counted = health.counted.load(Ordering::Relaxed);
-        table.header.flow_count = flows.len() as u32;
-        table.header.adapter_count = ac as u32;
-        table.header.updated_ms = chrono::Utc::now().timestamp_millis();
-        fence(Ordering::Release);
-        table.header.seq.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-pub struct Publisher {
+struct SessionTableMapping {
+    user_sid: String,
     mapping: ServiceMapping,
+}
+
+pub struct Publisher {
+    mappings: HashMap<u32, SessionTableMapping>,
     lock: omnimeter_ipc::locking::SharedLock,
+    generation: u64,
+    sessions_checked: Option<Instant>,
 }
 
 unsafe impl Send for Publisher {}
 
+fn lookup_sid_string_for_account(account: &str) -> Option<String> {
+    let waccount = HSTRING::from(account);
+    let mut sid_size = 0u32;
+    let mut dom_size = 0u32;
+    let mut use_kind = SID_NAME_USE::default();
+    unsafe {
+        let _ = LookupAccountNameW(
+            PCWSTR::null(),
+            &waccount,
+            windows::Win32::Security::PSID::default(),
+            &mut sid_size,
+            PWSTR::null(),
+            &mut dom_size,
+            &mut use_kind,
+        );
+    }
+    if sid_size == 0 {
+        return None;
+    }
+    let mut sid_buf = vec![0u8; sid_size as usize];
+    let mut dom_buf = vec![0u16; dom_size.max(1) as usize];
+    unsafe {
+        LookupAccountNameW(
+            PCWSTR::null(),
+            &waccount,
+            windows::Win32::Security::PSID(sid_buf.as_mut_ptr().cast()),
+            &mut sid_size,
+            PWSTR(dom_buf.as_mut_ptr()),
+            &mut dom_size,
+            &mut use_kind,
+        )
+        .ok()?;
+    }
+    let mut wide = PWSTR::null();
+    unsafe {
+        ConvertSidToStringSidW(
+            windows::Win32::Security::PSID(sid_buf.as_mut_ptr().cast()),
+            &mut wide,
+        )
+        .ok()?;
+    }
+    if wide.0.is_null() {
+        return None;
+    }
+    let sid = unsafe { wide.to_string().ok() };
+    unsafe {
+        let _ = LocalFree(HLOCAL(wide.0.cast()));
+    }
+    sid
+}
+
+fn wts_query_string(
+    session_id: u32,
+    info_class: windows::Win32::System::RemoteDesktop::WTS_INFO_CLASS,
+) -> Option<String> {
+    let mut ptr: PWSTR = PWSTR::null();
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            info_class,
+            &mut ptr,
+            &mut bytes,
+        )
+    }
+    .is_ok();
+    if !ok || ptr.0.is_null() {
+        return None;
+    }
+    let s = unsafe { ptr.to_string().ok() };
+    unsafe {
+        WTSFreeMemory(ptr.0.cast());
+    }
+    s
+}
+
+fn active_user_sessions() -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    let mut ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count = 0u32;
+    if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut ptr, &mut count) }
+        .is_err()
+        || ptr.is_null()
+    {
+        return out;
+    }
+    let sessions = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+    for s in sessions {
+        let state: WTS_CONNECTSTATE_CLASS = s.State;
+        if state != WTSActive && state != WTSConnected && state != WTSDisconnected {
+            continue;
+        }
+        let user = wts_query_string(s.SessionId, WTSUserName).unwrap_or_default();
+        if user.trim().is_empty() {
+            continue;
+        }
+        let domain = wts_query_string(s.SessionId, WTSDomainName).unwrap_or_default();
+        let qualified = if domain.trim().is_empty() {
+            user
+        } else {
+            format!("{domain}\\{user}")
+        };
+        if let Some(sid) = lookup_sid_string_for_account(&qualified) {
+            out.insert(s.SessionId, sid);
+        }
+    }
+    unsafe {
+        WTSFreeMemory(ptr.cast());
+    }
+    out
+}
+
+fn create_session_mapping(
+    session_id: u32,
+    user_sid: &str,
+    generation: u64,
+) -> Result<ServiceMapping, String> {
+    let sddl = HSTRING::from(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GR;;;{user_sid})"
+    ));
+    let mapping_name = session_mapping_name(session_id);
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("SDDL failed: {e}"))?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: BOOL(0),
+        };
+        let size = std::mem::size_of::<ServiceTable>();
+        let handle = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            Some(&sa),
+            PAGE_READWRITE,
+            0,
+            size as u32,
+            &mapping_name,
+        );
+        let _ = LocalFree(HLOCAL(sd.0));
+        let handle = handle.map_err(|e| format!("shared table failed: {e}"))?;
+        let mapping = ServiceMapping::map(handle, FILE_MAP_ALL_ACCESS, size)
+            .ok_or_else(|| "mapping view failed".to_owned())?;
+        let t = &mut *mapping.ptr::<ServiceTable>();
+        let h = &mut t.header;
+        let writing = h.seq.fetch_or(1, Ordering::AcqRel) | 1;
+        fence(Ordering::Release);
+        h.magic = SERVICE_MAGIC;
+        h.version = SERVICE_VERSION;
+        h.generation = generation.max(1);
+        h.flow_count = 0;
+        h.adapter_count = 0;
+        h.truncated_flows = 0;
+        h.truncated_adapters = 0;
+        h.updated_ms = 0;
+        h.monotonic_ms = 0;
+        h.events_lost = 0;
+        h.error = 0;
+        h.counted = 0;
+        h.error_text[0] = 0;
+        h.seq.store(writing.wrapping_add(1), Ordering::Release);
+        Ok(mapping)
+    }
+}
+
 impl Publisher {
     pub fn create() -> Result<Self, String> {
-        let lock = omnimeter_ipc::locking::SharedLock::new("Global\\OmniMeter.Service.v2.lock").ok_or("Could not open telemetry lock")?;
-        let guard = lock.acquire().ok_or("Telemetry lock timed out")?;
-        let sddl = w!("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GR;;;AU)");
-        unsafe {
-            let mut sd = PSECURITY_DESCRIPTOR::default();
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
-                .map_err(|e| format!("SDDL failed: {e}"))?;
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: BOOL(0),
-            };
-            let size = std::mem::size_of::<ServiceTable>();
-            let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa), PAGE_READWRITE, 0, size as u32, SERVICE_MAPPING);
-            let _ = LocalFree(HLOCAL(sd.0));
-            let handle = handle.map_err(|e| format!("shared table failed: {e}"))?;
-            let mapping = ServiceMapping::map(handle, FILE_MAP_ALL_ACCESS, size)
-                .ok_or_else(|| "mapping view failed".to_owned())?;
-            let t = &mut *mapping.ptr::<ServiceTable>();
-            let h = &mut t.header;
-            let writing = h.seq.fetch_or(1, Ordering::AcqRel) | 1;
-            fence(Ordering::Release);
-            h.version = SERVICE_VERSION;
-            h.generation = chrono::Utc::now().timestamp_millis() as u64;
-            h.flow_count = 0;
-            h.adapter_count = 0;
-            h.updated_ms = 0;
-            h.events_lost = 0;
-            h.error = 0;
-            h.counted = 0;
-            h.error_text[0] = 0;
-            h.magic = SERVICE_MAGIC;
-            h.seq.store(writing.wrapping_add(1), Ordering::Release);
-            drop(guard);
-            Ok(Self { mapping, lock })
+        let lock = omnimeter_ipc::locking::SharedLock::new_writer_only(&service_writer_lock_name())
+            .ok_or("Could not open writer telemetry lock")?;
+        let mut mappings = HashMap::new();
+        let mut sessions_checked = None;
+        let generation = 1u64;
+        {
+            let _guard = lock.acquire().ok_or("Telemetry lock timed out")?;
+            Self::sync_sessions_fields(&mut mappings, &mut sessions_checked, generation);
+        }
+        Ok(Self {
+            mappings,
+            lock,
+            generation,
+            sessions_checked,
+        })
+    }
+
+    fn sync_sessions_fields(
+        mappings: &mut HashMap<u32, SessionTableMapping>,
+        sessions_checked: &mut Option<Instant>,
+        generation: u64,
+    ) {
+        if sessions_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        *sessions_checked = Some(Instant::now());
+        let active = active_user_sessions();
+        mappings.retain(|sid, entry| active.get(sid).is_some_and(|u| u == &entry.user_sid));
+        for (session_id, user_sid) in active {
+            if let std::collections::hash_map::Entry::Vacant(e) = mappings.entry(session_id) {
+                if let Ok(mapping) = create_session_mapping(session_id, &user_sid, generation) {
+                    e.insert(SessionTableMapping { user_sid, mapping });
+                }
+            }
         }
     }
 }
@@ -481,7 +990,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_private_wsl_cgnat_and_ula_as_lan() {
+    fn classifies_private_wsl_ula_and_optional_cgnat() {
         let mut adapters = Adapters {
             by_addr: HashMap::new(),
             subnets: HashMap::new(),
@@ -491,11 +1000,140 @@ mod tests {
         adapters.by_addr.insert(local, 7);
         adapters.subnets.insert(7, vec![(local, 24)]);
 
-        assert!(adapters.classify(local, Some(Addr::V4([192, 168, 2, 10]))).1);
-        assert!(adapters.classify(local, Some(Addr::V4([172, 24, 0, 1]))).1);
-        assert!(adapters.classify(local, Some(Addr::V4([100, 100, 1, 5]))).1);
-        assert!(adapters.classify(local, Some(Addr::V6([0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))).1);
-        assert!(!adapters.classify(local, Some(Addr::V4([1, 1, 1, 1]))).1);
-        assert!(!adapters.classify(local, Some(Addr::V6([0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]))).1);
+        let default_policy = LanPolicy::default();
+        assert!(
+            adapters
+                .classify(
+                    local,
+                    Some(Addr::V4([192, 168, 2, 10])),
+                    false,
+                    &default_policy
+                )
+                .1
+        );
+        assert!(
+            adapters
+                .classify(
+                    local,
+                    Some(Addr::V4([172, 24, 0, 1])),
+                    false,
+                    &default_policy
+                )
+                .1
+        );
+        // CGNAT 100.64.0.0/10 is WAN by default (ISP/Starlink/LTE), LAN when explicitly opted in.
+        assert!(
+            !adapters
+                .classify(
+                    local,
+                    Some(Addr::V4([100, 100, 1, 5])),
+                    false,
+                    &default_policy
+                )
+                .1
+        );
+        let cgnat_policy = LanPolicy {
+            treat_cgnat_as_lan: true,
+            ..Default::default()
+        };
+        assert!(
+            adapters
+                .classify(
+                    local,
+                    Some(Addr::V4([100, 100, 1, 5])),
+                    false,
+                    &cgnat_policy
+                )
+                .1
+        );
+        assert!(
+            adapters
+                .classify(
+                    local,
+                    Some(Addr::V6([
+                        0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+                    ])),
+                    false,
+                    &default_policy
+                )
+                .1
+        );
+        assert!(
+            !adapters
+                .classify(local, Some(Addr::V4([1, 1, 1, 1])), false, &default_policy)
+                .1
+        );
+        assert!(
+            !adapters
+                .classify(
+                    local,
+                    Some(Addr::V6([
+                        0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11
+                    ])),
+                    false,
+                    &default_policy
+                )
+                .1
+        );
+    }
+
+    #[test]
+    fn recv_unknown_adapter_uses_source_address_as_peer() {
+        let mut adapters = Adapters {
+            by_addr: HashMap::new(),
+            subnets: HashMap::new(),
+            refreshed: Some(Instant::now()),
+        };
+        let policy = LanPolicy::default();
+        // Simulated inbound packet where adapter list doesn't contain local addr yet:
+        // `first` = public source (WAN 1.1.1.1), `second` = local LAN dest (192.168.1.50).
+        let (_luid, is_lan) = adapters.classify(
+            Addr::V4([1, 1, 1, 1]),
+            Some(Addr::V4([192, 168, 1, 50])),
+            true,
+            &policy,
+        );
+        assert!(!is_lan);
+
+        // Custom CIDR rule matches even without CGNAT flag.
+        let mut custom = LanPolicy::default();
+        custom
+            .extra_cidrs
+            .push(CidrRule::parse("100.64.0.0/10").unwrap());
+        let (_luid2, is_custom_lan) = adapters.classify(
+            Addr::V4([100, 100, 1, 5]),
+            Some(Addr::V4([192, 168, 1, 50])),
+            true,
+            &custom,
+        );
+        assert!(is_custom_lan);
+    }
+
+    #[test]
+    fn present_events_compute_p99_and_stutters() {
+        let mut agg = Counters::new();
+        agg.apply(RawEvent::ProcSeen {
+            pid: 9001,
+            created: 123,
+            session: 1,
+            image: "game.exe".into(),
+        });
+        let mut ts = 1_000_000i64;
+        // 30 steady 16.0 ms frames (~62.5 FPS) followed by one 42.0 ms stutter spike.
+        for _ in 0..31 {
+            agg.apply(RawEvent::Present {
+                pid: 9001,
+                timestamp_us: ts,
+            });
+            ts += 16_000;
+        }
+        agg.apply(RawEvent::Present {
+            pid: 9001,
+            timestamp_us: ts - 16_000 + 42_000,
+        });
+        let f = agg.flows.get(&(9001, 123, 0)).unwrap();
+        assert_eq!(f.present_count, 32);
+        assert_eq!(f.present_stutters, 1);
+        assert_eq!(f.present_p99_us, 42_000);
     }
 }

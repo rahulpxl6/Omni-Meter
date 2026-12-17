@@ -92,10 +92,12 @@ pub(crate) struct AppGroupSummary {
     pub name: String,
     pub count: usize,
     pub total_ram: u64,
+    pub hard_faults_per_sec: f32,
     pub cpu_pct: f32,
     pub down_bps: f32,
     pub up_bps: f32,
     pub disk_bps: f32,
+    pub est_battery_mw: f32,
     pub path: String,
 }
 
@@ -111,10 +113,12 @@ pub(crate) fn build_app_groups(procs: &[ProcessEntry]) -> Vec<AppGroupSummary> {
             .and_modify(|g| {
                 g.count += 1;
                 g.total_ram = g.total_ram.saturating_add(p.ram_bytes);
+                g.hard_faults_per_sec += p.hard_faults_per_sec.max(0.0);
                 g.cpu_pct += p.cpu_pct.max(0.0);
                 g.down_bps += p.down_bps;
                 g.up_bps += p.up_bps;
                 g.disk_bps += disk_bps;
+                g.est_battery_mw += p.est_battery_mw.max(0.0);
                 if g.path.is_empty() && !p.path.is_empty() {
                     g.path = p.path.clone();
                 }
@@ -123,10 +127,12 @@ pub(crate) fn build_app_groups(procs: &[ProcessEntry]) -> Vec<AppGroupSummary> {
                 name: p.name.clone(),
                 count: 1,
                 total_ram: p.ram_bytes,
+                hard_faults_per_sec: p.hard_faults_per_sec.max(0.0),
                 cpu_pct: p.cpu_pct.max(0.0),
                 down_bps: p.down_bps,
                 up_bps: p.up_bps,
                 disk_bps,
+                est_battery_mw: p.est_battery_mw.max(0.0),
                 path: p.path.clone(),
             });
     }
@@ -149,7 +155,7 @@ pub(crate) fn next_theme_preset(cur: ThemePreset) -> ThemePreset {
         .unwrap_or(ThemePreset::ObsidianDither)
 }
 
-pub(crate) fn command_feedback(result: Result<control::ControlReply,String>) -> PaletteAction {
+pub(crate) fn command_feedback(result: Result<control::ControlReply, String>) -> PaletteAction {
     match result {
         Ok(reply) if reply.ok => PaletteAction::Message(reply.message),
         Ok(reply) => PaletteAction::Error(reply.message),
@@ -164,22 +170,30 @@ pub(crate) fn execute_quick_action(act: &PaletteAction) -> Option<PaletteAction>
                 let r = control::send_command(&ControlCommand::TrimStandbyRam);
                 Some(command_feedback(r))
             }
-            "toggle_osd" => {
-                Some(command_feedback(control::send_command(&ControlCommand::ToggleOsd)))
-            }
-            "refresh_net" => {
-                Some(command_feedback(control::send_command(&ControlCommand::ForceAdapterRefresh)))
-            }
+            "toggle_osd" => Some(command_feedback(control::send_command(
+                &ControlCommand::ToggleOsd,
+            ))),
+            "refresh_net" => Some(command_feedback(control::send_command(
+                &ControlCommand::ForceAdapterRefresh,
+            ))),
             "start_focus" => {
-                let mins = omnimeter_core::config::load().wellbeing.focus_minutes.clamp(1, 240);
-                Some(command_feedback(control::send_command(&ControlCommand::StartFocus { minutes: mins })))
+                let mins = omnimeter_core::config::load()
+                    .wellbeing
+                    .focus_minutes
+                    .clamp(1, 240);
+                Some(command_feedback(control::send_command(
+                    &ControlCommand::StartFocus { minutes: mins },
+                )))
             }
-            "stop_focus" => {
-                Some(command_feedback(control::send_command(&ControlCommand::StopFocus)))
-            }
-            "toggle_tracking" => {
-                Some(command_feedback(control::send_command(&ControlCommand::ToggleScreenTracking)))
-            }
+            "stop_focus" => Some(command_feedback(control::send_command(
+                &ControlCommand::StopFocus,
+            ))),
+            "toggle_tracking" => Some(command_feedback(control::send_command(
+                &ControlCommand::ToggleScreenTracking,
+            ))),
+            "toggle_privacy_pause" => Some(command_feedback(control::send_command(
+                &ControlCommand::TogglePrivacyPause,
+            ))),
             "toggle_site_ctx" => {
                 let orig = omnimeter_core::config::load();
                 let mut edited = orig.clone();
@@ -191,7 +205,9 @@ pub(crate) fn execute_quick_action(act: &PaletteAction) -> Option<PaletteAction>
                 };
                 match omnimeter_core::config::save_changes(&orig, &edited) {
                     Ok(_) => {
-                        let _ = control::send_command(&ControlCommand::ReloadConfig { history_changed: false });
+                        let _ = control::send_command(&ControlCommand::ReloadConfig {
+                            history_changed: false,
+                        });
                         Some(PaletteAction::Message(msg.into()))
                     }
                     Err(e) => Some(PaletteAction::Error(format!("Could not save setting: {e}"))),
@@ -201,7 +217,9 @@ pub(crate) fn execute_quick_action(act: &PaletteAction) -> Option<PaletteAction>
                 let _ = std::process::Command::new("explorer.exe")
                     .arg(omnimeter_core::config::data_dir())
                     .spawn();
-                Some(PaletteAction::Message("Opened OmniMeter data folder".into()))
+                Some(PaletteAction::Message(
+                    "Opened OmniMeter data folder".into(),
+                ))
             }
             _ => None,
         },
@@ -313,32 +331,47 @@ fn app_command_row(
     let image = data.icon_cache.borrow_mut().icon_for(path, name);
     let title_s: SharedString = title.into();
     let sub_s: SharedString = subtitle.into();
-    CommandItem::new().label(title_s.clone()).child(move |_, cx| {
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .justify_between()
-            .items_center()
-            .gap_2()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .gap_2()
-                    .items_center()
-                    .child(crate::brand::app_icon_image(image.clone(), 18.0, cx))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(title_s.clone()))
-                            .when(!sub_s.is_empty(), |col| {
-                                col.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(sub_s.clone()))
-                            }),
-                    ),
-            )
-            .when_some(badge.clone(), |row, tag| row.child(palette_badge(tag, cx)))
-    })
+    CommandItem::new()
+        .label(title_s.clone())
+        .child(move |_, cx| {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_2()
+                        .items_center()
+                        .child(crate::brand::app_icon_image(image.clone(), 18.0, cx))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(title_s.clone()),
+                                )
+                                .when(!sub_s.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(sub_s.clone()),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(badge.clone(), |row, tag| row.child(palette_badge(tag, cx)))
+        })
 }
 
 fn matches_all_tokens(fields: &[&str], query: &str) -> bool {
@@ -369,7 +402,14 @@ pub(crate) fn build_palette_entries(
     let mut actions: Vec<Vec<PaletteAction>> = Vec::new();
 
     // Helper: Primary Page Navigation items with shortcut badges
-    type NavSpec<'a> = (StudioPage, IconName, &'a str, &'a str, &'a str, &'a [&'a str]);
+    type NavSpec<'a> = (
+        StudioPage,
+        IconName,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+    );
     let nav_specs: [NavSpec<'_>; 9] = [
         (
             StudioPage::Overview,
@@ -377,7 +417,15 @@ pub(crate) fn build_palette_entries(
             "Live Monitor",
             "Throughput graphs, gauges & core execution",
             "Ctrl+1",
-            &["overview", "live", "monitor", "dashboard", "cpu", "ram", "gpu"],
+            &[
+                "overview",
+                "live",
+                "monitor",
+                "dashboard",
+                "cpu",
+                "ram",
+                "gpu",
+            ],
         ),
         (
             StudioPage::Activity,
@@ -393,7 +441,9 @@ pub(crate) fn build_palette_entries(
             "System & Health",
             "Component temps, platform power, efficiency & specs",
             "Ctrl+3",
-            &["hardware", "battery", "power", "health", "temp", "thermal", "specs", "device"],
+            &[
+                "hardware", "battery", "power", "health", "temp", "thermal", "specs", "device",
+            ],
         ),
         (
             StudioPage::History,
@@ -409,7 +459,15 @@ pub(crate) fn build_palette_entries(
             "Screen Time",
             "App screen time, sites, focus timer & limits",
             "Ctrl+8",
-            &["screen time", "wellbeing", "focus", "pomodoro", "limits", "websites", "sites"],
+            &[
+                "screen time",
+                "wellbeing",
+                "focus",
+                "pomodoro",
+                "limits",
+                "websites",
+                "sites",
+            ],
         ),
         (
             StudioPage::Diagnostics,
@@ -417,7 +475,16 @@ pub(crate) fn build_palette_entries(
             "Network & Ping",
             "ICMP latency, Wi-Fi PHY, adapters & TCP sockets",
             "Ctrl+5",
-            &["diagnostics", "ping", "network", "wifi", "sockets", "ports", "dns", "gateway"],
+            &[
+                "diagnostics",
+                "ping",
+                "network",
+                "wifi",
+                "sockets",
+                "ports",
+                "dns",
+                "gateway",
+            ],
         ),
         (
             StudioPage::Designer,
@@ -433,7 +500,15 @@ pub(crate) fn build_palette_entries(
             "Preferences",
             "Alerts, data limits, telemetry service & startup",
             "Ctrl+7",
-            &["settings", "preferences", "alerts", "quotas", "limits", "service", "config"],
+            &[
+                "settings",
+                "preferences",
+                "alerts",
+                "quotas",
+                "limits",
+                "service",
+                "config",
+            ],
         ),
         (
             StudioPage::Guide,
@@ -441,24 +516,173 @@ pub(crate) fn build_palette_entries(
             "Visual Guide & Docs",
             "Quick start checklist, feature atlas, workflows & shortcuts",
             "F1",
-            &["guide", "docs", "help", "manual", "tour", "atlas", "shortcuts"],
+            &[
+                "guide",
+                "docs",
+                "help",
+                "manual",
+                "tour",
+                "atlas",
+                "shortcuts",
+            ],
         ),
     ];
-    type SubNavSpec<'a> = (StudioPage, &'static str, IconName, &'a str, &'a str, &'a [&'a str]);
+    type SubNavSpec<'a> = (
+        StudioPage,
+        &'static str,
+        IconName,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+    );
     let sub_nav_specs: [SubNavSpec<'_>; 13] = [
-        (StudioPage::Guide, "setup", IconName::CircleCheck, "Visual Guide → Quick Start & Setup", "Live telemetry service, sensors, pill dock & hotkey readiness", &["guide", "setup", "checklist", "service", "sensors", "help"]),
-        (StudioPage::Guide, "atlas", IconName::LayoutGrid, "Visual Guide → Feature Atlas", "Visual screenshots of every Studio page, Pill & Gaming OSD", &["guide", "atlas", "screenshots", "features", "osd", "pill"]),
-        (StudioPage::Guide, "workflows", IconName::Zap, "Visual Guide → Workflows & PC Screen Time", "Step-by-step recipes and PC multitasking state diagrams", &["guide", "workflows", "recipes", "tips", "screen time"]),
-        (StudioPage::Guide, "shortcuts", IconName::SlidersHorizontal, "Visual Guide → Shortcuts & Glossary", "Keyboard shortcuts, mouse tips & metric definitions", &["guide", "shortcuts", "keys", "glossary", "units"]),
-        (StudioPage::ScreenTime, "rules", IconName::SlidersHorizontal, "Screen Time → Rules & Budgets", "Custom app/site category rules, app limits & category budgets", &["rules", "budgets", "category", "limits", "overrides", "screen time"]),
-        (StudioPage::Designer, "appearance", IconName::Palette, "Pill Studio → Appearance", "Shape, corner radius, spacing & opacity", &["appearance", "shape", "radius", "spacing", "opacity"]),
-        (StudioPage::Designer, "metrics", IconName::SlidersHorizontal, "Pill Studio → Metrics", "Choose metric chips, order, placement & click action", &["metrics", "chips", "placement", "floating", "dock", "click", "click action"]),
-        (StudioPage::Designer, "themes", IconName::Palette, "Pill Studio → Themes", "Accent color presets & custom swatch palette", &["themes", "colors", "presets", "swatch", "heatmap"]),
-        (StudioPage::Settings, "general", IconName::Settings, "Preferences → General", "Startup, speed & GB/GiB units, hotkeys & tray icon", &["general", "startup", "hotkey", "shortcut", "tray", "gb", "gib", "units"]),
-        (StudioPage::Settings, "monitoring", IconName::Activity, "Preferences → Monitoring", "Gaming OSD corner/metrics, alert thresholds & LAN filter", &["monitoring", "alerts", "thresholds", "osd", "corner", "temperature", "battery"]),
-        (StudioPage::Settings, "wellbeing", IconName::Monitor, "Preferences → Wellbeing", "Screen Time tracking, sites/workspaces toggle, focus & bedtime", &["wellbeing", "screen time", "focus", "bedtime", "eye rest", "sites", "idle"]),
-        (StudioPage::Settings, "quotas", IconName::Database, "Preferences → Data limits", "Daily/weekly/monthly caps, billing day & quota alerts", &["quotas", "data limits", "limits", "cap", "billing"]),
-        (StudioPage::Settings, "maintenance", IconName::HardDrive, "Preferences → Maintenance", "Scheduled backups, scheduled CSV/JSON exports, GitHub updates & service", &["maintenance", "backup", "restore", "export", "update", "github", "etw", "self-cost", "reset"]),
+        (
+            StudioPage::Guide,
+            "setup",
+            IconName::CircleCheck,
+            "Visual Guide → Quick Start & Setup",
+            "Live telemetry service, sensors, pill dock & hotkey readiness",
+            &["guide", "setup", "checklist", "service", "sensors", "help"],
+        ),
+        (
+            StudioPage::Guide,
+            "atlas",
+            IconName::LayoutGrid,
+            "Visual Guide → Feature Atlas",
+            "Visual screenshots of every Studio page, Pill & Gaming OSD",
+            &["guide", "atlas", "screenshots", "features", "osd", "pill"],
+        ),
+        (
+            StudioPage::Guide,
+            "workflows",
+            IconName::Zap,
+            "Visual Guide → Workflows & PC Screen Time",
+            "Step-by-step recipes and PC multitasking state diagrams",
+            &["guide", "workflows", "recipes", "tips", "screen time"],
+        ),
+        (
+            StudioPage::Guide,
+            "shortcuts",
+            IconName::SlidersHorizontal,
+            "Visual Guide → Shortcuts & Glossary",
+            "Keyboard shortcuts, mouse tips & metric definitions",
+            &["guide", "shortcuts", "keys", "glossary", "units"],
+        ),
+        (
+            StudioPage::ScreenTime,
+            "rules",
+            IconName::SlidersHorizontal,
+            "Screen Time → Rules & Budgets",
+            "Custom app/site category rules, app limits & category budgets",
+            &[
+                "rules",
+                "budgets",
+                "category",
+                "limits",
+                "overrides",
+                "screen time",
+            ],
+        ),
+        (
+            StudioPage::Designer,
+            "appearance",
+            IconName::Palette,
+            "Pill Studio → Appearance",
+            "Shape, corner radius, spacing & opacity",
+            &["appearance", "shape", "radius", "spacing", "opacity"],
+        ),
+        (
+            StudioPage::Designer,
+            "metrics",
+            IconName::SlidersHorizontal,
+            "Pill Studio → Metrics",
+            "Choose metric chips, order, placement & click action",
+            &[
+                "metrics",
+                "chips",
+                "placement",
+                "floating",
+                "dock",
+                "click",
+                "click action",
+            ],
+        ),
+        (
+            StudioPage::Designer,
+            "themes",
+            IconName::Palette,
+            "Pill Studio → Themes",
+            "Accent color presets & custom swatch palette",
+            &["themes", "colors", "presets", "swatch", "heatmap"],
+        ),
+        (
+            StudioPage::Settings,
+            "general",
+            IconName::Settings,
+            "Preferences → General",
+            "Startup, speed & GB/GiB units, hotkeys & tray icon",
+            &[
+                "general", "startup", "hotkey", "shortcut", "tray", "gb", "gib", "units",
+            ],
+        ),
+        (
+            StudioPage::Settings,
+            "monitoring",
+            IconName::Activity,
+            "Preferences → Monitoring",
+            "Gaming OSD corner/metrics, alert thresholds & LAN filter",
+            &[
+                "monitoring",
+                "alerts",
+                "thresholds",
+                "osd",
+                "corner",
+                "temperature",
+                "battery",
+            ],
+        ),
+        (
+            StudioPage::Settings,
+            "wellbeing",
+            IconName::Monitor,
+            "Preferences → Wellbeing",
+            "Screen Time tracking, sites/workspaces toggle, focus & bedtime",
+            &[
+                "wellbeing",
+                "screen time",
+                "focus",
+                "bedtime",
+                "eye rest",
+                "sites",
+                "idle",
+            ],
+        ),
+        (
+            StudioPage::Settings,
+            "quotas",
+            IconName::Database,
+            "Preferences → Data limits",
+            "Daily/weekly/monthly caps, billing day & quota alerts",
+            &["quotas", "data limits", "limits", "cap", "billing"],
+        ),
+        (
+            StudioPage::Settings,
+            "maintenance",
+            IconName::HardDrive,
+            "Preferences → Maintenance",
+            "Scheduled backups, scheduled CSV/JSON exports, GitHub updates & service",
+            &[
+                "maintenance",
+                "backup",
+                "restore",
+                "export",
+                "update",
+                "github",
+                "etw",
+                "self-cost",
+                "reset",
+            ],
+        ),
     ];
 
     let mut nav_group = CommandGroup::new().label("Navigation");
@@ -518,25 +742,67 @@ pub(crate) fn build_palette_entries(
 
     // Helper: System & Quick Actions
     let focus_active = data.snap.is_fresh() && data.snap.screen.focus_active;
-    let tracking_paused = data.cfg.wellbeing.paused || (data.snap.is_fresh() && data.snap.screen.tracking_paused);
-    let focus_title = if focus_active { "Stop Focus Session" } else { "Start Focus Session" };
-    let focus_sub = if focus_active {
-        format!("End active focus countdown ({} remaining)", format::countdown_secs(data.snap.screen.focus_remaining_secs))
+    let tracking_paused =
+        data.cfg.wellbeing.paused || (data.snap.is_fresh() && data.snap.screen.tracking_paused);
+    let focus_title = if focus_active {
+        "Stop Focus Session"
     } else {
-        format!("Start a {}m distraction-free Focus timer", data.cfg.wellbeing.focus_minutes.clamp(1, 240))
+        "Start Focus Session"
     };
-    let focus_cmd_id = if focus_active { "stop_focus" } else { "start_focus" };
-    let track_title = if tracking_paused { "Resume Screen Time Tracking" } else { "Pause Screen Time Tracking" };
-    let site_badge = if data.cfg.wellbeing.track_window_context { "Sites On" } else { "Exe Only" };
+    let focus_sub = if focus_active {
+        format!(
+            "End active focus countdown ({} remaining)",
+            format::countdown_secs(data.snap.screen.focus_remaining_secs)
+        )
+    } else {
+        format!(
+            "Start a {}m distraction-free Focus timer",
+            data.cfg.wellbeing.focus_minutes.clamp(1, 240)
+        )
+    };
+    let focus_cmd_id = if focus_active {
+        "stop_focus"
+    } else {
+        "start_focus"
+    };
+    let track_title = if tracking_paused {
+        "Resume Screen Time Tracking"
+    } else {
+        "Pause Screen Time Tracking"
+    };
+    let privacy_pause_title = if data.cfg.privacy_pause {
+        "Resume All Privacy Logging"
+    } else {
+        "Global Privacy Pause"
+    };
+    let site_badge = if data.cfg.wellbeing.track_window_context {
+        "Sites On"
+    } else {
+        "Exe Only"
+    };
 
-    type CmdSpec<'a> = (IconName, &'a str, &'a str, &'a str, &'a [&'a str], PaletteAction);
-    let cmd_specs: [CmdSpec<'_>; 21] = [
+    type CmdSpec<'a> = (
+        IconName,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        PaletteAction,
+    );
+    let cmd_specs: [CmdSpec<'_>; 22] = [
         (
             IconName::Play,
             "Start Interactive Tour",
             "Step-by-step walkthrough of every OmniMeter page & desktop tool",
             "Tour",
-            &["tour", "walkthrough", "onboarding", "tutorial", "help", "guide"],
+            &[
+                "tour",
+                "walkthrough",
+                "onboarding",
+                "tutorial",
+                "help",
+                "guide",
+            ],
             PaletteAction::StartTour,
         ),
         (
@@ -560,23 +826,56 @@ pub(crate) fn build_palette_entries(
             track_title,
             "Toggle private pause for Screen Time recording",
             if tracking_paused { "Paused" } else { "Active" },
-            &["screen time", "pause", "resume", "tracking", "privacy", "wellbeing"],
+            &[
+                "screen time",
+                "pause",
+                "resume",
+                "tracking",
+                "privacy",
+                "wellbeing",
+            ],
             PaletteAction::Message("toggle_tracking".into()),
+        ),
+        (
+            IconName::Shield,
+            privacy_pause_title,
+            "Suspend Screen Time, per-app history & alert event logging globally",
+            if data.cfg.privacy_pause {
+                "Paused"
+            } else {
+                "Live"
+            },
+            &[
+                "privacy",
+                "pause",
+                "incognito",
+                "suspend",
+                "logging",
+                "history",
+            ],
+            PaletteAction::Message("toggle_privacy_pause".into()),
         ),
         (
             IconName::AppWindow,
             "Toggle Website & Workspace Contexts",
             "Toggle local recording of sites, workspaces, and window titles",
             site_badge,
-            &["websites", "sites", "titles", "context", "privacy", "screen time"],
+            &[
+                "websites",
+                "sites",
+                "titles",
+                "context",
+                "privacy",
+                "screen time",
+            ],
             PaletteAction::Message("toggle_site_ctx".into()),
         ),
         (
             IconName::Zap,
             "Trim process working sets",
-            "Move idle process pages from active RAM into standby",
+            "Reclaim idle process working-set pages via EmptyWorkingSet",
             "Memory",
-            &["trim", "ram", "memory", "clean", "free", "standby"],
+            &["trim", "ram", "memory", "working set", "clean", "free"],
             PaletteAction::Message("trim_ram".into()),
         ),
         (
@@ -607,7 +906,11 @@ pub(crate) fn build_palette_entries(
             IconName::Network,
             "Toggle LAN Exclusion",
             "Include or exclude local LAN speeds from live rates",
-            if data.cfg.exclude_lan_from_live_speeds { "WAN only" } else { "All net" },
+            if data.cfg.exclude_lan_from_live_speeds {
+                "WAN only"
+            } else {
+                "All net"
+            },
             &["lan", "wan", "exclude", "local", "internet", "traffic"],
             PaletteAction::ToggleLanExclusion,
         ),
@@ -615,8 +918,14 @@ pub(crate) fn build_palette_entries(
             IconName::Database,
             "Switch GB / GiB",
             "Toggle decimal GB (1000³) vs binary GiB (1024³) across app, pill & HUD",
-            if data.cfg.limits.decimal_gb { "GB" } else { "GiB" },
-            &["gb", "gib", "decimal", "binary", "quota", "unit", "storage", "ram"],
+            if data.cfg.limits.decimal_gb {
+                "GB"
+            } else {
+                "GiB"
+            },
+            &[
+                "gb", "gib", "decimal", "binary", "quota", "unit", "storage", "ram",
+            ],
             PaletteAction::ToggleQuotaUnit,
         ),
         (
@@ -647,7 +956,11 @@ pub(crate) fn build_palette_entries(
             IconName::ArrowDownUp,
             "Cycle Speed Units",
             "Switch between Bytes/s and Bits/s",
-            if data.cfg.unit == UnitMode::Bits { "Bits/s" } else { "Bytes/s" },
+            if data.cfg.unit == UnitMode::Bits {
+                "Bits/s"
+            } else {
+                "Bytes/s"
+            },
             &["units", "bytes", "bits", "mbps", "speed"],
             PaletteAction::ToggleUnits,
         ),
@@ -655,7 +968,11 @@ pub(crate) fn build_palette_entries(
             IconName::LayoutGrid,
             "Toggle Pill Grouping",
             "Switch Unified vs Separate pills",
-            if data.cfg.pill_grouping == config::PillGrouping::Unified { "Unified" } else { "Separate" },
+            if data.cfg.pill_grouping == config::PillGrouping::Unified {
+                "Unified"
+            } else {
+                "Separate"
+            },
             &["grouping", "separate", "unified", "pill", "split"],
             PaletteAction::ToggleGrouping,
         ),
@@ -663,7 +980,11 @@ pub(crate) fn build_palette_entries(
             IconName::SlidersHorizontal,
             "Toggle Pill Layout",
             "Switch Stacked vs Inline layout",
-            if data.cfg.layout == config::MeterLayout::Stacked { "Stacked" } else { "Inline" },
+            if data.cfg.layout == config::MeterLayout::Stacked {
+                "Stacked"
+            } else {
+                "Inline"
+            },
             &["layout", "stacked", "inline", "pill", "compact"],
             PaletteAction::ToggleStacked,
         ),
@@ -672,7 +993,9 @@ pub(crate) fn build_palette_entries(
             "Cycle Command Palette Size",
             "Switch Compact, Classic, or Custom dimensions",
             data.cfg.palette_size.label(),
-            &["palette", "size", "compact", "classic", "custom", "resize", "width"],
+            &[
+                "palette", "size", "compact", "classic", "custom", "resize", "width",
+            ],
             PaletteAction::CyclePaletteSize,
         ),
         (
@@ -735,22 +1058,42 @@ pub(crate) fn build_palette_entries(
                 continue;
             }
         }
-        if let Some(first_proc) = data.procs.iter().find(|p| p.name.eq_ignore_ascii_case(&g.name)) {
+        if let Some(first_proc) = data
+            .procs
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&g.name))
+        {
             let net_tag = if g.down_bps + g.up_bps > 128.0 {
                 format!(
                     "↓ {} · ↑ {}",
-                    format::speed_with_base(g.down_bps as f64, data.cfg.unit, data.cfg.decimals, data.cfg.limits.decimal_gb),
-                    format::speed_with_base(g.up_bps as f64, data.cfg.unit, data.cfg.decimals, data.cfg.limits.decimal_gb),
+                    format::speed_with_base(
+                        g.down_bps as f64,
+                        data.cfg.unit,
+                        data.cfg.decimals,
+                        data.cfg.limits.decimal_gb
+                    ),
+                    format::speed_with_base(
+                        g.up_bps as f64,
+                        data.cfg.unit,
+                        data.cfg.decimals,
+                        data.cfg.limits.decimal_gb
+                    ),
                 )
             } else if g.count > 1 {
                 format!("{} running instances", g.count)
             } else {
                 "Inspect process".into()
             };
-            let badge: SharedString = format::bytes_with_unit(g.total_ram, data.cfg.limits.decimal_gb).into();
+            let badge: SharedString =
+                format::bytes_with_unit(g.total_ram, data.cfg.limits.decimal_gb).into();
             app_group = app_group.item(
                 app_command_row(g.name.clone(), net_tag, Some(badge), &g.path, &g.name, data)
-                    .keywords([g.name.clone(), g.path.clone(), "inspect".into(), "app".into()]),
+                    .keywords([
+                        g.name.clone(),
+                        g.path.clone(),
+                        "inspect".into(),
+                        "app".into(),
+                    ]),
             );
             app_acts.push(PaletteAction::InspectProcess(first_proc.clone()));
             if app_acts.len() >= app_cap {
@@ -764,7 +1107,12 @@ pub(crate) fn build_palette_entries(
     let mut kill_acts = Vec::new();
     if let Some(term) = kill_prefix.filter(|term| !term.is_empty()) {
         for g in data.app_groups {
-            if is_system_noise(&g.name) || matches!(g.name.to_ascii_lowercase().as_str(), "omnimeter.exe" | "omnimeter-studio.exe" | "omnimeter-service.exe") {
+            if is_system_noise(&g.name)
+                || matches!(
+                    g.name.to_ascii_lowercase().as_str(),
+                    "omnimeter.exe" | "omnimeter-studio.exe" | "omnimeter-service.exe"
+                )
+            {
                 continue;
             }
             let nl = g.name.to_ascii_lowercase();
@@ -813,8 +1161,18 @@ pub(crate) fn build_palette_entries(
                 format!(
                     "PID {} · ↓{} ↑{}",
                     p.pid,
-                    format::speed_with_base(p.down_bps as f64, data.cfg.unit, data.cfg.decimals, data.cfg.limits.decimal_gb),
-                    format::speed_with_base(p.up_bps as f64, data.cfg.unit, data.cfg.decimals, data.cfg.limits.decimal_gb),
+                    format::speed_with_base(
+                        p.down_bps as f64,
+                        data.cfg.unit,
+                        data.cfg.decimals,
+                        data.cfg.limits.decimal_gb
+                    ),
+                    format::speed_with_base(
+                        p.up_bps as f64,
+                        data.cfg.unit,
+                        data.cfg.decimals,
+                        data.cfg.limits.decimal_gb
+                    ),
                 )
             } else {
                 format!("PID {} · {:.1}% CPU", p.pid, p.cpu_pct)
@@ -850,7 +1208,10 @@ pub(crate) fn build_palette_entries(
         if is_search {
             let term = kill_prefix.unwrap_or(&q);
             if !term.is_empty()
-                && !matches_all_tokens(&[&s.display_name, &s.name, s.state.label(), "service"], term)
+                && !matches_all_tokens(
+                    &[&s.display_name, &s.name, s.state.label(), "service"],
+                    term,
+                )
             {
                 continue;
             }
@@ -919,8 +1280,17 @@ mod command_feedback_tests {
     use super::*;
     #[test]
     fn failed_agent_commands_are_errors_in_both_palettes() {
-        assert!(matches!(command_feedback(Err("unreachable".into())),PaletteAction::Error(_)));
-        assert!(matches!(command_feedback(Ok(control::ControlReply::err("rejected"))),PaletteAction::Error(_)));
-        assert!(matches!(command_feedback(Ok(control::ControlReply::ok("accepted"))),PaletteAction::Message(_)));
+        assert!(matches!(
+            command_feedback(Err("unreachable".into())),
+            PaletteAction::Error(_)
+        ));
+        assert!(matches!(
+            command_feedback(Ok(control::ControlReply::err("rejected"))),
+            PaletteAction::Error(_)
+        ));
+        assert!(matches!(
+            command_feedback(Ok(control::ControlReply::ok("accepted"))),
+            PaletteAction::Message(_)
+        ));
     }
 }

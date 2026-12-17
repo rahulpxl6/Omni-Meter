@@ -4,6 +4,7 @@ import "./globals.css";
 import { Navbar } from "@/components/Navbar";
 import { Footer } from "@/components/Footer";
 import { WebCommandPalette } from "@/components/WebCommandPalette";
+import { ViewDensityProvider } from "@/components/ViewDensityProvider";
 import { SITE_META } from "@/data/release";
 
 const inter = Inter({
@@ -22,9 +23,9 @@ export const metadata: Metadata = {
   metadataBase: new URL(SITE_META.defaultWebsiteUrl),
   title: "OmniMeter — Windows System Telemetry, Kernel Network & Screen Time",
   description:
-    "GPU-accelerated Windows 11 command center in Rust & GPUI. 1 Hz CPU/GPU/RAPL thermals, ETW per-app internet attribution, multitasking-aware Screen Time, and a Direct2D taskbar pill.",
+    "GPU-accelerated Windows 11 & Windows 10 (1809+) command center in Rust & GPUI. 1 Hz CPU/GPU/RAPL thermals, ETW per-app internet attribution, multitasking-aware Screen Time, and a Direct2D taskbar pill.",
   openGraph: {
-    title: "OmniMeter — Precision Windows 11 Telemetry & Taskbar Pill",
+    title: "OmniMeter — Precision Windows Telemetry & Taskbar Pill",
     description:
       "Local-first Windows system monitor built in Rust + GPUI + Direct2D with ETW internet attribution and PC Screen Time.",
     type: "website",
@@ -32,7 +33,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "OmniMeter — Precision Windows 11 Telemetry & Taskbar Pill",
+    title: "OmniMeter — Precision Windows Telemetry & Taskbar Pill",
     description:
       "Local-first Windows system monitor built in Rust + GPUI + Direct2D with ETW internet attribution and PC Screen Time.",
   },
@@ -49,10 +50,12 @@ export default function RootLayout({
       className={`${inter.variable} ${jetbrainsMono.variable} dark h-full antialiased`}
     >
       <body className="min-h-full flex flex-col bg-[#09090b] text-[#f4f4f6] selection:bg-[#f87171]/30 selection:text-white">
-        <Navbar />
-        <main className="flex-1 flex flex-col overflow-x-clip">{children}</main>
-        <Footer />
-        <WebCommandPalette />
+        <ViewDensityProvider>
+          <Navbar />
+          <main className="flex-1 flex flex-col overflow-x-clip">{children}</main>
+          <Footer />
+          <WebCommandPalette />
+        </ViewDensityProvider>
       </body>
     </html>
   );

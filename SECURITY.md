@@ -2,28 +2,29 @@
 
 ## Local-First Privacy Architecture
 
-OmniMeter is engineered to run **100% locally** on Windows 11 / 10 (`x64`):
+OmniMeter is engineered to run **100% locally** on Windows 11 / Windows 10 (1809+ `x64`):
 
-- **Zero Telemetry Cloud:** OmniMeter never uploads process lists, window titles, URLs, network counters, or hardware sensor readings to any remote server.
-- **Local SQLite Storage:** Time-series metrics (`telemetry.db`), rotating backups, and logs remain strictly inside `%LOCALAPPDATA%\OmniMeter` (`OMNIMETER_DATA_DIR` when isolated).
-- **Minimal Network Activity:** Outbound connections occur only for:
-  - User-configured ICMP / DNS / gateway latency probes (e.g., `1.1.1.1`)
-  - Optional manual or scheduled release metadata checks querying `https://omni-meter.vercel.app/api/release/latest` and `https://api.github.com/repos/rahulpxl6/Omni-Meter/releases/latest`
-- **Least-Privilege Service Isolation:** The optional `OmniMeterTelemetry` service (`omnimeter-service.exe`) runs solely to collect Kernel ETW L4 traffic flows (`Global\OmniMeter.Service.v1`) and perform on-demand Standby RAM / Working-Set trims over a scoped named pipe (`\\.\pipe\OmniMeter.Control.v1`).
+- **Zero Telemetry Cloud:** OmniMeter never uploads process lists, window titles, URLs, network counters, SRUM records, or hardware sensor readings to any remote server.
+- **Local SQLite Storage, Encrypted Backups & Privacy Controls:** Time-series metrics (`telemetry.db`, 21 tables / Schema v5), rotating backups, AES-256-GCM / Windows DPAPI encrypted `.ombak` snapshots, and logs remain strictly inside `%LOCALAPPDATA%\OmniMeter` (`OMNIMETER_DATA_DIR` when isolated, or user-chosen custom DB path). Screen Time supports one-click **Global Privacy Pause**, configurable exe/domain exclusion lists, optional **Domain-Only Browser Mode**, and automatic **Private / Incognito** suppression before any title is parsed or stored.
+- **Transparent Outbound Activity:** Outbound network connections occur strictly for:
+  - User-configured ICMP / DNS / gateway latency probes (default `1.1.1.1` when enabled, switchable or turnable off)
+  - Optional manual or scheduled release metadata checks querying HTTPS-pinned endpoints `https://omni-meter.vercel.app/api/release/latest` and `https://api.github.com/repos/rahulpxl6/Omni-Meter/releases/latest` (installer downloads enforce safe filename sanitization and HTTPS host allowlisting).
+- **Session-Isolated Least-Privilege Service:** The optional `OmniMeterTelemetry` service (`omnimeter-service.exe`, verified and installed under protected `%ProgramFiles%\OmniMeter`) runs as `LocalService` to publish session-scoped Kernel ETW L4 traffic flows (`Global\OmniMeter.Service.v4.S<session>`) over strict SID-restricted ACLs (`LocalSystem` + `LocalService` + owning session user) and execute scoped working-set (`EmptyWorkingSet`) trim / LAN policy commands over a bounded overlapped named pipe (`\\.\pipe\OmniMeter.Control.v1`, local clients only). See [PRIVACY.md](PRIVACY.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+- **Spreadsheet Formula Neutralization:** CSV exporters neutralize leading formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) via `tsdb::csv_cell` so untrusted process names or browser titles cannot execute formulas in Excel.
 
 ## Verifying Official Releases
 
 Every release binary published on [GitHub Releases](https://github.com/rahulpxl6/Omni-Meter/releases) and [`omni-meter.vercel.app/changelog`](https://omni-meter.vercel.app/changelog) includes a **SHA-256 checksum**. Verify before running:
 
 ```powershell
-Get-FileHash .\OmniMeter-Setup-2.3.0.exe -Algorithm SHA256
+Get-FileHash .\OmniMeter-Setup-2.4.0.exe -Algorithm SHA256
 ```
 
-Compare the output hash against the exact checksum published on the release page (`643A9666A646AF005D85B6012AC69F532D204B2308150184688E7B49B93E55F9` for `v2.3.0`).
+Compare the output hash against the exact checksum published on the release page (`BE186A5C08FD69BE66AFEBB1EC1C108728F6D041D34F9B705B182B266D793D98` for `v2.4.0`).
 
 ## Supported Versions
 
-Security and stability fixes are shipped for the latest minor release line (`2.3.x`).
+Security and stability fixes are shipped for the latest minor release line (`2.4.x`).
 
 ## Reporting a Vulnerability
 

@@ -13,16 +13,15 @@ use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVAL
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::{
     BatteryDeviceName, BatteryInformation, BatteryTemperature, GetSystemPowerStatus,
     BATTERY_CHARGING, BATTERY_DISCHARGING, BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION,
     BATTERY_STATUS, BATTERY_WAIT_STATUS, IOCTL_BATTERY_QUERY_INFORMATION,
     IOCTL_BATTERY_QUERY_STATUS, IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 
-const GUID_DEVINTERFACE_BATTERY: GUID =
-    GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
+const GUID_DEVINTERFACE_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
 
 #[derive(Clone, Debug, Default)]
 pub struct PowerReading {
@@ -63,10 +62,16 @@ struct CachedBatteryStatic {
 impl CachedBatteryStatic {
     fn reset_metadata(&mut self, tag: u32) {
         let path = std::mem::take(&mut self.dev_path);
-        *self = Self { dev_path: path, tag, ..Default::default() };
+        *self = Self {
+            dev_path: path,
+            tag,
+            ..Default::default()
+        };
     }
     fn accept_tag(&mut self, tag: u32) {
-        if self.tag != tag { self.reset_metadata(tag); }
+        if self.tag != tag {
+            self.reset_metadata(tag);
+        }
     }
 }
 
@@ -104,7 +109,11 @@ impl PowerSampler {
             ac_online: st.ACLineStatus == 1,
             charging: st.BatteryFlag != 255 && (st.BatteryFlag & 8) != 0,
             discharging: st.ACLineStatus == 0 && has_battery,
-            percent: if has_battery { st.BatteryLifePercent as f32 } else { 0.0 },
+            percent: if has_battery {
+                st.BatteryLifePercent as f32
+            } else {
+                0.0
+            },
             life_secs: (st.BatteryLifeTime != u32::MAX).then_some(st.BatteryLifeTime),
             ..Default::default()
         };
@@ -118,11 +127,17 @@ impl PowerSampler {
             .cache
             .last_static_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-        if self.inventory_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+        if self
+            .inventory_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+        {
             self.inventory_at = Some(Instant::now());
             let path = single_battery_device_path().unwrap_or_default();
             if path != self.cache.dev_path {
-                self.cache = CachedBatteryStatic { dev_path: path, ..Default::default() };
+                self.cache = CachedBatteryStatic {
+                    dev_path: path,
+                    ..Default::default()
+                };
             }
         }
 
@@ -192,9 +207,19 @@ impl PowerSampler {
                 };
                 if ok_bi {
                     self.cache.reset_metadata(tag);
-                    self.cache.absolute_units = bi.Capabilities & windows::Win32::System::Power::BATTERY_CAPACITY_RELATIVE == 0;
-                    self.cache.design_mwh = if bi.DesignedCapacity == u32::MAX { 0 } else { bi.DesignedCapacity };
-                    self.cache.full_mwh = if bi.FullChargedCapacity == u32::MAX { 0 } else { bi.FullChargedCapacity };
+                    self.cache.absolute_units = bi.Capabilities
+                        & windows::Win32::System::Power::BATTERY_CAPACITY_RELATIVE
+                        == 0;
+                    self.cache.design_mwh = if bi.DesignedCapacity == u32::MAX {
+                        0
+                    } else {
+                        bi.DesignedCapacity
+                    };
+                    self.cache.full_mwh = if bi.FullChargedCapacity == u32::MAX {
+                        0
+                    } else {
+                        bi.FullChargedCapacity
+                    };
                     self.cache.cycle_count = bi.CycleCount;
                     self.cache.chemistry = String::from_utf8_lossy(&bi.Chemistry)
                         .trim_matches(|c: char| !c.is_ascii_alphanumeric())
@@ -223,7 +248,9 @@ impl PowerSampler {
                 if ok_name && ret >= 2 {
                     self.cache.device_name = omnimeter_core::sys::from_wide(&name_buf);
                 }
-                if ok_bi { self.cache.last_static_at = Some(Instant::now()); }
+                if ok_bi {
+                    self.cache.last_static_at = Some(Instant::now());
+                }
             }
 
             let bws = BATTERY_WAIT_STATUS {
@@ -291,7 +318,9 @@ impl PowerSampler {
             }
         }
 
-        if !tag_ok || tag == 0 { self.cache.reset_metadata(0); }
+        if !tag_ok || tag == 0 {
+            self.cache.reset_metadata(0);
+        }
         unsafe {
             let _ = CloseHandle(h);
         }
@@ -304,8 +333,7 @@ impl PowerSampler {
         out.device_name = self.cache.device_name.clone();
         out.chemistry = self.cache.chemistry.clone();
         if out.design_mwh > 0 && out.full_mwh > 0 {
-            out.health_pct =
-                ((out.full_mwh as f64 / out.design_mwh as f64) * 100.0) as f32;
+            out.health_pct = ((out.full_mwh as f64 / out.design_mwh as f64) * 100.0) as f32;
             out.wear_pct = (100.0 - out.health_pct).max(0.0);
         }
         out
@@ -333,31 +361,22 @@ fn single_battery_device_path() -> Option<String> {
         // Windows charge and runtime describe the system. Single-pack health and
         // voltage can only be attached to them when there is one battery endpoint.
         let mut second = did;
-        let single = SetupDiEnumDeviceInterfaces(devs, None, &GUID_DEVINTERFACE_BATTERY, 1, &mut second)
-            .is_err_and(|e| e.code() == windows::Win32::Foundation::ERROR_NO_MORE_ITEMS.to_hresult());
-        let res = if single && SetupDiEnumDeviceInterfaces(
-            devs,
-            None,
-            &GUID_DEVINTERFACE_BATTERY,
-            0,
-            &mut did,
-        )
-        .is_ok()
+        let single =
+            SetupDiEnumDeviceInterfaces(devs, None, &GUID_DEVINTERFACE_BATTERY, 1, &mut second)
+                .is_err_and(|e| {
+                    e.code() == windows::Win32::Foundation::ERROR_NO_MORE_ITEMS.to_hresult()
+                });
+        let res = if single
+            && SetupDiEnumDeviceInterfaces(devs, None, &GUID_DEVINTERFACE_BATTERY, 0, &mut did)
+                .is_ok()
         {
             let mut req_bytes: u32 = 0;
-            let _ = SetupDiGetDeviceInterfaceDetailW(
-                devs,
-                &did,
-                None,
-                0,
-                Some(&mut req_bytes),
-                None,
-            );
+            let _ =
+                SetupDiGetDeviceInterfaceDetailW(devs, &did, None, 0, Some(&mut req_bytes), None);
             if req_bytes >= std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
                 let mut buf = vec![0u8; req_bytes as usize];
                 let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-                (*detail).cbSize =
-                    std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
                 if SetupDiGetDeviceInterfaceDetailW(
                     devs,
                     &did,
@@ -369,9 +388,10 @@ fn single_battery_device_path() -> Option<String> {
                 .is_ok()
                 {
                     let wide_ptr = (*detail).DevicePath.as_ptr();
-                    let max_chars = (req_bytes as usize)
-                        .saturating_sub(std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath))
-                        / 2;
+                    let max_chars = (req_bytes as usize).saturating_sub(std::mem::offset_of!(
+                        SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+                        DevicePath
+                    )) / 2;
                     let slice = std::slice::from_raw_parts(wide_ptr, max_chars);
                     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
                     let s = String::from_utf16_lossy(&slice[..end]);
@@ -405,18 +425,25 @@ mod tests {
     }
     #[test]
     fn replacement_battery_tag_cannot_inherit_previous_capacity() {
-        let mut cache=CachedBatteryStatic{
-            dev_path:"battery-device".into(),tag:1,design_mwh:50000,full_mwh:40000,
-            absolute_units:true,cycle_count:200,last_static_at:Some(Instant::now()),
+        let mut cache = CachedBatteryStatic {
+            dev_path: "battery-device".into(),
+            tag: 1,
+            design_mwh: 50000,
+            full_mwh: 40000,
+            absolute_units: true,
+            cycle_count: 200,
+            last_static_at: Some(Instant::now()),
             ..Default::default()
         };
         cache.accept_tag(1);
-        assert_eq!(cache.full_mwh,40000);
+        assert_eq!(cache.full_mwh, 40000);
         cache.accept_tag(2);
-        assert_eq!(cache.dev_path,"battery-device");
-        assert_eq!((cache.design_mwh,cache.full_mwh,cache.cycle_count),(0,0,0));
+        assert_eq!(cache.dev_path, "battery-device");
+        assert_eq!(
+            (cache.design_mwh, cache.full_mwh, cache.cycle_count),
+            (0, 0, 0)
+        );
         assert!(!cache.absolute_units);
         assert!(cache.last_static_at.is_none());
     }
-
 }

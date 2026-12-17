@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Monitor, Terminal } from "lucide-react";
 import { SpotlightCard } from "@/components/SpotlightCard";
+import { useViewDensity } from "@/components/ViewDensityProvider";
 
 interface Scenario {
   id: string;
@@ -139,6 +140,7 @@ const SCENARIOS: Scenario[] = [
 ];
 
 export function ScreenTimeMatrix() {
+  const { isSimple } = useViewDensity();
   const [selected, setSelected] = useState(SCENARIOS[0].id);
   const current = SCENARIOS.find((s) => s.id === selected) ?? SCENARIOS[0];
 
@@ -154,9 +156,9 @@ export function ScreenTimeMatrix() {
               Phones Have One App On Screen. PCs Don&apos;t.
             </h2>
             <p className="max-w-2xl text-sm text-[#98a0ad] sm:text-base">
-              Phone wellbeing trackers fall apart on Windows because you split-screen docs, compile
-              in background terminals, and stream voice chats simultaneously. OmniMeter separates every
-              state cleanly — with optional local Site &amp; Workspace grouping.
+              {isSimple
+                ? "Phones show one app at a time; PCs run side-by-side windows, background compiles, and music together. OmniMeter tracks each state fairly while respecting Privacy Pause and InPrivate tabs."
+                : "Phone wellbeing trackers fall apart on Windows because you split-screen docs, compile in background terminals, and stream voice chats simultaneously. OmniMeter separates every state cleanly — with Privacy Pause, custom exclusions, and local Site & Workspace grouping."}
             </p>
           </div>
 
@@ -186,7 +188,7 @@ export function ScreenTimeMatrix() {
             </div>
             <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#98a0ad]">
               <Terminal className="h-3.5 w-3.5" />
-              100% local title parser · Opt-out anytime
+              100% local · InPrivate &amp; Privacy Pause built-in
             </span>
           </div>
 

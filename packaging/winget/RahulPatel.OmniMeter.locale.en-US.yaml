@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
 PackageIdentifier: RahulPatel.OmniMeter
-PackageVersion: 2.3.0
+PackageVersion: 2.4.0
 PackageLocale: en-US
 Publisher: Rahul Patel
 PublisherUrl: https://omni-meter.vercel.app
@@ -12,9 +12,9 @@ PackageUrl: https://github.com/rahulpxl6/Omni-Meter
 License: MIT
 LicenseUrl: https://github.com/rahulpxl6/Omni-Meter/blob/main/LICENSE
 Copyright: Copyright (c) Rahul Patel
-ShortDescription: Native Rust + GPUI Windows telemetry monitor, Direct2D taskbar pill, Gaming OSD, and PC-aware Screen Time.
+ShortDescription: Native Rust + GPUI Windows 11/10 telemetry monitor, Direct2D taskbar pill, Gaming OSD, and PC-aware Screen Time.
 Description: |-
-  OmniMeter pairs a tiny Direct2D desktop taskbar pill (~18 MB RAM) with a hardware-accelerated GPUI studio for 1 Hz CPU/GPU thermals, SMBIOS desktop/laptop power intelligence, optional ETW per-app internet separation, local SQLite usage history, and multitasking-aware Screen Time.
+  OmniMeter pairs a tiny Direct2D desktop taskbar pill (~23 MB private RAM) with a hardware-accelerated GPUI studio for 1 Hz CPU/GPU thermals, SMBIOS desktop/laptop power intelligence, session-isolated ETW per-app internet separation, 21-table SQLite usage history (Schema v5) + encrypted .ombak backups, Gaming OSD v2 (1% Low FPS), and multitasking-aware Screen Time with Privacy Pause.
 Moniker: omnimeter
 Tags:
 - telemetry
@@ -25,6 +25,7 @@ Tags:
 - rust
 - gpui
 - windows-11
-ReleaseNotesUrl: https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.3.0
+- windows-10
+ReleaseNotesUrl: https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.0
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0

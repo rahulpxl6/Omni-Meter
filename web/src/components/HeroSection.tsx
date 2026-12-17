@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowDownToLine, ArrowUpRight, BookOpen, Check, Copy, Cpu, Sparkles } from "lucide-react";
 import { LATEST_RELEASE } from "@/data/release";
+import { useViewDensity } from "@/components/ViewDensityProvider";
 import { BorderBeam } from "@/components/shaders/BorderBeam";
 import { ScrambleText } from "@/components/shaders/ScrambleText";
 import {
@@ -19,6 +20,7 @@ const SHADER_LABELS: { id: ShaderMode; label: string }[] = [
 ];
 
 export function HeroSection() {
+  const { isSimple } = useViewDensity();
   const [shaderMode, setShaderMode] = useState<ShaderMode>("bayer");
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [pulse, setPulse] = useState({
@@ -81,7 +83,11 @@ export function HeroSection() {
           <div className="flex max-w-full flex-wrap items-center gap-2">
             <div className="inline-flex max-w-full items-center gap-2 rounded-xl border border-white/10 bg-[#111216]/90 px-2.5 py-1 font-mono text-[10px] leading-snug text-[#98a0ad] sm:rounded-full sm:px-3 sm:text-[11px]">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#34d399]" />
-              <span>RUST + GPUI + DIRECT2D + ETW KERNEL · WINDOWS 11 x64</span>
+              <span>
+                {isSimple
+                  ? "NATIVE WINDOWS 11 / 10 UTILITY · TASKBAR + DASHBOARD"
+                  : "RUST + GPUI + DIRECT2D + ETW KERNEL · WINDOWS 11 / 10 x64"}
+              </span>
             </div>
             <Link
               href="/changelog"
@@ -129,25 +135,42 @@ export function HeroSection() {
             </h1>
 
             <p className="max-w-xl text-base leading-relaxed text-[#b2bac6] sm:text-lg">
-              One tiny native Rust &amp; Direct2D agent on your taskbar. One GPU-accelerated GPUI
-              Studio for{" "}
-              <span className="text-white">
-                1 Hz CPU/GPU thermals, ETW per-app internet attribution, SQLite usage history
-              </span>
-              , adaptive <span className="text-white">Desktop/Laptop power telemetry</span>, and
-              multitasking-aware <span className="text-white">PC Screen Time</span>.
+              {isSimple ? (
+                <>
+                  A fast, lightweight taskbar meter and desktop companion for{" "}
+                  <span className="text-white">
+                    live speeds, CPU/GPU thermals, battery health, and multitasking screen time
+                  </span>
+                  {" "}— with{" "}
+                  <span className="text-white">
+                    one-click Privacy Pause, gaming FPS overlay, and encrypted local backups
+                  </span>
+                  .
+                </>
+              ) : (
+                <>
+                  One tiny native Rust &amp; Direct2D agent on your taskbar. One GPU-accelerated GPUI
+                  Studio for{" "}
+                  <span className="text-white">
+                    1 Hz CPU/GPU thermals, ETW per-app WAN attribution, 21-table SQLite WAL history
+                  </span>
+                  , adaptive <span className="text-white">Desktop/Laptop power telemetry</span>,{" "}
+                  <span className="text-white">1% Low FPS OSD v2</span>, and{" "}
+                  <span className="text-white">PC Screen Time with Privacy Pause</span>.
+                </>
+              )}
             </p>
 
             {/* Quick capability micro-badges — wraps cleanly on small phones */}
             <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] sm:text-[10.5px]">
               <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0] sm:px-2.5">
-                Desktop AC &amp; Laptop BMS
+                {isSimple ? "Desktop & Laptop Aware" : "Desktop AC & Laptop BMS"}
               </span>
               <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[#d4d8e0] sm:px-2.5">
-                Global Ctrl+K HUD
+                {isSimple ? "1% Low Game Overlay" : "Ctrl+Alt+Space HUD · OSD v2"}
               </span>
               <span className="rounded-md border border-[#34d399]/25 bg-[#34d399]/10 px-2 py-1 text-[#34d399] sm:px-2.5">
-                Quiet Zero-Popup Defaults
+                {isSimple ? "Private & Encrypted Backups" : "Privacy Pause & AES-256 .ombak"}
               </span>
             </div>
 
@@ -199,7 +222,7 @@ export function HeroSection() {
               <div className="sm:pl-3">
                 <div className="text-[10px] text-[#98a0ad]">SELF-COST</div>
                 <div className="mt-0.5 whitespace-nowrap font-semibold text-white tnum">
-                  ~18 MB · Local
+                  ~23 MB · Local
                 </div>
               </div>
             </div>

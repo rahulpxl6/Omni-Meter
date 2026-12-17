@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
@@ -10,13 +11,16 @@ use windows::Win32::NetworkManagement::IpHelper::{
     IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
 };
 use windows::Win32::NetworkManagement::WiFi::{
-    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
     wlan_intf_opcode_channel_number, wlan_intf_opcode_current_connection, wlan_intf_opcode_rssi,
+    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
     WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6, SOCKADDR_IN6_0,
 };
+
+/// Bitflag on the probe policy atomic indicating the active network is metered.
+pub const POLICY_METERED_BIT: u8 = 0x80;
 
 #[derive(Clone, Debug, Default)]
 pub struct ProbeStatus {
@@ -28,6 +32,7 @@ pub struct ProbeStatus {
     pub completed: Option<std::time::Instant>,
     pub replied: bool,
     pub rtt_ms: f32,
+    pub dns_rtt_ms: f32,
     pub jitter_ms: f32,
     pub loss_pct: f32,
     pub wifi_ssid: String,
@@ -68,8 +73,20 @@ pub fn spawn_probe_with_gateway(
     target: Arc<Mutex<String>>,
     gateway: Arc<Mutex<String>>,
 ) -> Arc<Mutex<ProbeStatus>> {
+    spawn_probe_with_policy(target, gateway, Arc::new(AtomicU8::new(0)))
+}
+
+/// Spawns the ICMP ping and Wi-Fi link probe loop with adaptive operating-mode intervals:
+/// `0` = Balanced (2s ping, Wi-Fi/6s), `1` = Eco (6s ping, Wi-Fi/30s),
+/// `2` = Performance (2s ping, Wi-Fi/6s), `3` = Diagnostic (1s ping, Wi-Fi/2s).
+pub fn spawn_probe_with_policy(
+    target: Arc<Mutex<String>>,
+    gateway: Arc<Mutex<String>>,
+    policy: Arc<AtomicU8>,
+) -> Arc<Mutex<ProbeStatus>> {
     let status = Arc::new(Mutex::new(ProbeStatus {
         rtt_ms: f32::NAN,
+        dns_rtt_ms: f32::NAN,
         gateway_rtt_ms: f32::NAN,
         ..Default::default()
     }));
@@ -77,33 +94,51 @@ pub fn spawn_probe_with_gateway(
     let _ = std::thread::Builder::new()
         .name("omnimeter-net-probe".into())
         .spawn(move || {
-            type DnsLookupState = Arc<Mutex<(String, Option<IpAddr>, Option<Instant>, bool)>>;
-            let dns_host = Arc::new(Mutex::new(String::new()));
+            // (requested_host, resolved_ip, resolved_at, in_flight, last_dns_rtt_ms)
+            type DnsLookupState =
+                Arc<Mutex<(String, Option<IpAddr>, Option<Instant>, bool, Option<f32>)>>;
             let dns_out: DnsLookupState =
-                Arc::new(Mutex::new((String::new(), None, None, false)));
-            let (dns_wake_tx, dns_wake_rx) = std::sync::mpsc::sync_channel::<String>(1);
+                Arc::new(Mutex::new((String::new(), None, None, false, None)));
+            let (dns_wake_tx, dns_wake_rx) = std::sync::mpsc::sync_channel::<(String, String)>(1);
             let dns_out_worker = Arc::clone(&dns_out);
             let _ = std::thread::Builder::new()
                 .name("omnimeter-dns".into())
                 .spawn(move || {
-                    while let Ok(host) = dns_wake_rx.recv() {
-                        let resolved = (!host.trim().is_empty()).then(|| resolve_host(&host)).flatten();
+                    while let Ok((host, query_host)) = dns_wake_rx.recv() {
+                        let started = Instant::now();
+                        let resolved = (!host.trim().is_empty())
+                            .then(|| resolve_host(&host))
+                            .flatten();
+                        let rtt_ms =
+                            if !query_host.is_empty() && query_host.parse::<IpAddr>().is_err() {
+                                if query_host == host && resolved.is_some() {
+                                    Some(started.elapsed().as_secs_f32() * 1000.0)
+                                } else {
+                                    let t0 = Instant::now();
+                                    resolve_host(&query_host)
+                                        .map(|_| t0.elapsed().as_secs_f32() * 1000.0)
+                                }
+                            } else {
+                                None
+                            };
                         if let Ok(mut st) = dns_out_worker.lock() {
                             if st.0 == host || st.0.is_empty() {
                                 st.0 = host;
                                 st.1 = resolved;
                                 st.2 = resolved.map(|_| Instant::now());
                                 st.3 = false;
+                                st.4 = rtt_ms;
                             }
                         }
                     }
                 });
-            let _ = dns_host;
             let mut rtts: VecDeque<f32> = VecDeque::with_capacity(20);
             let mut tick = 0u64;
             let mut last_target = String::new();
             let mut cached_ip: Option<IpAddr> = None;
             let mut resolved_at: Option<Instant> = None;
+            let mut last_dns_rtt_at: Option<Instant> = None;
+            let mut last_dns_rtt_ms: Option<f32> = None;
             let mut consecutive_miss = 0u32;
             let mut wifi_miss_streak = 0u32;
             let mut icmp4 = unsafe { IcmpCreateFile().ok() };
@@ -111,8 +146,17 @@ pub fn spawn_probe_with_gateway(
             loop {
                 let cycle_start = Instant::now();
                 tick += 1;
-                let host = target.lock().map(|s| s.trim().to_owned()).unwrap_or_default();
-                let gw_str = gateway.lock().map(|s| s.trim().to_owned()).unwrap_or_default();
+                let host = target
+                    .lock()
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
+                let gw_str = gateway
+                    .lock()
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
+                let raw_policy = policy.load(Ordering::Relaxed);
+                let metered = (raw_policy & POLICY_METERED_BIT) != 0;
+                let mode = raw_policy & 0x0F;
                 if host != last_target {
                     rtts.clear();
                     last_target.clone_from(&host);
@@ -120,24 +164,53 @@ pub fn spawn_probe_with_gateway(
                     resolved_at = cached_ip.map(|_| Instant::now());
                     consecutive_miss = 0;
                     if let Ok(mut st) = dns_out.lock() {
-                        *st = (host.clone(), cached_ip, resolved_at, false);
+                        *st = (host.clone(), cached_ip, resolved_at, false, None);
                     }
                 }
+                let dns_cadence_secs = if metered || mode == 1 {
+                    90
+                } else if mode == 3 {
+                    8
+                } else {
+                    20
+                };
                 if let Ok(mut st) = dns_out.lock() {
-                    if st.0 == host && st.1.is_some() {
-                        cached_ip = st.1;
-                        resolved_at = st.2;
+                    if st.0 == host {
+                        if st.1.is_some() {
+                            cached_ip = st.1;
+                            resolved_at = st.2;
+                        }
+                        if st.4.is_some() {
+                            last_dns_rtt_ms = st.4;
+                            last_dns_rtt_at = st.2;
+                        }
                     }
-                    let stale_dns = resolved_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
-                    if cached_ip.is_none() && (consecutive_miss >= 3 || resolved_at.is_none()) || stale_dns {
-                        if let Ok(ip) = host.parse::<IpAddr>() {
-                            cached_ip = Some(ip);
-                            resolved_at = Some(Instant::now());
-                            *st = (host.clone(), cached_ip, resolved_at, false);
-                        } else if !st.3 {
+                    let stale_dns =
+                        resolved_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+                    let due_dns_rtt = !metered
+                        && consecutive_miss < 2
+                        && !host.is_empty()
+                        && last_dns_rtt_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(dns_cadence_secs));
+                    if cached_ip.is_none() && (consecutive_miss >= 3 || resolved_at.is_none())
+                        || stale_dns
+                        || due_dns_rtt
+                    {
+                        if cached_ip.is_none() {
+                            if let Ok(ip) = host.parse::<IpAddr>() {
+                                cached_ip = Some(ip);
+                                resolved_at = Some(Instant::now());
+                            }
+                        }
+                        if !st.3 && !host.is_empty() {
+                            let query_host = if host.parse::<IpAddr>().is_ok() {
+                                "dns.msftncsi.com".to_owned()
+                            } else {
+                                host.clone()
+                            };
                             st.0 = host.clone();
                             st.3 = true;
-                            let _ = dns_wake_tx.try_send(host.clone());
+                            let _ = dns_wake_tx.try_send((host.clone(), query_host));
                         }
                     }
                 }
@@ -151,25 +224,54 @@ pub fn spawn_probe_with_gateway(
                     icmp6 = unsafe { Icmp6CreateFile().ok() };
                 }
                 let ping = cached_ip.and_then(|addr| ping_with_handles(addr, 900, icmp4, icmp6));
-                let gw_ip = (!gw_str.is_empty()).then(|| gw_str.parse::<IpAddr>().ok()).flatten();
+                let gw_ip = (!gw_str.is_empty())
+                    .then(|| gw_str.parse::<IpAddr>().ok())
+                    .flatten();
                 let gw_ping = gw_ip
                     .filter(|ip| Some(*ip) != cached_ip)
                     .and_then(|ip| ping_with_handles(ip, 500, icmp4, icmp6))
-                    .or_else(|| if gw_ip.is_some() && gw_ip == cached_ip { ping } else { None });
+                    .or_else(|| {
+                        if gw_ip.is_some() && gw_ip == cached_ip {
+                            ping
+                        } else {
+                            None
+                        }
+                    });
                 if ping.is_some() {
                     consecutive_miss = 0;
                 } else {
                     consecutive_miss = consecutive_miss.saturating_add(1);
                 }
                 rtts.push_back(ping.unwrap_or(f32::NAN));
-                if rtts.len() > 20 { rtts.pop_front(); }
+                if rtts.len() > 20 {
+                    rtts.pop_front();
+                }
                 let jitter = reply_jitter(rtts.make_contiguous()).unwrap_or(f32::NAN);
                 let losses = rtts.iter().filter(|rtt| !rtt.is_finite()).count();
                 let loss_pct = losses as f32 * 100.0 / rtts.len() as f32;
-                let wifi = if tick % 3 == 1 { query_wifi_detailed() } else { None };
+                let (ping_secs, wifi_every) = if metered {
+                    (6u64, 5u64)
+                } else {
+                    match mode {
+                        1 => (6u64, 5u64),
+                        3 => (1u64, 2u64),
+                        _ => (2u64, 3u64),
+                    }
+                };
+                let poll_wifi = tick == 1 || tick.is_multiple_of(wifi_every);
+                let wifi = if poll_wifi {
+                    query_wifi_detailed()
+                } else {
+                    None
+                };
                 if let Ok(mut st) = out.lock() {
                     st.replied = ping.is_some();
                     st.rtt_ms = ping.unwrap_or(f32::NAN);
+                    st.dns_rtt_ms = last_dns_rtt_ms
+                        .filter(|_| {
+                            last_dns_rtt_at.is_some_and(|t| t.elapsed() < Duration::from_secs(120))
+                        })
+                        .unwrap_or(f32::NAN);
                     st.gateway_ip = gw_str;
                     st.gateway_rtt_ms = gw_ping.unwrap_or(f32::NAN);
                     st.target = host;
@@ -178,7 +280,7 @@ pub fn spawn_probe_with_gateway(
                     st.completed = Some(std::time::Instant::now());
                     st.jitter_ms = jitter;
                     st.loss_pct = loss_pct;
-                    if tick % 3 == 1 {
+                    if poll_wifi {
                         if let Some(w) = wifi {
                             wifi_miss_streak = 0;
                             st.wifi_ssid = w.ssid;
@@ -202,7 +304,8 @@ pub fn spawn_probe_with_gateway(
                         }
                     }
                 }
-                let sleep_for = Duration::from_secs(2).saturating_sub(cycle_start.elapsed());
+                let sleep_for =
+                    Duration::from_secs(ping_secs).saturating_sub(cycle_start.elapsed());
                 if !sleep_for.is_zero() {
                     std::thread::sleep(sleep_for);
                 }
@@ -211,15 +314,25 @@ pub fn spawn_probe_with_gateway(
     status
 }
 
-fn ping_with_handles(addr: IpAddr, timeout_ms: u32, h4: Option<HANDLE>, h6: Option<HANDLE>) -> Option<f32> {
+fn ping_with_handles(
+    addr: IpAddr,
+    timeout_ms: u32,
+    h4: Option<HANDLE>,
+    h6: Option<HANDLE>,
+) -> Option<f32> {
     match addr {
-        IpAddr::V4(v4) => h4.and_then(|h| icmp_ping_handle(h, v4, timeout_ms, None)).or_else(|| icmp_ping(v4, timeout_ms)),
-        IpAddr::V6(v6) => h6.and_then(|h| icmp6_ping_handle(h, v6, timeout_ms)).or_else(|| icmp6_ping(v6, timeout_ms)),
+        IpAddr::V4(v4) => h4
+            .and_then(|h| icmp_ping_handle(h, v4, timeout_ms, None))
+            .or_else(|| icmp_ping(v4, timeout_ms)),
+        IpAddr::V6(v6) => h6
+            .and_then(|h| icmp6_ping_handle(h, v6, timeout_ms))
+            .or_else(|| icmp6_ping(v6, timeout_ms)),
     }
 }
 
 pub fn traceroute(host: &str, max_hops: u8) -> Result<Vec<TracerouteHop>, String> {
-    let target_ip = resolve_host(host.trim()).ok_or_else(|| format!("Cannot resolve host: {host}"))?;
+    let target_ip =
+        resolve_host(host.trim()).ok_or_else(|| format!("Cannot resolve host: {host}"))?;
     let IpAddr::V4(v4) = target_ip else {
         return Err("Traceroute currently supports IPv4 targets".into());
     };
@@ -251,7 +364,9 @@ pub fn traceroute(host: &str, max_hops: u8) -> Result<Vec<TracerouteHop>, String
             }),
         }
     }
-    unsafe { let _ = IcmpCloseHandle(h); }
+    unsafe {
+        let _ = IcmpCloseHandle(h);
+    }
     Ok(hops)
 }
 
@@ -303,19 +418,26 @@ fn icmp_ping_handle(
 fn icmp6_ping_handle(h: HANDLE, addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
     unsafe {
         let data = [0x4Fu8; 32];
-        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + data.len() + 32];
+        let mut reply_buf =
+            vec![0u8; std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + data.len() + 32];
         let src = SOCKADDR_IN6 {
             sin6_family: AF_INET6,
             sin6_port: 0,
             sin6_flowinfo: 0,
-            sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: [0; 16] } },
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 { Byte: [0; 16] },
+            },
             Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
         };
         let dst = SOCKADDR_IN6 {
             sin6_family: AF_INET6,
             sin6_port: 0,
             sin6_flowinfo: 0,
-            sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: addr.octets() } },
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 {
+                    Byte: addr.octets(),
+                },
+            },
             Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
         };
         let count = Icmp6SendEcho2(
@@ -396,7 +518,8 @@ pub fn icmp6_ping(addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
     unsafe {
         let h = Icmp6CreateFile().ok()?;
         let data = [0x4Fu8; 32];
-        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + data.len() + 32];
+        let mut reply_buf =
+            vec![0u8; std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + data.len() + 32];
         let src = SOCKADDR_IN6 {
             sin6_family: AF_INET6,
             sin6_port: 0,
@@ -432,7 +555,8 @@ pub fn icmp6_ping(addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
             timeout_ms,
         );
         let ok = if count > 0 {
-            let parsed = Icmp6ParseReplies(reply_buf.as_mut_ptr() as *mut _, reply_buf.len() as u32);
+            let parsed =
+                Icmp6ParseReplies(reply_buf.as_mut_ptr() as *mut _, reply_buf.len() as u32);
             if parsed > 0 {
                 let reply = &*(reply_buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
                 (reply.Status == 0).then_some(reply.RoundTripTime as f32)
@@ -591,7 +715,10 @@ mod tests {
 
     #[test]
     fn resolves_ipv4_and_ipv6_literals() {
-        assert_eq!(resolve_host("127.0.0.1"), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(
+            resolve_host("127.0.0.1"),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
         assert_eq!(resolve_host("::1"), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     }
 }
