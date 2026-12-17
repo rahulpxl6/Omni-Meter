@@ -26,8 +26,8 @@ export const LATEST_RELEASE: ReleaseArtifact = {
   name: "OmniMeter v2.4.0 — Security Hardening, Gaming OSD v2, Encrypted Backups & Analytics",
   publishedAt: "2026-12-17T08:20:00Z",
   installerName: "OmniMeter-Setup-2.4.0.exe",
-  sizeBytes: 17511809,
-  sha256: "BE186A5C08FD69BE66AFEBB1EC1C108728F6D041D34F9B705B182B266D793D98",
+  sizeBytes: 17722408,
+  sha256: "117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9",
   githubRepo: SITE_META.githubRepo,
   githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.0",
   highlights: [

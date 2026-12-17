@@ -4,7 +4,7 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.4.0] — Security Hardening, Gaming OSD v2, Encrypted Backups & Analytics Overhaul (`2026-12-17`)
 
-- Installer: `OmniMeter-Setup-2.4.0.exe` (`17,511,809 bytes`, SHA-256 `BE186A5C08FD69BE66AFEBB1EC1C108728F6D041D34F9B705B182B266D793D98`)
+- Installer: `OmniMeter-Setup-2.4.0.exe` (`17,722,408 bytes`, SHA-256 `117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9`, published alongside `sbom-rust.cdx.json`)
 
 ### Security, IPC & System Service
 - **Session-Isolated Shared Memory (`Bus.v14` & `Service.v4`):** Upgraded shared-memory transport to `Local\OmniMeter.Bus.v14` and `Global\OmniMeter.Service.v4.S<sid>` with strict per-session SID DACLs (`LocalSystem`, `LocalService`, and owning logon session user), plus `4,096`-flow capacity truncation counters.

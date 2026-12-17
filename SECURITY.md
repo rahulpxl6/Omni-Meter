@@ -20,7 +20,7 @@ Every release binary published on [GitHub Releases](https://github.com/rahulpxl6
 Get-FileHash .\OmniMeter-Setup-2.4.0.exe -Algorithm SHA256
 ```
 
-Compare the output hash against the exact checksum published on the release page (`BE186A5C08FD69BE66AFEBB1EC1C108728F6D041D34F9B705B182B266D793D98` for `v2.4.0`).
+Compare the output hash against the exact checksum published on the release page (`117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9` for `v2.4.0`).
 
 ## Supported Versions
 
