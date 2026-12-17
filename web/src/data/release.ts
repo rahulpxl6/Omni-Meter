@@ -26,8 +26,8 @@ export const LATEST_RELEASE: ReleaseArtifact = {
   name: "OmniMeter v2.4.1 — Simple & Pro UX, Diagnostic Timelines & OSD Recorder",
   publishedAt: "2026-12-17T10:45:00Z",
   installerName: "OmniMeter-Setup-2.4.1.exe",
-  sizeBytes: 17676553,
-  sha256: "D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5",
+  sizeBytes: 17917872,
+  sha256: "9002255952D0D67BF1F8A08B85EE20A9A573A84A648B2983FB01F829F383A943",
   githubRepo: SITE_META.githubRepo,
   githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1",
   highlights: [

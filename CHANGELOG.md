@@ -4,7 +4,7 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.4.1] — Simple & Pro UX, Diagnostic Timelines, OSD Recorder & Storage Transparency (`2026-12-17`)
 
-- Installer: `OmniMeter-Setup-2.4.1.exe` (`17,676,553 bytes`, SHA-256 `D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5`, published alongside `sbom-rust.cdx.json`)
+- Installer: `OmniMeter-Setup-2.4.1.exe` (`17,917,872 bytes`, SHA-256 `9002255952D0D67BF1F8A08B85EE20A9A573A84A648B2983FB01F829F383A943`, published alongside `sbom-rust.cdx.json`)
 
 ### Simple & Pro Usability Refinement
 - **Simple vs. Pro Density Mode:** Redesigned onboarding and day-to-day density around **Simple** (clean, uncluttered cards, opt-in *"Show Advanced Settings"* expander, and collapsed OSD sub-options when disabled) vs. **Pro** (full diagnostic controls, WCAG contrast reports, metric thresholds, coverage banners, and tiered DB retention).

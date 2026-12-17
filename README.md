@@ -221,10 +221,10 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download **`OmniMeter-Setup-2.4.1.exe`** (`17,676,553 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.1`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1) *(includes CycloneDX SBOM `sbom-rust.cdx.json`)*.
+Download **`OmniMeter-Setup-2.4.1.exe`** (`17,917,872 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.1`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1) *(includes CycloneDX SBOM `sbom-rust.cdx.json`)*.
 
 ```text
-SHA-256: D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5
+SHA-256: 9002255952D0D67BF1F8A08B85EE20A9A573A84A648B2983FB01F829F383A943
 ```
 
 - Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).
