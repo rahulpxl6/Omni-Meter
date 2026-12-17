@@ -1,19 +1,27 @@
 {
-    "version": "2.4.2",
-    "description": "Precision Windows 11 telemetry monitor, native Direct2D taskbar pill with hover flyout, click-through Gaming OSD v2 (1% & 0.1% Low FPS), session-isolated ETW per-app WAN attribution, encrypted .ombak backups, and PC-aware Screen Time in Rust + GPUI.",
+    "version": "2.5.0",
+    "description": "Precision Windows 11 telemetry monitor, native Direct2D taskbar pill with hover flyout, live CPU/network tray icon meters, click-through Gaming OSD v2, session-isolated ETW per-app WAN attribution, encrypted .ombak backups, and PC-aware Screen Time in Rust + GPUI.",
     "homepage": "https://omni-meter.vercel.app",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.4.2/OmniMeter-Setup-2.4.2.exe",
-            "hash": "0d8b412df1e502305d6ed33af2996e88b88b070da14e1aa3c4f30b99c4b7fee2",
-            "innosetup": true
+            "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.5.0/OmniMeter-2.5.0-portable-x64.zip",
+            "hash": "14e0a91c437d6b8146eb3a9f7484274664f842f8b1d5e70e7566d8d882c693d5"
         }
     },
+    "bin": [
+        "omnimeter.exe",
+        "omnimeter-studio.exe"
+    ],
     "shortcuts": [
         [
             "omnimeter-studio.exe",
             "OmniMeter Studio"
+        ],
+        [
+            "omnimeter.exe",
+            "OmniMeter Agent",
+            "--background"
         ]
     ],
     "checkver": {
@@ -22,7 +30,10 @@
     "autoupdate": {
         "architecture": {
             "64bit": {
-                "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v$version/OmniMeter-Setup-$version.exe"
+                "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v$version/OmniMeter-$version-portable-x64.zip",
+                "hash": {
+                    "url": "$url.sha256"
+                }
             }
         }
     }

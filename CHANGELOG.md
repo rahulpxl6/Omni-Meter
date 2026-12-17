@@ -2,6 +2,18 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.5.0] — Live Tray Meters, Day-1 SRUM Onboarding, Portable x64 & Drill-Down Polish (`2026-12-17`)
+
+- Installer: `OmniMeter-Setup-2.5.0.exe` (`17,713,686 bytes`, SHA-256 `F241890D985EEB6144E4D1C1622F13AACFBED4BDB7CE92ABC0FBEF65AC1438BC`)
+- Portable ZIP: `OmniMeter-2.5.0-portable-x64.zip` (`23,927,769 bytes`, SHA-256 `14E0A91C437D6B8146EB3A9F7484274664F842F8B1D5E70E7566D8D882C693D5`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
+- **Zero-Install Portable x64 Build & Optional Sibling Data Mode:** Added `OmniMeter-2.5.0-portable-x64.zip` with optional `portable.mode` marker (`<exe_dir>\OmniMeterData`) alongside the Inno Setup installer, Scoop portable manifest, Winget manifests, `.sha256` sidecar updater fallback, and Authenticode/SignPath CI hooks.
+- **Live System Tray Meter Icon (`TrayIconMode`):** Switch the notification-area tray icon between **Static Brand**, **CPU Load Meter**, and **Network Bars** from Preferences -> General or the tray context menu, with quantized GDI bitmap updates that eliminate idle handle churn.
+- **Day-1 OS SRUM Onboarding & Simple Mode Decluttering:** Surfaced a calm **Windows Pre-Install History (OS SRUM)** import card right on empty Day views in `Simple` mode (`Usage History` & `Screen Time`) while preserving explicit separate-estimate badging, and streamlined `Simple` KPI chrome in `Apps & Processes` and `Usage History`.
+- **Hour Drill-Downs, Process I/O Discoverability & Category Overrides:** Eliminated empty-hour flash states during Usage History & Screen Time hour drill-downs, added one-click **View Process I/O apps** guidance when network attribution is 0, rendered Screen Time custom category pills in Usage History, and unified app category override helpers (`WellbeingConfig`) to prevent conflicting exe/path rules.
+- **Pipeline Stability & Bounded Diagnostics (`omnimeter-agent`, `omnimeter-storage`, `omnimeter-core`):** Added end-to-end `Counters -> ServiceReader -> AppTracker -> SQLite` integration and WAL soak tests, rotating `omnimeter.log` caps, resilient sleep/wake counter clamping, and shell navigation memory improvements.
+
+---
+
 ## [v2.4.2] — ETW Generation Tracking Fix & Usage History Day Filtering (`2026-12-17`)
 
 - Installer: `OmniMeter-Setup-2.4.2.exe` (`17,907,140 bytes`, SHA-256 `0D8B412DF1E502305D6ED33AF2996E88B88B070DA14E1AA3C4F30B99C4B7FEE2`, published alongside `sbom-rust.cdx.json`)

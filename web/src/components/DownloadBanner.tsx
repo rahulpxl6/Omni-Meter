@@ -11,6 +11,9 @@ import { SpotlightCard } from "@/components/SpotlightCard";
 export function DownloadBanner() {
   const [copiedHash, setCopiedHash] = useState(false);
   const mb = (LATEST_RELEASE.sizeBytes / (1024 * 1024)).toFixed(2);
+  const portableMb = LATEST_RELEASE.portableSizeBytes
+    ? (LATEST_RELEASE.portableSizeBytes / (1024 * 1024)).toFixed(2)
+    : null;
 
   const copyChecksum = () => {
     navigator.clipboard?.writeText(LATEST_RELEASE.sha256);
@@ -62,6 +65,18 @@ export function DownloadBanner() {
                 <ArrowDownToLine className="h-4 w-4 shrink-0" />
                 <span>Download {LATEST_RELEASE.installerName}</span>
               </a>
+
+              {LATEST_RELEASE.portableName && (
+                <a
+                  href="/api/download/latest?asset=portable"
+                  className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-white/15 bg-black/55 px-4 py-2 text-xs font-medium text-white transition hover:border-white/30 hover:bg-white/[0.06]"
+                >
+                  <ArrowDownToLine className="h-3.5 w-3.5 shrink-0 text-[#38bdf8]" />
+                  <span>
+                    Portable ZIP{portableMb ? ` (${portableMb} MB · Zero Install)` : ""}
+                  </span>
+                </a>
+              )}
 
               <div className="flex items-center gap-2">
                 <Link

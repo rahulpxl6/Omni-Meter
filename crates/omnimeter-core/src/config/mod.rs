@@ -723,27 +723,45 @@ fn is_cargo_test_path(path: &std::path::Path) -> bool {
     (in_deps_dir || in_build_out_dir) && has_cargo_hash_stem
 }
 
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("OMNIMETER_DATA_DIR") {
-        let dir = PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&dir);
-        return dir;
+fn resolve_data_dir_from(
+    env_data_dir: Option<std::ffi::OsString>,
+    portable_env: Option<std::ffi::OsString>,
+    current_exe: Option<&std::path::Path>,
+    local_app_data: Option<std::ffi::OsString>,
+    is_test_build: bool,
+) -> PathBuf {
+    if let Some(dir) = env_data_dir {
+        return PathBuf::from(dir);
     }
     // Keep unit/integration test binaries isolated from the user's live %LOCALAPPDATA%\OmniMeter folder,
     // even when downstream crates compile omnimeter-core without #[cfg(test)].
-    if cfg!(test)
-        || std::env::current_exe()
-            .ok()
-            .is_some_and(|exe| is_cargo_test_path(&exe))
-    {
-        let dir = std::env::temp_dir().join(format!("omnimeter-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        return dir;
+    if is_test_build || current_exe.is_some_and(is_cargo_test_path) {
+        return std::env::temp_dir().join(format!("omnimeter-test-{}", std::process::id()));
     }
-    let base = std::env::var_os("LOCALAPPDATA")
+    let want_portable_env = portable_env
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    if let Some(exe_dir) = current_exe.and_then(|p| p.parent()) {
+        if want_portable_env || exe_dir.join("portable.mode").is_file() {
+            return exe_dir.join("OmniMeterData");
+        }
+    }
+    local_app_data
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("OmniMeter");
+        .unwrap_or_else(std::env::temp_dir)
+        .join("OmniMeter")
+}
+
+pub fn data_dir() -> PathBuf {
+    let cur_exe = std::env::current_exe().ok();
+    let dir = resolve_data_dir_from(
+        std::env::var_os("OMNIMETER_DATA_DIR"),
+        std::env::var_os("OMNIMETER_PORTABLE"),
+        cur_exe.as_deref(),
+        std::env::var_os("LOCALAPPDATA"),
+        cfg!(test),
+    );
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -1897,5 +1915,47 @@ mod tests {
 
         wb.clear_app_category_override(r"C:\Apps\UniGetUI\unigetui.exe");
         assert!(!wb.has_any_app_override(r"C:\Apps\UniGetUI\unigetui.exe"));
+    }
+
+    #[test]
+    fn portable_marker_resolves_sibling_data_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "omnimeter-portable-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_exe = root.join("omnimeter.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        let fake_local = root.join("LocalAppData");
+
+        let standard = resolve_data_dir_from(
+            None,
+            None,
+            Some(&fake_exe),
+            Some(fake_local.as_os_str().to_os_string()),
+            false,
+        );
+        assert_eq!(standard, fake_local.join("OmniMeter"));
+
+        let env_portable = resolve_data_dir_from(
+            None,
+            Some(std::ffi::OsString::from("1")),
+            Some(&fake_exe),
+            Some(fake_local.as_os_str().to_os_string()),
+            false,
+        );
+        assert_eq!(env_portable, root.join("OmniMeterData"));
+
+        std::fs::write(root.join("portable.mode"), b"").unwrap();
+        let marker_portable = resolve_data_dir_from(
+            None,
+            None,
+            Some(&fake_exe),
+            Some(fake_local.as_os_str().to_os_string()),
+            false,
+        );
+        assert_eq!(marker_portable, root.join("OmniMeterData"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

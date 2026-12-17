@@ -6,7 +6,7 @@
 
 **Live Windows 11 & Windows 10 (1809+) telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.4.2-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.5.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows_11%2F10-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
@@ -221,17 +221,18 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download **`OmniMeter-Setup-2.4.2.exe`** (`17,907,140 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.2`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.2) *(includes CycloneDX SBOM `sbom-rust.cdx.json`)*.
+Download either the **Inno Setup Installer** (**`OmniMeter-Setup-2.5.0.exe`**, `17,713,686 bytes`) or the zero-install **Portable ZIP** (**`OmniMeter-2.5.0-portable-x64.zip`**, `23,927,769 bytes`, with optional `portable.mode` marker for sibling `./OmniMeterData` storage) for `Windows 11 / 10 1809+ x64` from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.5.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.5.0) *(includes `.sha256` sidecars and CycloneDX SBOM `sbom-rust.cdx.json`)*.
 
 ```text
-SHA-256: 0D8B412DF1E502305D6ED33AF2996E88B88B070DA14E1AA3C4F30B99C4B7FEE2
+Installer SHA-256: F241890D985EEB6144E4D1C1622F13AACFBED4BDB7CE92ABC0FBEF65AC1438BC
+Portable  SHA-256: 14E0A91C437D6B8146EB3A9F7484274664F842F8B1D5E70E7566D8D882C693D5
 ```
 
-- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).
-- Launches cleanly in **Simple** density by default for uncluttered monitoring and expandable Preferences, with one-click **Pro** toggle for WCAG contrast tools, metric thresholds, Gaming OSD 1 Hz benchmark recording, and diagnostic depth.
+- Installs (or runs portably) the background telemetry agent (`omnimeter.exe`, with optional live **CPU Load / Network Bars** notification-area tray meters), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).
+- Launches cleanly in **Simple** density by default with **Day-1 OS SRUM baseline** onboarding on empty Day views, uncluttered cards, and expandable Preferences — plus one-click **Pro** toggle for WCAG contrast tools, metric thresholds, Gaming OSD 1 Hz benchmark recording, and diagnostic depth.
 - Adapts cleanly to **both Desktop PCs and Laptops**: battery-less desktop systems automatically replace BMS battery health panels and chip pickers with Direct AC platform power metrics while preserving USB HID UPS detection.
 - Includes **clean top titlebar chrome**, **quiet-by-default alerts**, **Global Privacy Pause**, **encrypted `.ombak` backups** (AES-256-GCM / Windows DPAPI) with automatic pre-restore safety snapshots, **custom database folder migration**, live **Searchable Preferences (`Ctrl+F`)**, and an in-app **`F1` / `Ctrl+9` Visual Guide** with a **9-step Interactive Product Tour**.
-- Built-in update checks query `https://omni-meter.vercel.app/api/release/latest` first (with automatic GitHub Releases fallback), alongside global unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI.
+- Built-in update checks query `https://omni-meter.vercel.app/api/release/latest` first (with automatic GitHub Releases + `.sha256` sidecar fallback), alongside global unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI. Also includes reproducible manifests in [`packaging/winget/`](packaging/winget) and [`packaging/scoop/`](packaging/scoop).
 
 ---
 

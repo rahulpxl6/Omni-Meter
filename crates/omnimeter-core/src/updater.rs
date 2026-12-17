@@ -294,6 +294,32 @@ fn normalize_sha256_hex(raw: &str) -> Option<String> {
         .then(|| hex.to_ascii_lowercase())
 }
 
+pub fn parse_sha256_sum_file(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first_token = trimmed.split([' ', '\t']).next().unwrap_or(trimmed);
+        if let Some(hex) = normalize_sha256_hex(first_token) {
+            return Some(hex);
+        }
+    }
+    None
+}
+
+fn find_sha256_sidecar_url(json: &str) -> Option<String> {
+    let parsed: GitHubReleasePayload = serde_json::from_str(json).ok()?;
+    parsed
+        .assets
+        .into_iter()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.ends_with(".exe.sha256") && is_allowed_installer_url(&a.browser_download_url)
+        })
+        .map(|a| a.browser_download_url.trim().to_string())
+}
+
 pub fn parse_github_release_json(
     repo: &str,
     current_version: &str,
@@ -441,7 +467,35 @@ pub fn check_github_release(repo_input: &str, current_version: &str) -> UpdateCh
     };
     let path = format!("/repos/{repo}/releases/latest");
     match winhttp_https_get("api.github.com", &path, current_version) {
-        Ok((200, body)) => parse_github_release_json(&repo, current_version, &body),
+        Ok((200, body)) => {
+            let mut outcome = parse_github_release_json(&repo, current_version, &body);
+            let missing_sha = match &outcome {
+                UpdateCheckOutcome::UpdateAvailable(info) | UpdateCheckOutcome::UpToDate(info) => {
+                    info.sha256.is_none()
+                }
+                _ => false,
+            };
+            if missing_sha {
+                if let Some(sidecar_url) = find_sha256_sidecar_url(&body) {
+                    if let Ok((host, side_path)) = parse_https_url(&sidecar_url) {
+                        if let Ok((200, sum_text)) =
+                            winhttp_https_get(&host, &side_path, current_version)
+                        {
+                            if let Some(hex) = parse_sha256_sum_file(&sum_text) {
+                                match &mut outcome {
+                                    UpdateCheckOutcome::UpdateAvailable(info)
+                                    | UpdateCheckOutcome::UpToDate(info) => {
+                                        info.sha256 = Some(hex);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            outcome
+        }
         Ok((404, _)) => UpdateCheckOutcome::NoReleasePublished {
             repo,
             detail: "HTTP 404".to_string(),
@@ -1044,5 +1098,38 @@ mod tests {
         assert!(verify_file_sha256(&p, &"0".repeat(64)).is_err());
         assert!(verify_file_sha256(&p, "short").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_sidecar_and_portable_zip_filtering_behave_cleanly() {
+        let sum = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899 *OmniMeter-Setup-2.5.0.exe\r\n";
+        assert_eq!(
+            parse_sha256_sum_file(sum).as_deref(),
+            Some("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899")
+        );
+
+        let payload = r#"{
+            "tag_name": "v2.5.0",
+            "html_url": "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.5.0",
+            "assets": [
+                {"name": "OmniMeter-2.5.0-portable-x64.zip", "browser_download_url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.5.0/OmniMeter-2.5.0-portable-x64.zip", "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+                {"name": "OmniMeter-Setup-2.5.0.exe", "browser_download_url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.5.0/OmniMeter-Setup-2.5.0.exe"},
+                {"name": "OmniMeter-Setup-2.5.0.exe.sha256", "browser_download_url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.5.0/OmniMeter-Setup-2.5.0.exe.sha256"}
+            ]
+        }"#;
+        match parse_github_release_json(DEFAULT_GITHUB_REPO, "2.4.2", payload) {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(
+                    info.download_url.as_deref(),
+                    Some("https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.5.0/OmniMeter-Setup-2.5.0.exe")
+                );
+                assert_eq!(info.sha256, None);
+            }
+            other => panic!("expected UpdateAvailable, got {other:?}"),
+        }
+        assert_eq!(
+            find_sha256_sidecar_url(payload).as_deref(),
+            Some("https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.5.0/OmniMeter-Setup-2.5.0.exe.sha256")
+        );
     }
 }

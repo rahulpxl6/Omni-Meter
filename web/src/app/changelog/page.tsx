@@ -40,13 +40,25 @@ export default function ChangelogPage() {
               <h2 className="text-xl font-semibold text-white">{LATEST_RELEASE.name}</h2>
             </div>
 
-            <a
-              href="/api/download/latest"
-              className="inline-flex items-center gap-2 rounded-xl bg-[#f87171] px-5 py-2.5 text-sm font-semibold text-[#09090b] transition hover:bg-[#fca5a5]"
-            >
-              <ArrowDownToLine className="h-4 w-4" />
-              <span>Download {LATEST_RELEASE.installerName}</span>
-            </a>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <a
+                href="/api/download/latest"
+                className="inline-flex items-center gap-2 rounded-xl bg-[#f87171] px-5 py-2.5 text-sm font-semibold text-[#09090b] transition hover:bg-[#fca5a5]"
+              >
+                <ArrowDownToLine className="h-4 w-4" />
+                <span>Download {LATEST_RELEASE.installerName}</span>
+              </a>
+
+              {LATEST_RELEASE.portableName && (
+                <a
+                  href="/api/download/latest?asset=portable"
+                  className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-black/55 px-4 py-2.5 text-sm font-medium text-white transition hover:border-white/30 hover:bg-white/[0.06]"
+                >
+                  <ArrowDownToLine className="h-4 w-4 text-[#38bdf8]" />
+                  <span>Download {LATEST_RELEASE.portableName}</span>
+                </a>
+              )}
+            </div>
           </div>
 
           <div className="grid gap-3 rounded-xl border border-white/[0.08] bg-black/60 p-4 font-mono text-xs sm:grid-cols-2">
@@ -58,9 +70,26 @@ export default function ChangelogPage() {
               </div>
             </div>
             <div className="min-w-0">
-              <div className="text-[10px] text-[#98a0ad]">SHA-256 DIGEST</div>
+              <div className="text-[10px] text-[#98a0ad]">INSTALLER SHA-256</div>
               <div className="mt-0.5 truncate text-white/90">{LATEST_RELEASE.sha256}</div>
             </div>
+            {LATEST_RELEASE.portableSizeBytes && LATEST_RELEASE.portableSha256 && (
+              <>
+                <div>
+                  <div className="text-[10px] text-[#98a0ad]">PORTABLE ZIP SIZE</div>
+                  <div className="mt-0.5 text-white tnum">
+                    {(LATEST_RELEASE.portableSizeBytes / (1024 * 1024)).toFixed(2)} MB (
+                    {LATEST_RELEASE.portableSizeBytes.toLocaleString()} bytes)
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] text-[#98a0ad]">PORTABLE ZIP SHA-256</div>
+                  <div className="mt-0.5 truncate text-white/90">
+                    {LATEST_RELEASE.portableSha256}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           <div className="flex min-w-0 items-center gap-2 rounded-xl border border-white/[0.07] bg-black/40 px-3.5 py-2.5 font-mono text-[11px] text-[#98a0ad]">

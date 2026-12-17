@@ -6,6 +6,9 @@ export interface ReleaseArtifact {
   installerName: string;
   sizeBytes: number;
   sha256: string;
+  portableName?: string;
+  portableSizeBytes?: number;
+  portableSha256?: string;
   githubRepo: string;
   githubReleaseUrl: string;
   highlights: string[];
@@ -21,23 +24,44 @@ export const SITE_META = {
 };
 
 export const LATEST_RELEASE: ReleaseArtifact = {
-  version: "2.4.2",
-  tag: "v2.4.2",
-  name: "OmniMeter v2.4.2 — ETW Per-App Traffic & OSD Fix",
-  publishedAt: "2026-12-17T13:15:00Z",
-  installerName: "OmniMeter-Setup-2.4.2.exe",
-  sizeBytes: 17907140,
-  sha256: "0D8B412DF1E502305D6ED33AF2996E88B88B070DA14E1AA3C4F30B99C4B7FEE2",
+  version: "2.5.0",
+  tag: "v2.5.0",
+  name: "OmniMeter v2.5.0 — Live Tray Meters, Day-1 SRUM Onboarding & Portable x64",
+  publishedAt: "2026-12-17T16:45:00Z",
+  installerName: "OmniMeter-Setup-2.5.0.exe",
+  sizeBytes: 17713686,
+  sha256: "F241890D985EEB6144E4D1C1622F13AACFBED4BDB7CE92ABC0FBEF65AC1438BC",
+  portableName: "OmniMeter-2.5.0-portable-x64.zip",
+  portableSizeBytes: 23927769,
+  portableSha256: "14E0A91C437D6B8146EB3A9F7484274664F842F8B1D5E70E7566D8D882C693D5",
   githubRepo: SITE_META.githubRepo,
-  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.2",
+  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.5.0",
   highlights: [
-    "Fixed Service.v5 Publisher generation stability so omnimeter-agent accumulates per-app Usage History (Day/Hour), WAN attribution, live app speeds & Gaming OSD FPS without per-tick resets",
-    "Usage History Top Apps UX: placed metric filter tabs directly below the card header above empty states and filtered Category counts consistently by active metric",
+    "Zero-install OmniMeter-2.5.0-portable-x64.zip release with optional portable.mode sibling storage, .sha256 sidecar updater fallback, updated Scoop/Winget manifests, and CI Authenticode / SignPath hooks",
+    "Live Notification-Area Tray Meter Icon: switch between Static Brand, real-time CPU Load Meter, and dual Network Bars right inside the Windows system tray",
+    "Day-1 OS SRUM Onboarding & Simple Mode Declutter: calm Windows Pre-Install History (SRUM) prompt on empty Day views in Simple mode with explicit separate-estimate badging",
+    "Usage History & Screen Time Drill-Down Polish: zero-flicker async hour loading states, one-click 'View Process I/O apps' empty recovery, custom category pills across History, and unified category override cleanup",
+    "End-to-End Pipeline Stability: multi-tick ETW Counters -> ServiceReader -> AppTracker -> SQLite pipeline and WAL soak tests plus bounded log rotation",
   ],
 };
 
 export const RELEASE_HISTORY: ReleaseArtifact[] = [
   LATEST_RELEASE,
+  {
+    version: "2.4.2",
+    tag: "v2.4.2",
+    name: "OmniMeter v2.4.2 — ETW Per-App Traffic & OSD Fix",
+    publishedAt: "2026-12-17T13:15:00Z",
+    installerName: "OmniMeter-Setup-2.4.2.exe",
+    sizeBytes: 17907140,
+    sha256: "0D8B412DF1E502305D6ED33AF2996E88B88B070DA14E1AA3C4F30B99C4B7FEE2",
+    githubRepo: SITE_META.githubRepo,
+    githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.2",
+    highlights: [
+      "Fixed Service.v5 Publisher generation stability so omnimeter-agent accumulates per-app Usage History (Day/Hour), WAN attribution, live app speeds & Gaming OSD FPS without per-tick resets",
+      "Usage History Top Apps UX: placed metric filter tabs directly below the card header above empty states and filtered Category counts consistently by active metric",
+    ],
+  },
   {
     version: "2.4.1",
     tag: "v2.4.1",

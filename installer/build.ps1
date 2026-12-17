@@ -107,6 +107,43 @@ if ($shouldSign) {
     }
 }
 
+$outputDir = Join-Path $root "installer\Output"
+New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+
+# Build zero-install portable zip alongside the Inno Setup installer.
+$portableName = "OmniMeter-$version-portable-x64"
+$portableStage = Join-Path $targetPath "portable-staging\$portableName"
+if (Test-Path $portableStage) {
+    Remove-Item -Recurse -Force $portableStage
+}
+New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+foreach ($exeName in @("omnimeter.exe", "omnimeter-studio.exe", "omnimeter-service.exe")) {
+    Copy-Item -Path (Join-Path $binaryDir $exeName) -Destination (Join-Path $portableStage $exeName) -Force
+}
+Copy-Item -Path (Join-Path $root "LICENSE") -Destination (Join-Path $portableStage "LICENSE.txt") -Force
+@"
+OmniMeter $version Portable (Windows x64)
+=========================================
+
+Zero-install portable distribution:
+- Run `omnimeter-studio.exe` to open the live dashboard, or `omnimeter.exe --background` to start the tray & taskbar pill agent cleanly.
+- By default, configuration and SQLite telemetry history are stored in `%LOCALAPPDATA%\OmniMeter` (matching installed builds).
+- To keep configuration & `telemetry.db` strictly beside these executables (e.g. on a USB drive), rename `portable.mode.example` to `portable.mode` (an empty marker file).
+- Optional ETW service (`omnimeter-service.exe`): requires Administrator elevation to install as `OmniMeterTelemetry` in `%ProgramFiles%\OmniMeter` for per-app internet separation and Gaming OSD DXGI FPS.
+- CLI flags: `--page <overview|activity|hardware|history|diagnostics|designer|settings|screentime|guide>`, `--hud`, `--background`, `--quit-all`.
+"@ | Set-Content -Encoding utf8 -Path (Join-Path $portableStage "README-Portable.txt")
+"" | Set-Content -Encoding ascii -Path (Join-Path $portableStage "portable.mode.example")
+
+$portableZip = Join-Path $outputDir "$portableName.zip"
+if (Test-Path $portableZip) {
+    Remove-Item -Force $portableZip
+}
+Compress-Archive -Path "$portableStage\*" -DestinationPath $portableZip -CompressionLevel Optimal -Force
+$portableHash = (Get-FileHash -Path $portableZip -Algorithm SHA256).Hash
+"$portableHash *$portableName.zip" | Set-Content -Encoding ascii -Path "$portableZip.sha256"
+Write-Host "Portable ZIP SHA256: $portableHash"
+Write-Host "Done: installer\Output\$portableName.zip"
+
 $iscc = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     "$env:ProgramFiles\Inno Setup 6\ISCC.exe",

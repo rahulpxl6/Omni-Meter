@@ -37,28 +37,86 @@ jobs:
             "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
 
+      - name: Validate Version Metadata & Release Notes
+        shell: pwsh
+        run: |
+          $cargoRaw = Get-Content -Raw Cargo.toml
+          $m = [regex]::Match($cargoRaw, '\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::Multiline)
+          if (-not $m.Success) { throw "Could not parse workspace version from Cargo.toml" }
+          $ver = $m.Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$ver" -ne $env:GITHUB_REF_NAME) {
+            throw "Git tag $env:GITHUB_REF_NAME does not match Cargo.toml version $ver"
+          }
+          $changelog = Get-Content -Raw CHANGELOG.md
+          $section = [regex]::Match($changelog, "(?ms)^## \[v$([regex]::Escape($ver))\][^\n]*\n(.*?)(?=^## \[|\z)")
+          if ($section.Success -and $section.Groups[1].Value.Trim()) {
+            $section.Groups[1].Value.Trim() | Set-Content -Encoding utf8 -Path "$env:RUNNER_TEMP\release-notes.md"
+          } else {
+            "OmniMeter v$ver release." | Set-Content -Encoding utf8 -Path "$env:RUNNER_TEMP\release-notes.md"
+          }
+          "OMNI_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Verify Formatting, Clippy, and Tests
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
           cargo test --locked --workspace
 
-      - name: Build Installer & Generate SHA-256
+      - name: Prepare Optional Authenticode Certificate
+        env:
+          PFX_B64: ${{ secrets.OMNIMETER_PFX_BASE64 }}
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'omnimeter-codesign.pfx'
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+            "OMNIMETER_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Prepared Authenticode signing certificate from secret."
+          } else {
+            Write-Host "No OMNIMETER_PFX_BASE64 secret configured; building unsigned release assets."
+          }
+
+      - name: Build Installer, Portable ZIP & Generate SHA-256
+        env:
+          OMNIMETER_PFX_PASSWORD: ${{ secrets.OMNIMETER_PFX_PASSWORD }}
+          OMNIMETER_SIGN_THUMBPRINT: ${{ secrets.OMNIMETER_SIGN_THUMBPRINT }}
+          OMNIMETER_TIMESTAMP_URL: ${{ vars.OMNIMETER_TIMESTAMP_URL }}
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -SkipChecks
-          Get-ChildItem installer\Output\*.exe, installer\Output\*.sha256 | Select-Object Name, Length
+          Get-ChildItem installer\Output\*.exe, installer\Output\*.zip, installer\Output\*.sha256 | Select-Object Name, Length
+
+      - name: Cleanup Temporary Signing Certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'omnimeter-codesign.pfx'
+          if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
 
       - name: Generate Release SBOM
         shell: pwsh
         run: |
           python -c "import json, datetime, subprocess; meta=json.loads(subprocess.check_output(['cargo','metadata','--format-version','1','--locked'])); comps=[{'type':'library','name':p['name'],'version':p['version'],'purl':'pkg:cargo/'+p['name']+'@'+p['version'],**({'licenses':[{'license':{'expression':p['license']}}]} if p.get('license') else {})} for p in meta.get('packages',[])]; bom={'bomFormat':'CycloneDX','specVersion':'1.5','version':1,'metadata':{'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat()},'components':comps}; json.dump(bom, open('installer/Output/sbom-rust.cdx.json','w', encoding='utf-8'), indent=2)"
 
+      - name: Optional SignPath OSS Artifact Signing Hook
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+            Write-Host "SignPath credentials configured for org $env:SIGNPATH_ORGANIZATION_ID; artifacts ready for OSS signing submission."
+          } else {
+            Write-Host "SignPath OSS signing secrets not configured; skipping optional SignPath step."
+          }
+
       - uses: actions/upload-artifact@v7
         with:
-          name: omnimeter-windows-installer
+          name: omnimeter-windows-release
           path: |
             installer/Output/*.exe
+            installer/Output/*.zip
             installer/Output/*.sha256
             installer/Output/*.cdx.json
 
@@ -66,8 +124,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
+          body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: true
           files: |
             installer/Output/*.exe
+            installer/Output/*.zip
             installer/Output/*.sha256
             installer/Output/*.cdx.json

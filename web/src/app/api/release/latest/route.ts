@@ -54,11 +54,22 @@ async function fetchPublishedGitHubRelease(tag: string) {
         ? exeAsset.size
         : null;
     if (!sha256 || !sizeBytes || !exeAsset.browser_download_url) return null;
+    const zipAsset = assets.find((a) =>
+      /^OmniMeter-.*-portable-x64\.zip$/i.test(a.name ?? "")
+    );
     return {
       installerName: exeAsset.name ?? LATEST_RELEASE.installerName,
       sizeBytes,
       sha256,
       downloadUrl: exeAsset.browser_download_url,
+      portableName: zipAsset?.name ?? LATEST_RELEASE.portableName ?? null,
+      portableSizeBytes:
+        typeof zipAsset?.size === "number" && zipAsset.size > 0
+          ? zipAsset.size
+          : LATEST_RELEASE.portableSizeBytes ?? null,
+      portableSha256:
+        normalizeSha256(zipAsset?.digest) ?? LATEST_RELEASE.portableSha256 ?? null,
+      portableUrl: zipAsset?.browser_download_url ?? null,
       publishedAt: data.published_at || LATEST_RELEASE.publishedAt,
     };
   } catch {
@@ -66,11 +77,11 @@ async function fetchPublishedGitHubRelease(tag: string) {
   }
 }
 
-async function findBlobDownloadUrl(installerName: string): Promise<string | null> {
+async function findBlobDownloadUrl(fileName: string): Promise<string | null> {
   if (!process.env.BLOB_READ_WRITE_TOKEN) return null;
   try {
-    const res = await list({ prefix: "OmniMeter-Setup-", limit: 25 });
-    const match = res.blobs.find((b) => b.pathname === installerName);
+    const res = await list({ prefix: "OmniMeter-", limit: 25 });
+    const match = res.blobs.find((b) => b.pathname === fileName);
     return match?.downloadUrl ?? match?.url ?? null;
   } catch {
     return null;
@@ -82,11 +93,20 @@ export async function GET(request: Request) {
   const origin = new URL(request.url).origin || SITE_META.defaultWebsiteUrl;
   const ghMeta = await fetchPublishedGitHubRelease(LATEST_RELEASE.tag);
   const installerName = ghMeta?.installerName ?? LATEST_RELEASE.installerName;
-  const blobUrl = await findBlobDownloadUrl(installerName);
+  const portableName = ghMeta?.portableName ?? LATEST_RELEASE.portableName ?? null;
+  const [blobUrl, portableBlobUrl] = await Promise.all([
+    findBlobDownloadUrl(installerName),
+    portableName ? findBlobDownloadUrl(portableName) : Promise.resolve(null),
+  ]);
   const downloadUrl =
     blobUrl ??
     ghMeta?.downloadUrl ??
     `${SITE_META.githubUrl}/releases/download/${LATEST_RELEASE.tag}/${installerName}`;
+  const portableUrl = portableName
+    ? portableBlobUrl ??
+      ghMeta?.portableUrl ??
+      `${SITE_META.githubUrl}/releases/download/${LATEST_RELEASE.tag}/${portableName}`
+    : null;
 
   return NextResponse.json(
     {
@@ -99,6 +119,11 @@ export async function GET(request: Request) {
       installer_name: installerName,
       size_bytes: ghMeta?.sizeBytes ?? LATEST_RELEASE.sizeBytes,
       sha256: ghMeta?.sha256 ?? LATEST_RELEASE.sha256,
+      portable_name: portableName,
+      portable_url: portableUrl,
+      portable_size_bytes:
+        ghMeta?.portableSizeBytes ?? LATEST_RELEASE.portableSizeBytes ?? null,
+      portable_sha256: ghMeta?.portableSha256 ?? LATEST_RELEASE.portableSha256 ?? null,
       published_at: ghMeta?.publishedAt ?? LATEST_RELEASE.publishedAt,
       prerelease: false,
       draft: false,
