@@ -13,14 +13,16 @@ use chrono::Local;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::CommandState;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::sidebar::SidebarToggleButton;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt, TitleBar};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt, TitleBar,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     canvas, div, px, size, App, Bounds, Context, Entity, Focusable, IntoElement, KeyDownEvent,
@@ -114,11 +116,17 @@ impl OmniStudio {
         let init_unit = cfg.unit;
         let init_decimals = cfg.decimals;
         let init_decimal_gb = cfg.limits.decimal_gb;
+        let initial_activity_mode = if cfg.studio_basic_mode {
+            ActivityTabMode::ByApp
+        } else {
+            ActivityTabMode::AllProcesses
+        };
         let activity_table = cx.new(|cx| {
             let mut del = ActivityTable::new(icon_cache.clone());
             del.unit = init_unit;
             del.decimals = init_decimals;
             del.decimal_gb = init_decimal_gb;
+            del.set_mode(initial_activity_mode);
             TableState::new(del, window, cx)
                 .col_selectable(false)
                 .col_movable(false)
@@ -198,6 +206,38 @@ impl OmniStudio {
                 .placeholder("Passphrase (blank = Windows DPAPI)")
                 .masked(true)
         });
+        let restore_modal_pass = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Enter .ombak passphrase")
+                .masked(true)
+        });
+        let osd_rule_app_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Game exe (e.g. cs2.exe, cyberpunk2077.exe)")
+                .clean_on_escape()
+        });
+        let cmp_today = Local::now().date_naive();
+        let cmp_a0_init = (cmp_today - chrono::Duration::days(6))
+            .format("%Y-%m-%d")
+            .to_string();
+        let cmp_a1_init = cmp_today.format("%Y-%m-%d").to_string();
+        let cmp_b0_init = (cmp_today - chrono::Duration::days(13))
+            .format("%Y-%m-%d")
+            .to_string();
+        let cmp_b1_init = (cmp_today - chrono::Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string();
+        let make_date_input = |val: String, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder("YYYY-MM-DD");
+                st.set_value(val, window, cx);
+                st
+            })
+        };
+        let hist_cmp_from_a_input = make_date_input(cmp_a0_init, window, cx);
+        let hist_cmp_to_a_input = make_date_input(cmp_a1_init, window, cx);
+        let hist_cmp_from_b_input = make_date_input(cmp_b0_init, window, cx);
+        let hist_cmp_to_b_input = make_date_input(cmp_b1_init, window, cx);
         let palette_cmd = cx.new(|cx| CommandState::new(window, cx));
 
         let sub_act = cx.subscribe_in(
@@ -255,6 +295,15 @@ impl OmniStudio {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.add_pill_app_rule_from_input(window, cx);
+                }
+            },
+        );
+        let sub_osd_rule_in = cx.subscribe_in(
+            &osd_rule_app_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_osd_game_profile_from_input(window, cx);
                 }
             },
         );
@@ -782,6 +831,12 @@ impl OmniStudio {
             lan_cidr_input,
             update_repo_input,
             update_release_url: None,
+            update_download_url: None,
+            update_download_sha256: None,
+            update_download_busy: false,
+            update_download_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            update_download_pct: 0.0,
+            update_downloaded_outcome: None,
             auto_backup_status: None,
             auto_export_status: None,
             maintenance_meta_checked: None,
@@ -793,6 +848,9 @@ impl OmniStudio {
             speedtest_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             speedtest_result: None,
             speedtest_error: None,
+            upload_speedtest_busy: false,
+            upload_speedtest_result: None,
+            upload_speedtest_error: None,
             net_breakdown: Vec::new(),
             recent_outages: Vec::new(),
             svc_installed,
@@ -842,7 +900,7 @@ impl OmniStudio {
             svc_snapshot: Vec::new(),
             startup_items: Vec::new(),
             startup_busy: false,
-            activity_mode: ActivityTabMode::AllProcesses,
+            activity_mode: initial_activity_mode,
             activity_paused: false,
             selected_pid: None,
             selected_proc_snapshot: None,
@@ -919,6 +977,27 @@ impl OmniStudio {
             toast_expires_at: None,
             settings_search_input,
             backup_pass_input,
+            restore_modal: None,
+            restore_merge_hours: true,
+            restore_replace_existing: false,
+            restore_modal_pass,
+            settings_show_advanced: false,
+            activity_col_mask: crate::ACT_COL_ALL,
+            hist_zoom_offset: 1.0,
+            hist_cmp_from_a_input,
+            hist_cmp_to_a_input,
+            hist_cmp_from_b_input,
+            hist_cmp_to_b_input,
+            osd_bench_active: false,
+            osd_bench_started: None,
+            osd_bench_samples: Vec::new(),
+            osd_bench_last: None,
+            osd_rule_app_input,
+            osd_rule_fps: true,
+            osd_rule_ft_graph: true,
+            osd_rule_p01: true,
+            osd_rule_stutters: true,
+            osd_rule_bottleneck: true,
             overview_customizing: false,
             hist_zoom_slice: 0,
             hist_compare_open: false,
@@ -944,6 +1023,7 @@ impl OmniStudio {
                 sub_trace,
                 sub_rule_in,
                 sub_pill_rule_in,
+                sub_osd_rule_in,
                 sub_custom_cat_in,
                 sub_privacy_in,
                 sub_net_quota_in,
@@ -1436,6 +1516,7 @@ impl Render for OmniStudio {
                     pg,
                     StudioPage::Overview
                         | StudioPage::Activity
+                        | StudioPage::Hardware
                         | StudioPage::History
                         | StudioPage::ScreenTime
                 )
@@ -1450,7 +1531,10 @@ impl Render for OmniStudio {
         .into_iter()
         .filter(|(pg, _, _)| {
             !self.cfg.studio_basic_mode
-                || matches!(pg, StudioPage::Settings | StudioPage::Guide)
+                || matches!(
+                    pg,
+                    StudioPage::Designer | StudioPage::Settings | StudioPage::Guide
+                )
                 || self.page == *pg
         })
         .collect();
@@ -1521,7 +1605,11 @@ impl Render for OmniStudio {
                     return;
                 }
                 if this.palette_open && this.palette_inspect.is_some() && ev.keystroke.key == "backspace" {
-                    if this.pending_kill.is_some() {
+                    if this.restore_modal.is_some() {
+                    this.restore_modal = None;
+                    this.pending_root_focus = true;
+                    cx.notify();
+                } else if this.pending_kill.is_some() {
                         this.pending_kill = None;
                     } else {
                         this.palette_inspect = None;
@@ -1569,6 +1657,7 @@ impl Render for OmniStudio {
                     && !mods.shift
                 {
                     let typing = this.palette_open
+                        || this.restore_modal.is_some()
                         || this.activity_search.focus_handle(cx).is_focused(window)
                         || this.socket_search.focus_handle(cx).is_focused(window)
                         || this.ping_input.focus_handle(cx).is_focused(window)
@@ -1682,7 +1771,11 @@ impl Render for OmniStudio {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseHud, window, cx| {
-                if this.pending_kill.is_some() {
+                if this.restore_modal.is_some() {
+                    this.restore_modal = None;
+                    this.pending_root_focus = true;
+                    cx.notify();
+                } else if this.pending_kill.is_some() {
                     this.pending_kill = None;
                     cx.notify();
                 } else if this.palette_open {
@@ -1895,108 +1988,110 @@ impl Render for OmniStudio {
                                             ),
                                     );
                                 }
-                                if let Some(today) = hdr_today {
-                                    bar = bar.child(
-                                        h_flex()
-                                            .id("hdr-today-pill")
-                                            .role(Role::Button)
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible({
-                                                let ring = cx.theme().ring;
-                                                move |s| s.border_color(ring)
-                                            })
-                                            .aria_label(format!("Today {today}. Open Usage History"))
-                                            .h(px(22.))
-                                            .px_2()
-                                            .items_center()
-                                            .rounded_md()
-                                            .bg(cx.theme().secondary.opacity(0.45))
-                                            .border_1()
-                                            .border_color(cx.theme().border.opacity(0.55))
-                                            .hover(|s| s.bg(cx.theme().secondary_hover))
-                                            .cursor_pointer()
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new("Today's cumulative transfer · Click for Usage History")
-                                                    .build(window, cx)
-                                            })
-                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                if !self.cfg.studio_basic_mode {
+                                    if let Some(today) = hdr_today {
+                                        bar = bar.child(
+                                            h_flex()
+                                                .id("hdr-today-pill")
+                                                .role(Role::Button)
+                                                .focusable()
+                                                .tab_stop(true)
+                                                .focus_visible({
+                                                    let ring = cx.theme().ring;
+                                                    move |s| s.border_color(ring)
+                                                })
+                                                .aria_label(format!("Today {today}. Open Usage History"))
+                                                .h(px(22.))
+                                                .px_2()
+                                                .items_center()
+                                                .rounded_md()
+                                                .bg(cx.theme().secondary.opacity(0.45))
+                                                .border_1()
+                                                .border_color(cx.theme().border.opacity(0.55))
+                                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                                .cursor_pointer()
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Today's cumulative transfer · Click for Usage History")
+                                                        .build(window, cx)
+                                                })
+                                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                        this.navigate_to_page(StudioPage::History, cx);
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .on_click(cx.listener(|this, _, _, cx| {
                                                     this.navigate_to_page(StudioPage::History, cx);
-                                                    cx.stop_propagation();
                                                     cx.notify();
-                                                }
-                                            }))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.navigate_to_page(StudioPage::History, cx);
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .font_features(tabular_nums())
-                                                    .font_medium()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(format!("Today {today}")),
-                                            ),
-                                    );
-                                }
-                                if fresh && (self.snap.screen.focus_active || self.snap.screen.today_secs > 0) {
-                                    let (screen_lbl, screen_col) = if self.snap.screen.focus_active {
-                                        (
-                                            format!("Focus {}", format::countdown_secs(self.snap.screen.focus_remaining_secs)),
-                                            cx.theme().green,
-                                        )
-                                    } else {
-                                        (
-                                            format!("Screen {}", format::duration_compact(self.snap.screen.today_secs)),
-                                            cx.theme().muted_foreground,
-                                        )
-                                    };
-                                    bar = bar.child(
-                                        h_flex()
-                                            .id("hdr-screen-pill")
-                                            .role(Role::Button)
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible({
-                                                let ring = cx.theme().ring;
-                                                move |s| s.border_color(ring)
-                                            })
-                                            .aria_label(format!("{screen_lbl}. Open Screen Time"))
-                                            .min_h(px(22.))
-                                            .px_2()
-                                            .items_center()
-                                            .rounded_md()
-                                            .bg(cx.theme().secondary.opacity(0.45))
-                                            .border_1()
-                                            .border_color(cx.theme().border.opacity(0.55))
-                                            .hover(|s| s.bg(cx.theme().secondary_hover))
-                                            .cursor_pointer()
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new("Today's active Screen Time & Focus · Click for Screen Time")
-                                                    .build(window, cx)
-                                            })
-                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_features(tabular_nums())
+                                                        .font_medium()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("Today {today}")),
+                                                ),
+                                        );
+                                    }
+                                    if fresh && (self.snap.screen.focus_active || self.snap.screen.today_secs > 0) {
+                                        let (screen_lbl, screen_col) = if self.snap.screen.focus_active {
+                                            (
+                                                format!("Focus {}", format::countdown_secs(self.snap.screen.focus_remaining_secs)),
+                                                cx.theme().green,
+                                            )
+                                        } else {
+                                            (
+                                                format!("Screen {}", format::duration_compact(self.snap.screen.today_secs)),
+                                                cx.theme().muted_foreground,
+                                            )
+                                        };
+                                        bar = bar.child(
+                                            h_flex()
+                                                .id("hdr-screen-pill")
+                                                .role(Role::Button)
+                                                .focusable()
+                                                .tab_stop(true)
+                                                .focus_visible({
+                                                    let ring = cx.theme().ring;
+                                                    move |s| s.border_color(ring)
+                                                })
+                                                .aria_label(format!("{screen_lbl}. Open Screen Time"))
+                                                .min_h(px(22.))
+                                                .px_2()
+                                                .items_center()
+                                                .rounded_md()
+                                                .bg(cx.theme().secondary.opacity(0.45))
+                                                .border_1()
+                                                .border_color(cx.theme().border.opacity(0.55))
+                                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                                .cursor_pointer()
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Today's active Screen Time & Focus · Click for Screen Time")
+                                                        .build(window, cx)
+                                                })
+                                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                                        this.navigate_to_page(StudioPage::ScreenTime, cx);
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .on_click(cx.listener(|this, _, _, cx| {
                                                     this.navigate_to_page(StudioPage::ScreenTime, cx);
-                                                    cx.stop_propagation();
                                                     cx.notify();
-                                                }
-                                            }))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.navigate_to_page(StudioPage::ScreenTime, cx);
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .font_features(tabular_nums())
-                                                    .font_medium()
-                                                    .text_color(screen_col)
-                                                    .child(screen_lbl),
-                                            ),
-                                    );
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_features(tabular_nums())
+                                                        .font_medium()
+                                                        .text_color(screen_col)
+                                                        .child(screen_lbl),
+                                                ),
+                                        );
+                                    }
                                 }
                                 bar
                             })
@@ -2006,11 +2101,20 @@ impl Render for OmniStudio {
                                     Button::new("hdr-density-toggle")
                                         .ghost()
                                         .xsmall()
-                                        .label(if is_basic { "Basic View" } else { "Advanced" })
-                                        .accessibility_label("Toggle Basic or Advanced Studio view")
-                                        .tooltip("Switch between Basic consumer view and Advanced diagnostics")
+                                        .label(if is_basic { "Simple" } else { "Pro" })
+                                        .accessibility_label("Toggle Simple or Pro Studio view")
+                                        .tooltip("Switch between Simple everyday mode and Pro diagnostics mode")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cfg.studio_basic_mode = !this.cfg.studio_basic_mode;
+                                            if this.cfg.studio_basic_mode
+                                                && this.activity_mode == ActivityTabMode::AllProcesses
+                                            {
+                                                this.activity_mode = ActivityTabMode::ByApp;
+                                                this.activity_table.update(cx, |t, cx| {
+                                                    t.delegate_mut().set_mode(ActivityTabMode::ByApp);
+                                                    t.refresh(cx);
+                                                });
+                                            }
                                             this.save_and_apply(window, cx);
                                         })),
                                 )
@@ -2064,12 +2168,12 @@ impl Render for OmniStudio {
                             t,
                             self.page != StudioPage::Overview,
                         );
-                        let nav_item_h = rail.item_h;
-                        let nav_hdr_h = rail.hdr_h;
-                        let nav_gap = rail.gap;
-                        let nav_py = rail.py;
-                        let nav_div_py = rail.div_py;
-                        let footer_reserve_h = rail.footer_reserve_h;
+                        let nav_item_h = if vh < 660.0 { (rail.item_h - 4.0).max(28.0) } else { rail.item_h };
+                        let nav_hdr_h = if vh < 660.0 { (rail.hdr_h - 2.0).max(16.0) } else { rail.hdr_h };
+                        let nav_gap = if vh < 660.0 { 3.0 } else { rail.gap };
+                        let nav_py = if vh < 660.0 { 6.0 } else { rail.py };
+                        let nav_div_py = if vh < 660.0 { 4.0 } else { rail.div_py };
+                        let compact_footer = vh < 580.0;
                         let render_group = |title: &'static str,
                                             items: Vec<(StudioPage, &'static str, IconName)>,
                                             cx: &mut Context<Self>| {
@@ -2292,7 +2396,7 @@ impl Render for OmniStudio {
                                         v_flex()
                                             .w_full()
                                             .px(px(12.))
-                                            .pb(px(footer_reserve_h))
+                                            .pb(px(nav_py))
                                             .child(render_group("Monitoring", telemetry_nav.to_vec(), cx))
                                             .child(
                                                 h_flex()
@@ -2307,18 +2411,14 @@ impl Render for OmniStudio {
                             .child(
                                 v_flex()
                                     .id("omni-rail-footer")
-                                    .occlude()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left_0()
-                                    .right_0()
+                                    .flex_shrink_0()
+                                    .w_full()
                                     .px(px(12.))
-                                    .pt(px(nav_div_py + 2.0))
-                                    .pb(px(nav_py))
+                                    .pt(px(if compact_footer { 6.0 } else { nav_div_py + 2.0 }))
+                                    .pb(px(if compact_footer { 8.0 } else { nav_py }))
                                     .bg(cx.theme().sidebar)
                                     .border_t_1()
                                     .border_color(cx.theme().border.opacity(0.55))
-                                    .shadow(theme_engine::dock_up_shadow(cx.theme().is_dark()))
                                     .on_scroll(|_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -2390,8 +2490,8 @@ impl Render for OmniStudio {
                                 let card_alpha = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
                                 v_flex()
                                     .w_full()
-                                    .p_2p5()
-                                    .gap_2()
+                                    .when(compact_footer, |d| d.p_1p5().gap_1())
+                                    .when(!compact_footer, |d| d.p_2p5().gap_2())
                                     .rounded_xl()
                                     .opacity(card_alpha)
                                     .bg(cx.theme().muted)
@@ -2466,7 +2566,7 @@ impl Render for OmniStudio {
                                                     }),
                                             ),
                                     )
-                                    .when(self.page != StudioPage::Overview, |card| {
+                                    .when(self.page != StudioPage::Overview && !compact_footer, |card| {
                                         card.child(
                                             h_flex()
                                                 .w_full()
@@ -2662,6 +2762,10 @@ impl Render for OmniStudio {
             .when(self.tour_open && !self.palette_open, |root| {
                 root.child(self.render_tour_overlay(vw, vh, cx))
             })
+            // Verified Backup Restore Strategy & Passphrase Modal
+            .when(self.restore_modal.is_some(), |root| {
+                root.child(self.render_restore_modal(vw, cx))
+            })
             // Global In-Window Command Palette Modal Overlay (Smooth fade/slide open & close; Ctrl+K, Esc, backdrop, or [X])
             .when(self.palette_open || self.palette_t > 0.01, |root| {
                 let t = self.palette_t.clamp(0.0, 1.0);
@@ -2826,6 +2930,181 @@ impl Render for OmniStudio {
             });
         self.last_render_ms = render_started.elapsed().as_secs_f32() * 1000.0;
         root_el
+    }
+}
+
+impl OmniStudio {
+    fn render_restore_modal(&self, vw: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some((path, needs_pass)) = &self.restore_modal else {
+            return div().into_any_element();
+        };
+        let file_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup")
+            .to_string();
+        let needs_pass = *needs_pass;
+        let is_encrypted = tsdb::is_encrypted_backup_file(path);
+        let modal_w = (vw - 32.0).clamp(320.0, 480.0);
+        let strategy = if self.restore_replace_existing {
+            2u8
+        } else if self.restore_merge_hours {
+            0u8
+        } else {
+            1u8
+        };
+        div()
+            .id("restore-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().background.opacity(0.68))
+            .flex()
+            .justify_center()
+            .items_center()
+            .p_4()
+            .child(
+                hairline_panel(cx)
+                    .id("restore-modal-dialog")
+                    .w(px(modal_w))
+                    .p_5()
+                    .gap_4()
+                    .shadow(theme_engine::hud_shadow(cx.theme().is_dark()))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.restore_modal = None;
+                        this.pending_root_focus = true;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .child(accent_icon(IconName::Upload, cx.theme().primary, 36.0))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_base().font_semibold().text_color(cx.theme().foreground).child("Restore Backup Snapshot"))
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                                                "{file_label} · {}",
+                                                if needs_pass {
+                                                    "AES-256-GCM Passphrase (.ombak)"
+                                                } else if is_encrypted {
+                                                    "Windows DPAPI Encrypted (.ombak)"
+                                                } else {
+                                                    "SQLite Snapshot (.db)"
+                                                }
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                Button::new("restore-modal-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::X)
+                                    .accessibility_label("Cancel restore")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restore_modal = None;
+                                        this.pending_root_focus = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(div().text_xs().font_medium().text_color(cx.theme().foreground).child("Import strategy (automatic safety backup created first)"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("restore-strat-merge")
+                                            .map(|b| if strategy == 0 { b.primary() } else { b.outline() })
+                                            .xsmall()
+                                            .label("Merge missing hours")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restore_replace_existing = false;
+                                                this.restore_merge_hours = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("restore-strat-days")
+                                            .map(|b| if strategy == 1 { b.primary() } else { b.outline() })
+                                            .xsmall()
+                                            .label("Missing days only")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restore_replace_existing = false;
+                                                this.restore_merge_hours = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("restore-strat-replace")
+                                            .map(|b| if strategy == 2 { b.primary() } else { b.outline() })
+                                            .xsmall()
+                                            .label("Replace matching days")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restore_replace_existing = true;
+                                                this.restore_merge_hours = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(match strategy {
+                                0 => "Recommended: imports missing days AND backfills missing hours on partial days without overwriting existing hours.",
+                                1 => "Conservative: skips any date already present locally and imports whole missing days only.",
+                                _ => "Overwrite mode: replaces matching calendar days from this snapshot after writing a safety backup.",
+                            })),
+                    )
+                    .when(needs_pass, |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().foreground).child("Backup Passphrase"))
+                                .child(Input::new(&self.restore_modal_pass).small().aria_label("Enter backup passphrase"))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Required to decrypt and verify the AES-256-GCM snapshot.")),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("restore-modal-cancel")
+                                    .outline()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restore_modal = None;
+                                        this.pending_root_focus = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("restore-modal-confirm")
+                                    .primary()
+                                    .small()
+                                    .disabled(self.maintenance_busy)
+                                    .icon(IconName::Check)
+                                    .label("Start Restore")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_restore_modal(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

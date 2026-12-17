@@ -122,9 +122,18 @@ pub fn try_days_of_month(
     let (a, b) = month_bounds(year, month);
     let mut st = c.prepare(
         "SELECT d.day, d.rx, d.tx, d.wan_rx, d.wan_tx, d.peak_rx, d.peak_tx, d.cpu_peak, d.gpu_peak, d.max_temp_c,
-                COALESCE(ms.mins, 0)
+                COALESCE(ms.mins, 0), COALESCE(nq.ping_avg, 0.0), COALESCE(nq.loss_max, 0.0), COALESCE(nq.dns_avg, 0.0), COALESCE(nq.has_ping, 0)
          FROM day d
          LEFT JOIN (SELECT day, COUNT(*) AS mins FROM minute_samples GROUP BY day) ms ON ms.day = d.day
+         LEFT JOIN (
+             SELECT COALESCE(q.day, date(m.ts,'unixepoch','localtime')) AS day,
+                    AVG(CASE WHEN m.ping_samples > 0 THEN m.ping_avg_ms END) AS ping_avg,
+                    MAX(COALESCE(m.loss_pct, 0.0)) AS loss_max,
+                    AVG(CASE WHEN m.dns_avg_ms > 0 THEN m.dns_avg_ms END) AS dns_avg,
+                    MAX(CASE WHEN m.ping_samples > 0 THEN 1 ELSE 0 END) AS has_ping
+             FROM minute m LEFT JOIN minute_samples q USING(ts)
+             GROUP BY 1
+         ) nq ON nq.day = d.day
          WHERE d.day >= ?1 AND d.day <= ?2 ORDER BY d.day",
     )?;
     let rows = st.query_map(params![a, b], |r| {
@@ -144,6 +153,10 @@ pub fn try_days_of_month(
             coverage_minutes: r.get::<_, i64>(10)?.max(0) as u32,
             measured_temp: max_temp_c > 0.0,
             measured_gpu: gpu_peak > 0.0,
+            ping_avg_ms: r.get::<_, f32>(11).unwrap_or(0.0),
+            loss_pct: r.get::<_, f32>(12).unwrap_or(0.0),
+            dns_avg_ms: r.get::<_, f32>(13).unwrap_or(0.0),
+            measured_ping: r.get::<_, i64>(14).unwrap_or(0) > 0,
         })
     })?;
     Ok(rows.filter_map(Result::ok).collect())
@@ -157,14 +170,18 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
     let a = format!("{year:04}-01-01");
     let b = format!("{year:04}-12-31");
     let Ok(mut st) = c.prepare(
-        "SELECT substr(day,1,7) m, SUM(rx), SUM(tx), SUM(wan_rx), SUM(wan_tx), MAX(peak_rx), MAX(peak_tx), MAX(cpu_peak), MAX(gpu_peak), MAX(max_temp_c)
-         FROM day WHERE day >= ?1 AND day <= ?2 GROUP BY m ORDER BY m",
+        "SELECT substr(d.day,1,7) m, SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), MAX(d.peak_rx), MAX(d.peak_tx), MAX(d.cpu_peak), MAX(d.gpu_peak), MAX(d.max_temp_c),
+                COALESCE((SELECT COUNT(*) FROM minute_samples ms WHERE substr(ms.day,1,7) = substr(d.day,1,7)), 0),
+                COUNT(DISTINCT d.day)
+         FROM day d WHERE d.day >= ?1 AND d.day <= ?2 GROUP BY m ORDER BY m",
     ) else {
         return Vec::new();
     };
     st.query_map(params![a, b], |r| {
         let gpu_peak: f32 = r.get(8)?;
         let max_temp_c: f32 = r.get(9)?;
+        let mins = r.get::<_, i64>(10).unwrap_or(0).max(0) as u32;
+        let active_days = r.get::<_, i64>(11).unwrap_or(0).max(0) as u32;
         Ok(PeriodRow {
             key: r.get(0)?,
             rx: r.get::<_, i64>(1)?.max(0) as u64,
@@ -176,9 +193,10 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
             cpu_peak: r.get(7)?,
             gpu_peak,
             max_temp_c,
-            coverage_minutes: 0,
+            coverage_minutes: if mins > 0 { mins } else { active_days },
             measured_temp: max_temp_c > 0.0,
             measured_gpu: gpu_peak > 0.0,
+            ..Default::default()
         })
     })
     .map(|it| it.filter_map(Result::ok).collect())
@@ -187,14 +205,18 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
 
 pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
     let Ok(mut st) = c.prepare(
-        "SELECT substr(day,1,4) y, SUM(rx), SUM(tx), SUM(wan_rx), SUM(wan_tx), MAX(peak_rx), MAX(peak_tx), MAX(cpu_peak), MAX(gpu_peak), MAX(max_temp_c)
-         FROM day GROUP BY y ORDER BY y",
+        "SELECT substr(d.day,1,4) y, SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), MAX(d.peak_rx), MAX(d.peak_tx), MAX(d.cpu_peak), MAX(d.gpu_peak), MAX(d.max_temp_c),
+                COALESCE((SELECT COUNT(*) FROM minute_samples ms WHERE substr(ms.day,1,4) = substr(d.day,1,4)), 0),
+                COUNT(DISTINCT d.day)
+         FROM day d GROUP BY y ORDER BY y",
     ) else {
         return Vec::new();
     };
     st.query_map([], |r| {
         let gpu_peak: f32 = r.get(8)?;
         let max_temp_c: f32 = r.get(9)?;
+        let mins = r.get::<_, i64>(10).unwrap_or(0).max(0) as u32;
+        let active_days = r.get::<_, i64>(11).unwrap_or(0).max(0) as u32;
         Ok(PeriodRow {
             key: r.get(0)?,
             rx: r.get::<_, i64>(1)?.max(0) as u64,
@@ -206,9 +228,10 @@ pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
             cpu_peak: r.get(7)?,
             gpu_peak,
             max_temp_c,
-            coverage_minutes: 0,
+            coverage_minutes: if mins > 0 { mins } else { active_days },
             measured_temp: max_temp_c > 0.0,
             measured_gpu: gpu_peak > 0.0,
+            ..Default::default()
         })
     })
     .map(|it| it.filter_map(Result::ok).collect())
@@ -232,8 +255,13 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
             ..Default::default()
         })
         .collect();
+    let mut ping_sums = [0f64; 24];
+    let mut ping_counts = [0u32; 24];
+    let mut dns_sums = [0f64; 24];
+    let mut dns_counts = [0u32; 24];
     let Ok(mut st) = c.prepare(
-        "SELECT ts, rx, tx, wan_rx, wan_tx, peak_rx, peak_tx, cpu_peak, gpu_peak, max_temp_c
+        "SELECT ts, rx, tx, wan_rx, wan_tx, peak_rx, peak_tx, cpu_peak, gpu_peak, max_temp_c,
+                ping_avg_ms, COALESCE(ping_samples, 0), COALESCE(loss_pct, 0.0), COALESCE(dns_avg_ms, 0.0)
          FROM minute WHERE ts >= ?1 AND ts < ?2 ORDER BY ts",
     ) else {
         return out;
@@ -250,12 +278,33 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
             r.get::<_, f32>(7)?,
             r.get::<_, f32>(8)?,
             r.get::<_, f32>(9)?,
+            r.get::<_, f32>(10)?,
+            r.get::<_, i64>(11)?.max(0) as u32,
+            r.get::<_, f32>(12)?,
+            r.get::<_, f32>(13)?,
         ))
     }) {
-        for (ts, rx, tx, wan_rx, wan_tx, prx, ptx, cpup, gpup, temp) in rows.flatten() {
+        for (
+            ts,
+            rx,
+            tx,
+            wan_rx,
+            wan_tx,
+            prx,
+            ptx,
+            cpup,
+            gpup,
+            temp,
+            ping_ms,
+            ping_n,
+            loss,
+            dns_ms,
+        ) in rows.flatten()
+        {
             if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
                 let t = dt.with_timezone(&Local);
-                let h = &mut out[t.hour() as usize];
+                let ix = t.hour() as usize;
+                let h = &mut out[ix];
                 h.rx += rx;
                 h.tx += tx;
                 h.wan_rx += wan_rx;
@@ -265,6 +314,9 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
                 h.cpu_peak = h.cpu_peak.max(cpup);
                 h.gpu_peak = h.gpu_peak.max(gpup);
                 h.max_temp_c = h.max_temp_c.max(temp);
+                h.loss_pct = h
+                    .loss_pct
+                    .max(if loss.is_finite() { loss.max(0.0) } else { 0.0 });
                 h.coverage_minutes += 1;
                 if temp > 0.0 {
                     h.measured_temp = true;
@@ -272,7 +324,24 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
                 if gpup > 0.0 {
                     h.measured_gpu = true;
                 }
+                if ping_n > 0 && ping_ms.is_finite() && ping_ms > 0.0 {
+                    ping_sums[ix] += f64::from(ping_ms);
+                    ping_counts[ix] += 1;
+                    h.measured_ping = true;
+                }
+                if dns_ms.is_finite() && dns_ms > 0.0 {
+                    dns_sums[ix] += f64::from(dns_ms);
+                    dns_counts[ix] += 1;
+                }
             }
+        }
+    }
+    for (ix, h) in out.iter_mut().enumerate() {
+        if ping_counts[ix] > 0 {
+            h.ping_avg_ms = (ping_sums[ix] / f64::from(ping_counts[ix])) as f32;
+        }
+        if dns_counts[ix] > 0 {
+            h.dns_avg_ms = (dns_sums[ix] / f64::from(dns_counts[ix])) as f32;
         }
     }
     out
@@ -547,10 +616,27 @@ pub fn battery_history_days(c: &Connection, limit: usize) -> Vec<BatteryDayRow> 
 }
 
 pub fn db_stats(c: &Connection, db_path: &Path) -> DbStats {
-    let size_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0)
-        + std::fs::metadata(db_path.with_extension("db-wal"))
-            .map(|m| m.len())
-            .unwrap_or(0);
+    let wal_bytes = std::fs::metadata(db_path.with_extension("db-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let file_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    let page_size = c
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(4096)
+        .max(512) as u64;
+    let freelist_pages = c
+        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let dbstat_sizes: std::collections::HashMap<String, u64> = c
+        .prepare("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name")
+        .and_then(|mut st| {
+            let rows = st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+            })?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
     let count_tbl = |tbl: &str| -> u64 {
         c.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| {
             r.get::<_, i64>(0)
@@ -558,15 +644,60 @@ pub fn db_stats(c: &Connection, db_path: &Path) -> DbStats {
         .unwrap_or(0)
         .max(0) as u64
     };
+    const SPEC: &[(&str, &str, u64)] = &[
+        ("minute", "Minute telemetry", 144),
+        ("minute_samples", "Minute sample counts", 56),
+        ("app_hour", "Per-app hourly", 88),
+        ("app_focus_hour", "App screen time (hourly)", 64),
+        ("context_focus_hour", "Site/context (hourly)", 96),
+        ("focus_hour", "Screen time hourly", 64),
+        ("day", "Daily rollups", 96),
+        ("app_day", "Per-app daily", 72),
+        ("focus_day", "Screen time daily", 72),
+        ("app_focus_day", "App screen time (daily)", 72),
+        ("context_focus_day", "Site/context (daily)", 96),
+        ("srum_app_day", "Imported Windows SRUM", 80),
+        ("network_day", "Per-network daily", 72),
+        ("battery_day", "Battery daily health", 64),
+        ("alert_events", "Alert & quota log", 96),
+        ("outage_events", "Connectivity outages", 88),
+        ("app", "App catalog", 120),
+    ];
+    let mut table_breakdown: Vec<crate::models::TableBreakdownRow> = SPEC
+        .iter()
+        .map(|&(table, label, approx_row)| {
+            let rows = count_tbl(table);
+            let est_bytes = dbstat_sizes
+                .get(table)
+                .copied()
+                .unwrap_or_else(|| rows.saturating_mul(approx_row));
+            crate::models::TableBreakdownRow {
+                table,
+                label,
+                rows,
+                est_bytes,
+            }
+        })
+        .collect();
+    table_breakdown.sort_by(|a, b| b.est_bytes.cmp(&a.est_bytes).then(b.rows.cmp(&a.rows)));
+    let row_of = |name: &str| {
+        table_breakdown
+            .iter()
+            .find(|r| r.table == name)
+            .map_or(0, |r| r.rows)
+    };
     DbStats {
-        size_bytes,
-        minute_rows: count_tbl("minute"),
-        day_rows: count_tbl("day"),
-        app_rows: count_tbl("app"),
-        srum_rows: count_tbl("srum_app_day"),
-        battery_rows: count_tbl("battery_day"),
-        network_rows: count_tbl("network_day"),
-        outage_rows: count_tbl("outage_events"),
+        size_bytes: file_bytes.saturating_add(wal_bytes),
+        wal_bytes,
+        freelist_bytes: freelist_pages.saturating_mul(page_size),
+        minute_rows: row_of("minute"),
+        day_rows: row_of("day"),
+        app_rows: row_of("app"),
+        srum_rows: row_of("srum_app_day"),
+        battery_rows: row_of("battery_day"),
+        network_rows: row_of("network_day"),
+        outage_rows: row_of("outage_events"),
+        table_breakdown,
     }
 }
 

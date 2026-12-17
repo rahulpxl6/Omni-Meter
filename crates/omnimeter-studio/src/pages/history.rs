@@ -11,13 +11,15 @@ use crate::{
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, Anchor, AnyElement, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Role, Styled,
+    ParentElement, Role, ScrollEvent, Styled,
 };
 use omnimeter_core::config::{self, AppCategory};
 use omnimeter_core::format;
@@ -66,6 +68,7 @@ fn format_period_bucket(
 
 struct HistBarPoint {
     has_data: bool,
+    partial_note: Option<String>,
     label: String,
     full_period: String,
     v1: u64,
@@ -570,29 +573,44 @@ impl OmniStudio {
                         })
                 })
                 .collect::<Vec<_>>()
+        } else if self.hist_scale == HistScale::Year {
+            let yr = self.hist_anchor.year();
+            (1u32..=12)
+                .map(|mo| {
+                    let key = format!("{yr:04}-{mo:02}");
+                    live_rows
+                        .iter()
+                        .find(|row| row.key == key)
+                        .cloned()
+                        .unwrap_or(tsdb::PeriodRow {
+                            key,
+                            ..Default::default()
+                        })
+                })
+                .collect::<Vec<_>>()
         } else {
             live_rows.clone()
         };
-        let can_zoom = matches!(
-            self.hist_scale,
-            HistScale::Day | HistScale::Month | HistScale::Year
-        ) && full_chart_rows.len() >= 8;
+        let can_zoom = full_chart_rows.len() >= 8;
         let zoom_ix = if can_zoom {
             self.hist_zoom_slice.min(2)
         } else {
             0
         };
-        let chart_rows: Vec<tsdb::PeriodRow> = match zoom_ix {
-            1 => {
-                let mid = full_chart_rows.len() / 2;
-                full_chart_rows[..mid].to_vec()
-            }
-            2 => {
-                let mid = full_chart_rows.len() / 2;
-                full_chart_rows[mid..].to_vec()
-            }
-            _ => full_chart_rows,
+        let chart_rows: Vec<tsdb::PeriodRow> = if zoom_ix == 0 || full_chart_rows.len() < 4 {
+            full_chart_rows.clone()
+        } else {
+            let win = match zoom_ix {
+                1 => (full_chart_rows.len() / 2).max(4),
+                _ => (full_chart_rows.len() / 4).max(4),
+            };
+            let max_start = full_chart_rows.len().saturating_sub(win);
+            let start = (self.hist_zoom_offset.clamp(0.0, 1.0) * max_start as f32).round() as usize;
+            let end = (start + win).min(full_chart_rows.len());
+            full_chart_rows[start..end].to_vec()
         };
+        let today_ym = format!("{:04}-{:02}", today.year(), today.month());
+        let today_yr = format!("{:04}", today.year());
         let bars: Vec<HistBarPoint> = chart_rows
             .iter()
             .map(|r| {
@@ -624,13 +642,94 @@ impl OmniStudio {
                         String::new(),
                     ),
                 };
-                let has_data = self.hist_scale != HistScale::Month
-                    || live_rows.iter().any(|saved| saved.key == r.key);
+                let saved_match = live_rows.iter().any(|saved| saved.key == r.key);
+                let has_data = match self.hist_scale {
+                    HistScale::Month => {
+                        saved_match
+                            && (r.coverage_minutes > 0
+                                || r.total() > 0
+                                || r.cpu_peak > 0.0
+                                || r.max_temp_c > 0.0)
+                    }
+                    HistScale::Year => {
+                        saved_match
+                            && (r.coverage_minutes > 0
+                                || r.total() > 0
+                                || r.cpu_peak > 0.0
+                                || r.max_temp_c > 0.0)
+                    }
+                    HistScale::Day => {
+                        r.coverage_minutes > 0
+                            || r.total() > 0
+                            || r.cpu_peak > 0.0
+                            || r.max_temp_c > 0.0
+                    }
+                    HistScale::All => {
+                        r.coverage_minutes > 0
+                            || r.total() > 0
+                            || r.cpu_peak > 0.0
+                            || r.max_temp_c > 0.0
+                    }
+                };
+                let partial_note = if !has_data {
+                    None
+                } else {
+                    match self.hist_scale {
+                        HistScale::Day
+                            if r.coverage_minutes > 0
+                                && r.coverage_minutes < 45
+                                && !(r.key == format!("{:02}", now_local.hour())
+                                    && includes_today) =>
+                        {
+                            Some(format!(
+                                "Partial hour ({}/60m recorded)",
+                                r.coverage_minutes
+                            ))
+                        }
+                        HistScale::Month
+                            if r.coverage_minutes > 0
+                                && r.coverage_minutes < 1080
+                                && r.key != tsdb::day_key(today) =>
+                        {
+                            Some(format!(
+                                "Partial day ({:.1}h/24h recorded)",
+                                r.coverage_minutes as f32 / 60.0
+                            ))
+                        }
+                        HistScale::Year
+                            if r.coverage_minutes > 0
+                                && r.coverage_minutes < 18 * 1440
+                                && r.key != today_ym =>
+                        {
+                            Some(format!(
+                                "Partial month ({}d recorded)",
+                                r.coverage_minutes / 1440
+                            ))
+                        }
+                        HistScale::All
+                            if r.coverage_minutes > 0
+                                && r.coverage_minutes < 240 * 1440
+                                && r.key != today_yr =>
+                        {
+                            Some(format!(
+                                "Partial year ({}d recorded)",
+                                r.coverage_minutes / 1440
+                            ))
+                        }
+                        _ => None,
+                    }
+                };
+                let is_future = match self.hist_scale {
+                    HistScale::Month => r.key > tsdb::day_key(today),
+                    HistScale::Year => r.key > today_ym,
+                    HistScale::All => r.key > today_yr,
+                    HistScale::Day => false,
+                };
                 let extra = if !has_data {
-                    if r.key > tsdb::day_key(today) {
-                        "Future date"
+                    if is_future {
+                        "Future period"
                     } else {
-                        "No data"
+                        "Offline / No data"
                     }
                     .into()
                 } else if self.hist_metric == HistoryMetric::Network && r.total() == 0 {
@@ -640,6 +739,7 @@ impl OmniStudio {
                 };
                 HistBarPoint {
                     has_data,
+                    partial_note,
                     label,
                     full_period,
                     v1,
@@ -766,6 +866,7 @@ impl OmniStudio {
                         let v_apps = view.clone();
                         let v_hour = view.clone();
                         let v_json = view.clone();
+                        let v_bundle = view.clone();
                         menu.label(format!("Usage History · {scale_scope}"))
                             .item(
                                 PopupMenuItem::new(format!("Intervals CSV ({scale_scope})"))
@@ -810,7 +911,19 @@ impl OmniStudio {
                             )
                             .separator()
                             .item(
-                                PopupMenuItem::new(format!("Period Snapshot JSON ({scale_scope})…"))
+                                PopupMenuItem::new(format!("Full DB Summary JSON ({scale_scope})…"))
+                                    .icon(IconName::FileText)
+                                    .on_click(move |_, _, cx| {
+                                        let def = format!("omnimeter-summary-{}.json", anchor_day.format("%Y-%m-%d"));
+                                        if let Some(out) = pick_save_json_path(&def) {
+                                            let _ = v_bundle.update(cx, |this, cx| {
+                                                this.export_summary_json_async(out, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new(format!("Quick Period Snapshot JSON ({scale_scope})…"))
                                     .icon(IconName::FileText)
                                     .on_click(move |_, _, cx| {
                                         let def = format!("omnimeter-history-{}.json", anchor_day.format("%Y-%m-%d"));
@@ -829,10 +942,10 @@ impl OmniStudio {
                     .child(page_header_for(
                         vw,
                         match self.hist_scale {
-                            HistScale::Day => "Usage by hour",
-                            HistScale::Month => "Usage by day",
-                            HistScale::Year => "Usage by month",
-                            HistScale::All => "Usage by year",
+                            HistScale::Day => "Usage History · by hour",
+                            HistScale::Month => "Usage History · by day",
+                            HistScale::Year => "Usage History · by month",
+                            HistScale::All => "Usage History · by year",
                         },
                         IconName::CalendarDays,
                         match self.hist_scale {
@@ -844,6 +957,10 @@ impl OmniStudio {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .flex_wrap()
+                            .when_some(self.export_progress_label.clone(), |r, lbl| {
+                                r.child(meta_chip(&lbl, Some(cx.theme().primary), cx))
+                            })
                             .when(self.export_busy, |r| {
                                 r.child(
                                     Button::new("hist-cancel-export")
@@ -935,19 +1052,29 @@ impl OmniStudio {
                                         .gap_1p5()
                                         .items_center()
                                         .flex_wrap()
-                                        .child(Button::new("cmp-7d").xsmall().outline().label("7d vs Prior 7d").on_click(cx.listener(|this, _, _, cx| {
+                                        .child(Button::new("cmp-7d").xsmall().outline().label("7d vs Prior 7d").on_click(cx.listener(|this, _, window, cx| {
                                             let t = Local::now().date_naive();
                                             this.hist_cmp_a = (t - chrono::Duration::days(6), t);
                                             this.hist_cmp_b = (t - chrono::Duration::days(13), t - chrono::Duration::days(7));
+                                            let (a, b) = (this.hist_cmp_a, this.hist_cmp_b);
+                                            this.hist_cmp_from_a_input.update(cx, |s, cx| s.set_value(a.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_a_input.update(cx, |s, cx| s.set_value(a.1.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_from_b_input.update(cx, |s, cx| s.set_value(b.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_b_input.update(cx, |s, cx| s.set_value(b.1.format("%Y-%m-%d").to_string(), window, cx));
                                             this.refresh_history_compare_async(cx);
                                         })))
-                                        .child(Button::new("cmp-30d").xsmall().outline().label("30d vs Prior 30d").on_click(cx.listener(|this, _, _, cx| {
+                                        .child(Button::new("cmp-30d").xsmall().outline().label("30d vs Prior 30d").on_click(cx.listener(|this, _, window, cx| {
                                             let t = Local::now().date_naive();
                                             this.hist_cmp_a = (t - chrono::Duration::days(29), t);
                                             this.hist_cmp_b = (t - chrono::Duration::days(59), t - chrono::Duration::days(30));
+                                            let (a, b) = (this.hist_cmp_a, this.hist_cmp_b);
+                                            this.hist_cmp_from_a_input.update(cx, |s, cx| s.set_value(a.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_a_input.update(cx, |s, cx| s.set_value(a.1.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_from_b_input.update(cx, |s, cx| s.set_value(b.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_b_input.update(cx, |s, cx| s.set_value(b.1.format("%Y-%m-%d").to_string(), window, cx));
                                             this.refresh_history_compare_async(cx);
                                         })))
-                                        .child(Button::new("cmp-mon").xsmall().outline().label("Month vs Last Month").on_click(cx.listener(|this, _, _, cx| {
+                                        .child(Button::new("cmp-mon").xsmall().outline().label("Month vs Last Month").on_click(cx.listener(|this, _, window, cx| {
                                             let t = Local::now().date_naive();
                                             let a_start = NaiveDate::from_ymd_opt(t.year(), t.month(), 1).unwrap_or(t);
                                             let (ly, lm) = if t.month() == 1 { (t.year() - 1, 12) } else { (t.year(), t.month() - 1) };
@@ -955,21 +1082,59 @@ impl OmniStudio {
                                             let b_end = a_start - chrono::Duration::days(1);
                                             this.hist_cmp_a = (a_start, t);
                                             this.hist_cmp_b = (b_start, b_end);
+                                            let (a, b) = (this.hist_cmp_a, this.hist_cmp_b);
+                                            this.hist_cmp_from_a_input.update(cx, |s, cx| s.set_value(a.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_a_input.update(cx, |s, cx| s.set_value(a.1.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_from_b_input.update(cx, |s, cx| s.set_value(b.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_b_input.update(cx, |s, cx| s.set_value(b.1.format("%Y-%m-%d").to_string(), window, cx));
                                             this.refresh_history_compare_async(cx);
                                         })))
-                                        .child(Button::new("cmp-shift-back").xsmall().ghost().label("◀ -7d").on_click(cx.listener(|this, _, _, cx| {
+                                        .child(Button::new("cmp-shift-back").xsmall().ghost().label("◀ -7d").on_click(cx.listener(|this, _, window, cx| {
                                             let d = chrono::Duration::days(7);
                                             this.hist_cmp_a = (this.hist_cmp_a.0 - d, this.hist_cmp_a.1 - d);
                                             this.hist_cmp_b = (this.hist_cmp_b.0 - d, this.hist_cmp_b.1 - d);
+                                            let (a, b) = (this.hist_cmp_a, this.hist_cmp_b);
+                                            this.hist_cmp_from_a_input.update(cx, |s, cx| s.set_value(a.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_a_input.update(cx, |s, cx| s.set_value(a.1.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_from_b_input.update(cx, |s, cx| s.set_value(b.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_b_input.update(cx, |s, cx| s.set_value(b.1.format("%Y-%m-%d").to_string(), window, cx));
                                             this.refresh_history_compare_async(cx);
                                         })))
-                                        .child(Button::new("cmp-shift-fwd").xsmall().ghost().disabled(a1 >= Local::now().date_naive()).label("+7d ▶").on_click(cx.listener(|this, _, _, cx| {
+                                        .child(Button::new("cmp-shift-fwd").xsmall().ghost().disabled(a1 >= Local::now().date_naive()).label("+7d ▶").on_click(cx.listener(|this, _, window, cx| {
                                             let d = chrono::Duration::days(7);
                                             let t = Local::now().date_naive();
                                             this.hist_cmp_a = ((this.hist_cmp_a.0 + d).min(t), (this.hist_cmp_a.1 + d).min(t));
                                             this.hist_cmp_b = ((this.hist_cmp_b.0 + d).min(t), (this.hist_cmp_b.1 + d).min(t));
+                                            let (a, b) = (this.hist_cmp_a, this.hist_cmp_b);
+                                            this.hist_cmp_from_a_input.update(cx, |s, cx| s.set_value(a.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_a_input.update(cx, |s, cx| s.set_value(a.1.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_from_b_input.update(cx, |s, cx| s.set_value(b.0.format("%Y-%m-%d").to_string(), window, cx));
+                                            this.hist_cmp_to_b_input.update(cx, |s, cx| s.set_value(b.1.format("%Y-%m-%d").to_string(), window, cx));
                                             this.refresh_history_compare_async(cx);
                                         }))),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().primary).child("A:"))
+                                .child(div().w(px(108.)).child(Input::new(&self.hist_cmp_from_a_input).xsmall().aria_label("Period A start YYYY-MM-DD")))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("→"))
+                                .child(div().w(px(108.)).child(Input::new(&self.hist_cmp_to_a_input).xsmall().aria_label("Period A end YYYY-MM-DD")))
+                                .child(div().text_xs().font_medium().text_color(cx.theme().chart_2).child("B:"))
+                                .child(div().w(px(108.)).child(Input::new(&self.hist_cmp_from_b_input).xsmall().aria_label("Period B start YYYY-MM-DD")))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("→"))
+                                .child(div().w(px(108.)).child(Input::new(&self.hist_cmp_to_b_input).xsmall().aria_label("Period B end YYYY-MM-DD")))
+                                .child(
+                                    Button::new("cmp-apply-custom")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Apply Custom Dates")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.apply_custom_compare_dates(window, cx);
+                                        })),
                                 ),
                         )
                         .when(self.hist_cmp_busy, |c| {
@@ -1044,6 +1209,45 @@ impl OmniStudio {
                 let lw_tot = lw_rx.saturating_add(lw_tx);
                 let today_total = total_rx.saturating_add(total_tx);
                 let viewing_today = self.hist_scale == HistScale::Day && self.hist_anchor == Local::now().date_naive();
+                let month_pace_bytes = if self.hist_scale == HistScale::Month && includes_today {
+                    let month_tot = total_rx.saturating_add(total_tx);
+                    let elapsed_days = today.day().max(1) as f64;
+                    let total_days = full_chart_rows.len().max(28) as f64;
+                    (month_tot > 0 && elapsed_days < total_days)
+                        .then_some(((month_tot as f64 / elapsed_days) * total_days).round() as u64)
+                } else {
+                    None
+                };
+                let anomaly_chip = {
+                    let active_vals: Vec<(&tsdb::PeriodRow, u64)> = live_rows
+                        .iter()
+                        .filter_map(|r| {
+                            let t = r.total();
+                            (t > 0).then_some((r, t))
+                        })
+                        .collect();
+                    if active_vals.len() >= 3 {
+                        let sum_v: u128 = active_vals.iter().map(|(_, v)| u128::from(*v)).sum();
+                        let mean_v = (sum_v / active_vals.len() as u128).max(1) as u64;
+                        active_vals
+                            .into_iter()
+                            .max_by_key(|(_, v)| *v)
+                            .and_then(|(row, best_v)| {
+                                let ratio = best_v as f64 / mean_v as f64;
+                                if ratio >= 2.2 && best_v >= 200 * 1024 * 1024 {
+                                    Some(format!(
+                                        "Anomaly Spike: {} ({} · {ratio:.1}× avg)",
+                                        row.key,
+                                        format::bytes_with_unit(best_v, dec)
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                    } else {
+                        None
+                    }
+                };
                 page.child(
                     inset_well(cx).child(
                         h_flex()
@@ -1066,6 +1270,12 @@ impl OmniStudio {
                                         let diff_pct = ((today_total as f64 - yest_tot as f64) / yest_tot as f64) * 100.0;
                                         let col = if diff_pct > 25.0 { cx.theme().yellow } else { cx.theme().green };
                                         r.child(meta_chip(&format!("{diff_pct:+.0}% vs Yesterday"), Some(col), cx))
+                                    })
+                                    .when_some(month_pace_bytes, |r, pace| {
+                                        r.child(meta_chip(&format!("Month Pace ~{}/mo", format::bytes_with_unit(pace, dec)), Some(cx.theme().chart_2), cx))
+                                    })
+                                    .when_some(anomaly_chip, |r, anom| {
+                                        r.child(meta_chip(&anom, Some(cx.theme().yellow), cx))
                                     }),
                             )
                             .child(
@@ -1146,17 +1356,43 @@ impl OmniStudio {
                                     .flex_wrap()
                                     .flex_shrink_0()
                                     .when(can_zoom, |row| {
-                                        let labels = match self.hist_scale {
-                                            HistScale::Day => ["24h", "00–11", "12–23"],
-                                            _ => ["All", "1st Half", "2nd Half"],
-                                        };
-                                        row.child(segmented_tabs(
+                                        let labels = ["100%", "50%", "25%"];
+                                        row.when(zoom_ix > 0, |r| {
+                                            r.child(
+                                                Button::new("hist-pan-left")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(self.hist_zoom_offset <= 0.01)
+                                                    .label("◀")
+                                                    .tooltip("Pan left in zoomed chart")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.hist_zoom_offset = (this.hist_zoom_offset - 0.25).clamp(0.0, 1.0);
+                                                        this.hist_focus_bar = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("hist-pan-right")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(self.hist_zoom_offset >= 0.99)
+                                                    .label("▶")
+                                                    .tooltip("Pan right in zoomed chart")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.hist_zoom_offset = (this.hist_zoom_offset + 0.25).clamp(0.0, 1.0);
+                                                        this.hist_focus_bar = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .child(segmented_tabs(
                                             "hist-zoom",
                                             zoom_ix,
                                             SegSize::XSmall,
                                             labels,
                                             cx.listener(|this, ix: &usize, _, cx| {
                                                 this.hist_zoom_slice = (*ix).min(2);
+                                                this.hist_zoom_offset = 1.0;
                                                 this.hist_focus_bar = None;
                                                 cx.notify();
                                             }),
@@ -1181,7 +1417,7 @@ impl OmniStudio {
                                     )),
                             ),
                     )
-                    .child(if bars.is_empty() || (active_buckets == 0 && self.hist_scale != HistScale::Month) {
+                    .child(if bars.is_empty() || (active_buckets == 0 && !matches!(self.hist_scale, HistScale::Month | HistScale::Year)) {
                         div()
                             .flex_1()
                             .flex()
@@ -1280,6 +1516,27 @@ impl OmniStudio {
                                             this.on_history_bar_click(ix, cx);
                                         }
                                     }))
+                                    .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                                        let delta = ev.delta.pixel_delta(window.line_height());
+                                        let dy = f32::from(delta.y);
+                                        let dx = f32::from(delta.x);
+                                        if can_zoom && ev.modifiers.control && dy.abs() > 0.5 {
+                                            this.hist_zoom_slice = if dy > 0.0 {
+                                                (this.hist_zoom_slice + 1).min(2)
+                                            } else {
+                                                this.hist_zoom_slice.saturating_sub(1)
+                                            };
+                                            this.hist_focus_bar = None;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        } else if can_zoom && this.hist_zoom_slice > 0 && (ev.modifiers.shift || dx.abs() > 0.5) {
+                                            let shift = if dx.abs() > 0.5 { dx } else { dy };
+                                            let step = if shift > 0.0 { -0.15 } else { 0.15 };
+                                            this.hist_zoom_offset = (this.hist_zoom_offset + step).clamp(0.0, 1.0);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }))
                                     .child({
                                     let chart = StackedTrafficChart::new(
                                         format!("hist-bar-{}-{}-{}", scale_ix, metric_ix, self.hist_anchor),
@@ -1300,6 +1557,7 @@ impl OmniStudio {
                                     .focused_index(focused_bar_ix)
                                     .band_hit_test(self.hist_bar_hit.clone())
                                     .tooltip_has_values(|b| b.has_data)
+                                    .partial_coverage(|b| b.partial_note.clone())
                                     .tooltip_title(|b| {
                                         if b.extra.is_empty() {
                                             b.full_period.clone().into()
@@ -1315,7 +1573,17 @@ impl OmniStudio {
                                     }
                                     }),
                             )
-                            .child(chart_readout_slot(readout_text, inspect_bar_ix.is_some(), cx))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(chart_readout_slot(readout_text.clone(), inspect_bar_ix.is_some(), cx))
+                                    .when(inspect_bar_ix.is_some(), |r| {
+                                        r.child(div().w(px(1.)).h(px(1.)).overflow_hidden().child(LiveRegion::new("hist-chart-aria", readout_text)))
+                                    }),
+                            )
                             .into_any_element()
                     }),
             );
@@ -1330,12 +1598,26 @@ impl OmniStudio {
         let merged_entries =
             merge_history_apps(raw_apps, &self.cfg.wellbeing, &self.today_app_focus);
         let mut cat_rows = aggregate_history_categories(&merged_entries);
-        let mut filtered_entries: Vec<&HistoryAppEntry> = merged_entries
+        let sort_labels = ["Total network", "Download", "Upload", "Process I/O"];
+        let sort = self.hist_app_sort.min(sort_labels.len() - 1);
+        let category_filtered: Vec<&HistoryAppEntry> = merged_entries
             .iter()
             .filter(|e| self.hist_category_filter.is_none_or(|c| e.category == c))
             .collect();
-        let sort_labels = ["Total network", "Download", "Upload", "Process I/O"];
-        let sort = self.hist_app_sort.min(sort_labels.len() - 1);
+        let disk_only_count = category_filtered
+            .iter()
+            .filter(|e| e.row.total() == 0 && e.row.disk_total() > 0)
+            .count();
+        let mut filtered_entries: Vec<&HistoryAppEntry> = category_filtered
+            .into_iter()
+            .filter(|e| {
+                if sort == 3 {
+                    e.row.disk_total() > 0
+                } else {
+                    e.row.total() > 0
+                }
+            })
+            .collect();
         let sort_value = |e: &HistoryAppEntry| match sort {
             1 => e.row.rx,
             2 => e.row.tx,
@@ -1434,6 +1716,20 @@ impl OmniStudio {
                                 None,
                                 cx,
                             ))
+                            .when(disk_only_count > 0 && sort != 3, |row| {
+                                row.child(
+                                    Button::new("hist-disk-only-hint")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!("{disk_only_count} Process I/O only"))
+                                        .tooltip("Apps with disk activity only (0 B network) — click to switch to Process I/O tab")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.hist_app_sort = 3;
+                                            this.hist_apps_scroll.reset();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .when(!filtered_entries.is_empty() || !cat_rows.is_empty(), |row| {
                                 let lbl = if tab_ix == 1 {
                                     format!("{} cats", cat_rows.len())
@@ -1969,7 +2265,24 @@ impl OmniStudio {
                                         &format!("{active_days}/30d active"),
                                         None,
                                         cx,
-                                    )),
+                                    ))
+                                    .when(total_30d > 0 && active_days > 0, |r| {
+                                        let first_active_idx = days_30
+                                            .iter()
+                                            .position(|(_, rx, tx)| rx + tx > 0)
+                                            .unwrap_or(29);
+                                        let span_days = (30 - first_active_idx).max(1) as f64;
+                                        let app_pace =
+                                            ((total_30d as f64 / span_days) * 30.0).round() as u64;
+                                        r.child(meta_chip(
+                                            &format!(
+                                                "Pace ~{}/mo",
+                                                format::bytes_with_unit(app_pace, dec)
+                                            ),
+                                            Some(cx.theme().chart_2),
+                                            cx,
+                                        ))
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -2266,7 +2579,7 @@ impl OmniStudio {
                 root = root.child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_stretch()
                         .gap(gap)
                         .child(
                             cal_card
@@ -2406,7 +2719,11 @@ impl OmniStudio {
                 })
         };
 
-        root.child(srum_panel)
+        if !self.cfg.studio_basic_mode {
+            root.child(srum_panel)
+        } else {
+            root
+        }
     }
 }
 

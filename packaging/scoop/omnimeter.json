@@ -1,12 +1,12 @@
 {
-    "version": "2.4.0",
-    "description": "Precision Windows 11 telemetry monitor, native Direct2D taskbar pill with hover flyout, click-through Gaming OSD v2 (1% Low FPS), session-isolated ETW per-app WAN attribution, encrypted .ombak backups, and PC-aware Screen Time in Rust + GPUI.",
+    "version": "2.4.1",
+    "description": "Precision Windows 11 telemetry monitor, native Direct2D taskbar pill with hover flyout, click-through Gaming OSD v2 (1% & 0.1% Low FPS), session-isolated ETW per-app WAN attribution, encrypted .ombak backups, and PC-aware Screen Time in Rust + GPUI.",
     "homepage": "https://omni-meter.vercel.app",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.4.0/OmniMeter-Setup-2.4.0.exe",
-            "hash": "117115d2ffe2fc4a9509ac8bf5ec11b6fcb1e5e4f4c07fdc1f0ff797306929f9",
+            "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.4.1/OmniMeter-Setup-2.4.1.exe",
+            "hash": "d05b4d26a5bd35c04827bdacb505d1f6308440c90076b55805c4ef2be33fa2a5",
             "innosetup": true
         }
     },

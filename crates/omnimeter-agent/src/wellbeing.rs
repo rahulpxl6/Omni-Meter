@@ -37,6 +37,8 @@ pub(crate) struct WellbeingRuntime {
     pub(crate) current_app_key: String,
     pub(crate) current_app_name: String,
     pub(crate) current_context: String,
+    pub(crate) runtime_app_key: String,
+    pub(crate) runtime_app_name: String,
     pub(crate) current_session_secs: u32,
     pub(crate) live_windows: Vec<LiveWindowApp>,
     pub(crate) truncated_windows: u32,
@@ -82,6 +84,8 @@ impl WellbeingRuntime {
             current_app_key: String::new(),
             current_app_name: String::new(),
             current_context: String::new(),
+            runtime_app_key: String::new(),
+            runtime_app_name: String::new(),
             current_session_secs: 0,
             live_windows: Vec::new(),
             truncated_windows: 0,
@@ -195,6 +199,16 @@ impl WellbeingRuntime {
             } else {
                 String::new()
             },
+            runtime_fg_app_key: if session_locked {
+                String::new()
+            } else {
+                self.runtime_app_key.clone()
+            },
+            runtime_fg_app_name: if session_locked {
+                String::new()
+            } else {
+                self.runtime_app_name.clone()
+            },
             live_windows,
         }
     }
@@ -260,6 +274,8 @@ impl Agent {
             self.wellbeing.last_tick_at = now_inst;
         }
         if self.cfg.wellbeing.enabled && !self.cfg.wellbeing.paused && !fg.app_key.is_empty() {
+            self.wellbeing.runtime_app_key = fg.app_key.clone();
+            self.wellbeing.runtime_app_name = fg.app_name.clone();
             self.wellbeing.today_active_secs = self.wellbeing.today_active_secs.saturating_add(dt);
             self.wellbeing.today_visible_secs =
                 self.wellbeing.today_visible_secs.saturating_add(dt);
@@ -626,6 +642,21 @@ impl Agent {
 
         self.tick_focus_timer();
 
+        let is_self_excluded =
+            self.cfg.wellbeing.exclude_self_app && config::is_self_app_exe(&fg.app_key);
+        let is_app_excluded = is_self_excluded
+            || self
+                .cfg
+                .wellbeing
+                .is_excluded_app(&fg.app_key, &fg.app_name);
+        if self.session_locked || is_app_excluded || fg.app_key.is_empty() {
+            self.wellbeing.runtime_app_key.clear();
+            self.wellbeing.runtime_app_name.clear();
+        } else {
+            self.wellbeing.runtime_app_key = fg.app_key.clone();
+            self.wellbeing.runtime_app_name = fg.app_name.clone();
+        }
+
         if self.cfg.privacy_pause
             || !self.cfg.wellbeing.enabled
             || self.cfg.wellbeing.paused
@@ -650,13 +681,6 @@ impl Agent {
             && !fg.app_key.is_empty()
             && (fg.idle_secs < self.cfg.wellbeing.idle_threshold_secs
                 || (self.cfg.wellbeing.count_media_while_idle && fg_video_active));
-        let is_self_excluded =
-            self.cfg.wellbeing.exclude_self_app && config::is_self_app_exe(&fg.app_key);
-        let is_app_excluded = is_self_excluded
-            || self
-                .cfg
-                .wellbeing
-                .is_excluded_app(&fg.app_key, &fg.app_name);
         let is_active = user_present && !is_app_excluded;
         let fg_ctx = if self.cfg.wellbeing.track_window_context
             && !self

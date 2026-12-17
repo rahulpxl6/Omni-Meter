@@ -135,6 +135,39 @@ pub(crate) struct NavReturn {
     pub(crate) selected_app_group: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct OsdBenchSample {
+    pub(crate) ts_ms: i64,
+    pub(crate) fps: f32,
+    pub(crate) frametime_ms: f32,
+    pub(crate) fps_1pct_low: f32,
+    pub(crate) fps_01pct_low: f32,
+    pub(crate) stutters: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OsdBenchSummary {
+    pub(crate) started_at: String,
+    pub(crate) duration_secs: f32,
+    pub(crate) sample_count: usize,
+    pub(crate) avg_fps: f32,
+    pub(crate) p1_low_fps: f32,
+    pub(crate) p01_low_fps: f32,
+    pub(crate) total_stutters: u32,
+    pub(crate) frametimes_ms: Vec<f32>,
+    pub(crate) samples: Vec<OsdBenchSample>,
+}
+
+pub(crate) const ACT_COL_CPU: u16 = 1 << 0;
+pub(crate) const ACT_COL_DOWN: u16 = 1 << 1;
+pub(crate) const ACT_COL_UP: u16 = 1 << 2;
+pub(crate) const ACT_COL_DISK: u16 = 1 << 3;
+pub(crate) const ACT_COL_TODAY: u16 = 1 << 4;
+pub(crate) const ACT_COL_SCREEN: u16 = 1 << 5;
+pub(crate) const ACT_COL_RAM: u16 = 1 << 6;
+pub(crate) const ACT_COL_PID: u16 = 1 << 7;
+pub(crate) const ACT_COL_ALL: u16 = 0x00FF;
+
 pub(crate) struct OmniStudio {
     pub(crate) page: StudioPage,
     pub(crate) cfg: Config,
@@ -194,6 +227,9 @@ pub(crate) struct OmniStudio {
     pub(crate) speedtest_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) speedtest_result: Option<(u64, f64, f64)>,
     pub(crate) speedtest_error: Option<String>,
+    pub(crate) upload_speedtest_busy: bool,
+    pub(crate) upload_speedtest_result: Option<(u64, f64, f64)>,
+    pub(crate) upload_speedtest_error: Option<String>,
     pub(crate) net_breakdown: Vec<tsdb::NetworkDayRow>,
     pub(crate) recent_outages: Vec<tsdb::OutageEventRow>,
     pub(crate) socket_limit: usize,
@@ -298,6 +334,33 @@ pub(crate) struct OmniStudio {
     pub(crate) export_busy: bool,
     pub(crate) export_progress_label: Option<String>,
     pub(crate) update_release_url: Option<String>,
+    pub(crate) update_download_url: Option<String>,
+    pub(crate) update_download_sha256: Option<String>,
+    pub(crate) update_download_busy: bool,
+    pub(crate) update_download_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) update_download_pct: f32,
+    pub(crate) update_downloaded_outcome: Option<omnimeter_core::updater::InstallerDownloadOutcome>,
+    pub(crate) restore_modal: Option<(std::path::PathBuf, bool)>,
+    pub(crate) restore_merge_hours: bool,
+    pub(crate) restore_replace_existing: bool,
+    pub(crate) restore_modal_pass: Entity<InputState>,
+    pub(crate) settings_show_advanced: bool,
+    pub(crate) activity_col_mask: u16,
+    pub(crate) hist_zoom_offset: f32,
+    pub(crate) hist_cmp_from_a_input: Entity<InputState>,
+    pub(crate) hist_cmp_to_a_input: Entity<InputState>,
+    pub(crate) hist_cmp_from_b_input: Entity<InputState>,
+    pub(crate) hist_cmp_to_b_input: Entity<InputState>,
+    pub(crate) osd_bench_active: bool,
+    pub(crate) osd_bench_started: Option<Instant>,
+    pub(crate) osd_bench_samples: Vec<OsdBenchSample>,
+    pub(crate) osd_bench_last: Option<OsdBenchSummary>,
+    pub(crate) osd_rule_app_input: Entity<InputState>,
+    pub(crate) osd_rule_fps: bool,
+    pub(crate) osd_rule_ft_graph: bool,
+    pub(crate) osd_rule_p01: bool,
+    pub(crate) osd_rule_stutters: bool,
+    pub(crate) osd_rule_bottleneck: bool,
     pub(crate) auto_backup_status: Option<(i64, String, String)>,
     pub(crate) auto_export_status: Option<(i64, String, String)>,
     pub(crate) maintenance_meta_checked: Option<Instant>,

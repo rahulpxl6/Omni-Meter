@@ -3,7 +3,7 @@
 //! Architecture:
 //! * Decouples `ProcessTrace` callback from all heavy lookups via a bounded channel
 //!   so ETW buffers never stall on `WTSEnumerateProcessesW` or `GetAdaptersAddresses`.
-//! * Publishes up to 4,096 session-isolated flow entries (`Global\OmniMeter.Service.v3.S<session>`).
+//! * Publishes up to 4,096 session-isolated flow entries (`Global\OmniMeter.Service.v5.S<session>`).
 //! * Installs to `C:\Program Files\OmniMeter\omnimeter-service.exe` under `OmniMeterTelemetry`.
 
 #![windows_subsystem = "windows"]

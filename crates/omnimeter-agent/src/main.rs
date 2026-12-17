@@ -3,7 +3,7 @@
 //! Responsibilities:
 //! * Samples Network, CPU, RAM, GPU, Storage, Battery, Ping/Wi-Fi every 1s.
 //! * Renders multi-monitor taskbar pills + optional floating OSD overlay.
-//! * Publishes to Local\OmniMeter.Bus.v10 and persists TSDB v3 records to telemetry.db.
+//! * Publishes to Local\OmniMeter.Bus.v15 and persists TSDB v2 records to telemetry.db.
 //! * Listens on Named Pipe \\.\pipe\OmniMeter.Control.v1 and configurable palette hotkey.
 
 #![windows_subsystem = "windows"]
@@ -749,6 +749,13 @@ impl Agent {
             self.receive_sample();
         }
         self.maybe_run_scheduled_maintenance();
+        if self.cfg.operating_mode == config::OperatingMode::Eco
+            && !self.cfg.show_osd
+            && !self.hover
+            && !self.ticks.is_multiple_of(2)
+        {
+            return;
+        }
         self.sampler.request(&self.cfg);
     }
 
@@ -1137,6 +1144,16 @@ mod tests {
         let locked = wellbeing.snapshot(&config, true);
         assert!(locked.tracking_paused);
         assert!(locked.fg_context.is_empty() && locked.live_windows.is_empty());
+        assert!(locked.runtime_fg_app_key.is_empty());
+
+        wellbeing.runtime_app_key = r"c:\games\game.exe".into();
+        wellbeing.runtime_app_name = "Game".into();
+        config.privacy_pause = true;
+        let paused = wellbeing.snapshot(&config, false);
+        assert!(paused.tracking_paused);
+        assert!(paused.fg_app_key.is_empty());
+        assert!(paused.fg_context.is_empty());
+        assert_eq!(paused.runtime_fg_app_key, r"c:\games\game.exe");
     }
 
     #[test]

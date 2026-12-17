@@ -1,4 +1,5 @@
 use crate::brand::{tabular_nums, temp_accent};
+use crate::charts::{ChartSeries, TelemetryAreaChart};
 use crate::pages::{info_popover, kv_row, section_heading, truncate_middle};
 use crate::{
     hairline_panel, meta_chip, page_header_for, page_spacing, OmniStudio, STUDIO_CONTENT_MAX,
@@ -1073,13 +1074,37 @@ impl OmniStudio {
                 false,
             ))
             .child(spec_row("hw-spec-ram", "Memory", ram_str, true, false))
-            .child(spec_row(
-                "hw-spec-paging",
-                "Paging",
-                paging_str,
-                false,
-                self.snap.system_fan_rpm == 0,
-            ))
+            .child({
+                let has_pools = fresh
+                    && (self.snap.ram_kernel_paged_bytes > 0
+                        || self.snap.ram_kernel_nonpaged_bytes > 0);
+                spec_row(
+                    "hw-spec-paging",
+                    "Paging",
+                    paging_str,
+                    false,
+                    !has_pools && self.snap.system_fan_rpm == 0,
+                )
+            })
+            .when(
+                fresh
+                    && (self.snap.ram_kernel_paged_bytes > 0
+                        || self.snap.ram_kernel_nonpaged_bytes > 0),
+                |c| {
+                    let pools_txt = format!(
+                        "Paged {} · Non-Paged {}",
+                        format::bytes_with_unit(self.snap.ram_kernel_paged_bytes, dec),
+                        format::bytes_with_unit(self.snap.ram_kernel_nonpaged_bytes, dec),
+                    );
+                    c.child(spec_row(
+                        "hw-spec-pools",
+                        "Kernel Pools",
+                        pools_txt,
+                        false,
+                        self.snap.system_fan_rpm == 0,
+                    ))
+                },
+            )
             .when(self.snap.system_fan_rpm > 0, |c| {
                 let fan_txt = if self.snap.system_fan_label.is_empty() {
                     format!("{} RPM", self.snap.system_fan_rpm)
@@ -1364,6 +1389,18 @@ impl OmniStudio {
                         "TBW {}",
                         format::bytes_with_unit(d.smart_written_bytes, dec)
                     ));
+                }
+                if fresh {
+                    if let Some(poh) = d.smart_power_on_hours {
+                        health_parts.push(format!("{poh}h PoH"));
+                    }
+                }
+                if fresh
+                    && d.smart_valid
+                    && d.smart_unsafe_shutdowns > 0
+                    && !self.cfg.studio_basic_mode
+                {
+                    health_parts.push(format!("{} unsafe", d.smart_unsafe_shutdowns));
                 }
                 if fresh
                     && d.smart_valid
@@ -1757,7 +1794,7 @@ impl OmniStudio {
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
-                            .child(meta_chip(&if has_health { format!("Inferred Estimate {}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
+                            .child(meta_chip(&if has_health { format!("Longevity Habit {}/100 · {}", scan.score, scan.grade_label) } else { scan.grade_label.into() }, Some(score_col), cx))
                             .when_some(cap_chip_lbl, |row, (lbl, col)| row.child(meta_chip(&lbl, Some(col), cx)))
                             .when_some(scan.oem_app_name.clone(), |row, app| row.child(meta_chip(&format!("{app} Installed"), Some(cx.theme().primary), cx))),
                     ),
@@ -1881,7 +1918,7 @@ impl OmniStudio {
                                 .gap_2()
                                 .items_center()
                                 .child(section_heading(Some(IconName::Shield), "Deterministic System Health & Bottleneck Advisor", cx))
-                                .child(meta_chip(&format!("{}/100 · {}", health_report.score_pct, health_report.overall.label()), Some(overall_col), cx)),
+                                .child(meta_chip(&format!("Runtime Health {}/100 · {}", health_report.score_pct, health_report.overall.label()), Some(overall_col), cx)),
                         )
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(health_report.headline.clone())),
                 )
@@ -2160,7 +2197,14 @@ impl OmniStudio {
         };
 
         let battery_history_panel = (!desktop_ac && !self.battery_history.is_empty()).then(|| {
+            let chart_pts: Vec<_> =
+                self.battery_history[self.battery_history.len().saturating_sub(30)..].to_vec();
             let recent: Vec<_> = self.battery_history.iter().rev().take(14).collect();
+            let min_pct = chart_pts
+                .iter()
+                .map(|b| f64::from(b.min_health_pct))
+                .fold(100.0_f64, f64::min);
+            let floor_pct = ((min_pct - 5.0).max(0.0) / 5.0).floor() * 5.0;
             hairline_panel(cx)
                 .w_full()
                 .p_4()
@@ -2182,6 +2226,70 @@ impl OmniStudio {
                             cx,
                         )),
                 )
+                .when(chart_pts.len() >= 2, |p| {
+                    let chart_pts_len = chart_pts.len();
+                    let green = cx.theme().green;
+                    let amber = cx.theme().chart_4;
+                    p.child(
+                        div().w_full().h(px(120.)).child(
+                            TelemetryAreaChart::new(
+                                "hw-bat-health-chart",
+                                chart_pts,
+                                |b: &omnimeter_storage::BatteryDayRow| {
+                                    if b.day.len() >= 10 {
+                                        b.day[5..10].to_string().into()
+                                    } else {
+                                        b.day.clone().into()
+                                    }
+                                },
+                            )
+                            .series(
+                                ChartSeries::new(
+                                    "Min Health %",
+                                    green,
+                                    2.0,
+                                    |b: &omnimeter_storage::BatteryDayRow| {
+                                        f64::from(b.min_health_pct)
+                                    },
+                                )
+                                .fill_alpha(0.24, 0.02),
+                            )
+                            .series(
+                                ChartSeries::new(
+                                    "Avg Health %",
+                                    amber,
+                                    1.5,
+                                    |b: &omnimeter_storage::BatteryDayRow| {
+                                        f64::from(b.avg_health_pct)
+                                    },
+                                )
+                                .fill_alpha(0.0, 0.0),
+                            )
+                            .y_domain(floor_pct.min(90.0), 100.0)
+                            .y_tick_count(4)
+                            .x_tick_count(if chart_pts_len >= 10 {
+                                5
+                            } else {
+                                chart_pts_len
+                            })
+                            .y_tick_format(|v| format!("{v:.0}%"))
+                            .tooltip_value(
+                                |b: &omnimeter_storage::BatteryDayRow,
+                                 _,
+                                 _|
+                                 -> gpui_kit::SharedString {
+                                    format!(
+                                        "{:.1}% min ({} cyc · {:.1}W drain)",
+                                        b.min_health_pct,
+                                        b.cycles,
+                                        b.avg_discharge_w.abs()
+                                    )
+                                    .into()
+                                },
+                            ),
+                        ),
+                    )
+                })
                 .child(
                     v_flex().children(recent.into_iter().enumerate().map(|(i, b)| {
                         let hcol = if b.min_health_pct >= 80.0 {
@@ -2392,7 +2500,7 @@ impl OmniStudio {
                         .when_some(battery_history_panel, |p, bh| p.child(bh))
                         .when_some(sleep_drain_panel, |p, sd| p.child(sd))
                         .when_some(app_energy_panel, |p, ae| p.child(ae))
-                        .child(coverage_panel)
+                        .when(!self.cfg.studio_basic_mode, |p| p.child(coverage_panel))
                         .child(specs_pair)
                         .when_some(displays_panel, |p, dp| p.child(dp))
                         .child(io_specs_panel)

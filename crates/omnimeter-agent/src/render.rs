@@ -108,7 +108,9 @@ pub struct OsdScene<'a> {
     pub fps: f32,
     pub frametime_ms: f32,
     pub fps_1pct_low: f32,
+    pub fps_01pct_low: f32,
     pub frametime_p99_ms: f32,
+    pub fps_stutters: u32,
     pub frametimes: &'a [f32],
     pub cpu_pct: f32,
     pub cpu_temp_c: f32,
@@ -1256,10 +1258,16 @@ impl PillRenderer {
             if s.fps_1pct_low.is_finite() && s.fps_1pct_low > 0.0 {
                 ft.push_str(&format!(" · 1% {:.0}", s.fps_1pct_low));
             }
+            if s.cfg.osd_show_01pct_low && s.fps_01pct_low.is_finite() && s.fps_01pct_low > 0.0 {
+                ft.push_str(&format!(" · 0.1% {:.0}", s.fps_01pct_low));
+            }
             if s.frametime_ms.is_finite() && s.frametime_ms > 0.0 {
                 ft.push_str(&format!(" · {:.1}ms", s.frametime_ms));
             }
             segs.push(("Present/s", ft, fps_col));
+            if s.cfg.osd_show_stutters && s.fps_stutters > 0 {
+                segs.push(("STUT", format!("{}", s.fps_stutters), [255, 130, 120]));
+            }
         }
         for chip in &s.cfg.osd_chips {
             match chip {
@@ -2086,7 +2094,9 @@ mod tests {
             fps: 120.0,
             frametime_ms: 8.3,
             fps_1pct_low: 98.0,
+            fps_01pct_low: 72.0,
             frametime_p99_ms: 10.2,
+            fps_stutters: 2,
             frametimes: &[8.1, 8.3, 9.5, 8.4, 11.2, 8.2],
             cpu_pct: 48.0,
             cpu_temp_c: 64.0,

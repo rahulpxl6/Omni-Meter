@@ -6,7 +6,7 @@
 
 **Live Windows 11 & Windows 10 (1809+) telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.4.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.4.1-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows_11%2F10-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
@@ -221,13 +221,14 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download **`OmniMeter-Setup-2.4.0.exe`** (`17,722,408 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.0) *(includes CycloneDX SBOM `sbom-rust.cdx.json`)*.
+Download **`OmniMeter-Setup-2.4.1.exe`** (`17,676,553 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.1`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1) *(includes CycloneDX SBOM `sbom-rust.cdx.json`)*.
 
 ```text
-SHA-256: 117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9
+SHA-256: D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5
 ```
 
-- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v4.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).
+- Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).
+- Launches cleanly in **Simple** density by default for uncluttered monitoring and expandable Preferences, with one-click **Pro** toggle for WCAG contrast tools, metric thresholds, Gaming OSD 1 Hz benchmark recording, and diagnostic depth.
 - Adapts cleanly to **both Desktop PCs and Laptops**: battery-less desktop systems automatically replace BMS battery health panels and chip pickers with Direct AC platform power metrics while preserving USB HID UPS detection.
 - Includes **clean top titlebar chrome**, **quiet-by-default alerts**, **Global Privacy Pause**, **encrypted `.ombak` backups** (AES-256-GCM / Windows DPAPI) with automatic pre-restore safety snapshots, **custom database folder migration**, live **Searchable Preferences (`Ctrl+F`)**, and an in-app **`F1` / `Ctrl+9` Visual Guide** with a **9-step Interactive Product Tour**.
 - Built-in update checks query `https://omni-meter.vercel.app/api/release/latest` first (with automatic GitHub Releases fallback), alongside global unit preferences for `KB/s` vs `Mbps`, `GB` vs `GiB`, and `12h` vs `24h` time across the entire UI.
@@ -286,16 +287,16 @@ OmniMeter isolates privileged kernel ETW trace collection, native Direct2D overl
 ```mermaid
 flowchart LR
     ETW["Kernel ETW (TcpIp · DXGI)"] --> SVC["omnimeter-service (LocalService ETW)"]
-    SVC -->|"Shared Memory · Service.v4.S<sid>"| AGT["omnimeter-agent (Adaptive Sampler · Direct2D Overlays)"]
+    SVC -->|"Shared Memory · Service.v5.S<sid>"| AGT["omnimeter-agent (Adaptive Sampler · Direct2D Overlays)"]
     HW["WDDM · NVML · ADL2 · RAPL · PDH · Wi-Fi · BMS"] --> AGT
     AGT -->|"WAL + .pending Journal"| DB[("SQLite TSDB v5 (21 Tables)")]
-    AGT -->|"Shared Memory · Bus.v14"| STU["omnimeter-studio (GPUI Desktop UI + --hud)"]
+    AGT -->|"Shared Memory · Bus.v15"| STU["omnimeter-studio (GPUI Desktop UI + --hud)"]
     STU <-->|"Bounded Overlapped Pipe"| AGT
 ```
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Seqlock snapshot/ring readers + writer mutex (`Local\OmniMeter.Bus.v14`, session-isolated `Global\OmniMeter.Service.v4.S<session>`), bounded non-blocking named-pipe control & single-instance navigation |
+| [`omnimeter-ipc`](crates/omnimeter-ipc/) | Seqlock snapshot/ring readers + writer mutex (`Local\OmniMeter.Bus.v15`, session-isolated `Global\OmniMeter.Service.v5.S<session>`), bounded non-blocking named-pipe control & single-instance navigation |
 | [`omnimeter-core`](crates/omnimeter-core/) | Atomic `config.json`, Deterministic Bottleneck Analyzer, Windows SRUM CSV importer, 12-category app/site taxonomy, unit/clock formatters & HTTPS updater |
 | [`omnimeter-sensors`](crates/omnimeter-sensors/) | Direct Windows WDDM/DXGI/RAPL Energy Meter (with RTD3 sleep guards), NVMe/ACPI thermals, BMS battery advisor, multi-endpoint WASAPI audio & ICMP/DNS/Wi-Fi probes |
 | [`omnimeter-storage`](crates/omnimeter-storage/) | Crash-safe 21-table SQLite TSDB (Schema v5: coverage, SRUM baseline & battery wear tables), `.pending/` journal replay, AES-256-GCM / DPAPI encrypted `.ombak` backups, pre-restore snapshots, custom DB relocation & cancellable formula-safe CSV/JSON exports |

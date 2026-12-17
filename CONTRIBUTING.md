@@ -6,7 +6,7 @@ Thanks for helping make **OmniMeter** faster, cleaner, and more accurate on Wind
 
 | Crate / Folder | Purpose |
 | :--- | :--- |
-| `crates/omnimeter-ipc` | Pure `#[repr(C)]` POD seqlock shared-memory ring (`Local\OmniMeter.Bus.v14`), session-isolated service flow table (`Global\OmniMeter.Service.v4.S<session>`), and bounded overlapped named-pipe control channel |
+| `crates/omnimeter-ipc` | Pure `#[repr(C)]` POD seqlock shared-memory ring (`Local\OmniMeter.Bus.v15`), session-isolated service flow table (`Global\OmniMeter.Service.v5.S<session>`), and bounded overlapped named-pipe control channel |
 | `crates/omnimeter-core` | Atomic `config.json`, deterministic health/bottleneck analyzer, Windows SRUM CSV parser, 12-category app/site taxonomy, unit/clock formatters, OS DPI text-scale sync, and HTTPS updater |
 | `crates/omnimeter-sensors` | RAPL Energy Meter watts, AMD SMU / PawnIO MSR, WDDM/DXGI GPU + RTD3 awareness, NVMe SMART temps, SMBIOS Type 3 chassis & ACPI BMS battery detection, multi-endpoint WASAPI audio & ICMP/DNS probes |
 | `crates/omnimeter-storage` | 21-table SQLite TSDB (Schema v5, `telemetry.db`), WAL rollups + checkpointing, `.pending/` crash journal, rotating & AES-256-GCM/DPAPI encrypted `.ombak` backups, pre-restore snapshots, SRUM baseline & battery wear tables, custom folder relocation, and cancellable formula-safe CSV/JSON exports |

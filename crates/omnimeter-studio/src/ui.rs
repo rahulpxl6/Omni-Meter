@@ -25,6 +25,7 @@ pub(crate) struct SidebarRailLayout {
     pub(crate) gap: f32,
     pub(crate) py: f32,
     pub(crate) div_py: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) footer_reserve_h: f32,
 }
 

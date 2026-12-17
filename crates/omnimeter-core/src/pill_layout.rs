@@ -807,7 +807,11 @@ pub fn chip_display(
             }
         }
         MetricChip::Cpu => {
-            let load_sev = heat::severity(live.cpu_pct, 72.0, 88.0);
+            let load_sev = heat::severity(
+                live.cpu_pct,
+                cfg.metric_thresholds.cpu_warn_pct,
+                cfg.metric_thresholds.cpu_hot_pct,
+            );
             let temp_sev = heat::severity(
                 live.cpu_temp_c,
                 cfg.alerts.cpu_temp_c * 0.88,
@@ -852,7 +856,11 @@ pub fn chip_display(
             } else {
                 0.0
             };
-            let sev = heat::severity(pct, 82.0, 92.0);
+            let sev = heat::severity(
+                pct,
+                cfg.metric_thresholds.ram_warn_pct,
+                cfg.metric_thresholds.ram_hot_pct,
+            );
             let val_col = heat::severity_color(sev, pal.ink, dark);
             let bar_col = heat::severity_color(sev, pal.ram_accent, dark);
             let unit_suffix = if cfg.limits.decimal_gb { "GB" } else { "GiB" };
@@ -879,8 +887,12 @@ pub fn chip_display(
                 cfg.alerts.gpu_temp_c * 0.88,
                 cfg.alerts.gpu_temp_c,
             );
-            let load_sev = if valid_gpu && live.gpu_pct >= 92.0 {
-                heat::Severity::Warning
+            let load_sev = if valid_gpu {
+                heat::severity(
+                    live.gpu_pct,
+                    cfg.metric_thresholds.gpu_warn_pct,
+                    cfg.metric_thresholds.gpu_hot_pct,
+                )
             } else {
                 heat::Severity::Normal
             };
@@ -944,7 +956,7 @@ pub fn chip_display(
             }
         }
         MetricChip::Battery => {
-            let low = live.battery_pct <= 20.0;
+            let low = live.battery_pct <= cfg.metric_thresholds.battery_low_pct;
             let val_col = if low { ramp.extreme } else { pal.ink };
             let bar_col = if low { ramp.extreme } else { pal.bat_accent };
             ChipDisplay {

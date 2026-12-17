@@ -111,7 +111,7 @@ impl OmniStudio {
     }
 
     pub(crate) fn should_animate(&self) -> bool {
-        self.cfg.animations && omnimeter_core::sys::windows_animations_enabled()
+        self.cfg.effective_animations()
     }
 
     pub(crate) fn kick_palette_anim(&mut self, window: &mut Window, cx: &mut Context<Self>) {

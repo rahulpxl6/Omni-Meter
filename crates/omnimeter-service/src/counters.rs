@@ -1,4 +1,4 @@
-//! Service aggregator & per-session shared-table publisher (`Global\OmniMeter.Service.v4.S<session>`).
+//! Service aggregator & per-session shared-table publisher (`Global\OmniMeter.Service.v5.S<session>`).
 
 use omnimeter_ipc::service_table::{
     service_writer_lock_name, session_mapping_name, write_image, AdapterCounters, ByteCounters,
@@ -71,20 +71,25 @@ struct Proc {
     ended: Option<Instant>,
 }
 
-const PRESENT_RING_CAP: usize = 64;
+const PRESENT_RING_CAP: usize = 1024;
 const PRESENT_STUTTER_MIN_US: u32 = 25_000;
 
-fn compute_present_p99_us(deltas: &VecDeque<u32>, fallback_us: u32) -> u32 {
-    if deltas.len() < 4 {
+fn compute_present_percentile_us(
+    deltas: &VecDeque<u32>,
+    pct_num: usize,
+    pct_den: usize,
+    fallback_us: u32,
+) -> u32 {
+    let n = deltas.len().min(PRESENT_RING_CAP);
+    if n < 4 {
         return fallback_us;
     }
     let mut buf = [0u32; PRESENT_RING_CAP];
-    let n = deltas.len().min(PRESENT_RING_CAP);
     for (dst, &src) in buf[..n].iter_mut().zip(deltas.iter()) {
         *dst = src;
     }
     buf[..n].sort_unstable();
-    let idx = (n * 99).div_ceil(100).saturating_sub(1).min(n - 1);
+    let idx = (n * pct_num).div_ceil(pct_den).saturating_sub(1).min(n - 1);
     buf[idx]
 }
 
@@ -108,6 +113,7 @@ struct Flow {
     present_count: u32,
     present_last_us: u32,
     present_p99_us: u32,
+    present_p999_us: u32,
     present_stutters: u32,
     present_deltas: VecDeque<u32>,
     last_present_ts_us: i64,
@@ -120,6 +126,7 @@ impl Flow {
             self.present_deltas.clear();
             self.present_last_us = 0;
             self.present_p99_us = 0;
+            self.present_p999_us = 0;
             return;
         }
         if delta == 0 {
@@ -140,7 +147,10 @@ impl Flow {
             self.present_deltas.pop_front();
         }
         self.present_deltas.push_back(delta);
-        self.present_p99_us = compute_present_p99_us(&self.present_deltas, self.present_last_us);
+        self.present_p99_us =
+            compute_present_percentile_us(&self.present_deltas, 99, 100, self.present_last_us);
+        self.present_p999_us =
+            compute_present_percentile_us(&self.present_deltas, 999, 1000, self.present_p99_us);
     }
 }
 
@@ -524,9 +534,17 @@ impl Counters {
                             if orphan.present_last_us > 0 {
                                 target.present_last_us = orphan.present_last_us;
                             }
-                            target.present_p99_us = compute_present_p99_us(
+                            target.present_p99_us = compute_present_percentile_us(
                                 &target.present_deltas,
+                                99,
+                                100,
                                 target.present_last_us.max(orphan.present_p99_us),
+                            );
+                            target.present_p999_us = compute_present_percentile_us(
+                                &target.present_deltas,
+                                999,
+                                1000,
+                                target.present_p99_us.max(orphan.present_p999_us),
                             );
                             target.last_present_ts_us =
                                 target.last_present_ts_us.max(orphan.last_present_ts_us);
@@ -681,6 +699,7 @@ impl Counters {
                 present_count: f.present_count,
                 present_last_us: f.present_last_us,
                 present_p99_us: f.present_p99_us,
+                present_p999_us: f.present_p999_us,
                 present_stutters: f.present_stutters,
                 ..Default::default()
             };
@@ -1135,5 +1154,33 @@ mod tests {
         assert_eq!(f.present_count, 32);
         assert_eq!(f.present_stutters, 1);
         assert_eq!(f.present_p99_us, 42_000);
+        assert_eq!(f.present_p999_us, 42_000);
+    }
+
+    #[test]
+    fn present_ring_distinguishes_p99_and_p999_over_1000_frames() {
+        let mut agg = Counters::new();
+        agg.apply(RawEvent::ProcSeen {
+            pid: 9002,
+            created: 55,
+            session: 1,
+            image: "bench.exe".into(),
+        });
+        let mut ts = 10_000_000i64;
+        for i in 0..1001 {
+            agg.apply(RawEvent::Present {
+                pid: 9002,
+                timestamp_us: ts,
+            });
+            // Deltas 0..990 = 10ms, 990..998 (8 frames) = 28ms, 998..1000 (2 frames = top 0.2%) = 60ms.
+            ts += match i {
+                990..=997 => 28_000,
+                998..=999 => 60_000,
+                _ => 10_000,
+            };
+        }
+        let f = agg.flows.get(&(9002, 55, 0)).unwrap();
+        assert_eq!(f.present_p99_us, 10_000);
+        assert_eq!(f.present_p999_us, 60_000);
     }
 }

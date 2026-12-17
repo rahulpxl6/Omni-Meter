@@ -1,4 +1,4 @@
-//! Lock-free decoupled ETW session (`OmniMeter-KernelTelemetry`) covering
+//! Decoupled ETW session (`OmniMeter-KernelTelemetry`, reader-serialized publisher table) covering
 //! Kernel-Network, Kernel-Process, and DXGI Present timing events.
 //! Note: Per-process I/O counters are read from Windows Process I/O counters in `omnimeter.exe`.
 

@@ -45,41 +45,22 @@ fn run_service_action(args: PCWSTR, require_local: bool) -> Result<(), String> {
 
     // Always prefer the ACL-protected Program Files binary once the service is installed.
     let exe = if require_local {
-        if !local_exe.exists() {
-            return Err(format!("Service binary missing: {}", local_exe.display()));
-        }
-        let meta = std::fs::symlink_metadata(&local_exe)
-            .map_err(|e| format!("Service binary unreadable: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err("Refusing symlinked service binary".into());
-        }
+        omnimeter_ipc::trust::is_safe_local_executable(&local_exe)?;
         local_exe
             .canonicalize()
             .map_err(|e| format!("Invalid service binary path: {e}"))?
     } else if installed_exe.as_ref().is_some_and(|p| p.is_file()) {
         let p = installed_exe.unwrap();
-        let meta = std::fs::symlink_metadata(&p)
-            .map_err(|e| format!("Installed service unreadable: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err("Refusing symlinked installed service binary".into());
-        }
+        omnimeter_ipc::trust::is_safe_local_executable(&p)?;
         p
     } else if !service_exists && local_exe.is_file() {
-        let meta = std::fs::symlink_metadata(&local_exe)
-            .map_err(|e| format!("Service binary unreadable: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err("Refusing symlinked service binary".into());
-        }
+        omnimeter_ipc::trust::is_safe_local_executable(&local_exe)?;
         local_exe
     } else {
         return Err("Protected Program Files telemetry service binary was not found".into());
     };
-    if !omnimeter_core::security::has_valid_pe_headers(&exe).unwrap_or(false) {
-        return Err("Telemetry service executable failed PE header validation".into());
-    }
-    const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
-    match omnimeter_core::security::verify_authenticode_signature(&exe) {
-        omnimeter_core::security::AuthenticodeStatus::TrustedPublisher => {
+    match omnimeter_ipc::trust::verify_executable_trust(&exe, false)? {
+        omnimeter_ipc::trust::AuthenticodeStatus::TrustedPublisher => {
             if let Ok(sha) = omnimeter_core::security::sha256_file(&exe) {
                 omnimeter_core::sys::log(&format!(
                     "Verified signed service binary {} (sha256: {sha})",
@@ -87,13 +68,7 @@ fn run_service_action(args: PCWSTR, require_local: bool) -> Result<(), String> {
                 ));
             }
         }
-        omnimeter_core::security::AuthenticodeStatus::UnsignedOrUntrusted(code) => {
-            if code != TRUST_E_NOSIGNATURE {
-                return Err(format!(
-                    "Telemetry service Authenticode verification rejected (0x{:08x})",
-                    code as u32
-                ));
-            }
+        omnimeter_ipc::trust::AuthenticodeStatus::UnsignedOrUntrusted(_) => {
             if let Ok(sha) = omnimeter_core::security::sha256_file(&exe) {
                 omnimeter_core::sys::log(&format!(
                     "Launching unsigned local service binary {} (sha256: {sha})",
@@ -101,7 +76,7 @@ fn run_service_action(args: PCWSTR, require_local: bool) -> Result<(), String> {
                 ));
             }
         }
-        omnimeter_core::security::AuthenticodeStatus::Unavailable(_) => {}
+        omnimeter_ipc::trust::AuthenticodeStatus::Unavailable(_) => {}
     }
     let file = HSTRING::from(exe.as_os_str());
     unsafe {

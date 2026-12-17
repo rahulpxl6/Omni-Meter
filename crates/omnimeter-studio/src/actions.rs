@@ -9,13 +9,14 @@ use crate::{
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::table::ColumnSort;
 use gpui_kit::component::{h_flex, ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, AnyElement, App, ClipboardItem, Context, Focusable, IntoElement, ParentElement,
-    Styled, Window,
+    div, px, AnyElement, App, ClipboardItem, Context, Entity, Focusable, IntoElement,
+    ParentElement, Styled, Window,
 };
 use omnimeter_core::config::{self, Config, MB};
 use omnimeter_core::format;
@@ -400,6 +401,17 @@ impl OmniStudio {
                 };
                 let line = outcome.status_line(ver);
                 this.update_release_url = outcome.release_url().map(ToString::to_string);
+                match &outcome {
+                    omnimeter_core::updater::UpdateCheckOutcome::UpdateAvailable(rel)
+                    | omnimeter_core::updater::UpdateCheckOutcome::UpToDate(rel) => {
+                        this.update_download_url = rel.download_url.clone();
+                        this.update_download_sha256 = rel.sha256.clone();
+                    }
+                    _ => {
+                        this.update_download_url = None;
+                        this.update_download_sha256 = None;
+                    }
+                }
                 this.update_check_status = Some(format!("{line} · {svc_txt}"));
                 let is_update = matches!(
                     outcome,
@@ -418,6 +430,125 @@ impl OmniStudio {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn download_and_verify_update_async(&mut self, cx: &mut Context<Self>) {
+        if self.update_download_busy {
+            return;
+        }
+        let Some(url) = self.update_download_url.clone() else {
+            self.status_is_err = true;
+            self.status_toast = Some(
+                "No direct installer URL in release manifest — open GitHub release page instead."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(sha256) = self.update_download_sha256.clone() else {
+            self.status_is_err = true;
+            self.status_toast =
+                Some("Release manifest is missing a verified SHA-256 checksum.".into());
+            cx.notify();
+            return;
+        };
+        let file_name = url
+            .rsplit('/')
+            .next()
+            .filter(|s| s.ends_with(".exe") && !s.contains(".."))
+            .unwrap_or("OmniMeter-Setup.exe")
+            .to_string();
+        let dest = config::data_dir().join("updates").join(file_name);
+        self.update_download_busy = true;
+        self.update_download_pct = 0.0;
+        self.update_downloaded_outcome = None;
+        self.update_download_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.status_is_err = false;
+        self.status_toast = Some("Downloading & verifying OmniMeter installer…".into());
+        let cancel = std::sync::Arc::clone(&self.update_download_cancel);
+        let prog = std::sync::Arc::new((
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+        ));
+        let prog_bg = std::sync::Arc::clone(&prog);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let poll_this = this.clone();
+            let poll_prog = std::sync::Arc::clone(&prog);
+            let poll_cancel = std::sync::Arc::clone(&cancel);
+            cx.spawn(async move |cx| loop {
+                smol::Timer::after(Duration::from_millis(120)).await;
+                let done = poll_prog.0.load(std::sync::atomic::Ordering::Acquire);
+                let tot = poll_prog.1.load(std::sync::atomic::Ordering::Acquire);
+                let mut keep = true;
+                let _ = poll_this.update(cx, |this, cx| {
+                    keep = this.update_download_busy
+                        && !poll_cancel.load(std::sync::atomic::Ordering::Acquire);
+                    if keep && tot > 0 {
+                        this.update_download_pct =
+                            ((done as f64 / tot as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                        cx.notify();
+                    }
+                });
+                if !keep {
+                    break;
+                }
+            })
+            .detach();
+            let res = cx
+                .background_spawn(async move {
+                    omnimeter_core::updater::download_and_verify_installer(
+                        &url,
+                        &sha256,
+                        &dest,
+                        env!("CARGO_PKG_VERSION"),
+                        Some(&cancel),
+                        |done, tot| {
+                            prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
+                            prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_download_busy = false;
+                match res {
+                    Ok(out) => {
+                        this.update_download_pct = 100.0;
+                        let trust_label = match &out.authenticode {
+                            omnimeter_ipc::trust::AuthenticodeStatus::TrustedPublisher => {
+                                "Authenticode trusted"
+                            }
+                            omnimeter_ipc::trust::AuthenticodeStatus::UnsignedOrUntrusted(_) => {
+                                "SHA-256 verified (unsigned build)"
+                            }
+                            omnimeter_ipc::trust::AuthenticodeStatus::Unavailable(_) => {
+                                "SHA-256 verified"
+                            }
+                        };
+                        let path = out.path.clone();
+                        this.update_downloaded_outcome = Some(out);
+                        this.set_toast_folder(
+                            format!("Verified installer ({trust_label}): {}", path.display()),
+                            path,
+                        );
+                    }
+                    Err(e) => {
+                        this.status_is_err = e != "Cancelled by user";
+                        this.status_toast = Some(format!("Installer download: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        self.update_download_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        cx.notify();
     }
 
     pub(crate) fn refresh_maintenance_meta_async(&mut self, cx: &mut Context<Self>) {
@@ -873,6 +1004,19 @@ impl OmniStudio {
                                         names.insert(s.pid, base.to_string());
                                     }
                                 }
+                            } else {
+                                let mut session_id = 0u32;
+                                if windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                                    s.pid,
+                                    &mut session_id,
+                                )
+                                .is_ok()
+                                {
+                                    names.insert(
+                                        s.pid,
+                                        format!("System / Protected (PID {})", s.pid),
+                                    );
+                                }
                             }
                         }
                     }
@@ -905,7 +1049,7 @@ impl OmniStudio {
     }
 
     pub(crate) fn run_speedtest_opt_in_async(&mut self, cx: &mut Context<Self>) {
-        if self.speedtest_busy {
+        if self.speedtest_busy || self.upload_speedtest_busy {
             return;
         }
         self.speedtest_busy = true;
@@ -934,6 +1078,44 @@ impl OmniStudio {
                     }
                     Err(e) => {
                         this.speedtest_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_upload_speedtest_opt_in_async(&mut self, cx: &mut Context<Self>) {
+        if self.speedtest_busy || self.upload_speedtest_busy {
+            return;
+        }
+        self.upload_speedtest_busy = true;
+        self.upload_speedtest_error = None;
+        self.upload_speedtest_result = None;
+        self.speedtest_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        let cancel = self.speedtest_cancel.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    omnimeter_core::updater::measure_https_upload_throughput(
+                        4 * 1024 * 1024,
+                        env!("CARGO_PKG_VERSION"),
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.upload_speedtest_busy = false;
+                match res {
+                    Ok(stats) => {
+                        this.upload_speedtest_result = Some(stats);
+                        this.upload_speedtest_error = None;
+                    }
+                    Err(e) => {
+                        this.upload_speedtest_error = Some(e);
                     }
                 }
                 cx.notify();
@@ -1318,6 +1500,11 @@ impl OmniStudio {
         self.export_cancel
             .store(false, std::sync::atomic::Ordering::Release);
         let cancel = std::sync::Arc::clone(&self.export_cancel);
+        let prog = std::sync::Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let prog_bg = std::sync::Arc::clone(&prog);
         let (from, to) = match self.hist_scale {
             HistScale::Day => {
                 let k = tsdb::day_key(self.hist_anchor);
@@ -1332,8 +1519,36 @@ impl OmniStudio {
             ),
             HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
         };
+        let label_prefix = if apps_report {
+            "Per-app CSV"
+        } else {
+            "Period CSV"
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let poll_this = this.clone();
+            let poll_prog = std::sync::Arc::clone(&prog);
+            let poll_cancel = std::sync::Arc::clone(&cancel);
+            cx.spawn(async move |cx| loop {
+                smol::Timer::after(Duration::from_millis(90)).await;
+                let done = poll_prog.0.load(std::sync::atomic::Ordering::Acquire);
+                let tot = poll_prog.1.load(std::sync::atomic::Ordering::Acquire);
+                let mut keep = true;
+                let _ = poll_this.update(cx, |this, cx| {
+                    keep =
+                        this.export_busy && !poll_cancel.load(std::sync::atomic::Ordering::Acquire);
+                    if keep && tot > 0 {
+                        let pct = ((done as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                        this.export_progress_label =
+                            Some(format!("{label_prefix} · {done}/{tot} ({pct:.0}%)"));
+                        cx.notify();
+                    }
+                });
+                if !keep {
+                    break;
+                }
+            })
+            .detach();
             let res = cx
                 .background_spawn(async move {
                     let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
@@ -1344,7 +1559,10 @@ impl OmniStudio {
                             &from,
                             &to,
                             &cancel,
-                            &mut |_, _| {},
+                            &mut |done, tot| {
+                                prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
+                                prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
+                            },
                         )
                     } else {
                         tsdb::export_range_csv_with_cancel(
@@ -1353,7 +1571,10 @@ impl OmniStudio {
                             &from,
                             &to,
                             &cancel,
-                            &mut |_, _| {},
+                            &mut |done, tot| {
+                                prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
+                                prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
+                            },
                         )
                     }
                     .map_err(|e| {
@@ -1568,17 +1789,163 @@ impl OmniStudio {
         .detach();
     }
 
+    pub(crate) fn export_summary_json_async(
+        &mut self,
+        out: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.export_busy {
+            return;
+        }
+        self.export_busy = true;
+        self.export_progress_label = Some("Summary JSON · 0/6 (0%)".into());
+        self.export_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        let cancel = std::sync::Arc::clone(&self.export_cancel);
+        let prog = std::sync::Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(6),
+        ));
+        let prog_bg = std::sync::Arc::clone(&prog);
+        let (from, to) = match self.hist_scale {
+            HistScale::Day => {
+                let k = tsdb::day_key(self.hist_anchor);
+                (k.clone(), k)
+            }
+            HistScale::Month => {
+                tsdb::month_bounds(self.hist_anchor.year(), self.hist_anchor.month())
+            }
+            HistScale::Year => (
+                format!("{:04}-01-01", self.hist_anchor.year()),
+                format!("{:04}-12-31", self.hist_anchor.year()),
+            ),
+            HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let poll_this = this.clone();
+            let poll_prog = std::sync::Arc::clone(&prog);
+            let poll_cancel = std::sync::Arc::clone(&cancel);
+            cx.spawn(async move |cx| loop {
+                smol::Timer::after(Duration::from_millis(80)).await;
+                let done = poll_prog.0.load(std::sync::atomic::Ordering::Acquire);
+                let tot = poll_prog.1.load(std::sync::atomic::Ordering::Acquire);
+                let mut keep = true;
+                let _ = poll_this.update(cx, |this, cx| {
+                    keep =
+                        this.export_busy && !poll_cancel.load(std::sync::atomic::Ordering::Acquire);
+                    if keep && tot > 0 {
+                        let pct = ((done as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                        this.export_progress_label =
+                            Some(format!("Summary JSON · {done}/{tot} ({pct:.0}%)"));
+                        cx.notify();
+                    }
+                });
+                if !keep {
+                    break;
+                }
+            })
+            .detach();
+            let res = cx
+                .background_spawn(async move {
+                    let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
+                    let count = tsdb::export_summary_json_with_cancel(
+                        &db,
+                        &out,
+                        &from,
+                        &to,
+                        &cancel,
+                        &mut |done, tot| {
+                            prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
+                            prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
+                        },
+                    )
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            "Cancelled".to_string()
+                        } else {
+                            e.to_string()
+                        }
+                    })?;
+                    Ok::<(usize, std::path::PathBuf), String>((count, out))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.export_busy = false;
+                this.export_progress_label = None;
+                match res {
+                    Ok((n, p)) => {
+                        this.set_toast_folder(
+                            format!("Exported {n} summary JSON records to {}", p.display()),
+                            p,
+                        );
+                    }
+                    Err(e) if e == "Cancelled" => {
+                        this.status_is_err = false;
+                        this.status_toast = Some("JSON export cancelled.".into());
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Summary JSON export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn export_diagnostics_json(&mut self, cx: &mut Context<Self>) {
         let ping_target = self.cfg.ping_target.clone();
         let pid_names = self.pid_names.clone();
         let cached_adapters = self.adapters.clone();
         let cached_sockets = self.sockets.clone();
+        let db_stats = self.db_stats.clone();
+        let latest = self.snap.latest().unwrap_or_default();
+        let bus_fresh = self.snap.is_fresh();
+        let etw_drops = self.snap.etw_events_lost;
+        let shm_trunc = self.snap.truncated_flows;
+        let svc_installed = self.svc_installed;
+        let svc_running = self.svc_running;
+        let chassis = self.host_chassis.1.clone();
+        let cfg_summary = serde_json::json!({
+            "studio_basic_mode": self.cfg.studio_basic_mode,
+            "operating_mode": format!("{:?}", self.cfg.operating_mode),
+            "exclude_lan_from_live_speeds": self.cfg.exclude_lan_from_live_speeds,
+            "exclude_lan_from_app_history": self.cfg.exclude_lan_from_app_history,
+            "privacy_pause": self.cfg.privacy_pause,
+            "track_window_context": self.cfg.wellbeing.track_window_context,
+            "animations": self.cfg.effective_animations(),
+        });
+        let redact_ip = |ip: &str| -> String {
+            let trimmed = ip.trim();
+            if trimmed == "127.0.0.1" || trimmed == "::1" || trimmed == "*" || trimmed.is_empty() {
+                trimmed.to_string()
+            } else if trimmed.contains(':') {
+                "<REDACTED_IPV6>".to_string()
+            } else {
+                let mut octs = trimmed.split('.');
+                match (octs.next(), octs.next(), octs.next(), octs.next()) {
+                    (Some(a), Some(b), Some(_), Some(_)) => format!("{a}.{b}.x.x"),
+                    _ => "<REDACTED_IP>".to_string(),
+                }
+            }
+        };
+        let redact_text = |s: &str| -> String {
+            let user = std::env::var("USERNAME").unwrap_or_default();
+            if !user.is_empty() {
+                s.replace(&format!("\\Users\\{user}"), "\\Users\\<USER>")
+                    .replace(&format!("/Users/{user}"), "/Users/<USER>")
+            } else {
+                s.to_string()
+            }
+        };
         self.status_is_err = false;
-        self.status_toast = Some("Exporting diagnostics JSON...".into());
+        self.status_toast = Some("Exporting redacted diagnostics bundle JSON…".into());
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    let out = config::data_dir().join("omnimeter-diagnostics-export.json");
+                    let out = config::data_dir().join("omnimeter-diagnostics-bundle.json");
                     let adapters = if cached_adapters.is_empty() {
                         network::list_adapters()
                     } else {
@@ -1590,25 +1957,59 @@ impl OmniStudio {
                         cached_sockets
                     };
                     let payload = serde_json::json!({
+                        "schema": "omnimeter-redacted-support-bundle-v1",
                         "exported_at": Local::now().to_rfc3339(),
+                        "app_version": env!("CARGO_PKG_VERSION"),
+                        "chassis": redact_text(&chassis),
+                        "service": {
+                            "installed": svc_installed,
+                            "running": svc_running,
+                        },
+                        "bus": {
+                            "fresh": bus_fresh,
+                            "valid_mask": latest.valid_mask,
+                            "etw_events_lost": etw_drops,
+                            "etw_flows_truncated": shm_trunc,
+                            "cpu_temp_diag": latest.cpu_temp_diag,
+                            "storage_status": latest.storage_status,
+                        },
+                        "db_stats": {
+                            "size_bytes": db_stats.size_bytes,
+                            "wal_bytes": db_stats.wal_bytes,
+                            "freelist_bytes": db_stats.freelist_bytes,
+                            "day_rows": db_stats.day_rows,
+                            "app_rows": db_stats.app_rows,
+                            "minute_rows": db_stats.minute_rows,
+                            "srum_rows": db_stats.srum_rows,
+                            "battery_rows": db_stats.battery_rows,
+                            "network_rows": db_stats.network_rows,
+                            "outage_rows": db_stats.outage_rows,
+                            "table_breakdown": db_stats.table_breakdown.iter().map(|t| serde_json::json!({
+                                "table": t.table,
+                                "label": t.label,
+                                "rows": t.rows,
+                                "bytes": t.est_bytes,
+                            })).collect::<Vec<_>>(),
+                        },
+                        "config": cfg_summary,
                         "ping_target": ping_target,
                         "adapters": adapters.iter().map(|a| serde_json::json!({
-                            "name": a.name,
-                            "description": a.description,
+                            "name": redact_text(&a.name),
+                            "description": redact_text(&a.description),
                             "up": a.up,
-                            "ipv4": a.ipv4,
-                            "gateways": a.gateways,
-                            "dns_servers": a.dns_servers,
+                            "ipv4": a.ipv4.iter().map(|ip| redact_ip(ip)).collect::<Vec<_>>(),
+                            "gateways": a.gateways.iter().map(|ip| redact_ip(ip)).collect::<Vec<_>>(),
+                            "dns_servers": a.dns_servers.iter().map(|ip| redact_ip(ip)).collect::<Vec<_>>(),
                             "link_speed_bps": a.link_speed,
                         })).collect::<Vec<_>>(),
                         "socket_count": sockets.len(),
                         "sockets": sockets.iter().take(256).map(|s| serde_json::json!({
                             "proto": format!("{:?}", s.proto),
-                            "local": format!("{}:{}", s.local_addr, s.local_port),
-                            "remote": format!("{}:{}", s.remote_addr, s.remote_port),
+                            "local": format!("{}:{}", redact_ip(&s.local_addr), s.local_port),
+                            "remote": format!("{}:{}", redact_ip(&s.remote_addr), s.remote_port),
                             "state": format!("{:?}", s.state),
                             "pid": s.pid,
-                            "process": pid_names.get(&s.pid),
+                            "process": pid_names.get(&s.pid).map(|p| redact_text(p)),
                         })).collect::<Vec<_>>(),
                     });
                     serde_json::to_string_pretty(&payload)
@@ -1621,7 +2022,7 @@ impl OmniStudio {
                 match res {
                     Ok(out) => {
                         this.set_toast_folder(
-                            format!("Exported diagnostics to {}", out.display()),
+                            format!("Exported redacted support bundle to {}", out.display()),
                             out,
                         );
                     }
@@ -2529,5 +2930,295 @@ impl OmniStudio {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn open_restore_modal(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let needs_pass = tsdb::is_passphrase_backup_file(&path);
+        let existing = self.backup_pass_input.read(cx).value().trim().to_string();
+        self.restore_modal_pass
+            .update(cx, |st, cx| st.set_value(existing, window, cx));
+        self.restore_merge_hours = true;
+        self.restore_replace_existing = false;
+        self.restore_modal = Some((path, needs_pass));
+        if needs_pass {
+            window.focus(&self.restore_modal_pass.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_restore_modal(&mut self, cx: &mut Context<Self>) {
+        if self.maintenance_busy {
+            return;
+        }
+        let Some((path, needs_pass)) = self.restore_modal.clone() else {
+            return;
+        };
+        let pass_raw = self.restore_modal_pass.read(cx).value().trim().to_string();
+        if needs_pass && pass_raw.is_empty() {
+            self.status_is_err = true;
+            self.status_toast = Some("Enter the .ombak backup passphrase to restore.".into());
+            cx.notify();
+            return;
+        }
+        let pass_opt = (!pass_raw.is_empty()).then_some(pass_raw);
+        let opts = tsdb::RestoreOptions {
+            replace_existing: self.restore_replace_existing,
+            merge_missing_hours: self.restore_merge_hours,
+        };
+        let context_days = self.cfg.wellbeing.context_retention_days;
+        self.restore_modal = None;
+        self.maintenance_busy = true;
+        self.status_is_err = false;
+        self.status_toast = Some(if opts.replace_existing {
+            "Saving safety snapshot & replacing matching days…".into()
+        } else if opts.merge_missing_hours {
+            "Saving safety snapshot & merging missing days + hours…".into()
+        } else {
+            "Saving safety snapshot & importing missing days…".into()
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let db = config::db_path();
+                    tsdb::open_writer(&db)
+                        .and_then(|mut dst| {
+                            let summary = tsdb::restore_encrypted_from_path_with_options(
+                                &mut dst,
+                                &path,
+                                pass_opt.as_deref(),
+                                opts,
+                            )?;
+                            if let Some(context_days) = context_days {
+                                tsdb::prune_context_history(&dst, context_days)?;
+                            }
+                            Ok(summary)
+                        })
+                        .map(|s| {
+                            let _ = control::send_command(&ControlCommand::HistoryImported);
+                            format!(
+                                "Restore complete ({:?}): {} days added, {} app rows imported",
+                                s.source, s.days_imported, s.apps_imported
+                            )
+                        })
+                        .map_err(|e| format!("Restore error: {e}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.maintenance_busy = false;
+                this.status_is_err = result.is_err();
+                this.status_toast = Some(result.unwrap_or_else(|e| e));
+                this.reload_history_async(cx);
+                this.reload_screentime_async(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn add_osd_game_profile_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .osd_rule_app_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        if raw.is_empty() {
+            return;
+        }
+        let pattern = if raw.ends_with(".exe") {
+            raw
+        } else {
+            format!("{raw}.exe")
+        };
+        let profile = omnimeter_core::config::OsdGameProfile {
+            corner: self.cfg.osd_corner,
+            opacity: self.cfg.osd_opacity,
+            show_fps: self.osd_rule_fps,
+            show_01pct_low: self.osd_rule_p01,
+            show_stutters: self.osd_rule_stutters,
+            show_frametime_graph: self.osd_rule_ft_graph,
+            show_bottleneck: self.osd_rule_bottleneck,
+            chips: self.cfg.osd_chips.clone(),
+        };
+        self.cfg.osd_game_profiles.insert(pattern.clone(), profile);
+        self.osd_rule_app_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.status_is_err = false;
+        self.status_toast = Some(format!("Saved Gaming OSD profile for {pattern}"));
+        self.save_and_apply(window, cx);
+    }
+
+    pub(crate) fn toggle_osd_benchmark(&mut self, cx: &mut Context<Self>) {
+        if !self.osd_bench_active {
+            self.osd_bench_active = true;
+            self.osd_bench_started = Some(Instant::now());
+            self.osd_bench_samples.clear();
+            self.status_is_err = false;
+            self.status_toast = Some("Gaming OSD benchmark recording started (1 Hz)…".into());
+        } else {
+            self.osd_bench_active = false;
+            let elapsed = self
+                .osd_bench_started
+                .take()
+                .map_or(0.0, |t| t.elapsed().as_secs_f32());
+            let samples = self.osd_bench_samples.clone();
+            if samples.is_empty() {
+                self.status_is_err = true;
+                self.status_toast = Some(
+                    "Benchmark stopped: no active DXGI FPS samples captured (launch a DX/3D window or toggle OSD).".into(),
+                );
+            } else {
+                let n = samples.len() as f32;
+                let avg_fps = samples.iter().map(|s| s.fps).sum::<f32>() / n;
+                let p1_low_fps = samples
+                    .iter()
+                    .filter(|s| s.fps_1pct_low > 0.0)
+                    .map(|s| s.fps_1pct_low)
+                    .fold(f32::INFINITY, f32::min);
+                let p01_low_fps = samples
+                    .iter()
+                    .filter(|s| s.fps_01pct_low > 0.0)
+                    .map(|s| s.fps_01pct_low)
+                    .fold(f32::INFINITY, f32::min);
+                let total_stutters = samples.iter().map(|s| s.stutters).sum();
+                let frametimes_ms: Vec<f32> = samples
+                    .iter()
+                    .filter_map(|s| (s.frametime_ms > 0.0).then_some(s.frametime_ms))
+                    .collect();
+                let summary = crate::OsdBenchSummary {
+                    started_at: Local::now().to_rfc3339(),
+                    duration_secs: elapsed.max(n),
+                    sample_count: samples.len(),
+                    avg_fps,
+                    p1_low_fps: if p1_low_fps.is_finite() {
+                        p1_low_fps
+                    } else {
+                        0.0
+                    },
+                    p01_low_fps: if p01_low_fps.is_finite() {
+                        p01_low_fps
+                    } else {
+                        0.0
+                    },
+                    total_stutters,
+                    frametimes_ms,
+                    samples,
+                };
+                self.status_is_err = false;
+                self.status_toast = Some(format!(
+                    "Benchmark captured {}s · Avg {:.1} FPS · 1% {:.1} · 0.1% {:.1}",
+                    summary.sample_count, summary.avg_fps, summary.p1_low_fps, summary.p01_low_fps
+                ));
+                self.osd_bench_last = Some(summary);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn export_osd_benchmark(&mut self, csv: bool, cx: &mut Context<Self>) {
+        let Some(summary) = self.osd_bench_last.clone() else {
+            return;
+        };
+        let ext = if csv { "csv" } else { "json" };
+        let path = config::data_dir().join(format!(
+            "omnimeter-osd-benchmark-{}.{ext}",
+            Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        let content = if csv {
+            let mut out =
+                String::from("TimestampMs,FPS,FrametimeMs,Low1PctFPS,Low01PctFPS,Stutters\n");
+            for s in &summary.samples {
+                out.push_str(&format!(
+                    "{},{:.2},{:.2},{:.2},{:.2},{}\n",
+                    s.ts_ms, s.fps, s.frametime_ms, s.fps_1pct_low, s.fps_01pct_low, s.stutters
+                ));
+            }
+            Ok(out)
+        } else {
+            serde_json::to_string_pretty(&serde_json::json!({
+                "started_at": summary.started_at,
+                "duration_secs": summary.duration_secs,
+                "sample_count": summary.sample_count,
+                "avg_fps": summary.avg_fps,
+                "p1_low_fps": summary.p1_low_fps,
+                "p01_low_fps": summary.p01_low_fps,
+                "total_stutters": summary.total_stutters,
+                "samples": summary.samples.iter().map(|s| serde_json::json!({
+                    "ts_ms": s.ts_ms,
+                    "fps": s.fps,
+                    "frametime_ms": s.frametime_ms,
+                    "fps_1pct_low": s.fps_1pct_low,
+                    "fps_01pct_low": s.fps_01pct_low,
+                    "stutters": s.stutters,
+                })).collect::<Vec<_>>(),
+            }))
+            .map_err(|e| e.to_string())
+        };
+        match content.and_then(|s| config::write_atomic(&path, &s).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                self.set_toast_folder(format!("Exported benchmark to {}", path.display()), path)
+            }
+            Err(e) => {
+                self.status_is_err = true;
+                self.status_toast = Some(format!("Benchmark export failed: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_custom_compare_dates(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parse = |inp: &Entity<InputState>, fallback: NaiveDate| -> Result<NaiveDate, String> {
+            let raw = inp.read(cx).value().trim().to_string();
+            if raw.is_empty() {
+                return Ok(fallback);
+            }
+            NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
+                .map_err(|_| format!("Invalid date '{raw}' — use YYYY-MM-DD"))
+        };
+        let res = (|| -> Result<_, String> {
+            let a0 = parse(&self.hist_cmp_from_a_input, self.hist_cmp_a.0)?;
+            let a1 = parse(&self.hist_cmp_to_a_input, self.hist_cmp_a.1)?;
+            let b0 = parse(&self.hist_cmp_from_b_input, self.hist_cmp_b.0)?;
+            let b1 = parse(&self.hist_cmp_to_b_input, self.hist_cmp_b.1)?;
+            Ok(((a0.min(a1), a0.max(a1)), (b0.min(b1), b0.max(b1))))
+        })();
+        match res {
+            Ok((a, b)) => {
+                self.hist_cmp_a = a;
+                self.hist_cmp_b = b;
+                self.hist_cmp_from_a_input.update(cx, |s, cx| {
+                    s.set_value(a.0.format("%Y-%m-%d").to_string(), window, cx)
+                });
+                self.hist_cmp_to_a_input.update(cx, |s, cx| {
+                    s.set_value(a.1.format("%Y-%m-%d").to_string(), window, cx)
+                });
+                self.hist_cmp_from_b_input.update(cx, |s, cx| {
+                    s.set_value(b.0.format("%Y-%m-%d").to_string(), window, cx)
+                });
+                self.hist_cmp_to_b_input.update(cx, |s, cx| {
+                    s.set_value(b.1.format("%Y-%m-%d").to_string(), window, cx)
+                });
+                self.refresh_history_compare_async(cx);
+            }
+            Err(e) => {
+                self.status_is_err = true;
+                self.status_toast = Some(e);
+                cx.notify();
+            }
+        }
     }
 }

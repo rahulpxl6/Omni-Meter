@@ -664,6 +664,9 @@ impl OmniStudio {
         mode: u8,
         cx: &mut Context<Self>,
     ) {
+        if self.export_busy {
+            return;
+        }
         let (from, to) = match self.st_scale {
             HistScale::Day => {
                 let k = tsdb::day_key(self.st_anchor);
@@ -680,7 +683,51 @@ impl OmniStudio {
         let anchor = self.st_anchor;
         let rollover_hr = self.cfg.wellbeing.day_rollover_hour;
         let digest_anchor = config::WellbeingConfig::logical_date(Local::now(), rollover_hr);
+        let label_prefix = match mode {
+            4 => "Weekly Digest CSV",
+            5 => "Weekly Digest JSON",
+            3 => "Screen Time JSON",
+            1 => "Screen Time Apps CSV",
+            2 => "Sites & Titles CSV",
+            _ => "Screen Time CSV",
+        };
+        self.export_busy = true;
+        self.export_progress_label = Some(format!("{label_prefix}…"));
+        self.export_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        let cancel = std::sync::Arc::clone(&self.export_cancel);
+        let prog = std::sync::Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let prog_bg = std::sync::Arc::clone(&prog);
+        cx.notify();
         cx.spawn(async move |this, cx| {
+            let poll_this = this.clone();
+            let poll_prog = std::sync::Arc::clone(&prog);
+            let poll_cancel = std::sync::Arc::clone(&cancel);
+            cx.spawn(async move |cx| {
+                loop {
+                    smol::Timer::after(Duration::from_millis(80)).await;
+                    let done = poll_prog.0.load(std::sync::atomic::Ordering::Acquire);
+                    let tot = poll_prog.1.load(std::sync::atomic::Ordering::Acquire);
+                    let mut keep = true;
+                    let _ = poll_this.update(cx, |this, cx| {
+                        keep = this.export_busy
+                            && !poll_cancel.load(std::sync::atomic::Ordering::Acquire);
+                        if keep && tot > 0 {
+                            let pct = ((done as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                            this.export_progress_label =
+                                Some(format!("{label_prefix} · {done}/{tot} ({pct:.0}%)"));
+                            cx.notify();
+                        }
+                    });
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
             let res = cx
                 .background_spawn(async move {
                     let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
@@ -715,23 +762,55 @@ impl OmniStudio {
                                 .and_then(|s| config::write_atomic(&out, &s))
                                 .map(|()| buckets.len())
                         }
-                        4 => tsdb::export_weekly_digest_csv(&db, &out, digest_anchor),
-                        5 => tsdb::export_weekly_digest_json(&db, &out, digest_anchor),
+                        4 => tsdb::export_weekly_digest_csv_with_cancel(
+                            &db,
+                            &out,
+                            digest_anchor,
+                            &cancel,
+                            &mut |done, tot| {
+                                prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
+                                prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
+                            },
+                        ),
+                        5 => tsdb::export_weekly_digest_json_with_cancel(
+                            &db,
+                            &out,
+                            digest_anchor,
+                            &cancel,
+                            &mut |done, tot| {
+                                prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
+                                prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
+                            },
+                        ),
                         _ => tsdb::export_focus_range_csv(&db, &out, &from, &to),
                     }
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            "Cancelled".to_string()
+                        } else {
+                            e.to_string()
+                        }
+                    })?;
                     Ok::<(usize, std::path::PathBuf), String>((count, out))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.export_busy = false;
+                this.export_progress_label = None;
                 match res {
                     Ok((n, p)) => {
+                        this.set_toast_folder(
+                            format!(
+                                "Exported {n} {} rows to {}",
+                                if matches!(mode, 3 | 5) { "JSON" } else { "CSV" },
+                                p.display()
+                            ),
+                            p,
+                        );
+                    }
+                    Err(e) if e == "Cancelled" => {
                         this.status_is_err = false;
-                        this.status_toast = Some(format!(
-                            "Exported {n} {} rows to {}",
-                            if matches!(mode, 3 | 5) { "JSON" } else { "CSV" },
-                            p.display()
-                        ));
+                        this.status_toast = Some("Screen Time export cancelled.".into());
                     }
                     Err(e) => {
                         this.status_is_err = true;
@@ -1121,7 +1200,9 @@ impl OmniStudio {
         {
             self.reload_screentime_async(cx);
         }
-        if self.page == StudioPage::Overview && self.live_window_secs > 60 {
+        if (self.page == StudioPage::Overview && self.live_window_secs > 60)
+            || self.page == StudioPage::Diagnostics
+        {
             self.maybe_reload_recent_minutes_async(false, cx);
         }
         if self.icon_cache.borrow_mut().drain_loaded() {
@@ -1191,6 +1272,22 @@ impl OmniStudio {
                         self.bat_rate_samples.pop_front();
                     }
                     self.bat_rate_samples.push_back(latest.battery_watts);
+                }
+                if self.osd_bench_active && (latest.fps > 0.0 || latest.frametime_ms > 0.0) {
+                    let same_ts = self
+                        .osd_bench_samples
+                        .last()
+                        .is_some_and(|s| s.ts_ms == latest.timestamp_ms);
+                    if !same_ts && self.osd_bench_samples.len() < 36_000 {
+                        self.osd_bench_samples.push(crate::OsdBenchSample {
+                            ts_ms: latest.timestamp_ms,
+                            fps: latest.fps.max(0.0),
+                            frametime_ms: latest.frametime_ms.max(0.0),
+                            fps_1pct_low: latest.fps_1pct_low.max(0.0),
+                            fps_01pct_low: latest.fps_01pct_low.max(0.0),
+                            stutters: latest.fps_stutters,
+                        });
+                    }
                 }
             }
             if self.page == StudioPage::Overview && !self.live_paused {

@@ -460,6 +460,7 @@ impl Sampler {
                             fps: 118.4,
                             frametime_ms: 8.4,
                             fps_1pct_low: 96.2,
+                            fps_01pct_low: 74.8,
                             frametime_p99_ms: 10.4,
                             stutters: 0,
                         }
@@ -663,6 +664,8 @@ impl Sampler {
                         frametime_ms: fps_metrics.frametime_ms,
                         fps_1pct_low: fps_metrics.fps_1pct_low,
                         frametime_p99_ms: fps_metrics.frametime_p99_ms,
+                        fps_01pct_low: fps_metrics.fps_01pct_low,
+                        fps_stutters: fps_metrics.stutters,
                         battery_pct: hw.power.percent,
                         battery_watts: hw.power.watts,
                         battery_health_pct: hw.power.health_pct,

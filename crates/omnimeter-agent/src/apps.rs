@@ -38,8 +38,8 @@ pub struct FpsMetrics {
     pub fps: f32,
     pub frametime_ms: f32,
     pub fps_1pct_low: f32,
+    pub fps_01pct_low: f32,
     pub frametime_p99_ms: f32,
-    #[allow(dead_code)]
     pub stutters: u32,
 }
 
@@ -49,6 +49,7 @@ impl Default for FpsMetrics {
             fps: f32::NAN,
             frametime_ms: f32::NAN,
             fps_1pct_low: f32::NAN,
+            fps_01pct_low: f32::NAN,
             frametime_p99_ms: f32::NAN,
             stutters: 0,
         }
@@ -270,7 +271,7 @@ impl AppTracker {
 
         let mut by_pid: HashMap<u32, LiveApp> = HashMap::new();
         let mut history = Vec::new();
-        let mut presents_by_pid: HashMap<u32, (u32, u32, u32, u32)> = HashMap::new();
+        let mut presents_by_pid: HashMap<u32, (u32, u32, u32, u32, u32)> = HashMap::new();
         for f in &self.snap.flows {
             let id = (f.pid, f.created, f.luid);
             let prev_p = self.prev_presents.insert(id, (f.present_count, now));
@@ -278,7 +279,7 @@ impl AppTracker {
                 if let Some((pp, _)) = prev_p {
                     let dp = f.present_count.saturating_sub(pp);
                     if dp > 0 {
-                        let pe = presents_by_pid.entry(f.pid).or_insert((0, 0, 0, 0));
+                        let pe = presents_by_pid.entry(f.pid).or_insert((0, 0, 0, 0, 0));
                         pe.0 = pe.0.saturating_add(dp);
                         if f.present_last_us > 0 {
                             pe.1 = f.present_last_us;
@@ -286,7 +287,10 @@ impl AppTracker {
                         if f.present_p99_us > pe.2 {
                             pe.2 = f.present_p99_us;
                         }
-                        pe.3 = pe.3.saturating_add(f.present_stutters);
+                        if f.present_p999_us > pe.3 {
+                            pe.3 = f.present_p999_us;
+                        }
+                        pe.4 = pe.4.saturating_add(f.present_stutters);
                     }
                 }
             }
@@ -372,7 +376,7 @@ impl AppTracker {
 
         let mut fps_by_pid: HashMap<u32, FpsMetrics> =
             HashMap::with_capacity(presents_by_pid.len());
-        for (pid, (dp, last_us, p99_us, stutters)) in presents_by_pid {
+        for (pid, (dp, last_us, p99_us, p999_us, stutters)) in presents_by_pid {
             let fps = (dp as f64 / dt) as f32;
             let frametime_ms = if last_us > 0 {
                 last_us as f32 / 1000.0
@@ -386,22 +390,27 @@ impl AppTracker {
             } else {
                 f32::NAN
             };
-            let fps_1pct_low = if p99_us > 0 {
-                let raw = 1_000_000.0 / p99_us as f32;
-                if fps.is_finite() && fps > 0.1 {
-                    raw.min(fps)
+            let fps_low_from_us = |us: u32| -> f32 {
+                if us > 0 {
+                    let raw = 1_000_000.0 / us as f32;
+                    if fps.is_finite() && fps > 0.1 {
+                        raw.min(fps)
+                    } else {
+                        raw
+                    }
                 } else {
-                    raw
+                    f32::NAN
                 }
-            } else {
-                f32::NAN
             };
+            let fps_1pct_low = fps_low_from_us(p99_us);
+            let fps_01pct_low = fps_low_from_us(p999_us);
             fps_by_pid.insert(
                 pid,
                 FpsMetrics {
                     fps,
                     frametime_ms,
                     fps_1pct_low,
+                    fps_01pct_low,
                     frametime_p99_ms,
                     stutters,
                 },
@@ -889,6 +898,7 @@ mod tests {
             present_count: 100,
             present_last_us: 10_000,
             present_p99_us: 20_000,
+            present_p999_us: 40_000,
             present_stutters: 1,
             ..Default::default()
         }];
@@ -907,6 +917,7 @@ mod tests {
         assert!((m.frametime_ms - 10.0).abs() < 0.01);
         assert!((m.frametime_p99_ms - 20.0).abs() < 0.01);
         assert!((m.fps_1pct_low - 50.0).abs() < 0.1);
+        assert!((m.fps_01pct_low - 25.0).abs() < 0.1);
         assert_eq!(m.stutters, 1);
     }
 }

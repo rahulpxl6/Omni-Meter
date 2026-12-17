@@ -190,7 +190,9 @@ impl Agent {
             return;
         };
         let screen_snap = self.wellbeing.snapshot(&self.cfg, self.session_locked);
-        let auto_preset = self.cfg.effective_profile_for_app(&screen_snap.fg_app_key);
+        let auto_preset = self
+            .cfg
+            .effective_profile_for_app(&screen_snap.runtime_fg_app_key);
         let mut effective_cfg_owned = None;
         if let Some(preset) = auto_preset {
             let mut c = self.cfg.clone();
@@ -780,35 +782,55 @@ impl Agent {
             fly.set_visible(false);
         }
 
-        // Gaming HUD / Performance OSD v2 (click-through, foreground-monitor anchored, DPI-scaled, 1% lows, frametime spark & bottleneck tag)
-        let fg_is_gaming = !screen_snap.fg_app_key.is_empty()
-            && self
-                .cfg
-                .wellbeing
-                .category_for(&screen_snap.fg_app_key, &screen_snap.fg_app_name)
-                == AppCategory::Gaming
+        // Gaming HUD / Performance OSD v2 (click-through, foreground-monitor anchored, DPI-scaled, 1% / 0.1% lows, stutters, frametime spark & bottleneck tag)
+        let fg_is_gaming = !screen_snap.runtime_fg_app_key.is_empty()
+            && self.cfg.wellbeing.category_for(
+                &screen_snap.runtime_fg_app_key,
+                &screen_snap.runtime_fg_app_name,
+            ) == AppCategory::Gaming
             && self.last_sample.fps.is_finite()
             && self.last_sample.fps > 10.0;
         let show_osd_now = cfg_eff.show_osd
             || (self.cfg.osd_auto_fullscreen && (fs_mon.is_some() || fg_is_gaming));
         if show_osd_now {
             if self.osd.as_ref().is_none_or(|o| !o.alive()) {
-                self.osd = Widget::create(true, true, !self.menu_open, None, None);
+                self.osd = Widget::create_with_title(
+                    true,
+                    true,
+                    !self.menu_open,
+                    None,
+                    None,
+                    windows::core::w!("OmniMeter Gaming OSD"),
+                );
             }
             if let Some(osd) = self.osd.as_mut() {
+                let mut osd_cfg_storage = cfg_eff.clone();
+                let osd_prof = self
+                    .cfg
+                    .effective_osd_for_app(&screen_snap.runtime_fg_app_key);
+                osd_cfg_storage.osd_corner = osd_prof.corner;
+                osd_cfg_storage.osd_opacity = osd_prof.opacity;
+                osd_cfg_storage.osd_show_fps = osd_prof.show_fps;
+                osd_cfg_storage.osd_show_01pct_low = osd_prof.show_01pct_low;
+                osd_cfg_storage.osd_show_stutters = osd_prof.show_stutters;
+                osd_cfg_storage.osd_show_frametime_graph = osd_prof.show_frametime_graph;
+                osd_cfg_storage.osd_show_bottleneck = osd_prof.show_bottleneck;
+                osd_cfg_storage.osd_chips = osd_prof.chips;
                 let target_mon = active_osd_monitor_rect(fs_mon.is_some());
                 let scale = monitor_scale_for_rect(target_mon)
                     .unwrap_or_else(|| unsafe { GetDpiForWindow(osd.hwnd) }.max(96) as f32 / 96.0);
                 let speeds = self
                     .last_sample
-                    .display_net_speeds(cfg_eff.exclude_lan_from_live_speeds);
+                    .display_net_speeds(osd_cfg_storage.exclude_lan_from_live_speeds);
                 let osd_fts: Vec<f32> = self.osd_frametimes.iter().copied().collect();
                 let oscene = OsdScene {
-                    cfg: cfg_eff,
+                    cfg: &osd_cfg_storage,
                     fps: self.last_sample.fps,
                     frametime_ms: self.last_sample.frametime_ms,
                     fps_1pct_low: self.last_sample.fps_1pct_low,
+                    fps_01pct_low: self.last_sample.fps_01pct_low,
                     frametime_p99_ms: self.last_sample.frametime_p99_ms,
+                    fps_stutters: self.last_sample.fps_stutters,
                     frametimes: &osd_fts,
                     cpu_pct: self.last_sample.cpu_pct,
                     cpu_temp_c: self.last_sample.cpu_temp_c,
@@ -834,7 +856,8 @@ impl Agent {
                     dark: true,
                 };
                 if let Ok((dc, ow, oh)) = renderer.draw_osd(&oscene, scale) {
-                    let (ox, oy) = osd_corner_coords(target_mon, cfg_eff.osd_corner, ow, oh, scale);
+                    let (ox, oy) =
+                        osd_corner_coords(target_mon, osd_cfg_storage.osd_corner, ow, oh, scale);
                     let _ = osd.present(dc, ow, oh);
                     osd.place_floating_in(target_mon, [ox, oy, ow, oh], !self.menu_open, true);
                     osd.set_visible(true);

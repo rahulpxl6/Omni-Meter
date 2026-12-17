@@ -1,7 +1,6 @@
 use crate::backup::prune_rotated_entries;
 use crate::models::{
     AlertEventRow, AppFocusRow, AppHistoryRow, ContextFocusRow, FocusPeriodRow, FocusWeeklyDigest,
-    PeriodRow,
 };
 use crate::queries::{apps_between, recent_alert_events};
 use crate::schema::open_readonly;
@@ -35,12 +34,16 @@ fn clean_f64(v: f64) -> f64 {
     }
 }
 
-fn clean_f32(v: f32) -> f32 {
-    if v.is_finite() {
-        v
+fn opt_measured_csv(v: f32, decimals: usize) -> String {
+    if v.is_finite() && v > 0.0 {
+        format!("{v:.decimals$}")
     } else {
-        0.0
+        String::new()
     }
+}
+
+fn opt_measured_json(v: f32) -> Option<f32> {
+    (v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// Escapes a CSV cell and neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
@@ -105,7 +108,7 @@ pub fn export_range_csv_with_cancel(
     let rows = st
         .query_map(params![from_day, to_day], |r| {
             Ok(format!(
-                "{},{},{},{},{},{:.2},{:.2},{:.1},{:.1},{:.1}\n",
+                "{},{},{},{},{},{:.2},{:.2},{},{},{}\n",
                 csv_escape(&r.get::<_, String>(0)?),
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
@@ -113,9 +116,9 @@ pub fn export_range_csv_with_cancel(
                 r.get::<_, i64>(4)?,
                 clean_f64(r.get::<_, f64>(5)?),
                 clean_f64(r.get::<_, f64>(6)?),
-                clean_f32(r.get::<_, f32>(7)?),
-                clean_f32(r.get::<_, f32>(8)?),
-                clean_f32(r.get::<_, f32>(9)?),
+                opt_measured_csv(r.get::<_, f32>(7)?, 1),
+                opt_measured_csv(r.get::<_, f32>(8)?, 1),
+                opt_measured_csv(r.get::<_, f32>(9)?, 1),
             ))
         })
         .map_err(std::io::Error::other)?;
@@ -276,11 +279,25 @@ pub fn export_focus_contexts_csv(
 }
 
 #[derive(Serialize)]
+struct JsonExportDayRow {
+    key: String,
+    rx: u64,
+    tx: u64,
+    wan_rx: u64,
+    wan_tx: u64,
+    peak_rx: f64,
+    peak_tx: f64,
+    cpu_peak: Option<f32>,
+    gpu_peak: Option<f32>,
+    max_temp_c: Option<f32>,
+}
+
+#[derive(Serialize)]
 struct JsonExportBundle {
     generated_at: String,
     from_day: String,
     to_day: String,
-    days: Vec<PeriodRow>,
+    days: Vec<JsonExportDayRow>,
     apps: Vec<AppHistoryRow>,
     focus_days: Vec<FocusPeriodRow>,
     focus_apps: Vec<AppFocusRow>,
@@ -294,6 +311,20 @@ pub fn export_summary_json(
     from_day: &str,
     to_day: &str,
 ) -> std::io::Result<usize> {
+    let cancel = AtomicBool::new(false);
+    export_summary_json_with_cancel(c, out_path, from_day, to_day, &cancel, &mut |_, _| {})
+}
+
+fn export_summary_json_impl(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> std::io::Result<usize> {
+    check_cancel(cancel)?;
+    on_progress(0, 6);
     let mut days = Vec::new();
     let mut st = c
         .prepare(
@@ -303,7 +334,7 @@ pub fn export_summary_json(
         .map_err(std::io::Error::other)?;
     let rows = st
         .query_map(params![from_day, to_day], |r| {
-            Ok(PeriodRow {
+            Ok(JsonExportDayRow {
                 key: r.get(0)?,
                 rx: r.get::<_, i64>(1)?.max(0) as u64,
                 tx: r.get::<_, i64>(2)?.max(0) as u64,
@@ -311,16 +342,17 @@ pub fn export_summary_json(
                 wan_tx: r.get::<_, i64>(4)?.max(0) as u64,
                 peak_rx: clean_f64(r.get(5)?),
                 peak_tx: clean_f64(r.get(6)?),
-                cpu_peak: clean_f32(r.get(7)?),
-                gpu_peak: clean_f32(r.get(8)?),
-                max_temp_c: clean_f32(r.get(9)?),
-                ..Default::default()
+                cpu_peak: opt_measured_json(r.get(7)?),
+                gpu_peak: opt_measured_json(r.get(8)?),
+                max_temp_c: opt_measured_json(r.get(9)?),
             })
         })
         .map_err(std::io::Error::other)?;
     for row in rows {
         days.push(row.map_err(std::io::Error::other)?);
     }
+    check_cancel(cancel)?;
+    on_progress(1, 6);
 
     let mut focus_days = Vec::new();
     let mut st = c
@@ -348,12 +380,20 @@ pub fn export_summary_json(
     for row in rows {
         focus_days.push(row.map_err(std::io::Error::other)?);
     }
+    check_cancel(cancel)?;
+    on_progress(2, 6);
 
     let apps = apps_between(c, from_day, to_day);
+    check_cancel(cancel)?;
+    on_progress(3, 6);
     let focus_apps = focus_apps_between(c, from_day, to_day);
+    check_cancel(cancel)?;
+    on_progress(4, 6);
     let focus_contexts = focus_contexts_between(c, from_day, to_day);
     let alert_events = recent_alert_events(c, 250);
     let total_records = days.len() + apps.len() + focus_days.len() + focus_apps.len();
+    check_cancel(cancel)?;
+    on_progress(5, 6);
 
     let bundle = JsonExportBundle {
         generated_at: Local::now().to_rfc3339(),
@@ -367,7 +407,9 @@ pub fn export_summary_json(
         alert_events,
     };
     let json = serde_json::to_string_pretty(&bundle).map_err(std::io::Error::other)?;
+    check_cancel(cancel)?;
     write_atomic_text(out_path, &json)?;
+    on_progress(6, 6);
     Ok(total_records)
 }
 
@@ -376,7 +418,21 @@ pub fn export_weekly_digest_csv(
     out_path: &Path,
     anchor_date: NaiveDate,
 ) -> std::io::Result<usize> {
+    let cancel = AtomicBool::new(false);
+    export_weekly_digest_csv_with_cancel(c, out_path, anchor_date, &cancel, &mut |_, _| {})
+}
+
+pub fn export_weekly_digest_csv_with_cancel(
+    c: &Connection,
+    out_path: &Path,
+    anchor_date: NaiveDate,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> std::io::Result<usize> {
+    check_cancel(cancel)?;
     let digest = focus_weekly_digest(c, anchor_date);
+    let expected = 3 + digest.top_apps.len() + digest.top_contexts.len();
+    on_progress(0, expected.max(1));
     let mut csv = String::from(
         "section,name,detail,active_days,focused_secs,split_secs,bg_work_secs,media_audio_secs,idle_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs,focus_sessions\n",
     );
@@ -449,6 +505,7 @@ pub fn export_weekly_digest_csv(
         rows += 1;
     }
     for ctx in &digest.top_contexts {
+        check_cancel(cancel)?;
         csv.push_str(&format!(
             "top_context,{},{},0,{},{},0,{},0,0,0,0,{},0,0\n",
             csv_escape(&ctx.context),
@@ -459,8 +516,11 @@ pub fn export_weekly_digest_csv(
             ctx.switches,
         ));
         rows += 1;
+        on_progress(rows, expected.max(1));
     }
+    check_cancel(cancel)?;
     write_atomic_text(out_path, &csv)?;
+    on_progress(rows, rows);
     Ok(rows)
 }
 
@@ -475,14 +535,32 @@ pub fn export_weekly_digest_json(
     out_path: &Path,
     anchor_date: NaiveDate,
 ) -> std::io::Result<usize> {
+    let cancel = AtomicBool::new(false);
+    export_weekly_digest_json_with_cancel(c, out_path, anchor_date, &cancel, &mut |_, _| {})
+}
+
+pub fn export_weekly_digest_json_with_cancel(
+    c: &Connection,
+    out_path: &Path,
+    anchor_date: NaiveDate,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> std::io::Result<usize> {
+    check_cancel(cancel)?;
+    on_progress(0, 3);
     let digest = focus_weekly_digest(c, anchor_date);
     let rows = 2 + digest.top_apps.len() + digest.top_contexts.len();
+    check_cancel(cancel)?;
+    on_progress(1, 3);
     let bundle = WeeklyDigestJsonBundle {
         generated_at: Local::now().to_rfc3339(),
         digest,
     };
     let json = serde_json::to_string_pretty(&bundle).map_err(std::io::Error::other)?;
+    check_cancel(cancel)?;
+    on_progress(2, 3);
     write_atomic_text(out_path, &json)?;
+    on_progress(3, 3);
     Ok(rows)
 }
 
@@ -494,15 +572,7 @@ pub fn export_summary_json_with_cancel(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> std::io::Result<usize> {
-    check_cancel(cancel)?;
-    on_progress(0, 6);
-    let res = export_summary_json(c, out_path, from_day, to_day)?;
-    if cancel.load(Ordering::Acquire) {
-        let _ = std::fs::remove_file(out_path);
-        return check_cancel(cancel).map(|()| res);
-    }
-    on_progress(6, 6);
-    Ok(res)
+    export_summary_json_impl(c, out_path, from_day, to_day, cancel, on_progress)
 }
 
 pub fn run_scheduled_export(

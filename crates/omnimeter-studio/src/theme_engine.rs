@@ -50,19 +50,6 @@ pub fn hud_shadow(is_dark: bool) -> Vec<BoxShadow> {
     }
 }
 
-/// Subtle upward elevation shadow for a z-layered bottom sidebar dock over scrolled items.
-pub fn dock_up_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    if is_dark {
-        vec![BoxShadow::new(px(0.), px(-8.), hsla(0., 0., 0., 0.34))
-            .blur_radius(px(14.))
-            .spread_radius(px(-3.))]
-    } else {
-        vec![BoxShadow::new(px(0.), px(-6.), hsla(0., 0., 0., 0.08))
-            .blur_radius(px(12.))
-            .spread_radius(px(-2.))]
-    }
-}
-
 fn apply_shared_semantic(c: &mut ThemeColor, dark: bool) {
     if dark {
         c.foreground = hsla(0., 0., 0.96, 1.0);
@@ -230,6 +217,43 @@ pub(crate) fn contrast_ratio_u32(fg_rgb: u32, bg_rgb: u32) -> f32 {
     let l2 = rel_luminance(to_rgb(bg_rgb));
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+/// Evaluates raw Custom Studio colors against the derived card surface for WCAG AA (4.5:1)
+/// and graphical indicator (3.0:1) contrast: `(accent_contrast, secondary_contrast, aa_ok)`.
+pub(crate) fn custom_theme_wcag_report(custom: &CustomTheme) -> (f32, f32, bool) {
+    let clean = custom.sanitized();
+    let card_rgb = derived_custom_card_rgb(clean);
+    let acc_cr = contrast_ratio_u32(clean.accent_rgb, card_rgb);
+    let sec_cr = contrast_ratio_u32(clean.secondary_rgb, card_rgb);
+    (acc_cr, sec_cr, acc_cr >= 4.5 && sec_cr >= 4.5)
+}
+
+/// Preserves chosen hues while adjusting lightness until both Custom Studio colors clear
+/// WCAG AA (>= 4.6:1) against the derived card surface.
+pub(crate) fn auto_fix_custom_theme(custom: CustomTheme) -> CustomTheme {
+    let mut clean = custom.sanitized();
+    let card_rgb = derived_custom_card_rgb(clean);
+    let fix_color = |rgb: u32, dark: bool| -> u32 {
+        if contrast_ratio_u32(rgb, card_rgb) >= 4.6 {
+            return rgb;
+        }
+        let (h, s, l) = CustomTheme::rgb_to_hsl(rgb);
+        let sat = s.clamp(0.45, 0.90);
+        let mut adj_l = l;
+        let step = if dark { 0.025 } else { -0.025 };
+        for _ in 0..40 {
+            let cand = CustomTheme::hsl_to_rgb(h, sat, adj_l);
+            if contrast_ratio_u32(cand, card_rgb) >= 4.6 {
+                return cand;
+            }
+            adj_l = (adj_l + step).clamp(0.10, 0.92);
+        }
+        CustomTheme::hsl_to_rgb(h, sat, if dark { 0.72 } else { 0.34 })
+    };
+    clean.accent_rgb = fix_color(clean.accent_rgb, clean.dark);
+    clean.secondary_rgb = fix_color(clean.secondary_rgb, clean.dark);
+    clean.sanitized()
 }
 
 fn rel_luminance(rgb: [f32; 3]) -> f32 {
@@ -887,6 +911,26 @@ mod tests {
                 let cr = contrast(color, c.secondary, canvas);
                 assert!(cr >= 3.0, "{preset:?} {role} on secondary contrast {cr:.2}");
             }
+        }
+    }
+
+    #[test]
+    fn custom_theme_wcag_auto_fix_reaches_aa_target() {
+        for (dark, acc, sec, surf) in [
+            (true, 0x101820, 0x052E16, 0x1E3A8A),
+            (false, 0xFACC15, 0x99F6E4, 0xFDF2F8),
+        ] {
+            let bad = CustomTheme {
+                dark,
+                accent_rgb: acc,
+                secondary_rgb: sec,
+                surface_rgb: surf,
+            };
+            let (_, _, ok_before) = custom_theme_wcag_report(&bad);
+            assert!(!ok_before);
+            let fixed = auto_fix_custom_theme(bad);
+            let (acc_cr, sec_cr, ok_after) = custom_theme_wcag_report(&fixed);
+            assert!(ok_after, "acc={acc_cr:.2}, sec={sec_cr:.2}");
         }
     }
 }

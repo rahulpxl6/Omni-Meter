@@ -10,14 +10,14 @@ pub use limits::{
 };
 pub use pill::{
     bottleneck_badge, filter_conditional_chips, BottleneckKind, Connection, MeterLayout,
-    MetricChip, MultiMonitorMode, OsdCorner, OsdShortcut, PaletteShortcut, PaletteSizeMode,
-    PillAppearance, PillClickAction, PillGrouping, PillProfilePreset, PillShadow, PillShape,
-    PillSpacing, Placement,
+    MetricChip, MetricThresholds, MultiMonitorMode, OsdCorner, OsdGameProfile, OsdShortcut,
+    PaletteShortcut, PaletteSizeMode, PillAppearance, PillClickAction, PillGrouping,
+    PillProfilePreset, PillShadow, PillShape, PillSpacing, Placement,
 };
 pub use theme::{CustomTheme, Heat, ThemePreset};
 pub use wellbeing::{
     app_history_identity, canonical_context_name, friendly_app_name, is_self_app_exe,
-    is_system_overlay_exe, AppCategory, ProductivityTier, WellbeingConfig,
+    is_system_overlay_exe, AppCategory, FocusSessionKind, ProductivityTier, WellbeingConfig,
 };
 
 use crate::format::{Decimals, UnitMode};
@@ -242,6 +242,7 @@ pub struct Config {
     pub pill_hover_expand: bool,
     pub auto_profile_switch: bool,
     pub app_profile_rules: BTreeMap<String, PillProfilePreset>,
+    pub metric_thresholds: MetricThresholds,
     pub font: String,
     pub font_size: f32,
     pub show_arrows: bool,
@@ -258,9 +259,12 @@ pub struct Config {
     pub osd_chips: Vec<MetricChip>,
     pub osd_opacity: u8,
     pub osd_show_fps: bool,
+    pub osd_show_01pct_low: bool,
+    pub osd_show_stutters: bool,
     pub osd_auto_fullscreen: bool,
     pub osd_show_frametime_graph: bool,
     pub osd_show_bottleneck: bool,
+    pub osd_game_profiles: BTreeMap<String, OsdGameProfile>,
     pub osd_shortcut: OsdShortcut,
     pub palette_shortcut: PaletteShortcut,
     pub palette_size: PaletteSizeMode,
@@ -320,6 +324,7 @@ impl Default for Config {
             pill_hover_expand: true,
             auto_profile_switch: false,
             app_profile_rules: BTreeMap::new(),
+            metric_thresholds: MetricThresholds::default(),
             font: "Inter".into(),
             font_size: 10.5,
             show_arrows: true,
@@ -336,9 +341,12 @@ impl Default for Config {
             osd_chips: vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram],
             osd_opacity: 88,
             osd_show_fps: true,
+            osd_show_01pct_low: true,
+            osd_show_stutters: true,
             osd_auto_fullscreen: false,
             osd_show_frametime_graph: true,
             osd_show_bottleneck: true,
+            osd_game_profiles: BTreeMap::new(),
             osd_shortcut: OsdShortcut::default(),
             palette_shortcut: PaletteShortcut::default(),
             palette_size: PaletteSizeMode::default(),
@@ -353,7 +361,7 @@ impl Default for Config {
             clock_format: ClockFormat::System,
             keep_minutes_days: 90,
             hourly_retention_days: 365,
-            studio_basic_mode: false,
+            studio_basic_mode: true,
             privacy_pause: false,
             overview_widget_order: OverviewWidget::DEFAULT_ORDER.to_vec(),
             overview_hidden_widgets: Vec::new(),
@@ -411,6 +419,46 @@ impl Config {
             let r_stem = rk.strip_suffix(".exe").unwrap_or(rk);
             (r_stem == stem).then_some(preset)
         })
+    }
+
+    pub fn effective_animations(&self) -> bool {
+        self.animations && crate::sys::windows_animations_enabled()
+    }
+
+    pub fn effective_osd_for_app(&self, app_key: &str) -> OsdGameProfile {
+        let base = OsdGameProfile {
+            corner: self.osd_corner,
+            opacity: self.osd_opacity,
+            show_fps: self.osd_show_fps,
+            show_01pct_low: self.osd_show_01pct_low,
+            show_stutters: self.osd_show_stutters,
+            show_frametime_graph: self.osd_show_frametime_graph,
+            show_bottleneck: self.osd_show_bottleneck,
+            chips: self.osd_chips.clone(),
+        };
+        if self.osd_game_profiles.is_empty() {
+            return base;
+        }
+        let key = app_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return base;
+        }
+        if let Some(p) = self.osd_game_profiles.get(&key) {
+            return p.clone();
+        }
+        let exe_base = key.rsplit(['\\', '/']).next().unwrap_or(&key);
+        if let Some(p) = self.osd_game_profiles.get(exe_base) {
+            return p.clone();
+        }
+        let stem = exe_base.strip_suffix(".exe").unwrap_or(exe_base);
+        self.osd_game_profiles
+            .iter()
+            .find_map(|(rule_k, prof)| {
+                let rk = rule_k.rsplit(['\\', '/']).next().unwrap_or(rule_k);
+                let r_stem = rk.strip_suffix(".exe").unwrap_or(rk);
+                (r_stem == stem).then(|| prof.clone())
+            })
+            .unwrap_or(base)
     }
 
     pub fn use_24h_clock(&self) -> bool {
@@ -478,14 +526,18 @@ impl Config {
             osd_chips: self.osd_chips.clone(),
             osd_opacity: self.osd_opacity,
             osd_show_fps: self.osd_show_fps,
+            osd_show_01pct_low: self.osd_show_01pct_low,
+            osd_show_stutters: self.osd_show_stutters,
             osd_auto_fullscreen: self.osd_auto_fullscreen,
             osd_show_frametime_graph: self.osd_show_frametime_graph,
             osd_show_bottleneck: self.osd_show_bottleneck,
+            osd_game_profiles: self.osd_game_profiles.clone(),
             taskbar_auto_compact: self.taskbar_auto_compact,
             conditional_pill_chips: self.conditional_pill_chips,
             pill_hover_expand: self.pill_hover_expand,
             auto_profile_switch: self.auto_profile_switch,
             app_profile_rules: self.app_profile_rules.clone(),
+            metric_thresholds: self.metric_thresholds,
         };
         serde_json::to_string_pretty(&p).map_err(|e| e.to_string())
     }
@@ -517,14 +569,18 @@ impl Config {
         self.osd_chips = p.osd_chips;
         self.osd_opacity = p.osd_opacity;
         self.osd_show_fps = p.osd_show_fps;
+        self.osd_show_01pct_low = p.osd_show_01pct_low;
+        self.osd_show_stutters = p.osd_show_stutters;
         self.osd_auto_fullscreen = p.osd_auto_fullscreen;
         self.osd_show_frametime_graph = p.osd_show_frametime_graph;
         self.osd_show_bottleneck = p.osd_show_bottleneck;
+        self.osd_game_profiles = p.osd_game_profiles;
         self.taskbar_auto_compact = p.taskbar_auto_compact;
         self.conditional_pill_chips = p.conditional_pill_chips;
         self.pill_hover_expand = p.pill_hover_expand;
         self.auto_profile_switch = p.auto_profile_switch;
         self.app_profile_rules = p.app_profile_rules;
+        self.metric_thresholds = p.metric_thresholds;
         *self = sanitize(self.clone());
         Ok(())
     }
@@ -551,14 +607,18 @@ pub struct PillProfileExport {
     pub osd_chips: Vec<MetricChip>,
     pub osd_opacity: u8,
     pub osd_show_fps: bool,
+    pub osd_show_01pct_low: bool,
+    pub osd_show_stutters: bool,
     pub osd_auto_fullscreen: bool,
     pub osd_show_frametime_graph: bool,
     pub osd_show_bottleneck: bool,
+    pub osd_game_profiles: BTreeMap<String, OsdGameProfile>,
     pub taskbar_auto_compact: bool,
     pub conditional_pill_chips: bool,
     pub pill_hover_expand: bool,
     pub auto_profile_switch: bool,
     pub app_profile_rules: BTreeMap<String, PillProfilePreset>,
+    pub metric_thresholds: MetricThresholds,
 }
 
 impl Default for PillProfileExport {
@@ -583,14 +643,18 @@ impl Default for PillProfileExport {
             osd_chips: d.osd_chips,
             osd_opacity: d.osd_opacity,
             osd_show_fps: d.osd_show_fps,
+            osd_show_01pct_low: d.osd_show_01pct_low,
+            osd_show_stutters: d.osd_show_stutters,
             osd_auto_fullscreen: d.osd_auto_fullscreen,
             osd_show_frametime_graph: d.osd_show_frametime_graph,
             osd_show_bottleneck: d.osd_show_bottleneck,
+            osd_game_profiles: d.osd_game_profiles,
             taskbar_auto_compact: d.taskbar_auto_compact,
             conditional_pill_chips: d.conditional_pill_chips,
             pill_hover_expand: d.pill_hover_expand,
             auto_profile_switch: d.auto_profile_switch,
             app_profile_rules: d.app_profile_rules,
+            metric_thresholds: d.metric_thresholds,
         }
     }
 }
@@ -956,6 +1020,43 @@ fn sanitize(mut c: Config) -> Config {
         .filter_map(|(k, preset)| {
             let clean = k.trim().to_ascii_lowercase();
             (!clean.is_empty()).then_some((clean, preset))
+        })
+        .collect();
+    sanitize_f32(&mut c.metric_thresholds.cpu_warn_pct, 20.0, 98.0, 72.0);
+    sanitize_f32(
+        &mut c.metric_thresholds.cpu_hot_pct,
+        (c.metric_thresholds.cpu_warn_pct + 2.0).min(99.0),
+        100.0,
+        88.0,
+    );
+    sanitize_f32(&mut c.metric_thresholds.ram_warn_pct, 20.0, 98.0, 82.0);
+    sanitize_f32(
+        &mut c.metric_thresholds.ram_hot_pct,
+        (c.metric_thresholds.ram_warn_pct + 2.0).min(99.0),
+        100.0,
+        92.0,
+    );
+    sanitize_f32(&mut c.metric_thresholds.gpu_warn_pct, 20.0, 98.0, 85.0);
+    sanitize_f32(
+        &mut c.metric_thresholds.gpu_hot_pct,
+        (c.metric_thresholds.gpu_warn_pct + 2.0).min(99.0),
+        100.0,
+        94.0,
+    );
+    sanitize_f32(&mut c.metric_thresholds.battery_low_pct, 5.0, 50.0, 20.0);
+    c.osd_game_profiles = std::mem::take(&mut c.osd_game_profiles)
+        .into_iter()
+        .filter_map(|(k, mut prof)| {
+            let clean = k.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                return None;
+            }
+            prof.opacity = prof.opacity.clamp(30, 100);
+            dedup_chips(
+                &mut prof.chips,
+                &[MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram],
+            );
+            Some((clean, prof))
         })
         .collect();
     c
@@ -1629,5 +1730,30 @@ mod tests {
             "a".repeat(MAX_PILL_PROFILE_BYTES + 128)
         );
         assert!(target.import_pill_json(&oversized).is_err());
+
+        // Default installs start in Simple mode while honoring per-game OSD & metric thresholds.
+        assert!(Config::default().studio_basic_mode);
+        let mut osd_cfg = Config::default();
+        osd_cfg.metric_thresholds.cpu_warn_pct = 90.0;
+        osd_cfg.metric_thresholds.cpu_hot_pct = 80.0;
+        osd_cfg.osd_game_profiles.insert(
+            " EldenRing.EXE ".into(),
+            OsdGameProfile {
+                corner: OsdCorner::TopRight,
+                opacity: 95,
+                show_fps: true,
+                show_01pct_low: true,
+                show_stutters: false,
+                show_frametime_graph: false,
+                show_bottleneck: true,
+                chips: vec![MetricChip::Gpu, MetricChip::Cpu],
+            },
+        );
+        let osd_cfg = sanitize(osd_cfg);
+        assert!(osd_cfg.metric_thresholds.cpu_hot_pct >= 92.0);
+        let game_osd = osd_cfg.effective_osd_for_app(r"D:\Steam\eldenring.exe");
+        assert_eq!(game_osd.corner, OsdCorner::TopRight);
+        assert!(!game_osd.show_stutters);
+        assert!(!game_osd.show_frametime_graph);
     }
 }

@@ -735,16 +735,16 @@ impl OmniStudio {
                 &mut general_rows,
                 &search_q,
                 "Workspace Density",
-                "Switch between Advanced and Basic View",
-                "density basic simple advanced",
+                "Switch between Pro and Simple workspace views",
+                "density basic simple pro advanced",
                 || {
                     settings_row_for(
                         vw,
                         "Workspace Density",
-                        "Basic View trims extra diagnostics and per-core grids from navigation for everyday users.",
+                        "Simple streamlines everyday monitoring and hides technical sensor tables and raw retention controls.",
                         h_flex().gap_1p5().flex_wrap().children([
-                            (false, "Advanced"),
-                            (true, "Basic View"),
+                            (true, "Simple"),
+                            (false, "Pro"),
                         ].into_iter().map(|(basic, lbl)| {
                             let active = self.cfg.studio_basic_mode == basic;
                             Button::new(if basic { "gen-density-basic" } else { "gen-density-adv" })
@@ -877,6 +877,23 @@ impl OmniStudio {
                                 .aria_label("Search all Preferences"),
                         ),
                     )
+                    .when(self.cfg.studio_basic_mode && !searching, |row| {
+                        row.child(
+                            Button::new("set-toggle-adv")
+                                .small()
+                                .when(self.settings_show_advanced, |b| b.primary())
+                                .when(!self.settings_show_advanced, |b| b.outline())
+                                .label(if self.settings_show_advanced {
+                                    "Hide Advanced Settings"
+                                } else {
+                                    "Show Advanced Settings"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_show_advanced = !this.settings_show_advanced;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(searching, |row| {
                         row.child(meta_chip(
                             &format!("Filtering all 5 sections · \"{search_q}\""),
@@ -965,63 +982,68 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
-            push_settings_row(
-                &mut mon_rows,
-                &search_q,
-                "Overlay screen corner",
-                "Choose where the Gaming OSD anchors",
-                "osd corner position top bottom left right",
-                || {
-                    div()
-                        .when(!self.cfg.show_osd && !self.cfg.osd_auto_fullscreen, |el| {
-                            el.opacity(0.55)
-                        })
-                        .child(settings_row_for(
-                            vw,
-                            "Overlay screen corner",
-                            "Choose where the Gaming OSD anchors on the active monitor.",
-                            h_flex()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .children(
-                                    [
-                                        (OsdCorner::TopLeft, "Top-Left"),
-                                        (OsdCorner::TopRight, "Top-Right"),
-                                        (OsdCorner::BottomLeft, "Bottom-Left"),
-                                        (OsdCorner::BottomRight, "Bottom-Right"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(corner, label)| {
-                                        let active = self.cfg.osd_corner == corner;
-                                        let osd_active =
-                                            self.cfg.show_osd || self.cfg.osd_auto_fullscreen;
-                                        Button::new(format!("osd-corner-{corner:?}"))
-                                            .small()
-                                            .disabled(!osd_active)
-                                            .when(active, |b| b.primary())
-                                            .when(!active, |b| b.outline())
-                                            .label(label)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.cfg.osd_corner = corner;
-                                                this.save_and_apply(window, cx);
-                                            }))
-                                    }),
-                                )
-                                .into_any_element(),
-                            Some(hairline.opacity(0.6)),
-                            cx,
-                        ))
-                        .into_any_element()
-                },
-            );
-            push_settings_row(
-                &mut mon_rows,
-                &search_q,
-                "Overlay metrics",
-                "Select metrics shown in Gaming OSD",
-                "osd chips cpu gpu ram network ping disk battery screen time",
-                || {
-                    div()
+            if self.cfg.show_osd || self.cfg.osd_auto_fullscreen || searching {
+                push_settings_row(
+                    &mut mon_rows,
+                    &search_q,
+                    "Overlay screen corner",
+                    "Choose where the Gaming OSD anchors",
+                    "osd corner position top bottom left right",
+                    || {
+                        div()
+                            .when(!self.cfg.show_osd && !self.cfg.osd_auto_fullscreen, |el| {
+                                el.opacity(0.55)
+                            })
+                            .child(settings_row_for(
+                                vw,
+                                "Overlay screen corner",
+                                "Choose where the Gaming OSD anchors on the active monitor.",
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .children(
+                                        [
+                                            (OsdCorner::TopLeft, "Top-Left"),
+                                            (OsdCorner::TopRight, "Top-Right"),
+                                            (OsdCorner::BottomLeft, "Bottom-Left"),
+                                            (OsdCorner::BottomRight, "Bottom-Right"),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(corner, label)| {
+                                                let active = self.cfg.osd_corner == corner;
+                                                let osd_active = self.cfg.show_osd
+                                                    || self.cfg.osd_auto_fullscreen;
+                                                Button::new(format!("osd-corner-{corner:?}"))
+                                                    .small()
+                                                    .disabled(!osd_active)
+                                                    .when(active, |b| b.primary())
+                                                    .when(!active, |b| b.outline())
+                                                    .label(label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.cfg.osd_corner = corner;
+                                                            this.save_and_apply(window, cx);
+                                                        },
+                                                    ))
+                                            },
+                                        ),
+                                    )
+                                    .into_any_element(),
+                                Some(hairline.opacity(0.6)),
+                                cx,
+                            ))
+                            .into_any_element()
+                    },
+                );
+                push_settings_row(
+                    &mut mon_rows,
+                    &search_q,
+                    "Overlay metrics",
+                    "Select metrics shown in Gaming OSD",
+                    "osd chips cpu gpu ram network ping disk battery screen time",
+                    || {
+                        div()
                         .when(!self.cfg.show_osd && !self.cfg.osd_auto_fullscreen, |el| el.opacity(0.55))
                         .child(settings_row_for(
                             vw,
@@ -1068,8 +1090,9 @@ impl OmniStudio {
                             cx,
                         ))
                         .into_any_element()
-                },
-            );
+                    },
+                );
+            }
             push_settings_row(
                 &mut mon_rows,
                 &search_q,
@@ -1128,14 +1151,15 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
-            push_settings_row(
-                &mut mon_rows,
-                &search_q,
-                "Overlay background opacity",
-                "Adjust Gaming OSD opacity 25% to 100%",
-                "osd transparency alpha background opacity",
-                || {
-                    div()
+            if self.cfg.show_osd || self.cfg.osd_auto_fullscreen || searching {
+                push_settings_row(
+                    &mut mon_rows,
+                    &search_q,
+                    "Overlay background opacity",
+                    "Adjust Gaming OSD opacity 25% to 100%",
+                    "osd transparency alpha background opacity",
+                    || {
+                        div()
                         .when(!self.cfg.show_osd && !self.cfg.osd_auto_fullscreen, |el| {
                             el.opacity(0.55)
                         })
@@ -1191,16 +1215,16 @@ impl OmniStudio {
                             cx,
                         ))
                         .into_any_element()
-                },
-            );
-            push_settings_row(
-                &mut mon_rows,
-                &search_q,
-                "Frame-time sparkline & 1% Low FPS",
-                "Show rolling ETW 1% Low FPS and frame-time curve in Gaming OSD v2",
-                "osd frametime fps 1% low sparkline stutter",
-                || {
-                    div()
+                    },
+                );
+                push_settings_row(
+                    &mut mon_rows,
+                    &search_q,
+                    "Frame-time sparkline & 1% Low FPS",
+                    "Show rolling ETW 1% Low FPS and frame-time curve in Gaming OSD v2",
+                    "osd frametime fps 1% low sparkline stutter",
+                    || {
+                        div()
                         .when(!self.cfg.show_osd && !self.cfg.osd_auto_fullscreen, |el| el.opacity(0.55))
                         .child(settings_row_for(
                             vw,
@@ -1218,16 +1242,16 @@ impl OmniStudio {
                             cx,
                         ))
                         .into_any_element()
-                },
-            );
-            push_settings_row(
-                &mut mon_rows,
-                &search_q,
-                "Bottleneck status badge",
-                "Display GPU Bound / CPU Bound / VRAM High inside Gaming OSD",
-                "osd bottleneck gpu cpu vram",
-                || {
-                    div()
+                    },
+                );
+                push_settings_row(
+                    &mut mon_rows,
+                    &search_q,
+                    "Bottleneck status badge",
+                    "Display GPU Bound / CPU Bound / VRAM High inside Gaming OSD",
+                    "osd bottleneck gpu cpu vram",
+                    || {
+                        div()
                         .when(!self.cfg.show_osd && !self.cfg.osd_auto_fullscreen, |el| el.opacity(0.55))
                         .child(settings_row_for(
                             vw,
@@ -1245,8 +1269,9 @@ impl OmniStudio {
                             cx,
                         ))
                         .into_any_element()
-                },
-            );
+                    },
+                );
+            }
             push_settings_row(
                 &mut mon_rows,
                 &search_q,
@@ -1374,14 +1399,15 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
-            push_settings_row(
-                &mut mon_rows,
-                &search_q,
-                "Treat CGNAT (100.64.0.0/10) as local",
-                "Classify RFC 6598 shared/Tailscale/overlay ranges as local",
-                "cgnat tailscale vpn overlay cidr lan",
-                || {
-                    settings_row_for(
+            if !self.cfg.studio_basic_mode || self.settings_show_advanced || searching {
+                push_settings_row(
+                    &mut mon_rows,
+                    &search_q,
+                    "Treat CGNAT (100.64.0.0/10) as local",
+                    "Classify RFC 6598 shared/Tailscale/overlay ranges as local",
+                    "cgnat tailscale vpn overlay cidr lan",
+                    || {
+                        settings_row_for(
                         vw,
                         "Treat CGNAT (100.64.0.0/10) as local",
                         "Classify RFC 6598 shared/Tailscale/overlay ranges as non-internet when filtering WAN traffic.",
@@ -1397,16 +1423,16 @@ impl OmniStudio {
                         cx,
                     )
                     .into_any_element()
-                },
-            );
-            push_settings_row(
-                &mut mon_rows,
-                &search_q,
-                "Custom LAN / VPN CIDRs",
-                "Comma-separated IPv4 subnets classified as local/private by ETW",
-                "cidr subnet vpn lan policy etw",
-                || {
-                    settings_row_for(
+                    },
+                );
+                push_settings_row(
+                    &mut mon_rows,
+                    &search_q,
+                    "Custom LAN / VPN CIDRs",
+                    "Comma-separated IPv4 subnets classified as local/private by ETW",
+                    "cidr subnet vpn lan policy etw",
+                    || {
+                        settings_row_for(
                         vw,
                         "Custom LAN / VPN CIDRs",
                         "Comma-separated IPv4 subnets classified as local/private by the ETW collector (e.g. 100.64.0.0/10, 198.18.0.0/15).",
@@ -1432,8 +1458,9 @@ impl OmniStudio {
                         cx,
                     )
                     .into_any_element()
-                },
-            );
+                    },
+                );
+            }
             push_settings_row(
                 &mut mon_rows,
                 &search_q,
@@ -2197,14 +2224,15 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
-            push_settings_row(
-                &mut quota_rows,
-                &search_q,
-                "Detailed minute history retention",
-                "Days to keep raw 1-minute traffic & sample points before automatic pruning",
-                "retention prune minute database cleanup days",
-                || {
-                    settings_row_for(
+            if !self.cfg.studio_basic_mode || self.settings_show_advanced || searching {
+                push_settings_row(
+                    &mut quota_rows,
+                    &search_q,
+                    "Detailed minute history retention",
+                    "Days to keep raw 1-minute traffic & sample points before automatic pruning",
+                    "retention prune minute database cleanup days",
+                    || {
+                        settings_row_for(
                         vw,
                         "Detailed minute history retention",
                         "Days to keep raw 1-minute traffic & sample points before automatic pruning.",
@@ -2228,16 +2256,16 @@ impl OmniStudio {
                         cx,
                     )
                     .into_any_element()
-                },
-            );
-            push_settings_row(
-                &mut quota_rows,
-                &search_q,
-                "Hourly app breakdown retention",
-                "Days to keep hourly per-app & screen-time rollups",
-                "retention prune hourly app history archive days",
-                || {
-                    settings_row_for(
+                    },
+                );
+                push_settings_row(
+                    &mut quota_rows,
+                    &search_q,
+                    "Hourly app breakdown retention",
+                    "Days to keep hourly per-app & screen-time rollups",
+                    "retention prune hourly app history archive days",
+                    || {
+                        settings_row_for(
                         vw,
                         "Hourly app breakdown retention",
                         "Days to keep hourly per-app & screen-time rollups (daily archives remain preserved).",
@@ -2258,8 +2286,9 @@ impl OmniStudio {
                         cx,
                     )
                     .into_any_element()
-                },
-            );
+                    },
+                );
+            }
             push_settings_row(
                 &mut quota_rows,
                 &search_q,
@@ -2518,77 +2547,212 @@ impl OmniStudio {
                 "Check latest OmniMeter version, GitHub Releases, and website",
                 "version release update github website",
                 || {
-                    settings_row_for(
-                        vw,
-                        "Version, Website & Updates",
-                        self.update_check_status.as_deref().unwrap_or(concat!(
-                            "OmniMeter v",
-                            env!("CARGO_PKG_VERSION"),
-                            " · Official site (omni-meter.vercel.app) & GitHub Releases"
-                        )),
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .when_some(self.update_release_url.clone(), |row, url| {
-                                row.child(
-                                    Button::new("open-release-btn")
-                                        .when(self.update_is_available, |b| b.primary())
-                                        .when(!self.update_is_available, |b| b.outline())
+                    v_flex()
+                        .w_full()
+                        .child(settings_row_for(
+                            vw,
+                            "Version, Website & Updates",
+                            self.update_check_status.as_deref().unwrap_or(concat!(
+                                "OmniMeter v",
+                                env!("CARGO_PKG_VERSION"),
+                                " · Official site (omni-meter.vercel.app) & GitHub Releases"
+                            )),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .when(
+                                    self.update_download_url.is_some()
+                                        && self.update_download_sha256.is_some(),
+                                    |row| {
+                                        row.child(if self.update_download_busy {
+                                            Button::new("update-dl-cancel-btn")
+                                                .danger()
+                                                .small()
+                                                .label("Cancel Download")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_update_download(cx);
+                                                }))
+                                        } else {
+                                            Button::new("update-dl-verify-btn")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Download)
+                                                .label("Download & Verify Installer")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.download_and_verify_update_async(cx);
+                                                }))
+                                        })
+                                    },
+                                )
+                                .when_some(self.update_release_url.clone(), |row, url| {
+                                    row.child(
+                                        Button::new("open-release-btn")
+                                            .when(
+                                                self.update_is_available
+                                                    && self.update_download_url.is_none(),
+                                                |b| b.primary(),
+                                            )
+                                            .when(
+                                                !self.update_is_available
+                                                    || self.update_download_url.is_some(),
+                                                |b| b.outline(),
+                                            )
+                                            .small()
+                                            .icon(IconName::ArrowUpRight)
+                                            .label("Open Release")
+                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                if url.starts_with("https://") {
+                                                    let _ = std::process::Command::new("explorer.exe")
+                                                        .arg(&url)
+                                                        .spawn();
+                                                }
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("open-website-btn")
+                                        .outline()
                                         .small()
-                                        .icon(IconName::ArrowUpRight)
-                                        .label("Open Release")
-                                        .on_click(cx.listener(move |_, _, _, _| {
-                                            if url.starts_with("https://") {
-                                                let _ = std::process::Command::new("explorer.exe")
-                                                    .arg(&url)
-                                                    .spawn();
-                                            }
+                                        .icon(IconName::ExternalLink)
+                                        .label("Website")
+                                        .on_click(cx.listener(|_, _, _, _| {
+                                            let _ = std::process::Command::new("explorer.exe")
+                                                .arg(omnimeter_core::updater::DEFAULT_WEBSITE_URL)
+                                                .spawn();
                                         })),
                                 )
-                            })
-                            .child(
-                                Button::new("open-website-btn")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .label("Website")
-                                    .on_click(cx.listener(|_, _, _, _| {
-                                        let _ = std::process::Command::new("explorer.exe")
-                                            .arg(omnimeter_core::updater::DEFAULT_WEBSITE_URL)
-                                            .spawn();
-                                    })),
+                                .child(
+                                    Button::new("check-updates-btn")
+                                        .outline()
+                                        .small()
+                                        .disabled(self.update_check_busy)
+                                        .icon(IconName::RefreshCw)
+                                        .label(if self.update_check_busy {
+                                            "Checking..."
+                                        } else {
+                                            "Check for updates"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_version_status_async(false, cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                            if self.update_download_busy || self.update_downloaded_outcome.is_some() {
+                                None
+                            } else {
+                                Some(hairline.opacity(0.6))
+                            },
+                            cx,
+                        ))
+                        .when(self.update_download_busy, |col| {
+                            col.child(
+                                h_flex()
+                                    .px_4()
+                                    .pb_3()
+                                    .gap_3()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(hairline.opacity(0.6))
+                                    .child(
+                                        div().flex_1().child(
+                                            Progress::new("update-dl-prog")
+                                                .xsmall()
+                                                .color(cx.theme().primary)
+                                                .value(self.update_download_pct.clamp(0.0, 100.0)),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_features(tabular_nums())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("{:.0}%", self.update_download_pct)),
+                                    ),
                             )
-                            .child(
-                                Button::new("check-updates-btn")
-                                    .outline()
-                                    .small()
-                                    .disabled(self.update_check_busy)
-                                    .icon(IconName::RefreshCw)
-                                    .label(if self.update_check_busy {
-                                        "Checking..."
-                                    } else {
-                                        "Check for updates"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.check_version_status_async(false, cx);
-                                    })),
+                        })
+                        .when_some(self.update_downloaded_outcome.clone(), |col, out| {
+                            let run_path = out.path.clone();
+                            let trust_badge = match &out.authenticode {
+                                omnimeter_ipc::trust::AuthenticodeStatus::TrustedPublisher => {
+                                    ("Authenticode Trusted", cx.theme().green)
+                                }
+                                omnimeter_ipc::trust::AuthenticodeStatus::UnsignedOrUntrusted(_) => {
+                                    ("Unsigned · SHA-256 Verified", cx.theme().yellow)
+                                }
+                                omnimeter_ipc::trust::AuthenticodeStatus::Unavailable(_) => {
+                                    ("SHA-256 Verified", cx.theme().yellow)
+                                }
+                            };
+                            col.child(
+                                h_flex()
+                                    .px_4()
+                                    .pb_3()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(hairline.opacity(0.6))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .child(meta_chip(trust_badge.0, Some(trust_badge.1), cx))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "{} · SHA-256 {}…",
+                                                        format::bytes_with_unit(
+                                                            out.bytes,
+                                                            self.cfg.limits.decimal_gb
+                                                        ),
+                                                        &out.sha256[..out.sha256.len().min(12)]
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("update-launch-verified")
+                                            .xsmall()
+                                            .primary()
+                                            .icon(IconName::Play)
+                                            .label("Launch Verified Installer")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                match std::process::Command::new(&run_path).spawn() {
+                                                    Ok(_) => {
+                                                        this.status_is_err = false;
+                                                        this.status_toast = Some(
+                                                            "Installer launched — follow prompts to upgrade.".into(),
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        this.status_is_err = true;
+                                                        this.status_toast = Some(format!(
+                                                            "Could not launch installer: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
-                            .into_any_element(),
-                        Some(hairline.opacity(0.6)),
-                        cx,
-                    )
-                    .into_any_element()
+                        })
+                        .into_any_element()
                 },
             );
-            push_settings_row(
-                &mut maint_rows,
-                &search_q,
-                "Automatic Update Checks & Repository",
-                "Check GitHub Releases automatically on launch against repository slug",
-                "auto update repo github slug",
-                || {
-                    settings_row_for(
+            if !self.cfg.studio_basic_mode || self.settings_show_advanced || searching {
+                push_settings_row(
+                    &mut maint_rows,
+                    &search_q,
+                    "Automatic Update Checks & Repository",
+                    "Check GitHub Releases automatically on launch against repository slug",
+                    "auto update repo github slug",
+                    || {
+                        settings_row_for(
                         vw,
                         "Automatic Update Checks & Repository",
                         "Check GitHub Releases automatically on launch against this owner/repo slug.",
@@ -2610,16 +2774,17 @@ impl OmniStudio {
                         cx,
                     )
                     .into_any_element()
-                },
-            );
-            push_settings_row(
-                &mut maint_rows,
-                &search_q,
-                "Telemetry diagnostics",
-                "Live collector health, provider ages, ETW events lost, IPC truncation",
-                "diagnostics sensors etw ipc shm truncated",
-                || self.telemetry_diagnostics(cx).into_any_element(),
-            );
+                    },
+                );
+                push_settings_row(
+                    &mut maint_rows,
+                    &search_q,
+                    "Telemetry diagnostics",
+                    "Live collector health, provider ages, ETW events lost, IPC truncation",
+                    "diagnostics sensors etw ipc shm truncated",
+                    || self.telemetry_diagnostics(cx).into_any_element(),
+                );
+            }
             push_settings_row(
                 &mut maint_rows,
                 &search_q,
@@ -2644,8 +2809,8 @@ impl OmniStudio {
                                     this.run_encrypted_backup(path, pass, cx);
                                 }
                             })))
-                            .child(Button::new("restore-db-btn").outline().small().disabled(self.maintenance_busy).icon(IconName::Upload).label("Import missing days").on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(path) = pick_open_restore_path() { this.run_backup(path, true, cx); }
+                            .child(Button::new("restore-db-btn").outline().small().disabled(self.maintenance_busy).icon(IconName::Upload).label("Import missing days").on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(path) = pick_open_restore_path() { this.open_restore_modal(path, window, cx); }
                             })))
                             .into_any_element(),
                         Some(hairline.opacity(0.6)),
@@ -3028,6 +3193,115 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
+            if !self.db_stats.table_breakdown.is_empty() {
+                push_settings_row(
+                    &mut maint_rows,
+                    &search_q,
+                    "SQLite DB Table Size Breakdown",
+                    "Per-table disk footprint, WAL journal, and recoverable freelist pages",
+                    "sqlite database table size wal freelist breakdown storage",
+                    || {
+                        let dec = self.cfg.limits.decimal_gb;
+                        let total_est = self
+                            .db_stats
+                            .table_breakdown
+                            .iter()
+                            .map(|t| t.est_bytes)
+                            .sum::<u64>()
+                            .max(1);
+                        v_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(hairline.opacity(0.6))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child("SQLite DB Table Size Breakdown"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .child(meta_chip(
+                                                &format!(
+                                                    "WAL {}",
+                                                    format::bytes_with_unit(
+                                                        self.db_stats.wal_bytes,
+                                                        dec
+                                                    )
+                                                ),
+                                                None,
+                                                cx,
+                                            ))
+                                            .child(meta_chip(
+                                                &format!(
+                                                    "Freelist {}",
+                                                    format::bytes_with_unit(
+                                                        self.db_stats.freelist_bytes,
+                                                        dec
+                                                    )
+                                                ),
+                                                None,
+                                                cx,
+                                            )),
+                                    ),
+                            )
+                            .children(self.db_stats.table_breakdown.iter().take(6).map(|tb| {
+                                let frac =
+                                    (tb.est_bytes as f32 / total_est as f32).clamp(0.02, 1.0);
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div().text_color(cx.theme().foreground).child(
+                                                    format!("{} ({} rows)", tb.label, tb.rows),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_features(tabular_nums())
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format::bytes_with_unit(
+                                                        tb.est_bytes,
+                                                        dec,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(cx.theme().muted)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui_kit::relative(frac))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().primary.opacity(0.85)),
+                                            ),
+                                    )
+                            }))
+                            .into_any_element()
+                    },
+                );
+            }
             push_settings_row(
                 &mut maint_rows,
                 &search_q,
@@ -3118,49 +3392,9 @@ impl OmniStudio {
                                             .outline()
                                             .small()
                                             .icon(IconName::FileText)
-                                            .label("Export Diagnostics")
+                                            .label("Export Support Bundle (Redacted JSON)")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let dec = this.cfg.limits.decimal_gb;
-                                                let out = omnimeter_core::config::data_dir().join("omnimeter-diagnostics.txt");
-                                                let mut report = format!(
-                                                    "OmniMeter Diagnostics v{}\nService installed: {}, running: {}\nSelf-Cost: Agent {} ({:.1}% CPU), Studio {} ({:.1}% CPU, {:.2}ms render), Service {} ({:.1}% CPU)\nSystem: {} {}\nOS: {}\nCPU: {} ({}C/{}T)\nRAM: {}\nGPUs:\n",
-                                                    env!("CARGO_PKG_VERSION"),
-                                                    this.svc_installed,
-                                                    this.svc_running,
-                                                    format::bytes_with_unit(this.self_cost.agent_ram_bytes, dec),
-                                                    this.self_cost.agent_cpu_pct,
-                                                    format::bytes_with_unit(this.self_cost.studio_ram_bytes, dec),
-                                                    this.self_cost.studio_cpu_pct,
-                                                    this.last_render_ms,
-                                                    format::bytes_with_unit(this.self_cost.service_ram_bytes, dec),
-                                                    this.self_cost.service_cpu_pct,
-                                                    this.snap.specs.system_manufacturer,
-                                                    this.snap.specs.system_model,
-                                                    this.snap.specs.os_version,
-                                                    this.snap.specs.cpu_brand,
-                                                    this.snap.specs.cpu_phys_cores,
-                                                    this.snap.specs.cpu_threads,
-                                                    format::ram_summary_with_unit(&this.snap.specs.ram_summary, dec),
-                                                );
-                                                for g in &this.snap.gpus {
-                                                    report.push_str(&format!("  - {} | {:.1}C | {} MHz | {} bytes\n", g.name, g.temp_c, g.mem_mhz, g.vram_total_bytes));
-                                                }
-                                                report.push_str("Disks:\n");
-                                                for d in &this.snap.disks {
-                                                    report.push_str(&format!("  - {} ({}) | {:.1}C | {} bytes\n", d.mount, d.model, d.temp_c, d.total_bytes));
-                                                }
-                                                match std::fs::write(&out, report) {
-                                                    Ok(()) => {
-                                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(out.to_string_lossy().to_string()));
-                                                        this.status_is_err = false;
-                                                        this.status_toast = Some(format!("Diagnostics saved & path copied: {}", out.display()));
-                                                    }
-                                                    Err(e) => {
-                                                        this.status_is_err = true;
-                                                        this.status_toast = Some(format!("Diagnostics export failed: {e}"));
-                                                    }
-                                                }
-                                                cx.notify();
+                                                this.export_diagnostics_json(cx);
                                             })),
                                     )
                                     .when(!self.confirm_reset_defaults, |row| {
@@ -4363,7 +4597,7 @@ impl OmniStudio {
         let capture = match self.snap.apps_state {
             _ if !fresh => "Agent telemetry unavailable".into(),
             AppsServiceState::Counting => format!(
-                "Active · {} lost · Bus.v14/Svc.v4 truncated: {} apps / {} win / {} gpus / {} disks",
+                "Active · {} lost · Bus.v15/Svc.v5 truncated: {} apps / {} win / {} gpus / {} disks",
                 self.snap.etw_events_lost,
                 self.snap.truncated_apps,
                 self.snap.truncated_windows,

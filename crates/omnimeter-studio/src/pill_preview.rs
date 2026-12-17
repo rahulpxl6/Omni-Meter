@@ -647,14 +647,42 @@ pub(crate) fn render_osd_preview(
     } else {
         None
     };
+    let low01_val = if latest.fps_01pct_low.is_finite() && latest.fps_01pct_low > 0.0 {
+        Some(latest.fps_01pct_low)
+    } else if !snap.is_fresh() || cfg.osd_show_01pct_low {
+        Some((fps_val * 0.72).max(1.0))
+    } else {
+        None
+    };
+    let stutter_count = if latest.fps > 0.0 || snap.is_fresh() {
+        latest.fps_stutters
+    } else {
+        0
+    };
     let mut items: Vec<(&'static str, String, Hsla)> = Vec::new();
     if cfg.osd_show_fps {
-        let val = if let Some(low) = low_val {
-            format!("{fps_val:.0} · 1% {low:.0} · {ft_val:.1}ms")
-        } else {
-            format!("{fps_val:.0} · {ft_val:.1}ms")
-        };
+        let mut val = format!("{fps_val:.0}");
+        if let Some(low) = low_val {
+            val.push_str(&format!(" · 1% {low:.0}"));
+        }
+        if cfg.osd_show_01pct_low {
+            if let Some(low01) = low01_val {
+                val.push_str(&format!(" · .1% {low01:.0}"));
+            }
+        }
+        val.push_str(&format!(" · {ft_val:.1}ms"));
         items.push(("Present/s", val, rgb_hsla([96, 224, 148], 1.0)));
+    }
+    if cfg.osd_show_stutters {
+        items.push((
+            "Stutters",
+            format!("{stutter_count}"),
+            if stutter_count > 0 {
+                rgb_hsla([255, 196, 108], 1.0)
+            } else {
+                rgb_hsla([152, 224, 184], 1.0)
+            },
+        ));
     }
     let ft_series: Vec<f32> = if cfg.osd_show_frametime_graph && cfg.osd_show_fps {
         let live: Vec<f32> = snap

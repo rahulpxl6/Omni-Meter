@@ -1,11 +1,11 @@
-//! Native Windows cryptography (`bcrypt.dll`), DPAPI (`crypt32.dll`), and
-//! Authenticode signature verification (`wintrust.dll`) with zero extra crate dependencies.
+//! Native Windows cryptography (`bcrypt.dll`) and DPAPI (`crypt32.dll`)
+//! with zero extra crate dependencies.
 
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::Path;
-use windows::core::{s, w, GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{FreeLibrary, BOOL, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{FreeLibrary, BOOL, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 const MAGIC_PASSPHRASE: &[u8; 8] = b"OMBAK\x01\x00\x01";
@@ -136,33 +136,6 @@ type CryptUnprotectDataFn = unsafe extern "system" fn(
 ) -> BOOL;
 
 type LocalFreeFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
-
-#[repr(C)]
-struct WintrustFileInfo {
-    cb_struct: u32,
-    pcwsz_file_path: PCWSTR,
-    h_file: HANDLE,
-    pg_known_subject: *const GUID,
-}
-
-#[repr(C)]
-struct WintrustData {
-    cb_struct: u32,
-    p_policy_callback_data: *mut c_void,
-    p_sip_client_data: *mut c_void,
-    dw_ui_choice: u32,
-    fdw_revocation_checks: u32,
-    dw_union_choice: u32,
-    p_file: *mut WintrustFileInfo,
-    dw_state_action: u32,
-    h_wvt_state_data: HANDLE,
-    pwsz_url_reference: PCWSTR,
-    dw_prov_flags: u32,
-    dw_ui_context: u32,
-    p_signature_settings: *mut c_void,
-}
-
-type WinVerifyTrustFn = unsafe extern "system" fn(HANDLE, *const GUID, *mut c_void) -> i32;
 
 struct LibGuard(HMODULE);
 impl Drop for LibGuard {
@@ -771,118 +744,10 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
     Ok(plain)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AuthenticodeStatus {
-    TrustedPublisher,
-    UnsignedOrUntrusted(i32),
-    Unavailable(String),
-}
-
-impl AuthenticodeStatus {
-    pub fn is_trusted(&self) -> bool {
-        matches!(self, Self::TrustedPublisher)
-    }
-}
-
-/// Checks DOS (`MZ`) and PE (`PE\0\0`) headers without loading or executing the binary.
-pub fn has_valid_pe_headers(path: &Path) -> Result<bool, String> {
-    let mut f =
-        std::fs::File::open(path).map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
-    let mut dos = [0u8; 64];
-    if f.read_exact(&mut dos).is_err() {
-        return Ok(false);
-    }
-    if &dos[0..2] != b"MZ" {
-        return Ok(false);
-    }
-    let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
-    if !(64..4096).contains(&pe_off) {
-        return Ok(false);
-    }
-    use std::io::Seek;
-    if f.seek(std::io::SeekFrom::Start(pe_off)).is_err() {
-        return Ok(false);
-    }
-    let mut sig = [0u8; 4];
-    if f.read_exact(&mut sig).is_err() {
-        return Ok(false);
-    }
-    Ok(&sig == b"PE\0\0")
-}
-
-/// Verifies Authenticode signature trust via `WinVerifyTrust` (`wintrust.dll`) offline.
-pub fn verify_authenticode_signature(path: &Path) -> AuthenticodeStatus {
-    const WTD_UI_NONE: u32 = 2;
-    const WTD_REVOKE_NONE: u32 = 0;
-    const WTD_CHOICE_FILE: u32 = 1;
-    const WTD_STATEACTION_VERIFY: u32 = 1;
-    const WTD_STATEACTION_CLOSE: u32 = 2;
-    const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
-    // `WINTRUST_ACTION_GENERIC_VERIFY_V2` = `{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}`
-    const ACTION_GENERIC_VERIFY_V2: GUID =
-        GUID::from_u128(0x00AA_C56B_CD44_11D0_8CC2_00C0_4FC2_95EE);
-
-    let Ok(lib) = (unsafe {
-        // SAFETY: Loading standard Windows system library `wintrust.dll`.
-        LoadLibraryW(w!("wintrust.dll"))
-    }) else {
-        return AuthenticodeStatus::Unavailable("wintrust.dll unavailable".into());
-    };
-    let _g = LibGuard(lib);
-    let Ok(win_verify_trust) = (unsafe {
-        // SAFETY: Resolving documented `WinVerifyTrust` export from `wintrust.dll`.
-        load_sym::<WinVerifyTrustFn>(lib, s!("WinVerifyTrust"), "WinVerifyTrust")
-    }) else {
-        return AuthenticodeStatus::Unavailable("WinVerifyTrust export missing".into());
-    };
-
-    let wide_path = HSTRING::from(path.as_os_str());
-    let mut file_info = WintrustFileInfo {
-        cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
-        pcwsz_file_path: PCWSTR(wide_path.as_ptr()),
-        h_file: HANDLE::default(),
-        pg_known_subject: std::ptr::null(),
-    };
-    let mut data = WintrustData {
-        cb_struct: std::mem::size_of::<WintrustData>() as u32,
-        p_policy_callback_data: std::ptr::null_mut(),
-        p_sip_client_data: std::ptr::null_mut(),
-        dw_ui_choice: WTD_UI_NONE,
-        fdw_revocation_checks: WTD_REVOKE_NONE,
-        dw_union_choice: WTD_CHOICE_FILE,
-        p_file: &mut file_info,
-        dw_state_action: WTD_STATEACTION_VERIFY,
-        h_wvt_state_data: HANDLE::default(),
-        pwsz_url_reference: PCWSTR::null(),
-        dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-        dw_ui_context: 0,
-        p_signature_settings: std::ptr::null_mut(),
-    };
-
-    // SAFETY: `data` and `ACTION_GENERIC_VERIFY_V2` match Windows `WinVerifyTrust` ABI; always closed below.
-    let status = unsafe {
-        win_verify_trust(
-            INVALID_HANDLE_VALUE,
-            &ACTION_GENERIC_VERIFY_V2,
-            (&mut data as *mut WintrustData).cast(),
-        )
-    };
-    data.dw_state_action = WTD_STATEACTION_CLOSE;
-    // SAFETY: Releases any WinVerifyTrust state handle allocated during the verification call above.
-    unsafe {
-        let _ = win_verify_trust(
-            INVALID_HANDLE_VALUE,
-            &ACTION_GENERIC_VERIFY_V2,
-            (&mut data as *mut WintrustData).cast(),
-        );
-    }
-
-    if status == 0 {
-        AuthenticodeStatus::TrustedPublisher
-    } else {
-        AuthenticodeStatus::UnsignedOrUntrusted(status)
-    }
-}
+pub use omnimeter_ipc::trust::{
+    has_valid_pe_headers, is_safe_local_executable, verify_authenticode_signature,
+    verify_executable_trust, AuthenticodeStatus, TRUST_E_NOSIGNATURE,
+};
 
 #[cfg(test)]
 mod tests {

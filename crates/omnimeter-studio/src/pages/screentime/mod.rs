@@ -12,6 +12,7 @@ use crate::{
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tooltip::Tooltip;
@@ -21,7 +22,7 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, Context, Hsla, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Role, Styled,
 };
-use omnimeter_core::config::{self, AppCategory};
+use omnimeter_core::config::{self, AppCategory, FocusSessionKind};
 use omnimeter_core::format;
 use omnimeter_ipc::control::ControlCommand;
 use omnimeter_ipc::shm::{AppActivityState, StudioPage};
@@ -718,13 +719,17 @@ impl OmniStudio {
                                     .text_color(cx.theme().foreground)
                                     .child(if focus_active {
                                         format!(
-                                            "Focus Session · {} remaining",
+                                            "{} Session · {} remaining",
+                                            self.cfg.wellbeing.focus_session_kind.label(),
                                             format::countdown_secs(
                                                 self.snap.screen.focus_remaining_secs
                                             )
                                         )
                                     } else {
-                                        "Focus timer".into()
+                                        format!(
+                                            "{} timer",
+                                            self.cfg.wellbeing.focus_session_kind.label()
+                                        )
                                     }),
                             )
                             .when(eff_bedtime_enabled, |r| {
@@ -783,25 +788,51 @@ impl OmniStudio {
                             .items_center()
                             .gap_1p5()
                             .when(!focus_active, |row| {
-                                row.children([15u32, 25, 50].into_iter().map(|mins| {
-                                    let is_default = mins == default_focus_mins;
-                                    let btn =
-                                        Button::new(("st-focus-preset", mins as usize)).xsmall();
-                                    let btn = if is_default {
-                                        btn.primary()
-                                    } else {
-                                        btn.outline()
-                                    };
-                                    btn.icon(IconName::Play)
-                                        .label(format!("Focus {mins}m"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.send_wellbeing_control(
-                                                ControlCommand::StartFocus { minutes: mins },
-                                                format!("Started {mins}m Focus session"),
-                                                cx,
-                                            );
-                                        }))
-                                }))
+                                let presets: [u32; 3] = match self.cfg.wellbeing.focus_session_kind
+                                {
+                                    FocusSessionKind::Pomodoro => [15, 25, 50],
+                                    FocusSessionKind::DeepWork => [45, 50, 90],
+                                    FocusSessionKind::Study => [25, 45, 60],
+                                    FocusSessionKind::CustomBreak => [5, 10, 15],
+                                };
+                                row.children(FocusSessionKind::ALL.into_iter().enumerate().map(
+                                    |(ki, kind)| {
+                                        let active = self.cfg.wellbeing.focus_session_kind == kind;
+                                        Button::new(("st-focus-kind", ki))
+                                            .xsmall()
+                                            .map(|b| if active { b.primary() } else { b.ghost() })
+                                            .label(kind.label())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.cfg.wellbeing.focus_session_kind = kind;
+                                                this.cfg.wellbeing.focus_minutes =
+                                                    kind.default_minutes();
+                                                this.save_and_apply(window, cx);
+                                            }))
+                                    },
+                                ))
+                                .children(
+                                    presets.into_iter().map(|mins| {
+                                        let is_default = mins == default_focus_mins;
+                                        let btn = Button::new(("st-focus-preset", mins as usize))
+                                            .xsmall();
+                                        let btn = if is_default {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        };
+                                        let kind_lbl =
+                                            self.cfg.wellbeing.focus_session_kind.label();
+                                        btn.icon(IconName::Play)
+                                            .label(format!("Start {mins}m"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.send_wellbeing_control(
+                                                    ControlCommand::StartFocus { minutes: mins },
+                                                    format!("Started {mins}m {kind_lbl} session"),
+                                                    cx,
+                                                );
+                                            }))
+                                    }),
+                                )
                             })
                             .when(focus_active, |row| {
                                 row.child(
@@ -1050,22 +1081,31 @@ impl OmniStudio {
                             .items_center()
                             .flex_wrap()
                             .gap_1()
-                            .child(
+                            .child({
+                                let ctx_on = self.cfg.wellbeing.track_window_context;
+                                let smart_on = ctx_on && self.cfg.wellbeing.smart_context_categories;
                                 Button::new("st-smart-cats-toggle")
                                     .xsmall()
-                                    .when(self.cfg.wellbeing.smart_context_categories, |b| b.outline())
-                                    .when(!self.cfg.wellbeing.smart_context_categories, |b| b.ghost())
-                                    .label(if self.cfg.wellbeing.smart_context_categories {
+                                    .disabled(!ctx_on)
+                                    .when(smart_on, |b| b.outline())
+                                    .when(!smart_on, |b| b.ghost())
+                                    .label(if !ctx_on {
+                                        "Smart Sites (Needs Sites & Titles)"
+                                    } else if self.cfg.wellbeing.smart_context_categories {
                                         "Smart Sites: On"
                                     } else {
                                         "Smart Sites: Off"
                                     })
-                                    .tooltip("Attribute browser time by website category instead of lumping all tabs into Browsers")
+                                    .tooltip(if ctx_on {
+                                        "Attribute browser time by website category instead of lumping all tabs into Browsers"
+                                    } else {
+                                        "Enable 'Sites & Titles: On' first to attribute browser time by website category"
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.cfg.wellbeing.smart_context_categories = !this.cfg.wellbeing.smart_context_categories;
                                         this.save_and_apply(window, cx);
-                                    })),
-                            )
+                                    }))
+                            })
                             .when(uncategorized_secs > 0, |row| {
                                 row.child(
                                     Button::new("st-fix-uncat")
@@ -1840,96 +1880,117 @@ impl OmniStudio {
                             HistScale::Year => "Year",
                             HistScale::All => "All Time",
                         };
-                        Button::new("st-export-menu")
-                            .outline()
-                            .small()
-                            .icon(IconName::Download)
-                            .label("Export ▾")
-                            .tooltip("Export Screen Time interval summary, apps, sites, or JSON snapshot")
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                                let v0 = view.clone();
-                                let v1 = view.clone();
-                                let v2 = view.clone();
-                                let v3 = view.clone();
-                                let v4 = view.clone();
-                                let v5 = view.clone();
-                                menu.label(format!("Screen Time · {scale_scope}"))
-                                    .item(
-                                        PopupMenuItem::new(format!("Interval Summary CSV ({scale_scope})"))
-                                            .icon(IconName::Download)
-                                            .on_click(move |_, _, cx| {
-                                                let def = format!("omnimeter-screentime-{}.csv", anchor_day.format("%Y-%m-%d"));
-                                                if let Some(out) = pick_save_csv_path(&def) {
-                                                    let _ = v0.update(cx, |this, cx| {
-                                                        this.export_screentime_async(out, 0, cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(format!("Per-App Screen Time CSV ({scale_scope})"))
-                                            .icon(IconName::Layers)
-                                            .on_click(move |_, _, cx| {
-                                                let def = format!("omnimeter-screentime-apps-{}.csv", anchor_day.format("%Y-%m-%d"));
-                                                if let Some(out) = pick_save_csv_path(&def) {
-                                                    let _ = v1.update(cx, |this, cx| {
-                                                        this.export_screentime_async(out, 1, cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(format!("Sites & Workspaces CSV ({scale_scope})"))
-                                            .icon(IconName::AppWindow)
-                                            .on_click(move |_, _, cx| {
-                                                let def = format!("omnimeter-screentime-sites-{}.csv", anchor_day.format("%Y-%m-%d"));
-                                                if let Some(out) = pick_save_csv_path(&def) {
-                                                    let _ = v2.update(cx, |this, cx| {
-                                                        this.export_screentime_async(out, 2, cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new(format!("Period Snapshot JSON ({scale_scope})…"))
-                                            .icon(IconName::FileText)
-                                            .on_click(move |_, _, cx| {
-                                                let def = format!("omnimeter-screentime-{}.json", anchor_day.format("%Y-%m-%d"));
-                                                if let Some(out) = pick_save_json_path(&def) {
-                                                    let _ = v3.update(cx, |this, cx| {
-                                                        this.export_screentime_async(out, 3, cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .separator()
-                                    .label("Weekly Comparative Digest")
-                                    .item(
-                                        PopupMenuItem::new("Weekly Digest CSV (7d vs prior 7d)")
-                                            .icon(IconName::Calendar)
-                                            .on_click(move |_, _, cx| {
-                                                let def = format!("omnimeter-weekly-digest-{}.csv", anchor_day.format("%Y-%m-%d"));
-                                                if let Some(out) = pick_save_csv_path(&def) {
-                                                    let _ = v4.update(cx, |this, cx| {
-                                                        this.export_screentime_async(out, 4, cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("Weekly Digest JSON (7d vs prior 7d)")
-                                            .icon(IconName::FileText)
-                                            .on_click(move |_, _, cx| {
-                                                let def = format!("omnimeter-weekly-digest-{}.json", anchor_day.format("%Y-%m-%d"));
-                                                if let Some(out) = pick_save_json_path(&def) {
-                                                    let _ = v5.update(cx, |this, cx| {
-                                                        this.export_screentime_async(out, 5, cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .when_some(self.export_progress_label.clone(), |r, lbl| {
+                                r.child(meta_chip(&lbl, Some(cx.theme().primary), cx))
                             })
+                            .when(self.export_busy, |r| {
+                                r.child(
+                                    Button::new("st-cancel-export")
+                                        .small()
+                                        .outline()
+                                        .icon(IconName::X)
+                                        .label("Cancel Export")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_active_export(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("st-export-menu")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Download)
+                                    .label("Export ▾")
+                                    .tooltip("Export Screen Time interval summary, apps, sites, or JSON snapshot")
+                                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                        let v0 = view.clone();
+                                        let v1 = view.clone();
+                                        let v2 = view.clone();
+                                        let v3 = view.clone();
+                                        let v4 = view.clone();
+                                        let v5 = view.clone();
+                                        menu.label(format!("Screen Time · {scale_scope}"))
+                                            .item(
+                                                PopupMenuItem::new(format!("Interval Summary CSV ({scale_scope})"))
+                                                    .icon(IconName::Download)
+                                                    .on_click(move |_, _, cx| {
+                                                        let def = format!("omnimeter-screentime-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                        if let Some(out) = pick_save_csv_path(&def) {
+                                                            let _ = v0.update(cx, |this, cx| {
+                                                                this.export_screentime_async(out, 0, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(format!("Per-App Screen Time CSV ({scale_scope})"))
+                                                    .icon(IconName::Layers)
+                                                    .on_click(move |_, _, cx| {
+                                                        let def = format!("omnimeter-screentime-apps-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                        if let Some(out) = pick_save_csv_path(&def) {
+                                                            let _ = v1.update(cx, |this, cx| {
+                                                                this.export_screentime_async(out, 1, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(format!("Sites & Workspaces CSV ({scale_scope})"))
+                                                    .icon(IconName::AppWindow)
+                                                    .on_click(move |_, _, cx| {
+                                                        let def = format!("omnimeter-screentime-sites-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                        if let Some(out) = pick_save_csv_path(&def) {
+                                                            let _ = v2.update(cx, |this, cx| {
+                                                                this.export_screentime_async(out, 2, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new(format!("Period Snapshot JSON ({scale_scope})…"))
+                                                    .icon(IconName::FileText)
+                                                    .on_click(move |_, _, cx| {
+                                                        let def = format!("omnimeter-screentime-{}.json", anchor_day.format("%Y-%m-%d"));
+                                                        if let Some(out) = pick_save_json_path(&def) {
+                                                            let _ = v3.update(cx, |this, cx| {
+                                                                this.export_screentime_async(out, 3, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                            .separator()
+                                            .label("Weekly Comparative Digest")
+                                            .item(
+                                                PopupMenuItem::new("Weekly Digest CSV (7d vs prior 7d)")
+                                                    .icon(IconName::Calendar)
+                                                    .on_click(move |_, _, cx| {
+                                                        let def = format!("omnimeter-weekly-digest-{}.csv", anchor_day.format("%Y-%m-%d"));
+                                                        if let Some(out) = pick_save_csv_path(&def) {
+                                                            let _ = v4.update(cx, |this, cx| {
+                                                                this.export_screentime_async(out, 4, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Weekly Digest JSON (7d vs prior 7d)")
+                                                    .icon(IconName::FileText)
+                                                    .on_click(move |_, _, cx| {
+                                                        let def = format!("omnimeter-weekly-digest-{}.json", anchor_day.format("%Y-%m-%d"));
+                                                        if let Some(out) = pick_save_json_path(&def) {
+                                                            let _ = v5.update(cx, |this, cx| {
+                                                                this.export_screentime_async(out, 5, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                    }),
+                            )
                     }),
             )
             // 4-Card KPI Strip
@@ -2423,7 +2484,17 @@ impl OmniStudio {
                                         }),
                                     ),
                             )
-                            .child(chart_readout_slot(readout_text, inspect_bar_ix.is_some(), cx))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(chart_readout_slot(readout_text.clone(), inspect_bar_ix.is_some(), cx))
+                                    .when(inspect_bar_ix.is_some(), |r| {
+                                        r.child(div().w(px(1.)).h(px(1.)).overflow_hidden().child(LiveRegion::new("st-chart-aria", readout_text)))
+                                    }),
+                            )
                             .into_any_element()
                     })
             });
@@ -2809,7 +2880,7 @@ impl OmniStudio {
                 root = root.child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_stretch()
                         .gap(gap)
                         .child(
                             v_flex()
@@ -2825,7 +2896,7 @@ impl OmniStudio {
                 root = root.child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_stretch()
                         .gap(gap)
                         .child(
                             cat_panel

@@ -6,7 +6,7 @@ OmniMeter separates background hardware collection, optional privileged kernel t
 
 | Crate | Binary / Role | Key Responsibilities |
 | :--- | :--- | :--- |
-| [`crates/omnimeter-ipc`](crates/omnimeter-ipc/) | Library (`POD` IPC) | Shared memory structs (`Local\OmniMeter.Bus.v14`, `Global\OmniMeter.Service.v4.S<sid>`), synchronization, overlapped bounded named pipe (`\\.\pipe\OmniMeter.Control.v1`), single-instance navigation messages |
+| [`crates/omnimeter-ipc`](crates/omnimeter-ipc/) | Library (`POD` IPC) | Shared memory structs (`Local\OmniMeter.Bus.v15`, `Global\OmniMeter.Service.v5.S<sid>`), synchronization, overlapped bounded named pipe (`\\.\pipe\OmniMeter.Control.v1`), single-instance navigation messages |
 | [`crates/omnimeter-core`](crates/omnimeter-core/) | Library (Core Domain) | Atomic `config.json`, `db_location.txt` custom DB path resolver, CNG AES-256-GCM / PBKDF2 / DPAPI / PE / WinVerifyTrust security helpers (`security.rs`), unit/clock formatters, 12-category Screen Time taxonomy, Bottleneck Analyzer, SRUM CSV parser, HTTPS release updater |
 | [`crates/omnimeter-sensors`](crates/omnimeter-sensors/) | Library (Sensors) | IP Helper (`GetIfTable2`), WDDM (`D3DKMTQueryAdapterInfo`) / DXGI / NVML / ADL2 GPU with hybrid RTD3 sleep guards, RAPL Energy Meter / AMD / LHM thermal & power telemetry, SMBIOS Type 3 chassis & ACPI BMS battery queries, PDH memory/disk counters, WASAPI audio endpoints, ICMP/DNS/Wi-Fi probes |
 | [`crates/omnimeter-storage`](crates/omnimeter-storage/) | Library (TSDB) | 21-table SQLite TSDB (`CURRENT_SCHEMA_VERSION = 5`) with WAL mode, `.pending/*.json` crash journal recovery, tiered minute/hourly pruning, isolated `srum_app_day` baseline, verified pre-restore safety snapshots, plain `.db` + `.ombak` encrypted backups, cancellable CSV/JSON exporters (`csv_cell` formula-safe), Range A vs B comparisons |
@@ -19,10 +19,10 @@ OmniMeter separates background hardware collection, optional privileged kernel t
 ```mermaid
 flowchart LR
     ETW["Kernel ETW (TcpIp · DXGI Present)"] --> SVC["omnimeter-service.exe (LocalService · Program Files)"]
-    SVC -->|"Global\OmniMeter.Service.v4.S<sid> (SID ACL)"| AGT["omnimeter.exe (Agent · Direct2D Pill & OSD)"]
+    SVC -->|"Global\OmniMeter.Service.v5.S<sid> (SID ACL)"| AGT["omnimeter.exe (Agent · Direct2D Pill & OSD)"]
     SENSORS["WDDM · NVML · ADL2 · RAPL · PDH · WASAPI · BMS"] --> AGT
     AGT -->|"WAL + .pending/*.json"| DB[("telemetry.db (21 SQLite Tables · Schema v5)")]
-    AGT -->|"Local\OmniMeter.Bus.v14 (3600-sample Ring)"| STU["omnimeter-studio.exe (GPUI DX11 + --hud)"]
+    AGT -->|"Local\OmniMeter.Bus.v15 (3600-sample Ring)"| STU["omnimeter-studio.exe (GPUI DX11 + --hud)"]
     STU <-->|"\\.\pipe\OmniMeter.Control.v1 (Overlapped Bounded)"| AGT
 ```
 

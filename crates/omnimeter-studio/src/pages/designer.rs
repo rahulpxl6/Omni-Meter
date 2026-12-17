@@ -5,7 +5,8 @@ use super::{
 use crate::brand::tabular_nums;
 use crate::pill_preview::{render_osd_preview, render_pill_simulation, PillPreviewOpts};
 use crate::theme_engine::{
-    contrast_ratio_u32, dark_theme_swatches, light_and_custom_swatches, ThemeSwatch,
+    auto_fix_custom_theme, custom_theme_wcag_report, dark_theme_swatches,
+    light_and_custom_swatches, ThemeSwatch,
 };
 use crate::{
     hairline_panel, inset_well, interactive_card, meta_chip, page_header_for, page_spacing,
@@ -23,8 +24,9 @@ use gpui_kit::{
     Window,
 };
 use omnimeter_core::config::{
-    self, CustomTheme, MeterLayout, MetricChip, MultiMonitorMode, PillClickAction, PillGrouping,
-    PillProfilePreset, PillShadow, PillShape, PillSpacing, Placement, ThemePreset, FONT_CHOICES,
+    self, CustomTheme, MeterLayout, MetricChip, MetricThresholds, MultiMonitorMode,
+    PillClickAction, PillGrouping, PillProfilePreset, PillShadow, PillShape, PillSpacing,
+    Placement, ThemePreset, FONT_CHOICES,
 };
 
 impl OmniStudio {
@@ -235,6 +237,577 @@ impl OmniStudio {
                                                 })),
                                         )
                                 })),
+                        )
+                    }),
+            )
+    }
+
+    fn pill_metric_thresholds_panel(&self, vw: f32, cx: &Context<Self>) -> Div {
+        let hairline = cx.theme().border.opacity(0.70);
+        let th = self.cfg.metric_thresholds;
+        let is_default = th == MetricThresholds::default();
+        hairline_panel(cx)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .p_4()
+                    .border_b_1()
+                    .border_color(hairline.opacity(0.6))
+                    .child(section_heading(
+                        Some(IconName::SlidersHorizontal),
+                        "Metric Color Thresholds (Warn / Hot)",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("reset-pill-metric_thresholds")
+                            .xsmall()
+                            .outline()
+                            .disabled(is_default)
+                            .label("Reset Thresholds")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.metric_thresholds = MetricThresholds::default();
+                                this.save_and_apply(window, cx);
+                            })),
+                    ),
+            )
+            .child(settings_row_for(
+                vw,
+                "CPU usage bands",
+                "Highlight pill CPU chip amber at Warn % and red at Hot %.",
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Warn"),
+                    )
+                    .child(
+                        Button::new("th-cpu-w-dec")
+                            .xsmall()
+                            .outline()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.metric_thresholds.cpu_warn_pct =
+                                    (this.cfg.metric_thresholds.cpu_warn_pct - 5.0).max(40.0);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .child(stepper_value_badge(format!("{:.0}%", th.cpu_warn_pct), cx))
+                    .child(
+                        Button::new("th-cpu-w-inc")
+                            .xsmall()
+                            .outline()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let hi = (this.cfg.metric_thresholds.cpu_hot_pct - 4.0).max(45.0);
+                                this.cfg.metric_thresholds.cpu_warn_pct =
+                                    (this.cfg.metric_thresholds.cpu_warn_pct + 5.0).min(hi);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Hot"),
+                    )
+                    .child(
+                        Button::new("th-cpu-h-dec")
+                            .xsmall()
+                            .outline()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let lo = this.cfg.metric_thresholds.cpu_warn_pct + 4.0;
+                                this.cfg.metric_thresholds.cpu_hot_pct =
+                                    (this.cfg.metric_thresholds.cpu_hot_pct - 4.0).max(lo);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .child(stepper_value_badge(format!("{:.0}%", th.cpu_hot_pct), cx))
+                    .child(
+                        Button::new("th-cpu-h-inc")
+                            .xsmall()
+                            .outline()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.metric_thresholds.cpu_hot_pct =
+                                    (this.cfg.metric_thresholds.cpu_hot_pct + 4.0).min(99.0);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            ))
+            .child(settings_row_for(
+                vw,
+                "RAM & GPU bands",
+                "Adjust Warn / Hot percentages for Memory and GPU load chips.",
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("RAM Warn/Hot"),
+                    )
+                    .child(
+                        Button::new("th-ram-w-dec")
+                            .xsmall()
+                            .outline()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.metric_thresholds.ram_warn_pct =
+                                    (this.cfg.metric_thresholds.ram_warn_pct - 5.0).max(50.0);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .child(stepper_value_badge(
+                        format!("{:.0}/{:.0}%", th.ram_warn_pct, th.ram_hot_pct),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("th-ram-w-inc")
+                            .xsmall()
+                            .outline()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.metric_thresholds.ram_warn_pct =
+                                    (this.cfg.metric_thresholds.ram_warn_pct + 5.0)
+                                        .min(this.cfg.metric_thresholds.ram_hot_pct - 4.0);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("GPU Warn"),
+                    )
+                    .child(
+                        Button::new("th-gpu-w-dec")
+                            .xsmall()
+                            .outline()
+                            .label("−")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.metric_thresholds.gpu_warn_pct =
+                                    (this.cfg.metric_thresholds.gpu_warn_pct - 5.0).max(50.0);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .child(stepper_value_badge(format!("{:.0}%", th.gpu_warn_pct), cx))
+                    .child(
+                        Button::new("th-gpu-w-inc")
+                            .xsmall()
+                            .outline()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.metric_thresholds.gpu_warn_pct =
+                                    (this.cfg.metric_thresholds.gpu_warn_pct + 5.0)
+                                        .min(this.cfg.metric_thresholds.gpu_hot_pct - 4.0);
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+                (!self.is_desktop_ac_pc()).then_some(hairline.opacity(0.6)),
+                cx,
+            ))
+            .when(!self.is_desktop_ac_pc(), |panel| {
+                panel.child(settings_row_for(
+                    vw,
+                    "Battery low threshold",
+                    "Turn pill Battery chip amber/red below this remaining percentage.",
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Button::new("th-bat-dec")
+                                .xsmall()
+                                .outline()
+                                .label("−")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cfg.metric_thresholds.battery_low_pct =
+                                        (this.cfg.metric_thresholds.battery_low_pct - 5.0)
+                                            .max(10.0);
+                                    this.save_and_apply(window, cx);
+                                })),
+                        )
+                        .child(stepper_value_badge(
+                            format!("{:.0}%", th.battery_low_pct),
+                            cx,
+                        ))
+                        .child(
+                            Button::new("th-bat-inc")
+                                .xsmall()
+                                .outline()
+                                .label("+")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cfg.metric_thresholds.battery_low_pct =
+                                        (this.cfg.metric_thresholds.battery_low_pct + 5.0)
+                                            .min(45.0);
+                                    this.save_and_apply(window, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                    None,
+                    cx,
+                ))
+            })
+    }
+
+    fn pill_osd_studio_panel(&self, vw: f32, cx: &Context<Self>) -> Div {
+        let hairline = cx.theme().border.opacity(0.70);
+        let active_fg_exe = self
+            .snap
+            .is_fresh()
+            .then(|| self.snap.screen.fg_app_key.clone())
+            .filter(|s| !s.is_empty())
+            .map(|k| {
+                std::path::Path::new(&k)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|s| !s.eq_ignore_ascii_case("omnimeter-studio.exe"));
+        let bench_elapsed = self
+            .osd_bench_started
+            .filter(|_| self.osd_bench_active)
+            .map(|s| s.elapsed().as_secs())
+            .unwrap_or(0);
+        hairline_panel(cx)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .p_4()
+                    .border_b_1()
+                    .border_color(hairline.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(section_heading(
+                                Some(IconName::Crosshair),
+                                "Gaming OSD v2 · Frame Pacing & Per-Game Rules",
+                                cx,
+                            ))
+                            .when(self.osd_bench_active, |row| {
+                                row.child(meta_chip(
+                                    &format!(
+                                        "REC {bench_elapsed}s · {} samples",
+                                        self.osd_bench_samples.len()
+                                    ),
+                                    Some(cx.theme().red),
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                Button::new("osd-bench-btn")
+                                    .small()
+                                    .when(self.osd_bench_active, |b| {
+                                        b.danger().label("Stop Benchmark")
+                                    })
+                                    .when(!self.osd_bench_active, |b| {
+                                        b.primary().label("Record Benchmark (1 Hz)")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_osd_benchmark(cx);
+                                    })),
+                            )
+                            .when(self.osd_bench_last.is_some(), |row| {
+                                row.child(
+                                    Button::new("osd-bench-csv")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Export CSV")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_osd_benchmark(true, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("osd-bench-json")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Export JSON")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_osd_benchmark(false, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(self.osd_bench_last.clone(), |panel, summary| {
+                let peak_ft = summary.frametimes_ms.iter().copied().fold(0.0_f32, f32::max);
+                let ft_note = if peak_ft > 0.0 {
+                    format!(" · Peak {peak_ft:.1} ms")
+                } else {
+                    String::new()
+                };
+                panel.child(
+                    inset_well(cx)
+                        .mx_4()
+                        .mt_3()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .child(meta_chip(
+                                            &format!("Avg {:.1} FPS", summary.avg_fps),
+                                            Some(cx.theme().green),
+                                            cx,
+                                        ))
+                                        .child(meta_chip(
+                                            &format!("1% Low {:.1}", summary.p1_low_fps),
+                                            Some(cx.theme().chart_2),
+                                            cx,
+                                        ))
+                                        .child(meta_chip(
+                                            &format!("0.1% Low {:.1}", summary.p01_low_fps),
+                                            Some(cx.theme().primary),
+                                            cx,
+                                        ))
+                                        .child(meta_chip(
+                                            &format!("{} stutters", summary.total_stutters),
+                                            Some(if summary.total_stutters > 0 {
+                                                cx.theme().yellow
+                                            } else {
+                                                cx.theme().green
+                                            }),
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_features(tabular_nums())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} · {:.1}s ({} samples){ft_note}",
+                                            summary.started_at,
+                                            summary.duration_secs,
+                                            summary.sample_count
+                                        )),
+                                ),
+                        ),
+                )
+            })
+            .child(settings_row_for(
+                vw,
+                "0.1% Low FPS & stutter counter",
+                "Track extreme p99.9 frame-time spikes and 2x-median stutters in Gaming OSD v2.",
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        studio_switch("des-osd-p01", self.cfg.osd_show_01pct_low, cx)
+                            .label("0.1% Low")
+                            .on_click(cx.listener(|this, &v, window, cx| {
+                                this.cfg.osd_show_01pct_low = v;
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .child(
+                        studio_switch("des-osd-stut", self.cfg.osd_show_stutters, cx)
+                            .label("Stutters")
+                            .on_click(cx.listener(|this, &v, window, cx| {
+                                this.cfg.osd_show_stutters = v;
+                                this.save_and_apply(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child("Per-Game Overlay Profiles"),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div().w(px(210.)).child(
+                                    Input::new(&self.osd_rule_app_input)
+                                        .small()
+                                        .aria_label("Game executable name"),
+                                ),
+                            )
+                            .child(
+                                studio_switch("osd-rule-fps", self.osd_rule_fps, cx)
+                                    .label("FPS")
+                                    .on_click(cx.listener(|this, &v, _, cx| {
+                                        this.osd_rule_fps = v;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                studio_switch("osd-rule-p01", self.osd_rule_p01, cx)
+                                    .label("0.1% Low")
+                                    .on_click(cx.listener(|this, &v, _, cx| {
+                                        this.osd_rule_p01 = v;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                studio_switch("osd-rule-stut", self.osd_rule_stutters, cx)
+                                    .label("Stutters")
+                                    .on_click(cx.listener(|this, &v, _, cx| {
+                                        this.osd_rule_stutters = v;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                studio_switch("osd-rule-ft", self.osd_rule_ft_graph, cx)
+                                    .label("Curve")
+                                    .on_click(cx.listener(|this, &v, _, cx| {
+                                        this.osd_rule_ft_graph = v;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                studio_switch("osd-rule-bn", self.osd_rule_bottleneck, cx)
+                                    .label("Bottleneck")
+                                    .on_click(cx.listener(|this, &v, _, cx| {
+                                        this.osd_rule_bottleneck = v;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("osd-rule-add")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label("Bind Game Rule")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_osd_game_profile_from_input(window, cx);
+                                    })),
+                            )
+                            .when_some(active_fg_exe, |row, fg| {
+                                let label = format!("Use {fg}");
+                                row.child(
+                                    Button::new("osd-rule-use-fg")
+                                        .xsmall()
+                                        .outline()
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.osd_rule_app_input
+                                                .update(cx, |st, cx| st.set_value(fg.clone(), window, cx));
+                                            this.add_osd_game_profile_from_input(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(self.cfg.osd_game_profiles.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No per-game OSD overrides saved yet. Example: bind cyberpunk2077.exe or valorant.exe for game-specific telemetry layout."),
+                        )
+                    })
+                    .when(!self.cfg.osd_game_profiles.is_empty(), |panel| {
+                        panel.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .children(self.cfg.osd_game_profiles.iter().enumerate().map(
+                                    |(ix, (game_k, prof))| {
+                                        let del_key = game_k.clone();
+                                        let mut tags: Vec<&'static str> = Vec::new();
+                                        if prof.show_fps {
+                                            tags.push("FPS");
+                                        }
+                                        if prof.show_01pct_low {
+                                            tags.push("0.1%");
+                                        }
+                                        if prof.show_stutters {
+                                            tags.push("Stut");
+                                        }
+                                        if prof.show_frametime_graph {
+                                            tags.push("Graph");
+                                        }
+                                        if prof.show_bottleneck {
+                                            tags.push("Limit");
+                                        }
+                                        h_flex()
+                                            .px_2p5()
+                                            .py_1()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded_lg()
+                                            .bg(cx.theme().muted.opacity(0.6))
+                                            .border_1()
+                                            .border_color(hairline)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(game_k.clone()),
+                                            )
+                                            .child(meta_chip(
+                                                &if tags.is_empty() {
+                                                    "Minimal".into()
+                                                } else {
+                                                    tags.join(" · ")
+                                                },
+                                                Some(cx.theme().chart_2),
+                                                cx,
+                                            ))
+                                            .child(
+                                                Button::new(format!("osd-rule-del-{ix}"))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Close)
+                                                    .accessibility_label(format!(
+                                                        "Remove OSD profile for {game_k}"
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.cfg
+                                                                .osd_game_profiles
+                                                                .remove(&del_key);
+                                                            this.save_and_apply(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                )),
                         )
                     }),
             )
@@ -664,13 +1237,42 @@ impl OmniStudio {
                                     .flex_wrap()
                                     .child(section_heading(None, "Custom Theme Studio", cx))
                                     .child({
-                                        let cr = contrast_ratio_u32(custom.accent_rgb, custom.surface_rgb);
-                                        let ok = cr >= 3.4;
-                                        meta_chip(
-                                            &format!("Accent contrast {cr:.1}:1"),
-                                            Some(if ok { cx.theme().green } else { cx.theme().yellow }),
-                                            cx,
-                                        )
+                                        let (acc_cr, sec_cr, aa_ok) =
+                                            custom_theme_wcag_report(&custom);
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(meta_chip(
+                                                &format!(
+                                                    "WCAG {}: Acc {acc_cr:.1}:1 · Sec {sec_cr:.1}:1",
+                                                    if aa_ok { "AA" } else { "Low" }
+                                                ),
+                                                Some(if aa_ok {
+                                                    cx.theme().green
+                                                } else {
+                                                    cx.theme().yellow
+                                                }),
+                                                cx,
+                                            ))
+                                            .when(!aa_ok, |r| {
+                                                r.child(
+                                                    Button::new("custom-theme-autofix")
+                                                        .xsmall()
+                                                        .primary()
+                                                        .label("Auto-Fix Contrast")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                let fixed = auto_fix_custom_theme(
+                                                                    this.cfg.custom_theme,
+                                                                );
+                                                                this.preview_custom_theme_live(
+                                                                    fixed, true, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                     })
                                     .child(meta_chip(
                                         if active { "Active" } else { "Pick any control to activate" },
@@ -1689,7 +2291,7 @@ impl OmniStudio {
                 view.child(if vw >= 870.0 {
                     h_flex()
                         .gap(gap)
-                        .items_start()
+                        .items_stretch()
                         .child(chips_panel)
                         .child(fx_panel)
                         .into_any_element()
@@ -1701,6 +2303,8 @@ impl OmniStudio {
                         .into_any_element()
                 })
                 .child(self.pill_adaptive_panel(vw, cx))
+                .child(self.pill_metric_thresholds_panel(vw, cx))
+                .child(self.pill_osd_studio_panel(vw, cx))
             });
 
         v_flex()

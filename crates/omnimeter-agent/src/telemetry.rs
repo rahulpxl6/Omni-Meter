@@ -604,6 +604,8 @@ impl Agent {
                 ram_standby_bytes: mem_r.standby_bytes,
                 ram_commit_bytes: mem_r.commit_bytes,
                 ram_commit_limit_bytes: mem_r.commit_limit_bytes,
+                ram_kernel_paged_bytes: mem_r.kernel_paged_bytes,
+                ram_kernel_nonpaged_bytes: mem_r.kernel_nonpaged_bytes,
                 ram_speed_mts: mem_r.speed_mts,
                 ram_pages_per_sec: mem_r.pages_per_sec,
                 ram_page_reads_per_sec: mem_r.page_reads_per_sec,

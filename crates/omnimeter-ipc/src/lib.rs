@@ -5,13 +5,14 @@
 //! * Seqlock snapshot & ring readers (`fetch_or(1)` writer crash recovery) paired with writer-scoped mutex serialization.
 //! * Generation + monotonic `head` dirty checking so 120 FPS readers never
 //!   re-copy the 3,600-sample ring buffer when nothing changed.
-//! * Session-isolated 4,096-flow service tables (`Global\OmniMeter.Service.v3.S<session>`) & telemetry bus (`Local\OmniMeter.Bus.v11`).
+//! * Session-isolated 4,096-flow service tables (`Global\OmniMeter.Service.v5.S<session>`) & telemetry bus (`Local\OmniMeter.Bus.v15`).
 //! * Separate Named Pipe control channel (`\\.\pipe\OmniMeter.Control.v1`).
 
 pub mod control;
 pub mod locking;
 pub mod service_table;
 pub mod shm;
+pub mod trust;
 
 /// Copies a UTF-8 string into a fixed UTF-16 buffer, always NUL-terminating.
 pub fn set_wide(dst: &mut [u16], s: &str) {

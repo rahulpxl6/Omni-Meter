@@ -164,7 +164,8 @@ fn check_memory(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlenec
     } else {
         0.0
     };
-    let avail_mib = s.ram_total_bytes.saturating_sub(s.ram_used_bytes) / (1024 * 1024);
+    let avail_str =
+        crate::format::bytes_with_unit(s.ram_total_bytes.saturating_sub(s.ram_used_bytes), true);
 
     if phys_pct >= 92.0 || commit_pct >= 90.0 {
         out.push(BottleneckFinding {
@@ -173,9 +174,7 @@ fn check_memory(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlenec
             headline: format!(
                 "Severe memory pressure ({phys_pct:.0}% RAM · {commit_pct:.0}% commit)"
             ),
-            evidence: format!(
-                "Only {avail_mib} MiB physical free before pagefile thrashing occurs."
-            ),
+            evidence: format!("Only {avail_str} physical free before pagefile thrashing occurs."),
             recommendation:
                 "Close heavy background tabs/containers or review Apps & Processes by RAM.".into(),
         });
@@ -200,10 +199,7 @@ fn check_memory(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlenec
             subsystem: "Memory",
             severity: HealthSeverity::Warning,
             headline: format!("Elevated memory pressure ({phys_pct:.0}% RAM)"),
-            evidence: format!(
-                "{avail_mib} MiB free · {:.1}% commit limit used.",
-                commit_pct
-            ),
+            evidence: format!("{avail_str} free · {:.1}% commit limit used.", commit_pct),
             recommendation: "Monitor memory-heavy apps if responsiveness drops.".into(),
         });
     }
@@ -321,24 +317,39 @@ fn check_battery(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlene
     if !snap.has_battery() || (s.valid_mask & VALID_BATTERY) == 0 {
         return;
     }
-    if (s.valid_mask & VALID_BATTERY_HEALTH) != 0
-        && s.battery_health_pct > 0.0
-        && s.battery_health_pct < 65.0
-    {
-        out.push(BottleneckFinding {
-            subsystem: "Battery Wear",
-            severity: HealthSeverity::Warning,
-            headline: format!(
-                "Battery capacity degraded ({:.0}% health)",
-                s.battery_health_pct
-            ),
-            evidence: format!(
-                "Full charge {} mWh vs design {} mWh ({} cycles).",
-                s.battery_full_mwh, s.battery_design_mwh, s.battery_cycles
-            ),
-            recommendation: "Runtime on battery will be noticeably shorter than factory spec."
-                .into(),
-        });
+    if (s.valid_mask & VALID_BATTERY_HEALTH) != 0 && s.battery_health_pct > 0.0 {
+        if s.battery_health_pct < 65.0 {
+            out.push(BottleneckFinding {
+                subsystem: "Battery Wear",
+                severity: HealthSeverity::Warning,
+                headline: format!(
+                    "Battery capacity degraded ({:.0}% health)",
+                    s.battery_health_pct
+                ),
+                evidence: format!(
+                    "Full charge {} mWh vs design {} mWh ({} cycles).",
+                    s.battery_full_mwh, s.battery_design_mwh, s.battery_cycles
+                ),
+                recommendation: "Runtime on battery will be noticeably shorter than factory spec."
+                    .into(),
+            });
+        } else if s.battery_health_pct < 82.0 || s.battery_cycles >= 350 {
+            out.push(BottleneckFinding {
+                subsystem: "Battery Wear",
+                severity: HealthSeverity::Advisory,
+                headline: format!(
+                    "Battery aging ({:.0}% capacity, {} cycles)",
+                    s.battery_health_pct, s.battery_cycles
+                ),
+                evidence: format!(
+                    "Full charge {} mWh vs design {} mWh ({} cycles).",
+                    s.battery_full_mwh, s.battery_design_mwh, s.battery_cycles
+                ),
+                recommendation:
+                    "Keep an OEM 80% AC charge limit enabled to reduce ongoing wear; see Battery Longevity Analyzer below."
+                        .into(),
+            });
+        }
     }
     if s.battery_ac_online == 0
         && (s.valid_mask & VALID_BATTERY_POWER) != 0

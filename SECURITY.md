@@ -9,7 +9,7 @@ OmniMeter is engineered to run **100% locally** on Windows 11 / Windows 10 (1809
 - **Transparent Outbound Activity:** Outbound network connections occur strictly for:
   - User-configured ICMP / DNS / gateway latency probes (default `1.1.1.1` when enabled, switchable or turnable off)
   - Optional manual or scheduled release metadata checks querying HTTPS-pinned endpoints `https://omni-meter.vercel.app/api/release/latest` and `https://api.github.com/repos/rahulpxl6/Omni-Meter/releases/latest` (installer downloads enforce safe filename sanitization and HTTPS host allowlisting).
-- **Session-Isolated Least-Privilege Service:** The optional `OmniMeterTelemetry` service (`omnimeter-service.exe`, verified and installed under protected `%ProgramFiles%\OmniMeter`) runs as `LocalService` to publish session-scoped Kernel ETW L4 traffic flows (`Global\OmniMeter.Service.v4.S<session>`) over strict SID-restricted ACLs (`LocalSystem` + `LocalService` + owning session user) and execute scoped working-set (`EmptyWorkingSet`) trim / LAN policy commands over a bounded overlapped named pipe (`\\.\pipe\OmniMeter.Control.v1`, local clients only). See [PRIVACY.md](PRIVACY.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+- **Session-Isolated Least-Privilege Service:** The optional `OmniMeterTelemetry` service (`omnimeter-service.exe`, verified and installed under protected `%ProgramFiles%\OmniMeter`) runs as `LocalService` to publish session-scoped Kernel ETW L4 traffic flows (`Global\OmniMeter.Service.v5.S<session>`) over strict SID-restricted ACLs (`LocalSystem` + `LocalService` + owning session user) and execute scoped working-set (`EmptyWorkingSet`) trim / LAN policy commands over a bounded overlapped named pipe (`\\.\pipe\OmniMeter.Control.v1`, local clients only). See [PRIVACY.md](PRIVACY.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Spreadsheet Formula Neutralization:** CSV exporters neutralize leading formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) via `tsdb::csv_cell` so untrusted process names or browser titles cannot execute formulas in Excel.
 
 ## Verifying Official Releases
@@ -17,10 +17,10 @@ OmniMeter is engineered to run **100% locally** on Windows 11 / Windows 10 (1809
 Every release binary published on [GitHub Releases](https://github.com/rahulpxl6/Omni-Meter/releases) and [`omni-meter.vercel.app/changelog`](https://omni-meter.vercel.app/changelog) includes a **SHA-256 checksum**. Verify before running:
 
 ```powershell
-Get-FileHash .\OmniMeter-Setup-2.4.0.exe -Algorithm SHA256
+Get-FileHash .\OmniMeter-Setup-2.4.1.exe -Algorithm SHA256
 ```
 
-Compare the output hash against the exact checksum published on the release page (`117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9` for `v2.4.0`).
+Compare the output hash against the exact checksum published on the release page (`D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5` for `v2.4.1`).
 
 ## Supported Versions
 

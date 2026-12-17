@@ -21,26 +21,44 @@ export const SITE_META = {
 };
 
 export const LATEST_RELEASE: ReleaseArtifact = {
-  version: "2.4.0",
-  tag: "v2.4.0",
-  name: "OmniMeter v2.4.0 — Security Hardening, Gaming OSD v2, Encrypted Backups & Analytics",
-  publishedAt: "2026-12-17T08:20:00Z",
-  installerName: "OmniMeter-Setup-2.4.0.exe",
-  sizeBytes: 17722408,
-  sha256: "117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9",
+  version: "2.4.1",
+  tag: "v2.4.1",
+  name: "OmniMeter v2.4.1 — Simple & Pro UX, Diagnostic Timelines & OSD Recorder",
+  publishedAt: "2026-12-17T10:45:00Z",
+  installerName: "OmniMeter-Setup-2.4.1.exe",
+  sizeBytes: 17676553,
+  sha256: "D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5",
   githubRepo: SITE_META.githubRepo,
-  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.0",
+  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1",
   highlights: [
-    "Session-Isolated IPC (Bus.v14 / Service.v4), bounded overlapped named pipes, PE/WinVerifyTrust service verification, and CGNAT / custom CIDR LAN separation",
-    "Gaming OSD v2: live rolling 1% Low & 0.1% Low FPS, frame-time sparkline, CPU/GPU bottleneck badge, and fullscreen auto-show without game DLL injection",
-    "Taskbar Pill Hover Flyout card + per-app Pill profile auto-switching, explicit Unavailable/Stale sensor quality states, and non-finite guards",
-    "21-Table SQLite WAL (Schema v5) with AES-256-GCM / Windows DPAPI encrypted .ombak backups, automatic pre-restore safety snapshots, custom DB relocation & cancellable formula-safe exports",
-    "Usage History Range A vs. B comparison + chart Zoom slices + hatched 'No Agent Data / Offline' spans, Global Privacy Pause, Searchable Preferences (Ctrl+F), and customizable Overview widgets",
+    "Simple vs. Pro UI density: cleaner onboarding, expandable Advanced Settings & auto-fitted 9-column By App tables without clipping",
+    "Hardware & Storage depth: IPC Bus.v15 / Service.v5, NVMe Power-On Hours (PoH), Kernel Paged/Non-Paged Pools & 30-day Battery Health timeline",
+    "Network & Ping additions: Packet Loss % & DNS Latency History charts plus manual 10 MB Download / 4 MB Upload throughput verification",
+    "Pill & OSD Studio upgrades: WCAG AA contrast auditing with Auto-Fix Contrast, custom Metric Thresholds & 1 Hz Gaming OSD benchmark recorder (CSV/JSON)",
+    "Maintenance transparency: Live SQLite DB table breakdown bars, redacted JSON Support Bundle export & SHA-256 verified self-updater",
   ],
 };
 
 export const RELEASE_HISTORY: ReleaseArtifact[] = [
   LATEST_RELEASE,
+  {
+    version: "2.4.0",
+    tag: "v2.4.0",
+    name: "OmniMeter v2.4.0 — Security Hardening, Gaming OSD v2, Encrypted Backups & Analytics",
+    publishedAt: "2026-12-17T08:20:00Z",
+    installerName: "OmniMeter-Setup-2.4.0.exe",
+    sizeBytes: 17722408,
+    sha256: "117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9",
+    githubRepo: SITE_META.githubRepo,
+    githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.0",
+    highlights: [
+      "Session-Isolated IPC (Bus.v14 / Service.v4), bounded overlapped named pipes, PE/WinVerifyTrust service verification, and CGNAT / custom CIDR LAN separation",
+      "Gaming OSD v2: live rolling 1% Low & 0.1% Low FPS, frame-time sparkline, CPU/GPU bottleneck badge, and fullscreen auto-show without game DLL injection",
+      "Taskbar Pill Hover Flyout card + per-app Pill profile auto-switching, explicit Unavailable/Stale sensor quality states, and non-finite guards",
+      "21-Table SQLite WAL (Schema v5) with AES-256-GCM / Windows DPAPI encrypted .ombak backups, automatic pre-restore safety snapshots, custom DB relocation & cancellable formula-safe exports",
+      "Usage History Range A vs. B comparison + chart Zoom slices + hatched 'No Agent Data / Offline' spans, Global Privacy Pause, Searchable Preferences (Ctrl+F), and customizable Overview widgets",
+    ],
+  },
   {
     version: "2.3.0",
     tag: "v2.3.0",
@@ -134,7 +152,7 @@ export const STUDIO_SCREENS: StudioScreen[] = [
     image: "/images/live-monitor.png",
     accent: "#f87171",
     bullets: [
-      "Switch cleanly between 1m, 5m, 15m, and 1h time horizons backed by Bus.v14 memory ring + SQLite.",
+      "Switch cleanly between 1m, 5m, 15m, and 1h time horizons backed by Bus.v15 memory ring + SQLite.",
       "Customize Overview widget visibility & ordering, or scrub any spike with Left/Right + Enter.",
       "Switch Operating Modes (Eco/Balanced/Performance/Diagnostic) or trim process working sets from Ctrl+K.",
     ],

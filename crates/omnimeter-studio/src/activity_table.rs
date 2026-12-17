@@ -106,6 +106,7 @@ pub(crate) struct ActivityTable {
     pub(crate) viewport_w: f32,
     pub(crate) sort_col: AppSortCol,
     pub(crate) sort_dir: ColumnSort,
+    pub(crate) col_mask: u16,
     pub(crate) icon_cache: Rc<RefCell<AppIconCache>>,
 }
 
@@ -303,8 +304,9 @@ impl ActivityTable {
         Some(max_w.ceil())
     }
 
-    pub(crate) fn specs_for_mode(
+    pub(crate) fn specs_for_mode_masked(
         mode: ActivityTabMode,
+        col_mask: u16,
     ) -> Vec<(&'static str, &'static str, f32, f32)> {
         // (key, title, min_w, max_auto_w)
         if mode == ActivityTabMode::Services {
@@ -316,33 +318,51 @@ impl ActivityTable {
             ];
         }
         let grouped = mode == ActivityTabMode::ByApp;
-        let mut specs = vec![
-            (
-                "app",
-                if grouped {
-                    "Application"
-                } else {
-                    "Application / Process"
-                },
-                if grouped { 200.0 } else { 210.0 },
-                560.0,
-            ),
-            ("cpu", "CPU", 76.0, 96.0),
-            ("down", "Down/s", 96.0, 142.0),
-            ("up", "Up/s", 96.0, 142.0),
-            ("disk", "Process I/O", 106.0, 148.0),
-        ];
-        if grouped {
-            specs.push(("today", "App today ↓ / ↑", 188.0, 245.0));
-            specs.push(("screen", "Screen time", 104.0, 145.0));
+        let has = |bit: u16| (col_mask & bit) != 0;
+        let mut specs = vec![(
+            "app",
+            if grouped {
+                "Application"
+            } else {
+                "Application / Process"
+            },
+            if grouped { 154.0 } else { 210.0 },
+            560.0,
+        )];
+        if has(crate::ACT_COL_CPU) {
+            specs.push(("cpu", "CPU", if grouped { 72.0 } else { 76.0 }, 96.0));
         }
-        specs.push(("ram", "Memory", 96.0, 128.0));
-        specs.push((
-            "pid",
-            if grouped { "Instances" } else { "PID" },
-            if grouped { 112.0 } else { 82.0 },
-            if grouped { 140.0 } else { 112.0 },
-        ));
+        if has(crate::ACT_COL_DOWN) {
+            specs.push(("down", "Down/s", if grouped { 78.0 } else { 96.0 }, 142.0));
+        }
+        if has(crate::ACT_COL_UP) {
+            specs.push(("up", "Up/s", if grouped { 78.0 } else { 96.0 }, 142.0));
+        }
+        if has(crate::ACT_COL_DISK) {
+            specs.push((
+                "disk",
+                "Process I/O",
+                if grouped { 92.0 } else { 106.0 },
+                148.0,
+            ));
+        }
+        if grouped && has(crate::ACT_COL_TODAY) {
+            specs.push(("today", "App today ↓ / ↑", 188.0, 245.0));
+        }
+        if grouped && has(crate::ACT_COL_SCREEN) {
+            specs.push(("screen", "Screen time", 112.0, 152.0));
+        }
+        if has(crate::ACT_COL_RAM) {
+            specs.push(("ram", "Memory", if grouped { 80.0 } else { 96.0 }, 128.0));
+        }
+        if has(crate::ACT_COL_PID) {
+            specs.push((
+                "pid",
+                if grouped { "Instances" } else { "PID" },
+                if grouped { 112.0 } else { 82.0 },
+                if grouped { 140.0 } else { 112.0 },
+            ));
+        }
         specs
     }
 
@@ -350,7 +370,15 @@ impl ActivityTable {
         mode: ActivityTabMode,
         saved_widths: &HashMap<String, f32>,
     ) -> Vec<Column> {
-        Self::specs_for_mode(mode)
+        Self::build_columns_masked(mode, crate::ACT_COL_ALL, saved_widths)
+    }
+
+    pub(crate) fn build_columns_masked(
+        mode: ActivityTabMode,
+        col_mask: u16,
+        saved_widths: &HashMap<String, f32>,
+    ) -> Vec<Column> {
+        Self::specs_for_mode_masked(mode, col_mask)
             .into_iter()
             .map(|(key, title, def_w, _)| {
                 let w = saved_widths.get(key).copied().unwrap_or(def_w).max(40.0);
@@ -360,7 +388,7 @@ impl ActivityTable {
     }
 
     pub(crate) fn recompute_columns(&mut self) -> bool {
-        let specs = Self::specs_for_mode(self.mode);
+        let specs = Self::specs_for_mode_masked(self.mode, self.col_mask);
         let bucket = Self::mode_bucket(self.mode);
         let prev_widths: Vec<(String, f32)> = self
             .columns
@@ -376,7 +404,7 @@ impl ActivityTable {
                 .zip(specs.iter())
                 .any(|(c, (k, t, _, _))| c.key.as_ref() != *k || c.name.as_ref() != *t)
         {
-            self.columns = Self::build_columns(self.mode, &self.col_widths);
+            self.columns = Self::build_columns_masked(self.mode, self.col_mask, &self.col_widths);
         }
 
         let cell_pad = 30.0;
@@ -412,10 +440,10 @@ impl ActivityTable {
             widths.push(w);
         }
 
-        // Expand flexible columns to fill remaining viewport width so the table leaves no dead void on the right.
+        // Expand flexible columns to fill remaining viewport width, or reclaim excess growth when viewport is tighter.
         if self.viewport_w > 0.0 && !self.col_widths.contains_key(primary_key) {
             let sum: f32 = widths.iter().sum();
-            let extra = (self.viewport_w - sum).max(0.0);
+            let extra = self.viewport_w - sum;
             if extra > 0.5 {
                 if self.mode == ActivityTabMode::Services
                     && !self.col_widths.contains_key("svc_id")
@@ -426,6 +454,28 @@ impl ActivityTable {
                     widths[primary_ix] += extra - id_share;
                 } else if primary_ix < widths.len() {
                     widths[primary_ix] += extra;
+                }
+            } else if extra < -0.5 {
+                let mut deficit = -extra;
+                if primary_ix < widths.len() {
+                    let min_p = specs[primary_ix].2;
+                    let reclaim = (widths[primary_ix] - min_p).max(0.0).min(deficit);
+                    widths[primary_ix] -= reclaim;
+                    deficit -= reclaim;
+                }
+                if deficit > 0.5 {
+                    for (ix, &(key, _, min_w, _)) in specs.iter().enumerate() {
+                        if deficit <= 0.5 {
+                            break;
+                        }
+                        if ix == primary_ix || self.col_widths.contains_key(key) {
+                            continue;
+                        }
+                        let slack = (widths[ix] - min_w).max(0.0);
+                        let take = slack.min(deficit);
+                        widths[ix] -= take;
+                        deficit -= take;
+                    }
                 }
             }
         }
@@ -490,8 +540,18 @@ impl ActivityTable {
             viewport_w: 0.0,
             sort_col: AppSortCol::Ram,
             sort_dir: ColumnSort::Descending,
+            col_mask: crate::ACT_COL_ALL,
             icon_cache,
         }
+    }
+
+    pub(crate) fn set_col_mask(&mut self, mask: u16) -> bool {
+        let sanitized = if mask == 0 { crate::ACT_COL_ALL } else { mask };
+        if self.col_mask == sanitized {
+            return false;
+        }
+        self.col_mask = sanitized;
+        self.recompute_columns()
     }
 
     pub(crate) fn set_mode(&mut self, mode: ActivityTabMode) -> bool {
@@ -747,28 +807,28 @@ impl TableDelegate for ActivityTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) {
+        let key = self
+            .columns
+            .get(col_ix)
+            .map(|c| c.key.as_ref())
+            .unwrap_or("ram");
         self.sort_col = if self.mode == ActivityTabMode::Services {
-            match col_ix {
-                0 => AppSortCol::Name,
-                1 => AppSortCol::SvcId,
-                2 => AppSortCol::SvcState,
+            match key {
+                "svc_disp" => AppSortCol::Name,
+                "svc_id" => AppSortCol::SvcId,
+                "svc_state" => AppSortCol::SvcState,
                 _ => AppSortCol::Pid,
             }
         } else {
-            let col_ix = if self.mode != ActivityTabMode::ByApp && col_ix >= 5 {
-                col_ix + 2
-            } else {
-                col_ix
-            };
-            match col_ix {
-                0 => AppSortCol::Name,
-                1 => AppSortCol::Cpu,
-                2 => AppSortCol::Down,
-                3 => AppSortCol::Up,
-                4 => AppSortCol::Disk,
-                5 => AppSortCol::Today,
-                6 => AppSortCol::ScreenTime,
-                7 => AppSortCol::Ram,
+            match key {
+                "app" => AppSortCol::Name,
+                "cpu" => AppSortCol::Cpu,
+                "down" => AppSortCol::Down,
+                "up" => AppSortCol::Up,
+                "disk" => AppSortCol::Disk,
+                "today" => AppSortCol::Today,
+                "screen" => AppSortCol::ScreenTime,
+                "ram" => AppSortCol::Ram,
                 _ => AppSortCol::Pid,
             }
         };
@@ -885,7 +945,13 @@ impl TableDelegate for ActivityTable {
             )
         };
 
-        if col_ix == 0 {
+        let col_key = self
+            .columns
+            .get(col_ix)
+            .map(|c| c.key.as_ref())
+            .unwrap_or("pid");
+
+        if col_key == "app" {
             let icon = {
                 let mut cache = self.icon_cache.borrow_mut();
                 studio_app_icon(&mut cache, &path, &name, 18.0, cx)
@@ -909,23 +975,18 @@ impl TableDelegate for ActivityTable {
                 .into_any_element();
         }
 
-        let col_ix = if count_opt.is_none() && col_ix >= 5 {
-            col_ix + 2
-        } else {
-            col_ix
-        };
-        let today = if col_ix == 5 {
+        let today = if col_key == "today" {
             self.lookup_today(&path)
         } else {
             (0, 0)
         };
-        let focus_secs = if col_ix == 6 {
+        let focus_secs = if col_key == "screen" {
             self.lookup_focus(&path)
         } else {
             0
         };
-        let (label, color) = match col_ix {
-            1 => (
+        let (label, color) = match col_key {
+            "cpu" => (
                 format!("{cpu_pct:.1}%"),
                 if cpu_pct >= 25.0 {
                     cx.theme().yellow
@@ -933,7 +994,7 @@ impl TableDelegate for ActivityTable {
                     cx.theme().foreground
                 },
             ),
-            2 => {
+            "down" => {
                 if !measured {
                     ("—".into(), cx.theme().muted_foreground)
                 } else {
@@ -954,7 +1015,7 @@ impl TableDelegate for ActivityTable {
                     (s, col)
                 }
             }
-            3 => {
+            "up" => {
                 if !measured {
                     ("—".into(), cx.theme().muted_foreground)
                 } else {
@@ -975,7 +1036,7 @@ impl TableDelegate for ActivityTable {
                     (s, col)
                 }
             }
-            4 => {
+            "disk" => {
                 let s = format::speed_with_base(
                     disk_bps.max(0.0) as f64,
                     self.unit,
@@ -990,7 +1051,7 @@ impl TableDelegate for ActivityTable {
                 };
                 (s, col)
             }
-            5 => {
+            "today" => {
                 if today.0 + today.1 == 0 {
                     ("—".into(), cx.theme().muted_foreground)
                 } else {
@@ -1004,14 +1065,14 @@ impl TableDelegate for ActivityTable {
                     )
                 }
             }
-            6 => {
+            "screen" => {
                 if focus_secs == 0 {
                     ("—".into(), cx.theme().muted_foreground)
                 } else {
                     (format::duration_secs(focus_secs), cx.theme().foreground)
                 }
             }
-            7 => {
+            "ram" => {
                 let base = format::bytes_with_unit(ram_bytes, self.decimal_gb);
                 if hard_faults_s >= 0.5 {
                     let col = if hard_faults_s >= 20.0 {
@@ -1029,7 +1090,7 @@ impl TableDelegate for ActivityTable {
         div()
             .text_sm()
             .map(|d| {
-                if col_ix == 8 && count_opt.is_none() {
+                if col_key == "pid" && count_opt.is_none() {
                     d.font_family(cx.theme().mono_font_family.clone())
                 } else {
                     d.font_features(tabular_nums()).font_medium()

@@ -2,6 +2,22 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.4.1] — Simple & Pro UX, Diagnostic Timelines, OSD Recorder & Storage Transparency (`2026-12-17`)
+
+- Installer: `OmniMeter-Setup-2.4.1.exe` (`17,676,553 bytes`, SHA-256 `D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5`, published alongside `sbom-rust.cdx.json`)
+
+### Simple & Pro Usability Refinement
+- **Simple vs. Pro Density Mode:** Redesigned onboarding and day-to-day density around **Simple** (clean, uncluttered cards, opt-in *"Show Advanced Settings"* expander, and collapsed OSD sub-options when disabled) vs. **Pro** (full diagnostic controls, WCAG contrast reports, metric thresholds, coverage banners, and tiered DB retention).
+- **Compact Sidebar & Table Column Auto-Fit:** Responsive sidebar rail spacing cleanly keeps `Visual Guide` unclipped above `Live telemetry` on `920×620` compact windows, and `Apps & Processes -> By App` reclaims excess primary column width so all 9 columns (including `Screen time`) render unclipped at `1280px`.
+
+### Hardware, Diagnostics & Pill Studio Additions
+- **IPC `Bus.v15` / `Service.v5` & NVMe Smart Hours:** Added NVMe SMART Power-On Hours (`PoH`) and Pro unsafe-shutdown counters to shared memory (`Local\OmniMeter.Bus.v15`, `Global\OmniMeter.Service.v5.S<sid>`), **Kernel Paged / Non-Paged Pools** in `System & Health`, and chronological **30-day Battery Health** trends. Reconciled Runtime Health vs. Longevity battery thresholds and unified memory health strings with default `GB` formatting.
+- **Network & Ping Diagnostics & Speed Checks:** Added chronological **Packet Loss % & DNS Latency History** charts and explicit manual **Download Check (10 MB)** / **Upload Check (4 MB)** triggers with cancelable error reporting.
+- **Pill Studio, WCAG Contrast & Gaming OSD v2 Studio:** Equalized `Metrics & layout` card heights, added WCAG AA theme contrast auditing with **Auto-Fix Contrast**, exposed custom **Metric Thresholds** (`metric_thresholds`), wired `0.1% Low FPS` & `Stutters` into OSD live preview, and added a **1 Hz Benchmark Session Recorder** (`Peak ms` + CSV/JSON export) alongside Per-Game OSD rules.
+- **Database Breakdown, Verified Self-Update & Visual Guide:** Added live **SQLite DB Table Size Breakdown** visual bars, **Export Support Bundle (Redacted JSON)** in Preferences, interactive `"Download & Verify Installer"` SHA-256 progress, `"Import missing days"` SRUM modal shortcut, and clarified `Running · Tracking` / `Running · Awaiting Traffic` ETW service readiness badges.
+
+---
+
 ## [v2.4.0] — Security Hardening, Gaming OSD v2, Encrypted Backups & Analytics Overhaul (`2026-12-17`)
 
 - Installer: `OmniMeter-Setup-2.4.0.exe` (`17,722,408 bytes`, SHA-256 `117115D2FFE2FC4A9509AC8BF5EC11B6FCB1E5E4F4C07FDC1F0FF797306929F9`, published alongside `sbom-rust.cdx.json`)

@@ -110,8 +110,47 @@ fn is_allowed_release_url(url: &str) -> bool {
     )
 }
 
+fn is_allowed_installer_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com"
+            | "www.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "omni-meter.vercel.app"
+    )
+}
+
+fn parse_https_url(url: &str) -> Result<(String, String), String> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .ok_or_else(|| "Only HTTPS URLs are permitted".to_string())?;
+    let (host, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() || host.contains('@') || host.contains(':') {
+        return Err("Unsupported HTTPS host format".into());
+    }
+    Ok((host.to_ascii_lowercase(), path.to_string()))
+}
 fn fallback_release_url(repo: &str) -> String {
     format!("https://github.com/{repo}/releases/latest")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallerDownloadOutcome {
+    pub path: std::path::PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+    pub authenticode: omnimeter_ipc::trust::AuthenticodeStatus,
 }
 
 pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -436,6 +475,136 @@ pub fn measure_https_download_throughput(
     Ok((total, elapsed, total as f64 / elapsed))
 }
 
+/// Explicitly user-initiated HTTPS upload throughput check (Cloudflare speed CDN).
+/// Never called automatically. Returns `(bytes_uploaded, elapsed_secs, bytes_per_sec)`.
+pub fn measure_https_upload_throughput(
+    payload_bytes: usize,
+    current_version: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(u64, f64, f64), String> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Cancelled by user".into());
+    }
+    let target_bytes = payload_bytes.clamp(256 * 1024, 8 * 1024 * 1024);
+    let mut payload = vec![0u8; target_bytes];
+    for (idx, byte) in payload.iter_mut().enumerate() {
+        *byte = (idx.wrapping_mul(73) ^ (idx >> 5)) as u8;
+    }
+    let hdrs = w!("Content-Type: application/octet-stream\r\n");
+    let started = std::time::Instant::now();
+    let status = winhttp_https_request(
+        w!("POST"),
+        "speed.cloudflare.com",
+        "/__up",
+        current_version,
+        hdrs,
+        Some(&payload),
+        20_000,
+        Some(cancel),
+        |_chunk, _| Ok(()),
+    )?;
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Cancelled by user".into());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Upload endpoint returned HTTP {status}"));
+    }
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    Ok((target_bytes as u64, elapsed, target_bytes as f64 / elapsed))
+}
+
+/// Downloads an installer over allowlisted HTTPS, verifies SHA-256 & Authenticode trust,
+/// and writes it atomically to `dest_path`.
+pub fn download_and_verify_installer(
+    url: &str,
+    expected_sha256: &str,
+    dest_path: &std::path::Path,
+    current_version: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<InstallerDownloadOutcome, String> {
+    use std::io::Write;
+    if !is_allowed_installer_url(url) {
+        return Err("Installer URL is not from an allowlisted release host".into());
+    }
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Valid 64-hex SHA-256 checksum required before downloading installer".into());
+    }
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err("Cancelled by user".into());
+    }
+    let (host, path) = parse_https_url(url)?;
+    let parent = dest_path
+        .parent()
+        .ok_or_else(|| "Invalid installer destination path".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Cannot create download directory: {e}"))?;
+    let part = dest_path.with_extension("exe.part");
+    let _ = std::fs::remove_file(&part);
+    let mut file = std::fs::File::create(&part)
+        .map_err(|e| format!("Cannot create staging file {}: {e}", part.display()))?;
+
+    const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+    let mut written = 0u64;
+    let hdrs = w!("Accept: application/octet-stream\r\n");
+    let res = winhttp_https_request(
+        w!("GET"),
+        &host,
+        &path,
+        current_version,
+        hdrs,
+        None,
+        60_000,
+        cancel,
+        |chunk, expected_total| {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_INSTALLER_BYTES {
+                return Err("Installer payload exceeds 256 MiB safety cap".into());
+            }
+            file.write_all(chunk)
+                .map_err(|e| format!("Write error while staging installer: {e}"))?;
+            on_progress(written, expected_total);
+            Ok(())
+        },
+    );
+    drop(file);
+    let status = match res {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    if status != 200 || written == 0 {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("Installer download failed (HTTP {status})"));
+    }
+    let sha256 = match verify_file_sha256(&part, &expected) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    let authenticode = match omnimeter_ipc::trust::verify_executable_trust(&part, false) {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    let _ = std::fs::remove_file(dest_path);
+    std::fs::rename(&part, dest_path)
+        .map_err(|e| format!("Could not move verified installer into place: {e}"))?;
+    Ok(InstallerDownloadOutcome {
+        path: dest_path.to_path_buf(),
+        sha256,
+        bytes: written,
+        authenticode,
+    })
+}
+
 fn winhttp_https_stream(
     host: &str,
     path: &str,
@@ -444,6 +613,31 @@ fn winhttp_https_stream(
     recv_timeout_ms: i32,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u32, String> {
+    winhttp_https_request(
+        w!("GET"),
+        host,
+        path,
+        current_version,
+        hdrs,
+        None,
+        recv_timeout_ms,
+        cancel,
+        |chunk, _| on_chunk(chunk),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn winhttp_https_request(
+    method: PCWSTR,
+    host: &str,
+    path: &str,
+    current_version: &str,
+    hdrs: PCWSTR,
+    body: Option<&[u8]>,
+    recv_timeout_ms: i32,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_chunk: impl FnMut(&[u8], u64) -> Result<(), String>,
 ) -> Result<u32, String> {
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
@@ -545,7 +739,7 @@ fn winhttp_https_stream(
     let h_req = unsafe {
         fn_open_req(
             connect_guard.0,
-            w!("GET"),
+            method,
             PCWSTR(path_w.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -567,13 +761,24 @@ fn winhttp_https_stream(
         );
     }
 
-    if !unsafe { fn_send(req_guard.0, hdrs, u32::MAX, std::ptr::null(), 0, 0, 0) }.as_bool() {
+    let (opt_ptr, opt_len) = match body {
+        Some(slice) => {
+            let len = slice.len().min(u32::MAX as usize) as u32;
+            (slice.as_ptr().cast(), len)
+        }
+        None => (std::ptr::null(), 0u32),
+    };
+    if !unsafe { fn_send(req_guard.0, hdrs, u32::MAX, opt_ptr, opt_len, opt_len, 0) }.as_bool() {
         return Err("Network offline or TLS request failed".into());
+    }
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err("Cancelled by user".into());
     }
     if !unsafe { fn_recv(req_guard.0, std::ptr::null_mut()) }.as_bool() {
         return Err(format!("No response received from {host}"));
     }
 
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     let mut status_code: u32 = 0;
     let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
     let mut hdr_index: u32 = 0;
@@ -592,6 +797,21 @@ fn winhttp_https_stream(
     {
         return Err(format!("Unable to read HTTP status from {host}"));
     }
+    let mut content_len: u32 = 0;
+    let mut cl_len: u32 = std::mem::size_of::<u32>() as u32;
+    let mut cl_index: u32 = 0;
+    let ok_cl = unsafe {
+        fn_query_hdr(
+            req_guard.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            (&mut content_len as *mut u32).cast(),
+            &mut cl_len,
+            &mut cl_index,
+        )
+    }
+    .as_bool();
+    let expected_total = if ok_cl { u64::from(content_len) } else { 0 };
 
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
@@ -617,7 +837,7 @@ fn winhttp_https_stream(
         {
             break;
         }
-        on_chunk(&chunk[..read as usize])?;
+        on_chunk(&chunk[..read as usize], expected_total)?;
     }
     Ok(status_code)
 }
@@ -732,6 +952,17 @@ mod tests {
         let flag = std::sync::atomic::AtomicBool::new(true);
         let res = measure_https_download_throughput(1024 * 1024, "2.3.0", &flag);
         assert_eq!(res.unwrap_err(), "Cancelled by user");
+        let up_res = measure_https_upload_throughput(512 * 1024, "2.3.0", &flag);
+        assert_eq!(up_res.unwrap_err(), "Cancelled by user");
+        let dl_err = download_and_verify_installer(
+            "https://evil.example.com/setup.exe",
+            &"a".repeat(64),
+            std::path::Path::new("unused.exe"),
+            "2.3.0",
+            None,
+            |_, _| {},
+        );
+        assert!(dl_err.is_err());
     }
 
     #[test]

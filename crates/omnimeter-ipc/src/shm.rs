@@ -1,4 +1,4 @@
-//! Live telemetry ring buffer (`Local\OmniMeter.Bus.v14`) shared from the
+//! Live telemetry ring buffer (`Local\OmniMeter.Bus.v15`) shared from the
 //! background agent to `omnimeter-studio`.
 
 use crate::{get_wide, instance_suffix, set_wide};
@@ -26,7 +26,7 @@ pub const MAX_DISPLAYS: usize = 4;
 pub const LIVE_WINDOWS_CAP: usize = 12;
 
 const BUS_MAGIC: u32 = 0x4F4D_4231; // "OMB1"
-const BUS_VERSION: u32 = 14;
+const BUS_VERSION: u32 = 15;
 
 pub const CPU_THROTTLE_POWER_LIMIT: u32 = 1 << 0;
 pub const CPU_THROTTLE_THERMAL: u32 = 1 << 1;
@@ -178,11 +178,13 @@ pub struct TelemetrySample {
     pub dns_rtt_ms: f32,
     pub jitter_ms: f32,
     pub packet_loss_pct: f32,
-    /// Active foreground DXGI Present FPS, 1% low FPS, and frametimes (ms) when available.
+    /// Active foreground DXGI Present FPS, 1% & 0.1% low FPS, stutters, and frametimes (ms) when available.
     pub fps: f32,
     pub frametime_ms: f32,
     pub fps_1pct_low: f32,
     pub frametime_p99_ms: f32,
+    pub fps_01pct_low: f32,
+    pub fps_stutters: u32,
     /// Battery charge % (0..=100), signed power rate (Watts, negative = discharging),
     /// hardware health % (Full/Design * 100), temperature (°C), voltage (V), cycles & capacities.
     pub battery_pct: f32,
@@ -545,7 +547,9 @@ pub struct PodDiskInfo {
     pub smart_unsafe_shutdowns: u32,
     pub smart_critical_warning: u8,
     pub smart_valid: u8,
-    pub _pad_smart: [u8; 6],
+    pub smart_hours_valid: u8,
+    pub _pad_smart: u8,
+    pub smart_power_on_hours: u32,
 }
 
 impl Default for PodDiskInfo {
@@ -569,7 +573,9 @@ impl Default for PodDiskInfo {
             smart_unsafe_shutdowns: 0,
             smart_critical_warning: 0,
             smart_valid: 0,
-            _pad_smart: [0; 6],
+            smart_hours_valid: 0,
+            _pad_smart: 0,
+            smart_power_on_hours: 0,
         }
     }
 }
@@ -796,6 +802,8 @@ struct PodScreenTime {
     fg_app_key: [u16; 260],
     fg_app_name: [u16; 64],
     fg_context: [u16; 96],
+    runtime_fg_app_key: [u16; 260],
+    runtime_fg_app_name: [u16; 64],
     live_windows: [PodLiveWindowApp; LIVE_WINDOWS_CAP],
 }
 
@@ -826,6 +834,8 @@ impl Default for PodScreenTime {
             fg_app_key: [0; 260],
             fg_app_name: [0; 64],
             fg_context: [0; 96],
+            runtime_fg_app_key: [0; 260],
+            runtime_fg_app_name: [0; 64],
             live_windows: [PodLiveWindowApp::default(); LIVE_WINDOWS_CAP],
         }
     }
@@ -856,6 +866,8 @@ struct LiveBusLayout {
     ram_standby_bytes: u64,
     ram_commit_bytes: u64,
     ram_commit_limit_bytes: u64,
+    ram_kernel_paged_bytes: u64,
+    ram_kernel_nonpaged_bytes: u64,
     ram_speed_mts: u32,
     ram_pages_per_sec: f32,
     ram_page_reads_per_sec: f32,
@@ -991,6 +1003,7 @@ pub struct LiveDisk {
     pub smart_unsafe_shutdowns: u32,
     pub smart_critical_warning: u8,
     pub smart_valid: bool,
+    pub smart_power_on_hours: Option<u32>,
 }
 
 impl Default for LiveDisk {
@@ -1013,6 +1026,7 @@ impl Default for LiveDisk {
             smart_unsafe_shutdowns: 0,
             smart_critical_warning: 0,
             smart_valid: false,
+            smart_power_on_hours: None,
         }
     }
 }
@@ -1090,6 +1104,9 @@ pub struct ScreenTimeSnapshot {
     pub fg_app_key: String,
     pub fg_app_name: String,
     pub fg_context: String,
+    /// Ephemeral active foreground app for per-app Pill & OSD rules even under Privacy Pause (cleared when locked/excluded).
+    pub runtime_fg_app_key: String,
+    pub runtime_fg_app_name: String,
     pub live_windows: Vec<LiveWindowApp>,
 }
 
@@ -1134,6 +1151,8 @@ pub struct BusSnapshot {
     pub ram_standby_bytes: u64,
     pub ram_commit_bytes: u64,
     pub ram_commit_limit_bytes: u64,
+    pub ram_kernel_paged_bytes: u64,
+    pub ram_kernel_nonpaged_bytes: u64,
     pub ram_speed_mts: u32,
     pub ram_pages_per_sec: f32,
     pub ram_page_reads_per_sec: f32,
@@ -1224,6 +1243,8 @@ pub struct PublishPayload<'a> {
     pub ram_standby_bytes: u64,
     pub ram_commit_bytes: u64,
     pub ram_commit_limit_bytes: u64,
+    pub ram_kernel_paged_bytes: u64,
+    pub ram_kernel_nonpaged_bytes: u64,
     pub ram_speed_mts: u32,
     pub ram_pages_per_sec: f32,
     pub ram_page_reads_per_sec: f32,
@@ -1241,7 +1262,7 @@ pub struct PublishPayload<'a> {
 }
 
 fn mapping_name() -> HSTRING {
-    HSTRING::from(format!("Local\\OmniMeter.Bus.v14{}", instance_suffix()))
+    HSTRING::from(format!("Local\\OmniMeter.Bus.v15{}", instance_suffix()))
 }
 
 struct Mapping {
@@ -1353,6 +1374,8 @@ impl BusWriter {
             bus.ram_standby_bytes = 0;
             bus.ram_commit_bytes = 0;
             bus.ram_commit_limit_bytes = 0;
+            bus.ram_kernel_paged_bytes = 0;
+            bus.ram_kernel_nonpaged_bytes = 0;
             bus.ram_speed_mts = 0;
             bus.ram_pages_per_sec = 0.0;
             bus.ram_page_reads_per_sec = 0.0;
@@ -1412,6 +1435,8 @@ impl BusWriter {
         bus.ram_standby_bytes = p.ram_standby_bytes;
         bus.ram_commit_bytes = p.ram_commit_bytes;
         bus.ram_commit_limit_bytes = p.ram_commit_limit_bytes;
+        bus.ram_kernel_paged_bytes = p.ram_kernel_paged_bytes;
+        bus.ram_kernel_nonpaged_bytes = p.ram_kernel_nonpaged_bytes;
         bus.ram_speed_mts = p.ram_speed_mts;
         bus.ram_pages_per_sec = p.ram_pages_per_sec;
         bus.ram_page_reads_per_sec = p.ram_page_reads_per_sec;
@@ -1486,6 +1511,14 @@ impl BusWriter {
         set_wide(&mut bus.screen.fg_app_key, &p.screen.fg_app_key);
         set_wide(&mut bus.screen.fg_app_name, &p.screen.fg_app_name);
         set_wide(&mut bus.screen.fg_context, &p.screen.fg_context);
+        set_wide(
+            &mut bus.screen.runtime_fg_app_key,
+            &p.screen.runtime_fg_app_key,
+        );
+        set_wide(
+            &mut bus.screen.runtime_fg_app_name,
+            &p.screen.runtime_fg_app_name,
+        );
         let nwin = p.screen.live_windows.len().min(LIVE_WINDOWS_CAP);
         for (dst, src) in bus.screen.live_windows[..nwin]
             .iter_mut()
@@ -1564,6 +1597,8 @@ impl BusWriter {
             dst.smart_unsafe_shutdowns = src.smart_unsafe_shutdowns;
             dst.smart_critical_warning = src.smart_critical_warning;
             dst.smart_valid = u8::from(src.smart_valid);
+            dst.smart_hours_valid = u8::from(src.smart_power_on_hours.is_some());
+            dst.smart_power_on_hours = src.smart_power_on_hours.unwrap_or(0);
         }
         bus.disk_count = nd as u32;
 
@@ -1745,6 +1780,10 @@ impl BusReader {
                 candidate.ram_commit_bytes = std::ptr::read_volatile(&bus.ram_commit_bytes);
                 candidate.ram_commit_limit_bytes =
                     std::ptr::read_volatile(&bus.ram_commit_limit_bytes);
+                candidate.ram_kernel_paged_bytes =
+                    std::ptr::read_volatile(&bus.ram_kernel_paged_bytes);
+                candidate.ram_kernel_nonpaged_bytes =
+                    std::ptr::read_volatile(&bus.ram_kernel_nonpaged_bytes);
                 candidate.ram_speed_mts = std::ptr::read_volatile(&bus.ram_speed_mts);
                 candidate.ram_pages_per_sec = std::ptr::read_volatile(&bus.ram_pages_per_sec);
                 candidate.ram_page_reads_per_sec =
@@ -1815,6 +1854,8 @@ impl BusReader {
                     fg_app_key: get_wide(&sc.fg_app_key),
                     fg_app_name: get_wide(&sc.fg_app_name),
                     fg_context: get_wide(&sc.fg_context),
+                    runtime_fg_app_key: get_wide(&sc.runtime_fg_app_key),
+                    runtime_fg_app_name: get_wide(&sc.runtime_fg_app_name),
                     live_windows,
                 };
 
@@ -1893,6 +1934,8 @@ impl BusReader {
                         smart_unsafe_shutdowns: d.smart_unsafe_shutdowns,
                         smart_critical_warning: d.smart_critical_warning,
                         smart_valid: d.smart_valid != 0,
+                        smart_power_on_hours: (d.smart_hours_valid != 0)
+                            .then_some(d.smart_power_on_hours),
                     });
                 }
 
@@ -1969,6 +2012,8 @@ mod tests {
             frametime_ms: 8.4,
             fps_1pct_low: 92.5,
             frametime_p99_ms: 10.8,
+            fps_01pct_low: 74.0,
+            fps_stutters: 3,
             ..Default::default()
         };
         let specs = SystemSpecs {
@@ -1988,6 +2033,8 @@ mod tests {
             fg_app_key: r"c:\program files\brave\brave.exe".into(),
             fg_app_name: "Brave".into(),
             fg_context: "GitHub".into(),
+            runtime_fg_app_key: r"c:\program files\brave\brave.exe".into(),
+            runtime_fg_app_name: "Brave".into(),
             focus_active: true,
             focus_remaining_secs: 900,
             live_windows: vec![LiveWindowApp {
@@ -2038,6 +2085,8 @@ mod tests {
             ram_standby_bytes: 2_000_000_000,
             ram_commit_bytes: 8_000_000_000,
             ram_commit_limit_bytes: 32_000_000_000,
+            ram_kernel_paged_bytes: 620_000_000,
+            ram_kernel_nonpaged_bytes: 290_000_000,
             ram_speed_mts: 6000,
             ram_pages_per_sec: 120.0,
             ram_page_reads_per_sec: 3.5,
@@ -2089,6 +2138,11 @@ mod tests {
         assert_eq!(snap.samples[0].display_net_speeds(true), [900.0, 400.0]);
         assert_eq!(snap.samples[0].fps_1pct_low, 92.5);
         assert_eq!(snap.samples[0].frametime_p99_ms, 10.8);
+        assert_eq!(snap.samples[0].fps_01pct_low, 74.0);
+        assert_eq!(snap.samples[0].fps_stutters, 3);
+        assert_eq!(snap.ram_kernel_paged_bytes, 620_000_000);
+        assert_eq!(snap.ram_kernel_nonpaged_bytes, 290_000_000);
+        assert_eq!(snap.screen.runtime_fg_app_name, "Brave");
         assert!(snap.is_fresh());
         assert_eq!(snap.operating_mode, 1);
         assert_eq!(snap.truncated_apps, 3);

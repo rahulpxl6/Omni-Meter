@@ -11,13 +11,14 @@ use crate::{
 use chrono::{Local, TimeZone, Timelike};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, Anchor, Context, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Role, Stateful, Styled,
+    ParentElement, Role, ScrollEvent, Stateful, Styled,
 };
 use omnimeter_core::config::{OperatingMode, MB};
 use omnimeter_core::format;
@@ -129,9 +130,9 @@ impl OmniStudio {
         let eff_vw = eff_viewport_w(vw, cx);
         let compact_page = eff_vw < COMPACT_PAGE_MAX_WIDTH;
         let core_cols = if eff_vw >= 840.0 {
-            6
-        } else if eff_vw >= 460.0 {
             4
+        } else if eff_vw >= 460.0 {
+            3
         } else {
             2
         };
@@ -331,7 +332,9 @@ impl OmniStudio {
                     "Unavailable".into()
                 },
                 ram_sub1,
-                if self.snap.ram_speed_mts > 0 {
+                if self.cfg.studio_basic_mode {
+                    "System memory".into()
+                } else if self.snap.ram_speed_mts > 0 {
                     format!("{} MT/s", self.snap.ram_speed_mts)
                 } else {
                     "Memory speed unavailable".into()
@@ -392,17 +395,29 @@ impl OmniStudio {
             && !gpu_util_raw.is_finite()
             && gpu_temp_val <= 0.0
             && gpu_mhz_val == 0;
-        let gpu_sub2 = match (gpu_temp_val > 0.0, gpu_mhz_val > 0) {
-            (true, true) => format!("{} · {} MHz", format::temp_c(gpu_temp_val), gpu_mhz_val),
-            (true, false) => format!("Thermal {}", format::temp_c(gpu_temp_val)),
-            (false, true) => format!("{} MHz", gpu_mhz_val),
-            (false, false) => {
-                if gpu_asleep {
-                    "Sleeping (RTD3 / zero-power)".into()
-                } else if !gpu_util_raw.is_finite() {
-                    "Sensor unavailable".into()
-                } else {
-                    "Graphics Pipeline".into()
+        let gpu_sub2 = if self.cfg.studio_basic_mode {
+            if gpu_asleep {
+                "Power-saving standby".into()
+            } else if gpu_temp_val > 0.0 {
+                format!("Thermal {}", format::temp_c(gpu_temp_val))
+            } else if !gpu_util_raw.is_finite() {
+                "Sensor unavailable".into()
+            } else {
+                "Active display adapter".into()
+            }
+        } else {
+            match (gpu_temp_val > 0.0, gpu_mhz_val > 0) {
+                (true, true) => format!("{} · {} MHz", format::temp_c(gpu_temp_val), gpu_mhz_val),
+                (true, false) => format!("Thermal {}", format::temp_c(gpu_temp_val)),
+                (false, true) => format!("{} MHz", gpu_mhz_val),
+                (false, false) => {
+                    if gpu_asleep {
+                        "Sleeping (RTD3 / zero-power)".into()
+                    } else if !gpu_util_raw.is_finite() {
+                        "Sensor unavailable".into()
+                    } else {
+                        "Graphics Pipeline".into()
+                    }
                 }
             }
         };
@@ -616,7 +631,7 @@ impl OmniStudio {
                             .child(meta_chip(net_unit_lbl, None, cx))
                             .when_some(zoom_badge, |header, z| header.child(meta_chip(&format!("Zoom {z}"), Some(cx.theme().primary), cx)))
                             .when(self.live_paused, |header| header.child(meta_chip("Paused · Space", Some(cx.theme().yellow), cx)))
-                            .when(vw >= 440.0 && !self.live_paused && self.live_scrub_range.is_none(), |header| header.child(meta_chip(resolution, None, cx))),
+                            .when(!self.cfg.studio_basic_mode && vw >= 440.0 && !self.live_paused && self.live_scrub_range.is_none(), |header| header.child(meta_chip(resolution, None, cx))),
                     )
                     .child(
                         h_flex()
@@ -641,32 +656,34 @@ impl OmniStudio {
                                 .child(meta_chip(&format!("Peak ↓ {:.1} {net_unit_lbl}", peak_dn_disp), Some(cx.theme().chart_1), cx).min_w(px(138.0)).whitespace_nowrap())
                                 .child(meta_chip(&format!("Peak ↑ {:.1} {net_unit_lbl}", peak_up_disp), Some(cx.theme().chart_2), cx).min_w(px(138.0)).whitespace_nowrap()))
                             .when(!has_samples, |row| row.child(meta_chip("No samples in this window", None, cx)))
-                            .when_some(peak_ix, |row, ix| {
-                                row.child(
-                                    Button::new("ov-pin-peak")
-                                        .xsmall()
-                                        .outline()
-                                        .icon(IconName::Crosshair)
-                                        .label("Pin Peak")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pin_chart_index(ix);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(self.pinned_spike.is_none(), |bar| {
-                                bar.child(
-                                    Button::new("ov-inspect-history")
-                                        .xsmall()
-                                        .outline()
-                                        .icon(IconName::CalendarDays)
-                                        .label("Inspect in History")
-                                        .tooltip("Open today's hourly usage and per-app breakdown (or click any chart point first to pin its exact hour)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_pinned_spike_in_history(cx);
-                                            cx.notify();
-                                        })),
-                                )
+                            .when(!self.cfg.studio_basic_mode, |row| {
+                                row.when_some(peak_ix, |row, ix| {
+                                    row.child(
+                                        Button::new("ov-pin-peak")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Crosshair)
+                                            .label("Pin Peak")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pin_chart_index(ix);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(self.pinned_spike.is_none(), |bar| {
+                                    bar.child(
+                                        Button::new("ov-inspect-history")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::CalendarDays)
+                                            .label("Inspect in History")
+                                            .tooltip("Open today's hourly usage and per-app breakdown (or click any chart point first to pin its exact hour)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_pinned_spike_in_history(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                             }),
                     ),
             )
@@ -755,6 +772,34 @@ impl OmniStudio {
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                         handle_live_chart_key(this, ev, cx, slice_offset, chart_pts_len);
                     }))
+                    .on_scroll({
+                        let total_len = data.len();
+                        cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                            if ev.modifiers.control {
+                                let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+                                if dy.abs() > 0.5 && total_len >= 8 {
+                                    let (cur_lo, cur_hi) = this.live_scrub_range.unwrap_or((0, total_len - 1));
+                                    let cur_span = cur_hi.saturating_sub(cur_lo).max(6);
+                                    let step = (cur_span / 5).max(2);
+                                    if dy > 0.0 {
+                                        let next_lo = (cur_lo + step).min(cur_hi.saturating_sub(6));
+                                        let next_hi = cur_hi.saturating_sub(step / 2).max(next_lo + 5);
+                                        this.live_scrub_range = Some((next_lo, next_hi));
+                                    } else {
+                                        let next_lo = cur_lo.saturating_sub(step);
+                                        let next_hi = (cur_hi + step).min(total_len - 1);
+                                        if next_lo == 0 && next_hi >= total_len - 1 {
+                                            this.live_scrub_range = None;
+                                        } else {
+                                            this.live_scrub_range = Some((next_lo, next_hi));
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        })
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         let (bounds, y_gap) = (this.net_chart_hit.0.get(), this.net_chart_hit.1.get());
                         let plot_left = bounds.left().as_f32() + y_gap;
@@ -851,7 +896,17 @@ impl OmniStudio {
                             }),
                     ),
             )
-            .child(chart_readout_slot(net_readout, inspect_ix.is_some(), cx));
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(chart_readout_slot(net_readout.clone(), inspect_ix.is_some(), cx))
+                    .when(inspect_ix.is_some(), |r| {
+                        r.child(div().w(px(1.)).h(px(1.)).overflow_hidden().child(LiveRegion::new("ov-net-aria", net_readout)))
+                    }),
+            );
 
         let compute_cpu_chip = if latest.valid_mask & omnimeter_ipc::shm::VALID_CPU != 0
             && latest.cpu_pct.is_finite()
@@ -902,6 +957,34 @@ impl OmniStudio {
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                         handle_live_chart_key(this, ev, cx, slice_offset, chart_pts_len);
                     }))
+                    .on_scroll({
+                        let total_len = data.len();
+                        cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                            if ev.modifiers.control {
+                                let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+                                if dy.abs() > 0.5 && total_len >= 8 {
+                                    let (cur_lo, cur_hi) = this.live_scrub_range.unwrap_or((0, total_len - 1));
+                                    let cur_span = cur_hi.saturating_sub(cur_lo).max(6);
+                                    let step = (cur_span / 5).max(2);
+                                    if dy > 0.0 {
+                                        let next_lo = (cur_lo + step).min(cur_hi.saturating_sub(6));
+                                        let next_hi = cur_hi.saturating_sub(step / 2).max(next_lo + 5);
+                                        this.live_scrub_range = Some((next_lo, next_hi));
+                                    } else {
+                                        let next_lo = cur_lo.saturating_sub(step);
+                                        let next_hi = (cur_hi + step).min(total_len - 1);
+                                        if next_lo == 0 && next_hi >= total_len - 1 {
+                                            this.live_scrub_range = None;
+                                        } else {
+                                            this.live_scrub_range = Some((next_lo, next_hi));
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        })
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         let (bounds, y_gap) = (this.compute_chart_hit.0.get(), this.compute_chart_hit.1.get());
                         let plot_left = bounds.left().as_f32() + y_gap;
@@ -1090,7 +1173,8 @@ impl OmniStudio {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .px_2p5()
+                                .overflow_hidden()
+                                .px_2()
                                 .py_2()
                                 .gap_1p5()
                                 .rounded_lg()
@@ -1107,14 +1191,19 @@ impl OmniStudio {
                                 })
                                 .child(
                                     h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .justify_between()
                                         .items_center()
-                                        .gap_1p5()
+                                        .gap_1()
                                         .text_xs()
                                         .child(
                                             h_flex()
                                                 .gap_1()
                                                 .items_center()
+                                                .min_w_0()
+                                                .flex_shrink_0()
                                                 .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(
                                                     if active {
                                                         accent
@@ -1127,6 +1216,7 @@ impl OmniStudio {
                                                         .font_family(
                                                             cx.theme().mono_font_family.clone(),
                                                         )
+                                                        .whitespace_nowrap()
                                                         .text_color(if core_kind == 2 {
                                                             cx.theme().chart_3
                                                         } else if core_kind == 1 {
@@ -1139,6 +1229,8 @@ impl OmniStudio {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_features(tabular_nums())
                                                 .font_semibold()
                                                 .text_color(if clamped >= 65.0 {
@@ -1651,23 +1743,31 @@ impl OmniStudio {
                             };
                             r.child(meta_chip(&text, col, cx))
                         })
-                        .when(latest.soc_temp_c > 0.0 || latest.board_temp_c > 0.0, |r| {
-                            let t = if latest.soc_temp_c > 0.0 {
-                                latest.soc_temp_c
-                            } else {
-                                latest.board_temp_c
-                            };
-                            let lbl = if latest.soc_temp_c > 0.0 {
-                                "SoC"
-                            } else {
-                                "ACPI"
-                            };
-                            r.child(meta_chip(
-                                &format!("{lbl} {:.0}°C", t),
-                                Some(crate::brand::temp_accent(t, self.cfg.alerts.cpu_temp_c, cx)),
-                                cx,
-                            ))
-                        })
+                        .when(
+                            !self.cfg.studio_basic_mode
+                                && (latest.soc_temp_c > 0.0 || latest.board_temp_c > 0.0),
+                            |r| {
+                                let t = if latest.soc_temp_c > 0.0 {
+                                    latest.soc_temp_c
+                                } else {
+                                    latest.board_temp_c
+                                };
+                                let lbl = if latest.soc_temp_c > 0.0 {
+                                    "SoC"
+                                } else {
+                                    "ACPI"
+                                };
+                                r.child(meta_chip(
+                                    &format!("{lbl} {:.0}°C", t),
+                                    Some(crate::brand::temp_accent(
+                                        t,
+                                        self.cfg.alerts.cpu_temp_c,
+                                        cx,
+                                    )),
+                                    cx,
+                                ))
+                            },
+                        )
                         .when(gpu_temp_val > 0.0, |r| {
                             r.child(meta_chip(
                                 &format!("GPU {:.0}°C", gpu_temp_val),
@@ -1690,10 +1790,13 @@ impl OmniStudio {
                                 cx,
                             ))
                         })
-                        .when(has_bat && latest.battery_voltage_v > 0.1, |r| {
-                            r.child(meta_chip(&latest.battery_electrical_text(), None, cx))
-                        })
-                        .when(specs.uptime_secs > 0, |r| {
+                        .when(
+                            !self.cfg.studio_basic_mode
+                                && has_bat
+                                && latest.battery_voltage_v > 0.1,
+                            |r| r.child(meta_chip(&latest.battery_electrical_text(), None, cx)),
+                        )
+                        .when(!self.cfg.studio_basic_mode && specs.uptime_secs > 0, |r| {
                             r.child(meta_chip(&format!("Up {sys_uptime}"), None, cx))
                         }),
                 )
@@ -1702,16 +1805,19 @@ impl OmniStudio {
                         .gap_2()
                         .items_center()
                         .flex_shrink_0()
-                        .when(!summary_tag.is_empty() && vw >= 920.0, |r| {
-                            r.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .max_w(px(340.))
-                                    .child(summary_tag),
-                            )
-                        })
+                        .when(
+                            !self.cfg.studio_basic_mode && !summary_tag.is_empty() && vw >= 920.0,
+                            |r| {
+                                r.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .max_w(px(340.))
+                                        .child(summary_tag),
+                                )
+                            },
+                        )
                         .child(
                             Button::new("ov-to-hardware")
                                 .ghost()
@@ -1743,47 +1849,49 @@ impl OmniStudio {
                     .gap_2()
                     .items_center()
                     .flex_wrap()
-                    .child(
-                        Button::new("ov-customize-btn")
-                            .small()
-                            .when(self.overview_customizing, |b| b.primary())
-                            .when(!self.overview_customizing, |b| b.outline())
-                            .icon(IconName::LayoutGrid)
-                            .label(if self.overview_customizing { "Done" } else { "Customize" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.overview_customizing = !this.overview_customizing;
-                                cx.notify();
-                            })),
-                    )
-                    .child({
-                        let view = cx.entity().downgrade();
-                        let cur_mode = self.cfg.operating_mode;
-                        Button::new("ov-op-mode")
-                            .small()
-                            .outline()
-                            .icon(IconName::SlidersHorizontal)
-                            .label(format!("Mode: {}", cur_mode.label()))
-                            .tooltip(cur_mode.description())
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                                menu = menu.label("Operating & Sampling Mode");
-                                for mode in OperatingMode::ALL {
-                                    let v = view.clone();
-                                    let label = if mode == cur_mode {
-                                        format!("✓ {}", mode.label())
-                                    } else {
-                                        mode.label().to_string()
-                                    };
-                                    menu = menu.item(
-                                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                            let _ = v.update(cx, |this, cx| {
-                                                this.cfg.operating_mode = mode;
-                                                this.save_and_apply(window, cx);
-                                            });
-                                        }),
-                                    );
-                                }
-                                menu
-                            })
+                    .when(!self.cfg.studio_basic_mode, |bar| {
+                        bar.child(
+                            Button::new("ov-customize-btn")
+                                .small()
+                                .when(self.overview_customizing, |b| b.primary())
+                                .when(!self.overview_customizing, |b| b.outline())
+                                .icon(IconName::LayoutGrid)
+                                .label(if self.overview_customizing { "Done" } else { "Customize" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.overview_customizing = !this.overview_customizing;
+                                    cx.notify();
+                                })),
+                        )
+                        .child({
+                            let view = cx.entity().downgrade();
+                            let cur_mode = self.cfg.operating_mode;
+                            Button::new("ov-op-mode")
+                                .small()
+                                .outline()
+                                .icon(IconName::SlidersHorizontal)
+                                .label(format!("Mode: {}", cur_mode.label()))
+                                .tooltip(cur_mode.description())
+                                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                                    menu = menu.label("Operating & Sampling Mode");
+                                    for mode in OperatingMode::ALL {
+                                        let v = view.clone();
+                                        let label = if mode == cur_mode {
+                                            format!("✓ {}", mode.label())
+                                        } else {
+                                            mode.label().to_string()
+                                        };
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                                let _ = v.update(cx, |this, cx| {
+                                                    this.cfg.operating_mode = mode;
+                                                    this.save_and_apply(window, cx);
+                                                });
+                                            }),
+                                        );
+                                    }
+                                    menu
+                                })
+                        })
                     })
                     .child(
                         Button::new("ov-pause")

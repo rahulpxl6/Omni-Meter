@@ -161,6 +161,7 @@ impl<T: 'static> ChartSeries<T> {
 }
 
 type TooltipValueFn<T> = Rc<dyn Fn(&T, usize, f64) -> SharedString>;
+type PartialCoverageFn<T> = Rc<dyn Fn(&T) -> Option<String>>;
 type ChartLayoutOut = Rc<(std::cell::Cell<Bounds<Pixels>>, std::cell::Cell<f32>)>;
 type PointChartScales = (ScalePoint<usize>, ScaleLinear<f64>, (f64, f64, f32, f32));
 type BandChartScales = (ScaleBand<usize>, ScaleLinear<f64>, (f64, f64, f32, f32));
@@ -409,6 +410,8 @@ impl<T: 'static> Plot for TelemetryAreaChart<T> {
         }
         vec![]
     }
+
+    fn hover(&mut self, _hover: Option<&PlotHover>, _window: &mut Window, _cx: &mut App) {}
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let Some((x_scale, y_scale, extent)) = self.scales(bounds) else {
@@ -878,6 +881,7 @@ pub struct StackedTrafficChart<T: 'static> {
     band: Rc<dyn Fn(&T) -> SharedString>,
     title: Rc<dyn Fn(&T) -> SharedString>,
     has_values: Rc<dyn Fn(&T) -> bool>,
+    partial_coverage: Option<PartialCoverageFn<T>>,
     rx: Rc<dyn Fn(&T) -> f64>,
     tx: Rc<dyn Fn(&T) -> f64>,
     format_bytes: Rc<dyn Fn(f64) -> SharedString>,
@@ -914,6 +918,7 @@ impl<T: 'static> StackedTrafficChart<T> {
             band: band_rc.clone(),
             title: band_rc,
             has_values: Rc::new(|_| true),
+            partial_coverage: None,
             rx: Rc::new(rx),
             tx: Rc::new(tx),
             format_bytes: Rc::new(format_bytes),
@@ -948,6 +953,11 @@ impl<T: 'static> StackedTrafficChart<T> {
 
     pub fn band_hit_test(mut self, out: Rc<RefCell<Option<BandHitTest>>>) -> Self {
         self.hit_out = Some(out);
+        self
+    }
+
+    pub fn partial_coverage(mut self, note_fn: impl Fn(&T) -> Option<String> + 'static) -> Self {
+        self.partial_coverage = Some(Rc::new(note_fn));
         self
     }
 
@@ -1173,26 +1183,40 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         };
         window.with_content_mask(Some(gap_mask), |window| {
             for (i, d) in self.data.iter().enumerate() {
-                if !has_val_fn(d) {
+                let no_val = !has_val_fn(d);
+                let partial_note = self.partial_coverage.as_ref().and_then(|f| f(d));
+                if no_val || partial_note.is_some() {
                     if let Some(bx) = band_scale.tick(&i) {
                         let gx = bx + (band_scale.band_width() - bw) * 0.5;
-                        let gh = (height - top_pad).max(0.0);
+                        let gh = if no_val {
+                            (height - top_pad).max(0.0)
+                        } else {
+                            (height - top_pad).clamp(0.0, 14.0)
+                        };
                         window.paint_quad(gpui_kit::fill(
                             Bounds {
                                 origin: bounds.origin + point(px(gx), px(top_pad)),
                                 size: size(px(bw), px(gh)),
                             },
-                            cx.theme().muted.opacity(0.24),
+                            cx.theme().muted.opacity(if no_val { 0.24 } else { 0.16 }),
                         ));
                         let mut hatch = PathBuilder::stroke(px(1.0));
                         let mut sy = top_pad;
-                        while sy < height + bw {
+                        let end_y = top_pad + gh + bw;
+                        while sy < end_y {
                             hatch.move_to(bounds.origin + point(px(gx), px(sy)));
                             hatch.line_to(bounds.origin + point(px(gx + bw), px(sy - bw)));
                             sy += 8.0;
                         }
                         if let Ok(hp) = hatch.build() {
-                            window.paint_path(hp, cx.theme().muted_foreground.opacity(0.14));
+                            window.paint_path(
+                                hp,
+                                cx.theme().muted_foreground.opacity(if no_val {
+                                    0.14
+                                } else {
+                                    0.20
+                                }),
+                            );
                         }
                     }
                 }
@@ -1409,6 +1433,11 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         };
         let tip = if self.stacked {
             tip.plain_row("Total", (self.format_bytes)(total_v))
+        } else {
+            tip
+        };
+        let tip = if let Some(note) = self.partial_coverage.as_ref().and_then(|f| f(d)) {
+            tip.plain_row("Coverage", note)
         } else {
             tip
         };

@@ -1038,6 +1038,43 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
     let candidate = if !base.is_empty() { base } else { fb };
     crate::sys::humanize_exe_stem(candidate)
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusSessionKind {
+    #[default]
+    Pomodoro,
+    DeepWork,
+    Study,
+    CustomBreak,
+}
+
+impl FocusSessionKind {
+    pub const ALL: [Self; 4] = [
+        Self::Pomodoro,
+        Self::DeepWork,
+        Self::Study,
+        Self::CustomBreak,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pomodoro => "Pomodoro",
+            Self::DeepWork => "Deep Work",
+            Self::Study => "Study",
+            Self::CustomBreak => "Break",
+        }
+    }
+
+    pub fn default_minutes(self) -> u32 {
+        match self {
+            Self::Pomodoro => 25,
+            Self::DeepWork => 50,
+            Self::Study => 45,
+            Self::CustomBreak => 10,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WellbeingConfig {
@@ -1055,6 +1092,7 @@ pub struct WellbeingConfig {
     pub idle_threshold_secs: u32,
     pub count_media_while_idle: bool,
     pub focus_minutes: u32,
+    pub focus_session_kind: FocusSessionKind,
     pub eye_rest_interval_mins: u32,
     pub bedtime_enabled: bool,
     pub bedtime_start_hour: u8,
@@ -1094,6 +1132,7 @@ impl Default for WellbeingConfig {
             idle_threshold_secs: 120,
             count_media_while_idle: true,
             focus_minutes: 25,
+            focus_session_kind: FocusSessionKind::Pomodoro,
             eye_rest_interval_mins: 0,
             bedtime_enabled: false,
             bedtime_start_hour: 23,

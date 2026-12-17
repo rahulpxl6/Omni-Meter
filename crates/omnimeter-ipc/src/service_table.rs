@@ -1,5 +1,5 @@
 //! Per-app & kernel ETW telemetry table shared by `omnimeter-service.exe`
-//! (`Global\OmniMeter.Service.v4.S<session>`). Expands capacity to 4,096 flow entries
+//! (`Global\OmniMeter.Service.v5.S<session>`). Expands capacity to 4,096 flow entries
 //! so busy dev/container/browser workloads never truncate silently.
 
 use crate::{get_wide, set_wide};
@@ -11,14 +11,14 @@ use windows::Win32::System::Memory::{
     MEMORY_MAPPED_VIEW_ADDRESS,
 };
 
-pub const SERVICE_MAPPING: PCWSTR = w!("Global\\OmniMeter.Service.v4");
+pub const SERVICE_MAPPING: PCWSTR = w!("Global\\OmniMeter.Service.v5");
 pub const SERVICE_MAGIC: u32 = 0x4F4D_5331; // "OMS1"
-pub const SERVICE_VERSION: u32 = 4;
+pub const SERVICE_VERSION: u32 = 5;
 
 /// Per-session read-isolated shared memory mapping name.
 pub fn session_mapping_name(session_id: u32) -> HSTRING {
     HSTRING::from(format!(
-        "Global\\OmniMeter.Service.v4.S{}{}",
+        "Global\\OmniMeter.Service.v5.S{}{}",
         session_id,
         crate::instance_suffix()
     ))
@@ -27,7 +27,7 @@ pub fn session_mapping_name(session_id: u32) -> HSTRING {
 /// Writer-only mutex protecting service publication without blocking unprivileged readers.
 pub fn service_writer_lock_name() -> String {
     format!(
-        "Global\\OmniMeter.Service.v4{}.writer.lock",
+        "Global\\OmniMeter.Service.v5{}.writer.lock",
         crate::instance_suffix()
     )
 }
@@ -94,7 +94,9 @@ pub struct FlowEntry {
     pub present_count: u32,
     pub present_last_us: u32,
     pub present_p99_us: u32,
+    pub present_p999_us: u32,
     pub present_stutters: u32,
+    pub _pad_present: u32,
     pub image: [u16; 260],
 }
 
@@ -112,7 +114,9 @@ impl Default for FlowEntry {
             present_count: 0,
             present_last_us: 0,
             present_p99_us: 0,
+            present_p999_us: 0,
             present_stutters: 0,
+            _pad_present: 0,
             image: [0; 260],
         }
     }
@@ -329,6 +333,7 @@ mod tests {
                 present_count: 60,
                 present_last_us: 16_000,
                 present_p99_us: 24_500,
+                present_p999_us: 31_200,
                 present_stutters: 2,
                 ..Default::default()
             };
@@ -346,6 +351,7 @@ mod tests {
         assert_eq!(snap.flows[0].pid, 888);
         assert_eq!(snap.flows[0].disk_read, 4096);
         assert_eq!(snap.flows[0].present_p99_us, 24_500);
+        assert_eq!(snap.flows[0].present_p999_us, 31_200);
         assert_eq!(snap.flows[0].present_stutters, 2);
         assert_eq!(
             get_wide(&snap.flows[0].image),

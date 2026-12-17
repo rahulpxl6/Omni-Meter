@@ -197,15 +197,36 @@ fn verify_integrity(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// A merge imports whole missing local days. Existing days win as a unit, including
-/// days whose detailed rows have expired but whose rollup remains.
-/// Automatically writes a verified pre-restore safety snapshot before mutating an on-disk target DB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreOptions {
+    pub replace_existing: bool,
+    pub merge_missing_hours: bool,
+}
+
+/// A merge imports whole missing local days by default, or missing granular hour buckets when
+/// `merge_missing_hours` is enabled. Automatically writes a pre-restore snapshot first.
 pub fn restore_from_path(
     dst: &mut Connection,
     src_path: &Path,
     replace_existing: bool,
 ) -> rusqlite::Result<RestoreSummary> {
-    restore_archive(dst, src_path, replace_existing, false)
+    restore_archive(
+        dst,
+        src_path,
+        RestoreOptions {
+            replace_existing,
+            merge_missing_hours: false,
+        },
+        false,
+    )
+}
+
+pub fn restore_from_path_with_options(
+    dst: &mut Connection,
+    src_path: &Path,
+    opts: RestoreOptions,
+) -> rusqlite::Result<RestoreSummary> {
+    restore_archive(dst, src_path, opts, false)
 }
 
 /// Restores either a plain SQLite backup or an encrypted `.ombak` (passphrase or Windows DPAPI).
@@ -215,9 +236,26 @@ pub fn restore_encrypted_from_path(
     passphrase: Option<&str>,
     replace_existing: bool,
 ) -> rusqlite::Result<RestoreSummary> {
+    restore_encrypted_from_path_with_options(
+        dst,
+        src_path,
+        passphrase,
+        RestoreOptions {
+            replace_existing,
+            merge_missing_hours: false,
+        },
+    )
+}
+
+pub fn restore_encrypted_from_path_with_options(
+    dst: &mut Connection,
+    src_path: &Path,
+    passphrase: Option<&str>,
+    opts: RestoreOptions,
+) -> rusqlite::Result<RestoreSummary> {
     let raw = std::fs::read(src_path).map_err(io_error)?;
     if !omnimeter_core::security::is_encrypted_backup_header(&raw) {
-        return restore_from_path(dst, src_path, replace_existing);
+        return restore_from_path_with_options(dst, src_path, opts);
     }
     let plain = if omnimeter_core::security::is_passphrase_backup_header(&raw) {
         let pass = passphrase.unwrap_or("");
@@ -234,7 +272,7 @@ pub fn restore_encrypted_from_path(
     tmp.write_all(&plain).map_err(io_error)?;
     tmp.as_file().sync_all().map_err(io_error)?;
     let path = tmp.into_temp_path();
-    restore_from_path(dst, &path, replace_existing)
+    restore_from_path_with_options(dst, &path, opts)
 }
 
 fn create_pre_restore_snapshot(dst: &Connection) -> rusqlite::Result<Option<PathBuf>> {
@@ -270,7 +308,7 @@ fn create_pre_restore_snapshot(dst: &Connection) -> rusqlite::Result<Option<Path
 fn restore_archive(
     dst: &mut Connection,
     src_path: &Path,
-    replace_existing: bool,
+    opts: RestoreOptions,
     allow_legacy: bool,
 ) -> rusqlite::Result<RestoreSummary> {
     if let Some(path) = dst.path().filter(|p| !p.is_empty()) {
@@ -292,7 +330,7 @@ fn restore_archive(
     };
     let _ = create_pre_restore_snapshot(dst)?;
     let tx = dst.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if replace_existing {
+    if opts.replace_existing {
         tx.execute_batch(
             "DELETE FROM minute; DELETE FROM minute_samples; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day;
              DELETE FROM alert_events; DELETE FROM focus_completion; DELETE FROM focus_hour; DELETE FROM focus_day; DELETE FROM app_focus_hour;
@@ -319,6 +357,29 @@ fn restore_archive(
          UNION SELECT date(sleep_ts,'unixepoch','localtime') FROM battery_sleep_sessions
          UNION SELECT day FROM srum_app_day"
     )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let merge_partial_days = opts.merge_missing_hours && !opts.replace_existing;
+    let days_with_granular: std::collections::HashSet<String> = if merge_partial_days {
+        tx.prepare(
+            "SELECT COALESCE(q.day,date(m.ts,'unixepoch','localtime')) FROM minute m LEFT JOIN minute_samples q USING(ts)
+             UNION SELECT date(ts,'unixepoch','localtime') FROM app_hour
+             UNION SELECT day FROM focus_hour",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let occupied_hours: std::collections::HashSet<i64> = if merge_partial_days {
+        tx.prepare(
+            "SELECT DISTINCT (ts / 3600) * 3600 FROM minute
+             UNION SELECT DISTINCT (ts / 3600) * 3600 FROM app_hour
+             UNION SELECT DISTINCT (ts / 3600) * 3600 FROM focus_hour",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut id_map = std::collections::HashMap::new();
     let mut apps_imported = 0;
     let has_apps: bool = src.query_row(
@@ -341,6 +402,8 @@ fn restore_archive(
         }
     }
     let mut imported_days = std::collections::HashSet::new();
+    let mut partial_day_hours: std::collections::HashMap<String, std::collections::HashSet<i64>> =
+        std::collections::HashMap::new();
     let extended = table_has_column(&src, "minute_samples", "replies");
     for (table, basic, extra) in [
         (
@@ -483,7 +546,7 @@ fn restore_archive(
         let mut read = src.prepare(&format!("SELECT {date},{projection} FROM {table}"))?;
         let count = read.column_count() - 1;
         let placeholders = vec!["?"; count].join(",");
-        let verb = if table == "focus_completion" || !replace_existing {
+        let verb = if table == "focus_completion" || !opts.replace_existing {
             "INSERT OR IGNORE"
         } else {
             "INSERT"
@@ -491,15 +554,46 @@ fn restore_archive(
         let mut write = tx.prepare(&format!(
             "{verb} INTO {table}({columns}) VALUES({placeholders})"
         ))?;
+        let is_day_rollup_table = matches!(
+            table,
+            "day"
+                | "network_day"
+                | "battery_day"
+                | "app_day"
+                | "focus_day"
+                | "app_focus_day"
+                | "context_focus_day"
+        );
         let mut rows = read.query([])?;
         while let Some(row) = rows.next()? {
             let day: String = row.get(0)?;
-            if occupied.contains(&day) {
-                continue;
-            }
+            let is_partial_merge = if occupied.contains(&day) {
+                if merge_partial_days
+                    && !is_day_rollup_table
+                    && days_with_granular.contains(&day)
+                {
+                    true
+                } else {
+                    continue;
+                }
+            } else {
+                false
+            };
             let mut values = (1..=count)
                 .map(|i| row.get::<_, rusqlite::types::Value>(i))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut row_hour_ts = None;
+            if is_partial_merge {
+                if let Some(rusqlite::types::Value::Integer(ts)) = values.first() {
+                    let hour_ts = ts.div_euclid(3600) * 3600;
+                    if occupied_hours.contains(&hour_ts) {
+                        continue;
+                    }
+                    row_hour_ts = Some(hour_ts);
+                } else {
+                    continue;
+                }
+            }
             if app_table {
                 let id = row.get::<_, i64>(2)?;
                 values[1] = (*id_map
@@ -507,8 +601,91 @@ fn restore_archive(
                     .ok_or_else(|| io_error("Backup contains an unknown app identity"))?)
                 .into();
             }
-            write.execute(rusqlite::params_from_iter(values))?;
-            imported_days.insert(day);
+            let written = write.execute(rusqlite::params_from_iter(values))?;
+            if written > 0 {
+                if let Some(hour_ts) = row_hour_ts {
+                    partial_day_hours
+                        .entry(day.clone())
+                        .or_default()
+                        .insert(hour_ts);
+                }
+                imported_days.insert(day);
+            }
+        }
+    }
+    if merge_partial_days && !partial_day_hours.is_empty() {
+        for (day, hours) in &partial_day_hours {
+            for &h_ts in hours {
+                let h_end = h_ts + 3600;
+                tx.execute(
+                    "INSERT INTO day(day,rx,tx,wan_rx,wan_tx,peak_rx,peak_tx,cpu_peak,gpu_peak,max_temp_c)
+                     SELECT ?1, COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(wan_rx),0), COALESCE(SUM(wan_tx),0),
+                            COALESCE(MAX(peak_rx),0.0), COALESCE(MAX(peak_tx),0.0), COALESCE(MAX(cpu_peak),0.0),
+                            COALESCE(MAX(gpu_peak),0.0), COALESCE(MAX(max_temp_c),0.0)
+                     FROM minute WHERE ts >= ?2 AND ts < ?3 HAVING COUNT(*) > 0
+                     ON CONFLICT(day) DO UPDATE SET
+                       rx = day.rx + excluded.rx,
+                       tx = day.tx + excluded.tx,
+                       wan_rx = day.wan_rx + excluded.wan_rx,
+                       wan_tx = day.wan_tx + excluded.wan_tx,
+                       peak_rx = max(day.peak_rx, excluded.peak_rx),
+                       peak_tx = max(day.peak_tx, excluded.peak_tx),
+                       cpu_peak = max(day.cpu_peak, excluded.cpu_peak),
+                       gpu_peak = max(day.gpu_peak, excluded.gpu_peak),
+                       max_temp_c = max(day.max_temp_c, excluded.max_temp_c)",
+                    params![day, h_ts, h_end],
+                )?;
+                tx.execute(
+                    "INSERT INTO app_day(day,app,rx,tx,wan_rx,wan_tx,disk_read,disk_write)
+                     SELECT ?1, app, rx, tx, wan_rx, wan_tx, disk_read, disk_write
+                     FROM app_hour WHERE ts = ?2
+                     ON CONFLICT(day, app) DO UPDATE SET
+                       rx = app_day.rx + excluded.rx,
+                       tx = app_day.tx + excluded.tx,
+                       wan_rx = app_day.wan_rx + excluded.wan_rx,
+                       wan_tx = app_day.wan_tx + excluded.wan_tx,
+                       disk_read = app_day.disk_read + excluded.disk_read,
+                       disk_write = app_day.disk_write + excluded.disk_write",
+                    params![day, h_ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO focus_day(day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
+                     SELECT ?1, active_secs, visible_secs, bg_work_secs, 0, battery_secs, 0, remote_secs, switches, active_secs
+                     FROM focus_hour WHERE ts = ?2
+                     ON CONFLICT(day) DO UPDATE SET
+                       active_secs = focus_day.active_secs + excluded.active_secs,
+                       visible_secs = focus_day.visible_secs + excluded.visible_secs,
+                       bg_work_secs = focus_day.bg_work_secs + excluded.bg_work_secs,
+                       battery_secs = focus_day.battery_secs + excluded.battery_secs,
+                       remote_secs = focus_day.remote_secs + excluded.remote_secs,
+                       switches = focus_day.switches + excluded.switches",
+                    params![day, h_ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
+                     SELECT ?1, app, active_secs, visible_secs, bg_work_secs, minimized_secs, 0, 0, remote_secs, 0, active_secs
+                     FROM app_focus_hour WHERE ts = ?2
+                     ON CONFLICT(day, app) DO UPDATE SET
+                       active_secs = app_focus_day.active_secs + excluded.active_secs,
+                       visible_secs = app_focus_day.visible_secs + excluded.visible_secs,
+                       bg_work_secs = app_focus_day.bg_work_secs + excluded.bg_work_secs,
+                       minimized_secs = app_focus_day.minimized_secs + excluded.minimized_secs,
+                       remote_secs = app_focus_day.remote_secs + excluded.remote_secs",
+                    params![day, h_ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO context_focus_day(day,app,context,active_secs,visible_secs,bg_audio_secs,foreground_secs,switches)
+                     SELECT ?1, app, context, active_secs, visible_secs, bg_audio_secs, foreground_secs, switches
+                     FROM context_focus_hour WHERE ts = ?2
+                     ON CONFLICT(day, app, context) DO UPDATE SET
+                       active_secs = context_focus_day.active_secs + excluded.active_secs,
+                       visible_secs = context_focus_day.visible_secs + excluded.visible_secs,
+                       bg_audio_secs = context_focus_day.bg_audio_secs + excluded.bg_audio_secs,
+                       foreground_secs = context_focus_day.foreground_secs + excluded.foreground_secs,
+                       switches = context_focus_day.switches + excluded.switches",
+                    params![day, h_ts],
+                )?;
+            }
         }
     }
     if !v2 {
@@ -535,5 +712,14 @@ pub(crate) fn import_legacy_from_path(
     if !src_path.exists() {
         return Ok(false);
     }
-    restore_archive(dst, src_path, false, true).map(|_| true)
+    restore_archive(
+        dst,
+        src_path,
+        RestoreOptions {
+            replace_existing: false,
+            merge_missing_hours: false,
+        },
+        true,
+    )
+    .map(|_| true)
 }

@@ -902,7 +902,17 @@ impl OmniStudio {
                                 IconName::Server,
                                 "Elevated Telemetry Service (ETW Internet & Working-Set Trim)",
                                 if self.svc_running {
-                                    "Running"
+                                    let active_n = self
+                                        .snap
+                                        .apps
+                                        .iter()
+                                        .filter(|a| a.down_bps + a.up_bps > 1.0)
+                                        .count();
+                                    if active_n > 0 {
+                                        "Running · Tracking"
+                                    } else {
+                                        "Running · Awaiting Traffic"
+                                    }
                                 } else if self.svc_installed {
                                     "Installed (Stopped)"
                                 } else {

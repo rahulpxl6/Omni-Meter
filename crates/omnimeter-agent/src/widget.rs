@@ -233,6 +233,24 @@ impl Widget {
         taskbar: Option<HWND>,
         chip: Option<MetricChip>,
     ) -> Option<Self> {
+        Self::create_with_title(
+            floating,
+            click_through,
+            topmost,
+            taskbar,
+            chip,
+            windows::core::w!("OmniMeter Pill"),
+        )
+    }
+
+    pub fn create_with_title(
+        floating: bool,
+        click_through: bool,
+        topmost: bool,
+        taskbar: Option<HWND>,
+        chip: Option<MetricChip>,
+        title: windows::core::PCWSTR,
+    ) -> Option<Self> {
         unsafe {
             let hinst = GetModuleHandleW(None).ok()?;
             let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -246,7 +264,7 @@ impl Widget {
             let hwnd = CreateWindowExW(
                 ex,
                 CLASS,
-                w!("OmniMeter Pill"),
+                title,
                 style,
                 0,
                 0,

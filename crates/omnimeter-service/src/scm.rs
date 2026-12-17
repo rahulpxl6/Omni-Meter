@@ -273,27 +273,20 @@ impl Handle {
     }
 }
 
-fn has_valid_pe_headers(path: &std::path::Path) -> bool {
-    use std::io::{Read, Seek};
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
+unsafe fn rollback_service_binary(
+    replaced_from_backup: bool,
+    backup: &std::path::Path,
+    target: &std::path::Path,
+) {
+    if replaced_from_backup && backup.exists() {
+        let bak_w = HSTRING::from(backup.as_os_str());
+        let dst_w = HSTRING::from(target.as_os_str());
+        let _ = MoveFileExW(
+            &bak_w,
+            &dst_w,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        );
     }
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut dos = [0u8; 64];
-    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
-        return false;
-    }
-    let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
-    if !(64..4096).contains(&pe_off) || f.seek(std::io::SeekFrom::Start(pe_off)).is_err() {
-        return false;
-    }
-    let mut sig = [0u8; 4];
-    f.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0"
 }
 
 fn try_install() -> Result<(), u32> {
@@ -319,13 +312,17 @@ fn try_install() -> Result<(), u32> {
         let backup = dir.join("omnimeter-service.exe.bak");
         let staged = dir.join("omnimeter-service.exe.new");
         let source = std::env::current_exe().map_err(|_| 2u32)?;
-        if !has_valid_pe_headers(&source) {
+        if omnimeter_ipc::trust::verify_executable_trust(&source, false).is_err() {
             return Err(193);
         }
         let mut replaced_from_backup = false;
         if source.canonicalize().ok() != target.canonicalize().ok() {
             std::fs::copy(&source, &staged).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
             harden_path_acl(&staged)?;
+            if omnimeter_ipc::trust::verify_executable_trust(&staged, false).is_err() {
+                let _ = std::fs::remove_file(&staged);
+                return Err(193);
+            }
             if target.exists() {
                 let _ = std::fs::copy(&target, &backup);
                 replaced_from_backup = backup.exists();
@@ -356,44 +353,52 @@ fn try_install() -> Result<(), u32> {
                 return Err(last_err);
             }
             harden_path_acl(&target)?;
+            if omnimeter_ipc::trust::verify_executable_trust(&target, false).is_err() {
+                rollback_service_binary(replaced_from_backup, &backup, &target);
+                return Err(193);
+            }
         }
         let command = HSTRING::from(format!("\"{}\"", target.display()));
-        let svc = match existing {
-            Some(svc) => {
-                ChangeServiceConfigW(
-                    svc.0,
-                    ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR(SERVICE_NO_CHANGE),
-                    &command,
-                    PCWSTR::null(),
-                    None,
-                    PCWSTR::null(),
-                    w!("NT AUTHORITY\\LocalService"),
-                    PCWSTR::null(),
-                    DISPLAY,
-                )
-                .map_err(|e| err_code(&e))?;
-                svc
+        let svc_res: Result<Handle, u32> = match existing {
+            Some(svc) => ChangeServiceConfigW(
+                svc.0,
+                ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                SERVICE_AUTO_START,
+                SERVICE_ERROR(SERVICE_NO_CHANGE),
+                &command,
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                w!("NT AUTHORITY\\LocalService"),
+                PCWSTR::null(),
+                DISPLAY,
+            )
+            .map(|()| svc)
+            .map_err(|e| err_code(&e)),
+            None => CreateServiceW(
+                scm.0,
+                SERVICE_NAME,
+                DISPLAY,
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                &command,
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                w!("NT AUTHORITY\\LocalService"),
+                PCWSTR::null(),
+            )
+            .map(Handle)
+            .map_err(|e| err_code(&e)),
+        };
+        let svc = match svc_res {
+            Ok(s) => s,
+            Err(code) => {
+                rollback_service_binary(replaced_from_backup, &backup, &target);
+                return Err(code);
             }
-            None => Handle(
-                CreateServiceW(
-                    scm.0,
-                    SERVICE_NAME,
-                    DISPLAY,
-                    SERVICE_ALL_ACCESS,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    &command,
-                    PCWSTR::null(),
-                    None,
-                    PCWSTR::null(),
-                    w!("NT AUTHORITY\\LocalService"),
-                    PCWSTR::null(),
-                )
-                .map_err(|e| err_code(&e))?,
-            ),
         };
 
         let mut desc: Vec<u16> = DESCRIPTION
@@ -403,12 +408,14 @@ fn try_install() -> Result<(), u32> {
         let info = SERVICE_DESCRIPTIONW {
             lpDescription: PWSTR(desc.as_mut_ptr()),
         };
-        ChangeServiceConfig2W(
+        if let Err(e) = ChangeServiceConfig2W(
             svc.0,
             SERVICE_CONFIG_DESCRIPTION,
             Some(&info as *const _ as *const _),
-        )
-        .map_err(|e| err_code(&e))?;
+        ) {
+            rollback_service_binary(replaced_from_backup, &backup, &target);
+            return Err(err_code(&e));
+        }
 
         let mut privs: Vec<u16> = "SeCreateGlobalPrivilege\0SeChangeNotifyPrivilege\0\0"
             .encode_utf16()
@@ -416,12 +423,14 @@ fn try_install() -> Result<(), u32> {
         let pinfo = SERVICE_REQUIRED_PRIVILEGES_INFOW {
             pmszRequiredPrivileges: PWSTR(privs.as_mut_ptr()),
         };
-        ChangeServiceConfig2W(
+        if let Err(e) = ChangeServiceConfig2W(
             svc.0,
             SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
             Some(&pinfo as *const _ as *const _),
-        )
-        .map_err(|e| err_code(&e))?;
+        ) {
+            rollback_service_binary(replaced_from_backup, &backup, &target);
+            return Err(err_code(&e));
+        }
 
         let mut actions = [
             SC_ACTION {
@@ -444,24 +453,18 @@ fn try_install() -> Result<(), u32> {
             cActions: actions.len() as u32,
             lpsaActions: actions.as_mut_ptr(),
         };
-        ChangeServiceConfig2W(
+        if let Err(e) = ChangeServiceConfig2W(
             svc.0,
             SERVICE_CONFIG_FAILURE_ACTIONS,
             Some(&fail_cfg as *const _ as *const _),
-        )
-        .map_err(|e| err_code(&e))?;
+        ) {
+            rollback_service_binary(replaced_from_backup, &backup, &target);
+            return Err(err_code(&e));
+        }
 
         if let Err(e) = StartServiceW(svc.0, None) {
             let code = err_code(&e);
-            if replaced_from_backup && backup.exists() {
-                let bak_w = HSTRING::from(backup.as_os_str());
-                let dst_w = HSTRING::from(target.as_os_str());
-                let _ = MoveFileExW(
-                    &bak_w,
-                    &dst_w,
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                );
-            }
+            rollback_service_binary(replaced_from_backup, &backup, &target);
             return Err(code);
         }
         let _ = std::fs::remove_file(&backup);

@@ -53,6 +53,14 @@ struct NvmlMemory {
     used: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvmlFanSpeedInfoV1 {
+    version: c_uint,
+    fan: c_uint,
+    speed: c_uint,
+}
+
 type NvmlDevice = *mut c_void;
 type NvmlInitFn = unsafe extern "C" fn() -> c_int;
 type NvmlCountFn = unsafe extern "C" fn(*mut c_uint) -> c_int;
@@ -63,6 +71,7 @@ type NvmlGetUtilFn = unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> c
 type NvmlGetPowerFn = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int;
 type NvmlGetClockFn = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int;
 type NvmlGetMemFn = unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> c_int;
+type NvmlGetFanRpmFn = unsafe extern "C" fn(NvmlDevice, *mut NvmlFanSpeedInfoV1) -> c_int;
 
 struct LibGuard(Option<HMODULE>);
 impl Drop for LibGuard {
@@ -85,6 +94,7 @@ struct NvmlApi {
     power: Option<NvmlGetPowerFn>,
     clock: Option<NvmlGetClockFn>,
     mem: Option<NvmlGetMemFn>,
+    fan_rpm: Option<NvmlGetFanRpmFn>,
 }
 
 impl NvmlApi {
@@ -119,6 +129,8 @@ impl NvmlApi {
             clock: GetProcAddress(lib, windows::core::s!("nvmlDeviceGetClockInfo"))
                 .map(|p| std::mem::transmute(p)),
             mem: GetProcAddress(lib, windows::core::s!("nvmlDeviceGetMemoryInfo"))
+                .map(|p| std::mem::transmute(p)),
+            fan_rpm: GetProcAddress(lib, windows::core::s!("nvmlDeviceGetFanSpeedRPM"))
                 .map(|p| std::mem::transmute(p)),
             _lib: LibGuard(guard.0.take()),
         };
@@ -166,6 +178,17 @@ impl NvmlApi {
                 && mem.total != 0
                 && mem.total != u64::MAX
                 && mem.used <= mem.total;
+            let mut fan_rpm = 0u32;
+            if let Some(f) = self.fan_rpm {
+                let mut info = NvmlFanSpeedInfoV1 {
+                    version: (std::mem::size_of::<NvmlFanSpeedInfoV1>() as u32) | (1u32 << 24),
+                    fan: 0,
+                    speed: 0,
+                };
+                if unsafe { f(dev, &mut info) } == 0 && (1..=15_000).contains(&info.speed) {
+                    fan_rpm = info.speed;
+                }
+            }
             out.push(LiveGpu {
                 name,
                 util_3d_pct: if util_ok && util.gpu <= 100 {
@@ -179,7 +202,7 @@ impl NvmlApi {
                     0.0
                 },
                 power_w,
-                fan_rpm: 0,
+                fan_rpm,
                 core_mhz,
                 mem_mhz,
                 vram_used_bytes: if memory_ok { mem.used } else { u64::MAX },

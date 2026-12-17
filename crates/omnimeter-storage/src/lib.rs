@@ -17,22 +17,23 @@ mod writer;
 
 pub use backup::{
     backup_encrypted_to_path, backup_to_path, is_encrypted_backup_file, is_passphrase_backup_file,
-    restore_encrypted_from_path, restore_from_path, run_scheduled_backup,
-    run_scheduled_backup_with_opts, RestoreSource, RestoreSummary,
+    restore_encrypted_from_path, restore_encrypted_from_path_with_options, restore_from_path,
+    restore_from_path_with_options, run_scheduled_backup, run_scheduled_backup_with_opts,
+    RestoreOptions, RestoreSource, RestoreSummary,
 };
 pub use export::{
     csv_cell, export_apps_csv, export_apps_csv_with_cancel, export_days_csv, export_focus_apps_csv,
     export_focus_contexts_csv, export_focus_range_csv, export_range_csv,
     export_range_csv_with_cancel, export_summary_json, export_summary_json_with_cancel,
-    export_weekly_digest_csv, export_weekly_digest_json, run_scheduled_export,
-    run_scheduled_export_with_cancel,
+    export_weekly_digest_csv, export_weekly_digest_csv_with_cancel, export_weekly_digest_json,
+    export_weekly_digest_json_with_cancel, run_scheduled_export, run_scheduled_export_with_cancel,
 };
 pub use models::{
     AlertEventRow, AppDelta, AppFocusRow, AppFocusTrendDay, AppHistoryRow, AppMinute,
     BatteryDayRow, BatterySample, BatterySleepSessionRow, ContextFocusRow, DbStats,
     DigestPeriodStats, FocusAppDelta, FocusContextDelta, FocusDayTotals, FocusMinute,
     FocusPeriodRow, FocusWeeklyDigest, MinuteRecord, NetworkDayRow, OutageEventRow, PeriodRow,
-    RangeAppDelta, RangeComparison, RangeSummary, WriteMsg,
+    RangeAppDelta, RangeComparison, RangeSummary, TableBreakdownRow, WriteMsg,
 };
 pub use queries::{
     app_history_series, apps_between, apps_for_hour, battery_history_days, battery_sleep_sessions,
@@ -1361,5 +1362,117 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after_app_hr, 0);
+    }
+
+    #[test]
+    fn partial_day_hour_merge_combines_disjoint_hours_without_inflating_existing_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let morning_p = dir.path().join("morning.db");
+        let afternoon_p = dir.path().join("afternoon.db");
+        let mut morning = open_writer(&morning_p).unwrap();
+        let mut afternoon = open_writer(&afternoon_p).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let h10 = Local
+            .from_local_datetime(&day.and_hms_opt(10, 15, 0).unwrap())
+            .unwrap()
+            .timestamp();
+        let h14 = Local
+            .from_local_datetime(&day.and_hms_opt(14, 15, 0).unwrap())
+            .unwrap()
+            .timestamp();
+
+        write_minute(
+            &mut morning,
+            &MinuteRecord {
+                ts: h10,
+                day: "2026-12-10".into(),
+                rx: 400,
+                tx: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_apps(
+            &mut morning,
+            &AppMinute {
+                hour: (h10 / 3600) * 3600,
+                day: "2026-12-10".into(),
+                rows: vec![AppDelta {
+                    key: "code.exe".into(),
+                    name: "VS Code".into(),
+                    file: "code.exe".into(),
+                    rx: 400,
+                    tx: 100,
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+
+        write_minute(
+            &mut afternoon,
+            &MinuteRecord {
+                ts: h14,
+                day: "2026-12-10".into(),
+                rx: 900,
+                tx: 200,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Default whole-day merge still skips occupied day; explicit hour merge combines disjoint hours.
+        assert_eq!(
+            restore_from_path(&mut afternoon, &morning_p, false)
+                .unwrap()
+                .days_imported,
+            0
+        );
+        let merged = restore_from_path_with_options(
+            &mut afternoon,
+            &morning_p,
+            RestoreOptions {
+                replace_existing: false,
+                merge_missing_hours: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(merged.days_imported, 1);
+        assert_eq!(day_totals(&afternoon, "2026-12-10"), (1300, 300));
+        let stats = db_stats(&afternoon, &afternoon_p);
+        assert!(!stats.table_breakdown.is_empty());
+    }
+
+    #[test]
+    fn csv_and_json_export_omit_zero_placeholders_for_unmeasured_temp_and_gpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("nulls.db");
+        let csv_p = dir.path().join("nulls.csv");
+        let json_p = dir.path().join("nulls.json");
+        let mut c = open_writer(&db_p).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let ts = Local
+            .from_local_datetime(&day.and_hms_opt(9, 0, 0).unwrap())
+            .unwrap()
+            .timestamp();
+        write_minute(
+            &mut c,
+            &MinuteRecord {
+                ts,
+                day: "2026-12-11".into(),
+                rx: 512,
+                cpu_peak: 0.0,
+                gpu_peak: 0.0,
+                max_temp_c: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        export_range_csv(&c, &csv_p, "2026-12-11", "2026-12-11").unwrap();
+        let csv = std::fs::read_to_string(&csv_p).unwrap();
+        assert!(csv.trim_end().ends_with(",,,"));
+        export_summary_json(&c, &json_p, "2026-12-11", "2026-12-11").unwrap();
+        let json = std::fs::read_to_string(&json_p).unwrap();
+        assert!(json.contains("\"max_temp_c\": null"));
+        assert!(json.contains("\"gpu_peak\": null"));
     }
 }

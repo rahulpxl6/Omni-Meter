@@ -78,6 +78,14 @@ pub struct PeriodRow {
     pub measured_temp: bool,
     #[serde(default)]
     pub measured_gpu: bool,
+    #[serde(default)]
+    pub ping_avg_ms: f32,
+    #[serde(default)]
+    pub loss_pct: f32,
+    #[serde(default)]
+    pub dns_avg_ms: f32,
+    #[serde(default)]
+    pub measured_ping: bool,
 }
 
 impl PeriodRow {
@@ -307,9 +315,19 @@ pub struct BatterySleepSessionRow {
     pub avg_drain_w: f32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableBreakdownRow {
+    pub table: &'static str,
+    pub label: &'static str,
+    pub rows: u64,
+    pub est_bytes: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DbStats {
     pub size_bytes: u64,
+    pub wal_bytes: u64,
+    pub freelist_bytes: u64,
     pub minute_rows: u64,
     pub day_rows: u64,
     pub app_rows: u64,
@@ -317,6 +335,7 @@ pub struct DbStats {
     pub battery_rows: u64,
     pub network_rows: u64,
     pub outage_rows: u64,
+    pub table_breakdown: Vec<TableBreakdownRow>,
 }
 
 pub enum WriteMsg {

@@ -9,11 +9,12 @@ use crate::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::table::{DataTable, TableDelegate};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, ClipboardItem, Context, IntoElement, ParentElement, Styled};
+use gpui_kit::{div, px, Anchor, ClipboardItem, Context, IntoElement, ParentElement, Styled};
 use omnimeter_core::format;
 use omnimeter_sensors::processes::{self, ServiceAction, ServiceState};
 
@@ -276,6 +277,75 @@ impl OmniStudio {
                 cx,
             ))
             .child(kpi_band)
+            .when(
+                !capture_live
+                    && matches!(
+                        self.activity_mode,
+                        ActivityTabMode::ByApp
+                            | ActivityTabMode::AllProcesses
+                            | ActivityTabMode::NetworkActive
+                    ),
+                |col| {
+                    let needs_install = !self.svc_installed;
+                    let needs_start = self.svc_installed && !self.svc_running;
+                    col.child(
+                        hairline_panel(cx)
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .bg(cx.theme().yellow.opacity(0.08))
+                            .border_color(cx.theme().yellow.opacity(0.32))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Icon::new(IconName::Shield).small().text_color(cx.theme().yellow))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(if needs_install {
+                                                        "Per-app Down/s & Up/s speeds are paused because the optional Telemetry Service is not installed."
+                                                    } else if needs_start {
+                                                        "Per-app Down/s & Up/s speeds are paused because the Telemetry Service is stopped."
+                                                    } else {
+                                                        "Telemetry Service is starting up — per-app speeds will appear shortly."
+                                                    }),
+                                            ),
+                                    )
+                                    .when(needs_install || needs_start, |row| {
+                                        let action = if needs_install { "install" } else { "start" };
+                                        row.child(
+                                            Button::new("act-etw-banner-btn")
+                                                .small()
+                                                .primary()
+                                                .disabled(self.service_busy)
+                                                .icon(IconName::Shield)
+                                                .label(if self.service_busy {
+                                                    "Enabling…"
+                                                } else if needs_install {
+                                                    "Enable per-app internet speeds"
+                                                } else {
+                                                    "Start Telemetry Service"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_service_action(action, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                },
+            )
             // Mode Segmented Switch + Search Filter
             .child(
                 h_flex()
@@ -360,6 +430,75 @@ impl OmniStudio {
                                         })),
                                 )
                             })
+                            .when(
+                                !matches!(
+                                    self.activity_mode,
+                                    ActivityTabMode::Services | ActivityTabMode::Startup
+                                ),
+                                |r| {
+                                    let view = cx.entity().downgrade();
+                                    let mask = self.activity_col_mask;
+                                    let grouped = self.activity_mode == ActivityTabMode::ByApp;
+                                    r.child(
+                                        Button::new("act-cols-btn")
+                                            .small()
+                                            .outline()
+                                            .icon(IconName::SlidersHorizontal)
+                                            .label("Columns ▾")
+                                            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                                                menu = menu.label("Visible Columns");
+                                                let defs: &[(u16, &str, bool)] = &[
+                                                    (crate::ACT_COL_CPU, "CPU %", true),
+                                                    (crate::ACT_COL_DOWN, "Download /s", true),
+                                                    (crate::ACT_COL_UP, "Upload /s", true),
+                                                    (crate::ACT_COL_DISK, "Process I/O", true),
+                                                    (crate::ACT_COL_TODAY, "App Today ↓ / ↑", grouped),
+                                                    (crate::ACT_COL_SCREEN, "Screen Time", grouped),
+                                                    (crate::ACT_COL_RAM, "Memory", true),
+                                                    (
+                                                        crate::ACT_COL_PID,
+                                                        if grouped { "Instances" } else { "PID" },
+                                                        true,
+                                                    ),
+                                                ];
+                                                for &(bit, lbl, applicable) in defs {
+                                                    if !applicable {
+                                                        continue;
+                                                    }
+                                                    let checked = (mask & bit) != 0;
+                                                    let v = view.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(format!(
+                                                            "{} {lbl}",
+                                                            if checked { "✓" } else { "  " }
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = v.update(cx, |this, cx| {
+                                                                let next = if (this.activity_col_mask & bit) != 0 {
+                                                                    this.activity_col_mask & !bit
+                                                                } else {
+                                                                    this.activity_col_mask | bit
+                                                                };
+                                                                this.activity_col_mask = if next == 0 {
+                                                                    crate::ACT_COL_ALL
+                                                                } else {
+                                                                    next
+                                                                };
+                                                                let m = this.activity_col_mask;
+                                                                this.activity_table.update(cx, |t, cx| {
+                                                                    t.delegate_mut().set_col_mask(m);
+                                                                    t.refresh(cx);
+                                                                });
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                menu
+                                            }),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("act-refresh")
                                     .outline()

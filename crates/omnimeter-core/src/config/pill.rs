@@ -308,6 +308,62 @@ impl MetricChip {
     }
 }
 
+/// Semantic pill/chip threshold configuration (warning and hot/critical levels).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricThresholds {
+    pub cpu_warn_pct: f32,
+    pub cpu_hot_pct: f32,
+    pub ram_warn_pct: f32,
+    pub ram_hot_pct: f32,
+    pub gpu_warn_pct: f32,
+    pub gpu_hot_pct: f32,
+    pub battery_low_pct: f32,
+}
+
+impl Default for MetricThresholds {
+    fn default() -> Self {
+        Self {
+            cpu_warn_pct: 72.0,
+            cpu_hot_pct: 88.0,
+            ram_warn_pct: 82.0,
+            ram_hot_pct: 92.0,
+            gpu_warn_pct: 85.0,
+            gpu_hot_pct: 94.0,
+            battery_low_pct: 20.0,
+        }
+    }
+}
+
+/// Per-game Gaming OSD layout and metric visibility override.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsdGameProfile {
+    pub corner: OsdCorner,
+    pub opacity: u8,
+    pub show_fps: bool,
+    pub show_01pct_low: bool,
+    pub show_stutters: bool,
+    pub show_frametime_graph: bool,
+    pub show_bottleneck: bool,
+    pub chips: Vec<MetricChip>,
+}
+
+impl Default for OsdGameProfile {
+    fn default() -> Self {
+        Self {
+            corner: OsdCorner::TopLeft,
+            opacity: 88,
+            show_fps: true,
+            show_01pct_low: true,
+            show_stutters: true,
+            show_frametime_graph: true,
+            show_bottleneck: true,
+            chips: vec![MetricChip::Cpu, MetricChip::Gpu, MetricChip::Ram],
+        }
+    }
+}
+
 /// Deterministic frame/compute bottleneck detector for Gaming OSD v2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BottleneckKind {

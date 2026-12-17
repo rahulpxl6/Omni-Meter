@@ -1,5 +1,5 @@
 use crate::brand::{rssi_accent, tabular_nums};
-use crate::charts::smooth_sparkline;
+use crate::charts::{smooth_sparkline, ChartSeries, TelemetryAreaChart};
 use crate::pages::{eff_viewport_w, info_popover, section_heading, truncate_middle};
 use crate::{
     hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, OmniStudio, SocketFilter,
@@ -509,6 +509,149 @@ impl OmniStudio {
                             .into_any_element()
                     }),
             )
+            // Historical Packet Loss % & DNS Latency (Minute TSDB)
+            .when(self.db_minute_cache.len() >= 2, |page| {
+                #[derive(Clone)]
+                struct LossDnsPt {
+                    label: String,
+                    loss_pct: f64,
+                    dns_ms: f64,
+                }
+                let use_24h = self.cfg.use_24h_clock();
+                let mut mins = self.db_minute_cache.clone();
+                mins.sort_by_key(|m| m.ts);
+                let mut any_loss = false;
+                let mut any_dns = false;
+                let mut max_val = 10.0_f64;
+                let pts: Vec<LossDnsPt> = mins
+                    .into_iter()
+                    .filter(|m| m.ping_sample_count > 0 || m.loss_pct > 0.0 || m.dns_avg_ms > 0.0)
+                    .filter_map(|m| {
+                        let dt = chrono::DateTime::from_timestamp(m.ts, 0)?
+                            .with_timezone(&chrono::Local);
+                        let loss = if m.loss_pct.is_finite() {
+                            f64::from(m.loss_pct).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        let dns = if m.dns_avg_ms.is_finite() && m.dns_avg_ms > 0.0 {
+                            f64::from(m.dns_avg_ms)
+                        } else {
+                            0.0
+                        };
+                        if loss > 0.0 {
+                            any_loss = true;
+                        }
+                        if dns > 0.0 {
+                            any_dns = true;
+                        }
+                        max_val = max_val.max(loss).max(dns);
+                        Some(LossDnsPt {
+                            label: format::clock_hm(dt, use_24h),
+                            loss_pct: loss,
+                            dns_ms: dns,
+                        })
+                    })
+                    .collect();
+                if pts.len() < 2 {
+                    return page;
+                }
+                let y_hi = (max_val * 1.2).max(20.0);
+                let avg_loss =
+                    pts.iter().map(|p| p.loss_pct).sum::<f64>() / pts.len() as f64;
+                let dns_samples: Vec<f64> =
+                    pts.iter().map(|p| p.dns_ms).filter(|v| *v > 0.0).collect();
+                let dns_summary = if dns_samples.is_empty() {
+                    "DNS unmeasured".to_string()
+                } else {
+                    let avg_dns =
+                        dns_samples.iter().sum::<f64>() / dns_samples.len() as f64;
+                    format!("DNS Avg {avg_dns:.1} ms")
+                };
+                let red = cx.theme().red;
+                let blue = cx.theme().chart_2;
+                let pt_count = pts.len();
+                page.child(
+                    hairline_panel(cx)
+                        .w_full()
+                        .p_4()
+                        .gap_2p5()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(section_heading(
+                                            Some(IconName::Activity),
+                                            "Packet Loss % & DNS Latency History",
+                                            cx,
+                                        ))
+                                        .child(meta_chip(
+                                            &format!("Avg Loss {avg_loss:.1}%"),
+                                            Some(if avg_loss > 2.0 {
+                                                red
+                                            } else {
+                                                cx.theme().green
+                                            }),
+                                            cx,
+                                        ))
+                                        .child(meta_chip(&dns_summary, None, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if any_dns {
+                                            format!("{pt_count}m window · Loss (%) & DNS (ms)")
+                                        } else {
+                                            format!(
+                                                "{pt_count}m window · Run DNS Lookup below to record resolver timing"
+                                            )
+                                        }),
+                                ),
+                        )
+                        .when(!any_loss && !any_dns, |p| {
+                            p.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("0.0% packet loss recorded across this minute window."),
+                            )
+                        })
+                        .child(
+                            div().w_full().h(px(120.)).child(
+                                TelemetryAreaChart::new(
+                                    "diag-loss-dns-chart",
+                                    pts,
+                                    |p: &LossDnsPt| p.label.clone().into(),
+                                )
+                                .series(
+                                    ChartSeries::new("Loss %", red, 2.0, |p: &LossDnsPt| p.loss_pct)
+                                        .fill_alpha(0.24, 0.02),
+                                )
+                                .series(
+                                    ChartSeries::new("DNS ms", blue, 1.8, |p: &LossDnsPt| p.dns_ms)
+                                        .fill_alpha(0.14, 0.01),
+                                )
+                                .y_domain(0.0, y_hi)
+                                .y_tick_count(4)
+                                .x_tick_count(if pt_count >= 10 { 5 } else { pt_count })
+                                .y_tick_format(|v| format!("{v:.0}"))
+                                .tooltip_value(
+                                    |p: &LossDnsPt, _, _| -> gpui_kit::SharedString {
+                                        format!("Loss {:.1}% · DNS {:.1} ms", p.loss_pct, p.dns_ms)
+                                            .into()
+                                    },
+                                ),
+                            ),
+                        ),
+                )
+            })
             // Network Diagnostic Tools (Traceroute + Timed DNS Resolution)
             .child(
                 hairline_panel(cx)
@@ -559,7 +702,7 @@ impl OmniStudio {
                                         Button::new("diag-stop-speed")
                                             .small()
                                             .danger()
-                                            .label("Stop Speed Check")
+                                            .label("Stop Download")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_speedtest(cx);
                                             }))
@@ -567,17 +710,40 @@ impl OmniStudio {
                                         Button::new("diag-run-speed")
                                             .small()
                                             .outline()
+                                            .disabled(self.upload_speedtest_busy)
                                             .tooltip("Explicit opt-in check: downloads up to 10 MB over HTTPS from Cloudflare Speed CDN to measure actual throughput. Never runs automatically.")
-                                            .label("Speed Check (Opt-in · 10 MB)")
+                                            .label("Download Check (10 MB)")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.run_speedtest_opt_in_async(cx);
+                                            }))
+                                    })
+                                    .child(if self.upload_speedtest_busy {
+                                        Button::new("diag-stop-upload-speed")
+                                            .small()
+                                            .danger()
+                                            .label("Stop Upload")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_speedtest(cx);
+                                            }))
+                                    } else {
+                                        Button::new("diag-run-upload-speed")
+                                            .small()
+                                            .outline()
+                                            .disabled(self.speedtest_busy)
+                                            .tooltip("Explicit opt-in check: uploads 4 MB over HTTPS to Cloudflare Speed CDN to measure actual upload throughput. Never runs automatically.")
+                                            .label("Upload Check (4 MB)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_upload_speedtest_opt_in_async(cx);
                                             }))
                                     }),
                             ),
                     )
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Throughput checks are 100% manual & opt-in (uses ~10 MB over TLS); background monitoring never runs speed tests."))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Throughput checks are 100% manual & opt-in (Download ~10 MB / Upload ~4 MB over TLS); background monitoring never runs speed tests."))
                     .when_some(self.speedtest_error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(cx.theme().red).child(format!("Speed check: {err}")))
+                        col.child(div().text_xs().text_color(cx.theme().red).child(format!("Download check: {err}")))
+                    })
+                    .when_some(self.upload_speedtest_error.clone(), |col, err| {
+                        col.child(div().text_xs().text_color(cx.theme().red).child(format!("Upload check: {err}")))
                     })
                     .when_some(self.speedtest_result, |col, (bytes, secs, bps)| {
                         let mbps = (bps * 8.0) / 1_000_000.0;
@@ -595,7 +761,7 @@ impl OmniStudio {
                                             .gap_2()
                                             .items_center()
                                             .flex_wrap()
-                                            .child(meta_chip(&format!("{mbps:.1} Mbps ({disp})"), Some(cx.theme().green), cx))
+                                            .child(meta_chip(&format!("Down {mbps:.1} Mbps ({disp})"), Some(cx.theme().green), cx))
                                             .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format!("{xfer} transferred in {secs:.2}s"))),
                                     )
                                     .child(
@@ -607,6 +773,40 @@ impl OmniStudio {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.speedtest_result = None;
                                                 this.speedtest_error = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                        )
+                    })
+                    .when_some(self.upload_speedtest_result, |col, (bytes, secs, bps)| {
+                        let mbps = (bps * 8.0) / 1_000_000.0;
+                        let disp = format::speed_with_base(bps, self.cfg.unit, self.cfg.decimals, self.cfg.limits.decimal_gb);
+                        let xfer = format::bytes_with_unit(bytes, self.cfg.limits.decimal_gb);
+                        col.child(
+                            inset_well(cx).child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(meta_chip(&format!("Up {mbps:.1} Mbps ({disp})"), Some(cx.theme().chart_2), cx))
+                                            .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format!("{xfer} uploaded in {secs:.2}s"))),
+                                    )
+                                    .child(
+                                        Button::new("diag-clear-upload-speed")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::X)
+                                            .accessibility_label("Clear upload speed check result")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.upload_speedtest_result = None;
+                                                this.upload_speedtest_error = None;
                                                 cx.notify();
                                             })),
                                     ),
