@@ -144,6 +144,7 @@ impl OmniStudio {
                                         this.st_selected_app = None;
                                         this.scroll.reset();
                                         this.st_pinned_hour = None;
+                                        this.st_hour_loading = false;
                                         this.st_hour_apps.clear();
                                         this.st_hour_contexts.clear();
                                         this.st_apps_scroll.reset();
@@ -200,6 +201,7 @@ impl OmniStudio {
                                         this.st_selected_app = None;
                                         this.scroll.reset();
                                         this.st_pinned_hour = None;
+                                        this.st_hour_loading = false;
                                         this.st_hour_apps.clear();
                                         this.st_hour_contexts.clear();
                                         this.st_apps_scroll.reset();
@@ -225,6 +227,7 @@ impl OmniStudio {
                                 this.st_selected_app = None;
                                 this.scroll.reset();
                                 this.st_pinned_hour = None;
+                                this.st_hour_loading = false;
                                 this.st_hour_apps.clear();
                                 this.st_hour_contexts.clear();
                                 this.st_apps_scroll.reset();
@@ -266,6 +269,7 @@ impl OmniStudio {
                                 this.st_selected_app = None;
                                 this.scroll.reset();
                                 this.st_pinned_hour = None;
+                                this.st_hour_loading = false;
                                 this.st_hour_apps.clear();
                                 this.st_hour_contexts.clear();
                                 this.st_apps_scroll.reset();
@@ -1556,7 +1560,9 @@ impl OmniStudio {
                                 .pb_4()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(if showing_hour {
+                                .child(if showing_hour && self.st_hour_loading {
+                                    "Loading selected hour breakdown…"
+                                } else if showing_hour {
                                     "No matching app activity recorded during this hour."
                                 } else {
                                     "No application activity matches this filter yet."
@@ -2284,6 +2290,7 @@ impl OmniStudio {
                                         row.child(meta_chip(&format!("Hour {}", format::clock_hour_point(hr, use_24h)), Some(cx.theme().primary), cx))
                                             .child(Button::new("st-clear-pin").xsmall().ghost().label("Clear").on_click(cx.listener(|this, _, _, cx| {
                                                 this.st_pinned_hour = None;
+                                                this.st_hour_loading = false;
                                                 this.st_hour_apps.clear();
                                                 this.st_hour_contexts.clear();
                                                 cx.notify();
@@ -2338,14 +2345,40 @@ impl OmniStudio {
                         )
                     })
                     .child(if bars.is_empty() || active_buckets == 0 {
-                        div()
+                        let show_empty_actions = self.st_scale == HistScale::Day && self.st_apps.is_empty();
+                        v_flex()
                             .flex_1()
-                            .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No active screen time recorded for this period yet. Use apps or switch windows to begin logging.")
+                            .gap_2()
+                            .px_4()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("No active screen time recorded for this period yet. Use apps or switch windows to begin logging."),
+                            )
+                            .when(show_empty_actions, |col| {
+                                col.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .justify_center()
+                                        .child(
+                                            Button::new("st-empty-to-hist")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Database)
+                                                .label("Import Windows History (SRUM)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.push_nav_return("Screen Time", cx);
+                                                    this.navigate_to_page(StudioPage::History, cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
                             .into_any_element()
                     } else {
                         *self.st_bar_keys.borrow_mut() = live_rows.iter().map(|r| r.key.clone()).collect();
@@ -2427,6 +2460,7 @@ impl OmniStudio {
                                                 Some(ix) => this.st_focus_bar = Some(ix),
                                                 None => {
                                                     if this.st_pinned_hour.take().is_some() {
+                                                        this.st_hour_loading = false;
                                                         this.st_hour_apps.clear();
                                                         this.st_hour_contexts.clear();
                                                     } else {
@@ -2866,6 +2900,7 @@ impl OmniStudio {
                             .label("Clear selection")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.st_pinned_hour = None;
+                                this.st_hour_loading = false;
                                 this.st_hour_apps.clear();
                                 this.st_hour_contexts.clear();
                                 this.st_apps_scroll.reset();

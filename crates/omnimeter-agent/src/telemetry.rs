@@ -714,6 +714,7 @@ impl Agent {
             format!("OmniMeter · ↓ {tip_down} ↑ {tip_up} · {cpu_lbl} {cpu_val}{focus_suffix}")
         };
         self.tray.update_tooltip(&tip);
+        self.sync_tray_icon();
         if self.cfg.limits.notify {
             for (u, lvl) in self.notified.due_for_network(&self.network_key, &usage) {
                 let (title, msg) = limits::message_with_unit(&u, lvl, self.cfg.limits.decimal_gb);

@@ -790,11 +790,9 @@ impl OmniStudio {
                     .custom_context_categories
                     .insert(raw.clone(), custom_lbl.clone());
             } else {
-                self.cfg.wellbeing.category_overrides.remove(&raw);
                 self.cfg
                     .wellbeing
-                    .custom_app_categories
-                    .insert(raw.clone(), custom_lbl.clone());
+                    .set_app_custom_category(&raw, &custom_lbl);
             }
             custom_lbl
         } else {
@@ -806,11 +804,7 @@ impl OmniStudio {
                     .context_overrides
                     .insert(raw.clone(), cat);
             } else {
-                self.cfg.wellbeing.custom_app_categories.remove(&raw);
-                self.cfg
-                    .wellbeing
-                    .category_overrides
-                    .insert(raw.clone(), cat);
+                self.cfg.wellbeing.set_app_category_override(&raw, cat);
             }
             cat.label().to_string()
         };
@@ -1223,6 +1217,7 @@ impl OmniStudio {
         self.hist_anchor = date;
         self.hist_scale = HistScale::Day;
         self.hist_pinned_hour = None;
+        self.hist_hour_loading = false;
         self.hist_hour_apps.clear();
         self.hist_selected_app = None;
         self.hist_app_series.clear();
@@ -1238,6 +1233,7 @@ impl OmniStudio {
         self.st_anchor = date;
         self.st_scale = HistScale::Day;
         self.st_pinned_hour = None;
+        self.st_hour_loading = false;
         self.st_hour_apps.clear();
         self.st_hour_contexts.clear();
         self.st_selected_app = None;
@@ -1263,9 +1259,11 @@ impl OmniStudio {
                 if let Ok(hr) = tail.parse::<u32>() {
                     if self.hist_pinned_hour == Some(hr) {
                         self.hist_pinned_hour = None;
+                        self.hist_hour_loading = false;
                         self.hist_hour_apps.clear();
                     } else {
                         self.hist_pinned_hour = Some(hr);
+                        self.hist_hour_apps.clear();
                         self.load_hour_apps_async(self.hist_anchor, hr, cx);
                     }
                     self.hist_apps_scroll.reset();
@@ -1282,6 +1280,7 @@ impl OmniStudio {
                     self.hist_anchor = d;
                     self.hist_scale = HistScale::Month;
                     self.hist_pinned_hour = None;
+                    self.hist_hour_loading = false;
                     self.hist_hour_apps.clear();
                     self.hist_apps_scroll.reset();
                     self.reload_history_async(cx);
@@ -1294,6 +1293,7 @@ impl OmniStudio {
                         self.hist_anchor = d;
                         self.hist_scale = HistScale::Year;
                         self.hist_pinned_hour = None;
+                        self.hist_hour_loading = false;
                         self.hist_hour_apps.clear();
                         self.hist_apps_scroll.reset();
                         self.reload_history_async(cx);
@@ -1310,6 +1310,7 @@ impl OmniStudio {
         hour: u32,
         cx: &mut Context<Self>,
     ) {
+        self.hist_hour_loading = true;
         let exclude_lan = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
             let apps = cx
@@ -1321,6 +1322,7 @@ impl OmniStudio {
                     && this.hist_pinned_hour == Some(hour)
                 {
                     this.hist_hour_apps = apps;
+                    this.hist_hour_loading = false;
                     cx.notify();
                 }
             });

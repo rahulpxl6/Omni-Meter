@@ -192,19 +192,23 @@ impl OmniStudio {
             cx,
         );
 
-        let kpi_band = hairline_panel(cx)
-            .w_full()
-            .overflow_hidden()
-            .child(if eff_vw >= 950.0 {
-                h_flex()
+        let show_svc_kpi =
+            !self.cfg.studio_basic_mode || self.activity_mode == ActivityTabMode::Services;
+        let kpi_band = hairline_panel(cx).w_full().overflow_hidden().child(
+            if eff_vw >= 950.0 || (eff_vw >= 720.0 && !show_svc_kpi) {
+                let row = h_flex()
                     .w_full()
                     .items_stretch()
                     .child(proc_cell.border_r_1().border_color(hairline))
-                    .child(ram_cell.border_r_1().border_color(hairline))
-                    .child(net_cell.border_r_1().border_color(hairline))
-                    .child(svc_cell)
-                    .into_any_element()
-            } else if eff_vw >= 660.0 {
+                    .child(ram_cell.border_r_1().border_color(hairline));
+                if show_svc_kpi {
+                    row.child(net_cell.border_r_1().border_color(hairline))
+                        .child(svc_cell)
+                } else {
+                    row.child(net_cell)
+                }
+                .into_any_element()
+            } else if eff_vw >= 660.0 && show_svc_kpi {
                 v_flex()
                     .w_full()
                     .child(
@@ -227,10 +231,15 @@ impl OmniStudio {
                     .w_full()
                     .child(proc_cell.border_b_1().border_color(hairline))
                     .child(ram_cell.border_b_1().border_color(hairline))
-                    .child(net_cell.border_b_1().border_color(hairline))
-                    .child(svc_cell)
+                    .child(if show_svc_kpi {
+                        net_cell.border_b_1().border_color(hairline)
+                    } else {
+                        net_cell
+                    })
+                    .when(show_svc_kpi, |c| c.child(svc_cell))
                     .into_any_element()
-            });
+            },
+        );
 
         v_flex()
             .w_full()

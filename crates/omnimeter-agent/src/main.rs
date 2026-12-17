@@ -367,8 +367,24 @@ impl Agent {
         agent.register_shortcuts();
         agent.load_totals();
         agent.tray.set_visible(agent.cfg.show_tray_icon);
+        agent.sync_tray_icon();
         sys::set_menu_theme(sys::apps_are_dark());
         agent
+    }
+
+    pub(crate) fn sync_tray_icon(&mut self) {
+        let tip_rates = self
+            .last_sample
+            .display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
+        self.tray.update_live_icon(crate::tray::TrayIconInput {
+            mode: self.cfg.tray_icon_mode,
+            dark_taskbar: self.dark,
+            cpu_pct: self.last_sample.cpu_pct,
+            down_bps: f64::from(tip_rates[0]),
+            up_bps: f64::from(tip_rates[1]),
+            warn_cpu_pct: self.cfg.metric_thresholds.cpu_warn_pct,
+            hot_cpu_pct: self.cfg.metric_thresholds.cpu_hot_pct,
+        });
     }
 
     pub(crate) fn persist_settings(&mut self, original: &Config) {
@@ -552,6 +568,13 @@ impl Agent {
         );
         if previous.show_tray_icon != self.cfg.show_tray_icon {
             self.tray.set_visible(self.cfg.show_tray_icon);
+        }
+        if previous.tray_icon_mode != self.cfg.tray_icon_mode
+            || previous.show_tray_icon != self.cfg.show_tray_icon
+            || previous.theme != self.cfg.theme
+            || previous.metric_thresholds != self.cfg.metric_thresholds
+        {
+            self.sync_tray_icon();
         }
         if previous.start_with_windows != self.cfg.start_with_windows {
             sys::set_autostart(self.cfg.start_with_windows);

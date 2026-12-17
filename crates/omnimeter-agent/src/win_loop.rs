@@ -565,6 +565,27 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             Some(cfg.privacy_pause),
         );
 
+        if let Some(sub_tray) = add_sub(menu, "Tray icon meter") {
+            add_to(
+                sub_tray,
+                45,
+                "Static Brand",
+                Some(cfg.tray_icon_mode == config::TrayIconMode::Static),
+            );
+            add_to(
+                sub_tray,
+                46,
+                "CPU Load Meter",
+                Some(cfg.tray_icon_mode == config::TrayIconMode::CpuLoad),
+            );
+            add_to(
+                sub_tray,
+                47,
+                "Network Bars",
+                Some(cfg.tray_icon_mode == config::TrayIconMode::NetBandwidth),
+            );
+        }
+
         let pill_menu = add_sub(menu, "Pill quick settings").unwrap_or(menu);
         if let Some(sub_chips) = add_sub(pill_menu, "Visible metrics") {
             let chip_items = [
@@ -728,6 +749,18 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             }
             44 => {
                 let _ = PostMessageW(hwnd, WM_APP_TOGGLE_PRIVACY_PAUSE, WPARAM(0), LPARAM(0));
+            }
+            45 => {
+                cfg.tray_icon_mode = config::TrayIconMode::Static;
+                dirty_cfg = true;
+            }
+            46 => {
+                cfg.tray_icon_mode = config::TrayIconMode::CpuLoad;
+                dirty_cfg = true;
+            }
+            47 => {
+                cfg.tray_icon_mode = config::TrayIconMode::NetBandwidth;
+                dirty_cfg = true;
             }
             8 => {
                 if focus_active {

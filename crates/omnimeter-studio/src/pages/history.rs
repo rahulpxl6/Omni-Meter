@@ -81,6 +81,7 @@ struct HistoryAppEntry {
     row: tsdb::AppHistoryRow,
     display_name: String,
     category: AppCategory,
+    custom_category: Option<String>,
     today_focus_secs: u64,
 }
 
@@ -152,11 +153,15 @@ fn merge_history_apps(
         } else {
             let idx = merged.len();
             let category = wellbeing.category_for(&a.key, &display_name);
+            let custom_category = wellbeing
+                .custom_category_for_app(&a.key)
+                .map(str::to_string);
             by_identity.insert(identity, idx);
             merged.push(HistoryAppEntry {
                 row: a.clone(),
                 display_name,
                 category,
+                custom_category,
                 today_focus_secs: focus_secs,
             });
         }
@@ -421,6 +426,7 @@ impl OmniStudio {
                                         this.hist_zoom_slice = 0;
                                         this.scroll.reset();
                                         this.hist_pinned_hour = None;
+                                        this.hist_hour_loading = false;
                                         this.hist_hour_apps.clear();
                                         this.hist_apps_scroll.reset();
                                         this.step_history(-1, cx);
@@ -449,6 +455,7 @@ impl OmniStudio {
                                         this.hist_zoom_slice = 0;
                                         this.scroll.reset();
                                         this.hist_pinned_hour = None;
+                                        this.hist_hour_loading = false;
                                         this.hist_hour_apps.clear();
                                         this.hist_apps_scroll.reset();
                                         this.step_history(1, cx);
@@ -487,6 +494,7 @@ impl OmniStudio {
                         this.hist_selected_app = None;
                         this.scroll.reset();
                         this.hist_pinned_hour = None;
+                        this.hist_hour_loading = false;
                         this.hist_hour_apps.clear();
                         this.hist_apps_scroll.reset();
                         this.reload_history_async(cx);
@@ -1261,7 +1269,9 @@ impl OmniStudio {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_2()
-                                    .child(meta_chip("Period Baseline", None, cx))
+                                    .when(!self.cfg.studio_basic_mode, |r| {
+                                        r.child(meta_chip("Period Baseline", None, cx))
+                                    })
                                     .child(div().text_xs().font_features(tabular_nums()).text_color(cx.theme().foreground).child(format!(
                                         "Yesterday: {}",
                                         format::bytes_with_unit(yest_tot, dec)
@@ -1344,6 +1354,7 @@ impl OmniStudio {
                                         row.child(meta_chip(&format!("Hour {}", format::clock_hour_point(hr, use_24h)), Some(cx.theme().primary), cx))
                                             .child(Button::new("hist-clear-pin").xsmall().ghost().label("Clear").on_click(cx.listener(|this, _, _, cx| {
                                                 this.hist_pinned_hour = None;
+                                                this.hist_hour_loading = false;
                                                 this.hist_hour_apps.clear();
                                                 cx.notify();
                                             })))
@@ -1418,18 +1429,65 @@ impl OmniStudio {
                             ),
                     )
                     .child(if bars.is_empty() || (active_buckets == 0 && !matches!(self.hist_scale, HistScale::Month | HistScale::Year)) {
-                        div()
+                        let show_day1_srum_cta = self.hist_scale == HistScale::Day
+                            && self.hist_metric == HistoryMetric::Network
+                            && total_rx + total_tx == 0
+                            && self.srum_rows.is_empty();
+                        v_flex()
                             .flex_1()
-                            .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(match self.hist_metric {
-                                HistoryMetric::Network => "No traffic recorded for this period yet.",
-                                HistoryMetric::ComputePeak => "No CPU/GPU peak samples recorded for this period yet.",
-                                HistoryMetric::MaxTemp => "No thermal peak samples recorded for this period yet.",
-                                HistoryMetric::PeakSpeed => "No throughput peaks recorded for this period yet.",
+                            .gap_2()
+                            .px_4()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(match self.hist_metric {
+                                        HistoryMetric::Network => "No traffic recorded for this period yet.",
+                                        HistoryMetric::ComputePeak => "No CPU/GPU peak samples recorded for this period yet.",
+                                        HistoryMetric::MaxTemp => "No thermal peak samples recorded for this period yet.",
+                                        HistoryMetric::PeakSpeed => "No throughput peaks recorded for this period yet.",
+                                    }),
+                            )
+                            .when(show_day1_srum_cta, |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("New install? Backfill pre-install Windows network and screen totals via OS SRUM."),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .justify_center()
+                                        .child(
+                                            Button::new("hist-empty-srum-cap")
+                                                .xsmall()
+                                                .primary()
+                                                .disabled(self.srum_busy)
+                                                .icon(IconName::Database)
+                                                .label(if self.srum_busy { "Importing..." } else { "Import Windows History" })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.capture_srum_elevated_async(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("hist-empty-srum-csv")
+                                                .xsmall()
+                                                .outline()
+                                                .disabled(self.srum_busy)
+                                                .icon(IconName::FolderOpen)
+                                                .label("Import CSV…")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(p) = pick_open_csv_path() {
+                                                        this.import_srum_from_csv_async(p, cx);
+                                                    }
+                                                })),
+                                        ),
+                                )
                             })
                             .into_any_element()
                     } else {
@@ -1495,6 +1553,7 @@ impl OmniStudio {
                                                 Some(ix) => this.hist_focus_bar = Some(ix),
                                                 None => {
                                                     if this.hist_pinned_hour.take().is_some() {
+                                                        this.hist_hour_loading = false;
                                                         this.hist_hour_apps.clear();
                                                     } else {
                                                         this.hist_focus_bar = None;
@@ -1717,7 +1776,7 @@ impl OmniStudio {
                                 None,
                                 cx,
                             ))
-                            .when(disk_only_count > 0 && sort != 3, |row| {
+                            .when(disk_only_count > 0 && sort != 3 && (!self.cfg.studio_basic_mode || filtered_entries.is_empty()), |row| {
                                 row.child(
                                     Button::new("hist-disk-only-hint")
                                         .xsmall()
@@ -1758,17 +1817,29 @@ impl OmniStudio {
                 )
             })
             .when(tab_ix == 0 && filtered_entries.is_empty(), |t| {
+                let is_loading_hour = showing_hour && self.hist_hour_loading;
                 let is_filtered_empty = self.hist_category_filter.is_some() && !merged_entries.is_empty();
-                let msg = if is_filtered_empty {
-                    "No applications recorded in this category for this period."
+                let show_disk_fallback = !is_loading_hour && !is_filtered_empty && sort != 3 && disk_only_count > 0;
+                let msg = if is_loading_hour {
+                    "Loading selected hour breakdown…".to_string()
+                } else if is_filtered_empty {
+                    "No applications recorded in this category for this period.".to_string()
+                } else if show_disk_fallback {
+                    format!(
+                        "No per-app network traffic was attributed for this filter, while {disk_only_count} apps recorded Process I/O."
+                    )
                 } else if showing_hour {
-                    "No application traffic was recorded during this specific hour."
+                    "No application traffic was recorded during this specific hour.".to_string()
                 } else if self.svc_running {
-                    "No application traffic was recorded for this period and filter."
+                    if sort == 0 && self.cfg.exclude_lan_from_app_history && total_rx + total_tx > 0 {
+                        "No internet-only app traffic recorded for this period yet (local LAN traffic is excluded in Preferences).".to_string()
+                    } else {
+                        "No application traffic was recorded for this period and filter.".to_string()
+                    }
                 } else if self.svc_installed {
-                    "No app traffic was recorded for this period and filter. The capture service is currently stopped."
+                    "No app traffic was recorded for this period and filter. The capture service is currently stopped.".to_string()
                 } else {
-                    "No app traffic was recorded for this period and filter. Install the capture service to record future traffic."
+                    "No app traffic was recorded for this period and filter. Install the capture service to record future traffic.".to_string()
                 };
                 t.child(
                     v_flex()
@@ -1780,6 +1851,20 @@ impl OmniStudio {
                         .gap_2p5()
                         .items_start()
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(msg))
+                        .when(show_disk_fallback, |col| {
+                            col.child(
+                                Button::new("hist-empty-disk-switch")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::HardDrive)
+                                    .label(format!("View {disk_only_count} Process I/O apps"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.hist_app_sort = 3;
+                                        this.hist_apps_scroll.reset();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .when(is_filtered_empty, |col| {
                             col.child(
                                 Button::new("hist-empty-cat-clear")
@@ -1793,7 +1878,7 @@ impl OmniStudio {
                                     })),
                             )
                         })
-                        .when(!is_filtered_empty && !showing_hour && (!self.svc_installed || !self.svc_running), |box_col| {
+                        .when(!is_loading_hour && !is_filtered_empty && !showing_hour && (!self.svc_installed || !self.svc_running), |box_col| {
                             let action = if !self.svc_installed { "install" } else { "start" };
                             let label = if self.service_busy {
                                 "Working..."
@@ -1963,7 +2048,16 @@ impl OmniStudio {
                                             .min_w_0()
                                             .items_center()
                                             .gap_2()
-                                            .child(super::inline_category_pill(cat, is_dark, cx))
+                                            .child(if let Some(ref clbl) = entry.custom_category {
+                                                super::inline_label_pill(
+                                                    clbl,
+                                                    super::custom_category_color(clbl, is_dark),
+                                                    is_dark,
+                                                    cx,
+                                                )
+                                            } else {
+                                                super::inline_category_pill(cat, is_dark, cx)
+                                            })
                                             .when(!sub_str.is_empty(), |sub| {
                                                 sub.child(
                                                     div()
@@ -2601,6 +2695,16 @@ impl OmniStudio {
             let srum_tx = self.srum_totals.1;
             let srum_tot = srum_rx.saturating_add(srum_tx);
             let srum_count = self.srum_rows.len();
+            let srum_title = if self.cfg.studio_basic_mode {
+                "Windows Pre-Install History (OS SRUM)"
+            } else {
+                "OS SRUM Baseline (Pre-Install Windows History)"
+            };
+            let srum_empty_desc = if self.cfg.studio_basic_mode {
+                "No Windows SRUM baseline imported for this range yet. Import existing Windows network and screen totals in one click without mixing them into live OmniMeter numbers."
+            } else {
+                "No Windows SRUM baseline imported for this range yet. Import via `powercfg /srumutil` or an exported SRUM CSV to backfill historical Windows network & screen totals without mixing them into live OmniMeter ETW numbers."
+            };
             hairline_panel(cx)
                 .w_full()
                 .p_4()
@@ -2616,7 +2720,7 @@ impl OmniStudio {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(archive_heading(IconName::Database, "OS SRUM Baseline (Pre-Install Windows History)", cx))
+                                .child(archive_heading(IconName::Database, srum_title, cx))
                                 .child(meta_chip("Windows SRUM Estimate · Separate from Live ETW", None, cx)),
                         )
                         .child(
@@ -2666,9 +2770,7 @@ impl OmniStudio {
                 )
                 .when(self.srum_rows.is_empty(), |p| {
                     p.child(
-                        div().text_xs().text_color(cx.theme().muted_foreground).child(
-                            "No Windows SRUM baseline imported for this range yet. Import via `powercfg /srumutil` or an exported SRUM CSV to backfill historical Windows network & screen totals without mixing them into live OmniMeter ETW numbers.",
-                        ),
+                        div().text_xs().text_color(cx.theme().muted_foreground).child(srum_empty_desc),
                     )
                 })
                 .when(!self.srum_rows.is_empty(), |p| {
@@ -2720,7 +2822,13 @@ impl OmniStudio {
                 })
         };
 
-        if !self.cfg.studio_basic_mode {
+        let show_srum_panel = !self.cfg.studio_basic_mode
+            || !self.srum_rows.is_empty()
+            || (self.hist_scale == HistScale::Day
+                && self.hist_metric == HistoryMetric::Network
+                && active_buckets == 0
+                && total_rx + total_tx == 0);
+        if show_srum_panel {
             root.child(srum_panel)
         } else {
             root

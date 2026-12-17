@@ -17,7 +17,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled};
 use omnimeter_core::config::{
     self, BarShows, ClockFormat, Config, ExportFormat, LimitAction, MetricChip, OperatingMode,
-    OsdCorner, OsdShortcut, PaletteShortcut, PaletteSizeMode, MB,
+    OsdCorner, OsdShortcut, PaletteShortcut, PaletteSizeMode, TrayIconMode, MB,
 };
 use omnimeter_core::format::{self, UnitMode};
 use omnimeter_core::limits;
@@ -304,6 +304,42 @@ impl OmniStudio {
                             .on_click(cx.listener(|this, &v, window, cx| {
                                 this.cfg.show_tray_icon = v;
                                 this.save_and_apply(window, cx);
+                            }))
+                            .into_any_element(),
+                        Some(hairline.opacity(0.6)),
+                        cx,
+                    )
+                    .into_any_element()
+                },
+            );
+            push_settings_row(
+                &mut general_rows,
+                &search_q,
+                "Tray Icon Display",
+                self.cfg.tray_icon_mode.description(),
+                "tray icon meter live cpu load network bandwidth bars static brand",
+                || {
+                    settings_row_for(
+                        vw,
+                        "Tray Icon Display",
+                        self.cfg.tray_icon_mode.description(),
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(TrayIconMode::ALL.into_iter().map(|mode| {
+                                let active = self.cfg.tray_icon_mode == mode;
+                                Button::new(format!("set-tray-mode-{mode:?}"))
+                                    .small()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.outline())
+                                    .label(mode.label())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.cfg.tray_icon_mode = mode;
+                                        if mode != TrayIconMode::Static {
+                                            this.cfg.show_tray_icon = true;
+                                        }
+                                        this.save_and_apply(window, cx);
+                                    }))
                             }))
                             .into_any_element(),
                         Some(hairline.opacity(0.6)),

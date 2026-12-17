@@ -1427,4 +1427,41 @@ impl WellbeingConfig {
         self.custom_context_categories
             .retain(|_, v| !v.eq_ignore_ascii_case(target));
     }
+
+    pub fn clear_app_category_override(&mut self, app_key: &str) {
+        let low = app_key.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return;
+        }
+        self.category_overrides.remove(&low);
+        self.custom_app_categories.remove(&low);
+        let exe = exe_basename_lower(&low);
+        if !exe.is_empty() && exe != low {
+            self.category_overrides.remove(exe);
+            self.custom_app_categories.remove(exe);
+        }
+    }
+
+    pub fn set_app_category_override(&mut self, app_key: &str, cat: AppCategory) {
+        let low = app_key.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return;
+        }
+        self.clear_app_category_override(&low);
+        self.category_overrides.insert(low, cat);
+    }
+
+    pub fn set_app_custom_category(&mut self, app_key: &str, label: &str) -> bool {
+        let low = app_key.trim().to_ascii_lowercase();
+        let Some(clean) = Self::normalize_custom_label(label) else {
+            return false;
+        };
+        if low.is_empty() {
+            return false;
+        }
+        self.clear_app_category_override(&low);
+        self.add_custom_category(&clean);
+        self.custom_app_categories.insert(low, clean);
+        true
+    }
 }

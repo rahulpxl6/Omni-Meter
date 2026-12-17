@@ -402,6 +402,7 @@ impl OmniStudio {
                 this.hist_db_today = res.4;
                 if let Some(hour_apps) = res.5.filter(|_| this.hist_pinned_hour == pinned_hour) {
                     this.hist_hour_apps = hour_apps;
+                    this.hist_hour_loading = false;
                 }
                 if let Some(app_series) = res.6 {
                     if this.hist_selected_app.as_ref().map(|(key, _)| key)
@@ -442,6 +443,7 @@ impl OmniStudio {
                 if let Ok(hr) = tail.parse::<u32>() {
                     if self.st_pinned_hour == Some(hr) {
                         self.st_pinned_hour = None;
+                        self.st_hour_loading = false;
                         self.st_hour_apps.clear();
                         self.st_hour_contexts.clear();
                     } else {
@@ -459,6 +461,7 @@ impl OmniStudio {
                     self.st_anchor = d;
                     self.st_scale = HistScale::Day;
                     self.st_pinned_hour = None;
+                    self.st_hour_loading = false;
                     self.st_hour_apps.clear();
                     self.st_hour_contexts.clear();
                     self.st_apps_scroll.reset();
@@ -471,6 +474,7 @@ impl OmniStudio {
                     self.st_anchor = d;
                     self.st_scale = HistScale::Month;
                     self.st_pinned_hour = None;
+                    self.st_hour_loading = false;
                     self.st_hour_apps.clear();
                     self.st_hour_contexts.clear();
                     self.st_apps_scroll.reset();
@@ -484,6 +488,7 @@ impl OmniStudio {
                         self.st_anchor = d;
                         self.st_scale = HistScale::Year;
                         self.st_pinned_hour = None;
+                        self.st_hour_loading = false;
                         self.st_hour_apps.clear();
                         self.st_hour_contexts.clear();
                         self.st_apps_scroll.reset();
@@ -503,8 +508,10 @@ impl OmniStudio {
     ) {
         let rollover_hr = self.cfg.wellbeing.day_rollover_hour;
         let Some((first_ts, last_ts)) = logical_hour_bounds(day, hour, rollover_hr) else {
+            self.st_hour_loading = false;
             return;
         };
+        self.st_hour_loading = true;
         cx.spawn(async move |this, cx| {
             let (apps, ctxs) = cx
                 .background_spawn(async move {
@@ -525,6 +532,7 @@ impl OmniStudio {
                 {
                     this.st_hour_apps = apps;
                     this.st_hour_contexts = ctxs;
+                    this.st_hour_loading = false;
                     cx.notify();
                 }
             });
@@ -969,6 +977,7 @@ impl OmniStudio {
                 {
                     this.st_hour_apps = hour_apps;
                     this.st_hour_contexts = hour_ctxs;
+                    this.st_hour_loading = false;
                 }
                 if let Some(series) = res.app_series {
                     if this.st_selected_app.as_ref().map(|(key, _)| key)

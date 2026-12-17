@@ -509,7 +509,9 @@ impl OmniStudio {
             })
             .when(self.cfg.wellbeing.track_window_context || !active_contexts.is_empty(), |p| p.child(ctx_toolbar))
             .when(filtered_contexts.is_empty() && (self.cfg.wellbeing.track_window_context || !active_contexts.is_empty()), |p| {
-                let hourly_unrecorded = showing_hour
+                let loading_hour = showing_hour && self.st_hour_loading;
+                let hourly_unrecorded = !loading_hour
+                    && showing_hour
                     && self.cfg.wellbeing.track_window_context
                     && self.st_category_filter.is_none()
                     && self.st_ctx_app_filter.is_none();
@@ -526,7 +528,9 @@ impl OmniStudio {
                                 .text_xs()
                                 .font_medium()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(if hourly_unrecorded {
+                                .child(if loading_hour {
+                                    "Loading hour sites & workspaces…"
+                                } else if hourly_unrecorded {
                                     "No website or workspace rows saved for this hour."
                                 } else {
                                     "No matching websites or editor workspaces for this filter."
@@ -549,6 +553,7 @@ impl OmniStudio {
                                             .label("Show full day sites & workspaces")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.st_pinned_hour = None;
+                                                this.st_hour_loading = false;
                                                 this.st_hour_apps.clear();
                                                 this.st_hour_contexts.clear();
                                                 this.st_apps_scroll.reset();

@@ -92,6 +92,39 @@ impl OperatingMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TrayIconMode {
+    #[default]
+    Static,
+    CpuLoad,
+    NetBandwidth,
+}
+
+impl TrayIconMode {
+    pub const ALL: [Self; 3] = [Self::Static, Self::CpuLoad, Self::NetBandwidth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static Brand",
+            Self::CpuLoad => "CPU Load Meter",
+            Self::NetBandwidth => "Network Bars",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Static => "Classic static OmniMeter notification-area emblem.",
+            Self::CpuLoad => {
+                "Draws a live miniature CPU percentage meter right inside the tray icon."
+            }
+            Self::NetBandwidth => {
+                "Draws dual live download and upload activity bars inside the tray icon."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClockFormat {
     #[default]
     System,
@@ -253,6 +286,7 @@ pub struct Config {
     pub heat: Heat,
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
+    pub tray_icon_mode: TrayIconMode,
     pub keep_background_on_close: bool,
     pub show_osd: bool,
     pub osd_corner: OsdCorner,
@@ -335,6 +369,7 @@ impl Default for Config {
             heat: Heat::default(),
             start_with_windows: true,
             show_tray_icon: true,
+            tray_icon_mode: TrayIconMode::Static,
             keep_background_on_close: true,
             show_osd: false,
             osd_corner: OsdCorner::default(),
@@ -1814,5 +1849,53 @@ mod tests {
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("omnimeter-test-")));
         }
+    }
+
+    #[test]
+    fn tray_icon_mode_defaults_and_roundtrips() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.tray_icon_mode, TrayIconMode::Static);
+
+        // Existing configs without `tray_icon_mode` deserialize cleanly to Static.
+        let legacy: Config = serde_json::from_str(r#"{"show_tray_icon": true}"#).unwrap();
+        assert_eq!(legacy.tray_icon_mode, TrayIconMode::Static);
+
+        for mode in TrayIconMode::ALL {
+            cfg.tray_icon_mode = mode;
+            let raw = serde_json::to_string(&cfg).unwrap();
+            let decoded: Config = serde_json::from_str(&raw).unwrap();
+            assert_eq!(decoded.tray_icon_mode, mode);
+        }
+    }
+
+    #[test]
+    fn app_category_override_helpers_prevent_stale_conflicts() {
+        let mut wb = WellbeingConfig::default();
+        wb.set_app_category_override("unigetui.exe", AppCategory::Utilities);
+        assert_eq!(
+            wb.category_for(r"C:\Apps\UniGetUI\unigetui.exe", "UniGetUI"),
+            AppCategory::Utilities
+        );
+
+        // Overriding full path replaces prior exe-only rule and switches custom <-> built-in cleanly.
+        assert!(wb.set_app_custom_category(r"C:\Apps\UniGetUI\unigetui.exe", "Package Mgr"));
+        assert!(!wb.category_overrides.contains_key("unigetui.exe"));
+        assert_eq!(
+            wb.custom_category_for_app(r"C:\Apps\UniGetUI\unigetui.exe"),
+            Some("Package Mgr")
+        );
+
+        wb.set_app_category_override(r"C:\Apps\UniGetUI\unigetui.exe", AppCategory::CodeDev);
+        assert_eq!(
+            wb.custom_category_for_app(r"C:\Apps\UniGetUI\unigetui.exe"),
+            None
+        );
+        assert_eq!(
+            wb.category_for(r"C:\Apps\UniGetUI\unigetui.exe", "UniGetUI"),
+            AppCategory::CodeDev
+        );
+
+        wb.clear_app_category_override(r"C:\Apps\UniGetUI\unigetui.exe");
+        assert!(!wb.has_any_app_override(r"C:\Apps\UniGetUI\unigetui.exe"));
     }
 }

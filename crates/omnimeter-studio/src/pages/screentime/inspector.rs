@@ -305,9 +305,7 @@ impl OmniStudio {
                 .child({
                     let view = cx.entity().downgrade();
                     let k_menu = override_key.clone();
-                    let k_menu_exe = exe_key.clone();
                     let k_auto = override_key.clone();
-                    let k_auto_exe = exe_key.clone();
                     h_flex()
                         .flex_wrap()
                         .items_center()
@@ -344,7 +342,6 @@ impl OmniStudio {
                                 .dropdown_menu(move |menu, _, _| {
                                     let v_auto = view.clone();
                                     let k_a = k_menu.clone();
-                                    let k_ae = k_menu_exe.clone();
                                     let mut m = menu
                                         .label("App category override")
                                         .item(
@@ -355,24 +352,10 @@ impl OmniStudio {
                                             .checked(!is_overridden)
                                             .on_click(move |_, window, cx| {
                                                 let k = k_a.clone();
-                                                let ke = k_ae.clone();
                                                 let _ = v_auto.update(cx, |this, cx| {
                                                     this.cfg
                                                         .wellbeing
-                                                        .category_overrides
-                                                        .remove(&k);
-                                                    this.cfg
-                                                        .wellbeing
-                                                        .category_overrides
-                                                        .remove(&ke);
-                                                    this.cfg
-                                                        .wellbeing
-                                                        .custom_app_categories
-                                                        .remove(&k);
-                                                    this.cfg
-                                                        .wellbeing
-                                                        .custom_app_categories
-                                                        .remove(&ke);
+                                                        .clear_app_category_override(&k);
                                                     this.save_and_apply(window, cx);
                                                 });
                                             }),
@@ -381,7 +364,6 @@ impl OmniStudio {
                                     for cat in AppCategory::ALL {
                                         let v_cat = view.clone();
                                         let k_c = k_menu.clone();
-                                        let ke_c = k_menu_exe.clone();
                                         m = m.item(
                                             PopupMenuItem::new(cat.label())
                                                 .checked(
@@ -391,20 +373,10 @@ impl OmniStudio {
                                                 )
                                                 .on_click(move |_, window, cx| {
                                                     let k = k_c.clone();
-                                                    let ke = ke_c.clone();
                                                     let _ = v_cat.update(cx, |this, cx| {
                                                         this.cfg
                                                             .wellbeing
-                                                            .custom_app_categories
-                                                            .remove(&k);
-                                                        this.cfg
-                                                            .wellbeing
-                                                            .custom_app_categories
-                                                            .remove(&ke);
-                                                        this.cfg
-                                                            .wellbeing
-                                                            .category_overrides
-                                                            .insert(k, cat);
+                                                            .set_app_category_override(&k, cat);
                                                         this.save_and_apply(window, cx);
                                                     });
                                                 }),
@@ -415,7 +387,6 @@ impl OmniStudio {
                                         for clbl in &custom_cats {
                                             let v_c = view.clone();
                                             let k_c = k_menu.clone();
-                                            let ke_c = k_menu_exe.clone();
                                             let lbl = clbl.clone();
                                             let checked = active_custom
                                                 .as_deref()
@@ -425,21 +396,11 @@ impl OmniStudio {
                                                     .checked(checked)
                                                     .on_click(move |_, window, cx| {
                                                         let k = k_c.clone();
-                                                        let ke = ke_c.clone();
                                                         let lbl = lbl.clone();
                                                         let _ = v_c.update(cx, |this, cx| {
                                                             this.cfg
                                                                 .wellbeing
-                                                                .category_overrides
-                                                                .remove(&k);
-                                                            this.cfg
-                                                                .wellbeing
-                                                                .category_overrides
-                                                                .remove(&ke);
-                                                            this.cfg
-                                                                .wellbeing
-                                                                .custom_app_categories
-                                                                .insert(k, lbl);
+                                                                .set_app_custom_category(&k, &lbl);
                                                             this.save_and_apply(window, cx);
                                                         });
                                                     }),
@@ -456,13 +417,7 @@ impl OmniStudio {
                                     .ghost()
                                     .label("Use automatic category")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cfg.wellbeing.category_overrides.remove(&k_auto);
-                                        this.cfg.wellbeing.category_overrides.remove(&k_auto_exe);
-                                        this.cfg.wellbeing.custom_app_categories.remove(&k_auto);
-                                        this.cfg
-                                            .wellbeing
-                                            .custom_app_categories
-                                            .remove(&k_auto_exe);
+                                        this.cfg.wellbeing.clear_app_category_override(&k_auto);
                                         this.save_and_apply(window, cx);
                                     })),
                             )
