@@ -21,26 +21,41 @@ export const SITE_META = {
 };
 
 export const LATEST_RELEASE: ReleaseArtifact = {
-  version: "2.4.1",
-  tag: "v2.4.1",
-  name: "OmniMeter v2.4.1 — Simple & Pro UX, Diagnostic Timelines & OSD Recorder",
-  publishedAt: "2026-12-17T10:45:00Z",
-  installerName: "OmniMeter-Setup-2.4.1.exe",
-  sizeBytes: 17917872,
-  sha256: "9002255952D0D67BF1F8A08B85EE20A9A573A84A648B2983FB01F829F383A943",
+  version: "2.4.2",
+  tag: "v2.4.2",
+  name: "OmniMeter v2.4.2 — ETW Per-App Traffic & OSD Fix",
+  publishedAt: "2026-12-17T13:15:00Z",
+  installerName: "OmniMeter-Setup-2.4.2.exe",
+  sizeBytes: 17675087,
+  sha256: "616CE779AA689EF2FA1B58AD714E4FABE55CEE5D8969B6F9734323320B21C455",
   githubRepo: SITE_META.githubRepo,
-  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1",
+  githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.2",
   highlights: [
-    "Simple vs. Pro UI density: cleaner onboarding, expandable Advanced Settings & auto-fitted 9-column By App tables without clipping",
-    "Hardware & Storage depth: IPC Bus.v15 / Service.v5, NVMe Power-On Hours (PoH), Kernel Paged/Non-Paged Pools & 30-day Battery Health timeline",
-    "Network & Ping additions: Packet Loss % & DNS Latency History charts plus manual 10 MB Download / 4 MB Upload throughput verification",
-    "Pill & OSD Studio upgrades: WCAG AA contrast auditing with Auto-Fix Contrast, custom Metric Thresholds & 1 Hz Gaming OSD benchmark recorder (CSV/JSON)",
-    "Maintenance transparency: Live SQLite DB table breakdown bars, redacted JSON Support Bundle export & SHA-256 verified self-updater",
+    "Fixed Service.v5 Publisher generation stability so omnimeter-agent accumulates per-app Usage History (Day/Hour), WAN attribution, live app speeds & Gaming OSD FPS without per-tick resets",
+    "Usage History Top Apps UX: placed metric filter tabs directly below the card header above empty states and filtered Category counts consistently by active metric",
   ],
 };
 
 export const RELEASE_HISTORY: ReleaseArtifact[] = [
   LATEST_RELEASE,
+  {
+    version: "2.4.1",
+    tag: "v2.4.1",
+    name: "OmniMeter v2.4.1 — Simple & Pro UX, Diagnostic Timelines & OSD Recorder",
+    publishedAt: "2026-12-17T10:45:00Z",
+    installerName: "OmniMeter-Setup-2.4.1.exe",
+    sizeBytes: 17917872,
+    sha256: "9002255952D0D67BF1F8A08B85EE20A9A573A84A648B2983FB01F829F383A943",
+    githubRepo: SITE_META.githubRepo,
+    githubReleaseUrl: "https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1",
+    highlights: [
+      "Simple vs. Pro UI density: cleaner onboarding, expandable Advanced Settings & auto-fitted 9-column By App tables without clipping",
+      "Hardware & Storage depth: IPC Bus.v15 / Service.v5, NVMe Power-On Hours (PoH), Kernel Paged/Non-Paged Pools & 30-day Battery Health timeline",
+      "Network & Ping additions: Packet Loss % & DNS Latency History charts plus manual 10 MB Download / 4 MB Upload throughput verification",
+      "Pill & OSD Studio upgrades: WCAG AA contrast auditing with Auto-Fix Contrast, custom Metric Thresholds & 1 Hz Gaming OSD benchmark recorder (CSV/JSON)",
+      "Maintenance transparency: Live SQLite DB table breakdown bars, redacted JSON Support Bundle export & SHA-256 verified self-updater",
+    ],
+  },
   {
     version: "2.4.0",
     tag: "v2.4.0",

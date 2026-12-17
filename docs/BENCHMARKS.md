@@ -1,6 +1,6 @@
 ﻿# OmniMeter Real Host Benchmarks & Accuracy Verification
 
-> Measured locally on Windows hardware using isolated release binaries (`OMNIMETER_DATA_DIR` sandbox) on **2026-12-17 10:45 UTC**. Nothing in this report is estimated or synthetic.
+> Measured locally on Windows hardware using isolated release binaries (`OMNIMETER_DATA_DIR` sandbox) on **2026-12-17 13:15 UTC**. Nothing in this report is estimated or synthetic.
 
 ---
 
@@ -8,12 +8,12 @@
 
 | Property | Measured Value |
 | :--- | :--- |
-| **OmniMeter Version** | `v2.4.1` (Release LTO binaries in `target\release-installer\release`) |
+| **OmniMeter Version** | `v2.4.2` (Release LTO binaries in `target\release-installer\release`) |
 | **Operating System** | Microsoft Windows 11 Home Single Language (10.0.26300, 64-bit) |
 | **CPU / Logical Threads** | AMD Ryzen 5 5600H with Radeon Graphics (12 logical threads) |
 | **Installed Physical RAM** | 15.4 GB (15773 MB) |
 | **Release Binary Sizes** | `omnimeter.exe` 7.75 MB · `omnimeter-studio.exe` 47.82 MB · `omnimeter-service.exe` 0.59 MB |
-| **Installer Artifact** | 16.86 MB (17676553 bytes) · `D05B4D26A5BD35C04827BDACB505D1F6308440C90076B55805C4EF2BE33FA2A5` |
+| **Installer Artifact** | 16.86 MB (17675087 bytes) · `616CE779AA689EF2FA1B58AD714E4FABE55CEE5D8969B6F9734323320B21C455` |
 
 ---
 
@@ -23,8 +23,8 @@ Measured across a **12-second** steady-state background run of `omnimeter.exe --
 
 | Process & Scenario | Working Set RAM | Private Memory | CPU Overhead | Window Readiness |
 | :--- | :--- | :--- | :--- | :--- |
-| **`omnimeter.exe --background`** *(Balanced steady-state)* | **56.16 MB** | **23.28 MB** *(peak 25.86 MB)* | **0.139%** *(across 12 threads)* | Immediate tray + Direct2D pill loop |
-| **`omnimeter-studio.exe`** *(Cold GPUI DX11 window launch + 2s settle)* | **76.51 MB** | **55.03 MB** | Interactive foreground only (0% when closed) | **121 ms** |
+| **`omnimeter.exe --background`** *(Balanced steady-state)* | **58.94 MB** | **23.64 MB** *(peak 26.45 MB)* | **0.192%** *(across 12 threads)* | Immediate tray + Direct2D pill loop |
+| **`omnimeter-studio.exe`** *(Cold GPUI DX11 window launch + 2s settle)* | **84.08 MB** | **53.2 MB** | Interactive foreground only (0% when closed) | **694 ms** |
 
 *(Script: [`scripts/benchmark.ps1`](../scripts/benchmark.ps1). Measurements in decimal MB = `1024^2` PowerShell `1MB` / MiB.)*
 
@@ -35,23 +35,23 @@ Measured across a **12-second** steady-state background run of `omnimeter.exe --
 Executed `cargo test --locked -p omnimeter-sensors -- --ignored` directly against this Windows host hardware (exit code: **0**):
 
 ```text
-Finished `test` profile [unoptimized + debuginfo] target(s) in 0.31s
-     Running unittests src\lib.rs (target\debug\build\omnimeter-sensors/55ab86009bec6dce\out\omnimeter_sensors-55ab86009bec6dce.exe)
+Finished `test` profile [unoptimized + debuginfo] target(s) in 0.45s
+     Running unittests src\lib.rs (target\debug\build\omnimeter-sensors/1af30ac0b61cdb06\out\omnimeter_sensors-1af30ac0b61cdb06.exe)
 
 running 3 tests
-vendor=1002 luid=0x00000000_0x0000c5a3 AMD Radeon(TM) Graphics Windows=48.2C selected=49C memory-clock=1600MHz
-CPU driver reading: Some(53.0)
+vendor=1002 luid=0x00000000_0x0000c5a3 AMD Radeon(TM) Graphics Windows=69C selected=69C memory-clock=1600MHz
+CPU driver reading: Some(76.0)
 test gpu::compare_windows_and_selected_gpu_sensors ... ok
-Live Windows Energy Meter reading: CpuPowerReading { package_watts: Some(10.114997), cores_watts: Some(2.4107108) }
+Live Windows Energy Meter reading: CpuPowerReading { package_watts: Some(26.879488), cores_watts: Some(11.326619) }
 test cpu_power::tests::live_windows_energy_meter_sample_if_supported ... ok
-rx: 246 bytes, Windows bounds 246..=246
-tx: 250 bytes, Windows bounds 250..=250
-rx: 296 bytes, Windows bounds 296..=296
-tx: 222 bytes, Windows bounds 222..=222
-rx: 74 bytes, Windows bounds 74..=74
-tx: 148 bytes, Windows bounds 148..=148
-rx: 388 bytes, Windows bounds 388..=388
-tx: 298 bytes, Windows bounds 298..=298
+rx: 3337 bytes, Windows bounds 3337..=3337
+tx: 1192 bytes, Windows bounds 1192..=1192
+rx: 3548 bytes, Windows bounds 3548..=3548
+tx: 1093 bytes, Windows bounds 1093..=1093
+rx: 13105 bytes, Windows bounds 13105..=13105
+tx: 9686 bytes, Windows bounds 9686..=9686
+rx: 2557 bytes, Windows bounds 2557..=2557
+tx: 2796 bytes, Windows bounds 2796..=2796
 test network::live_counter_tests::selected_adapter_bytes_match_windows_counter_bounds ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 38 filtered out; finished in 4.01s

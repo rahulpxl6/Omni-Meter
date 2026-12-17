@@ -6,7 +6,7 @@
 
 **Live Windows 11 & Windows 10 (1809+) telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.4.1-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.4.2-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows_11%2F10-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
@@ -221,10 +221,10 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download **`OmniMeter-Setup-2.4.1.exe`** (`17,917,872 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.1`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.1) *(includes CycloneDX SBOM `sbom-rust.cdx.json`)*.
+Download **`OmniMeter-Setup-2.4.2.exe`** (`17,675,087 bytes`, `Windows 11 / 10 1809+ x64`) from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.4.2`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.4.2) *(includes CycloneDX SBOM `sbom-rust.cdx.json`)*.
 
 ```text
-SHA-256: 9002255952D0D67BF1F8A08B85EE20A9A573A84A648B2983FB01F829F383A943
+SHA-256: 616CE779AA689EF2FA1B58AD714E4FABE55CEE5D8969B6F9734323320B21C455
 ```
 
 - Installs the background telemetry agent (`omnimeter.exe`), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).

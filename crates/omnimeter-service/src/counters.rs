@@ -725,7 +725,8 @@ impl Counters {
             &mut out.sessions_checked,
             out.generation,
         );
-        out.generation = out.generation.saturating_add(1).max(1);
+        // `generation` marks a service publisher lifetime (restart boundary) so AppTracker
+        // resets flow baselines only when the service restarts — never increment per publish.
         let generation = out.generation;
         let updated_ms = chrono::Utc::now().timestamp_millis();
         let monotonic_ms = omnimeter_ipc::monotonic_ms();
@@ -970,7 +971,9 @@ impl Publisher {
             .ok_or("Could not open writer telemetry lock")?;
         let mut mappings = HashMap::new();
         let mut sessions_checked = None;
-        let generation = 1u64;
+        let generation = ((u64::from(std::process::id()) << 44)
+            ^ (chrono::Utc::now().timestamp_millis().max(1) as u64))
+            .max(1);
         {
             let _guard = lock.acquire().ok_or("Telemetry lock timed out")?;
             Self::sync_sessions_fields(&mut mappings, &mut sessions_checked, generation);
@@ -1182,5 +1185,26 @@ mod tests {
         let f = agg.flows.get(&(9002, 55, 0)).unwrap();
         assert_eq!(f.present_p99_us, 10_000);
         assert_eq!(f.present_p999_us, 60_000);
+    }
+
+    #[test]
+    fn publisher_keeps_generation_constant_across_publishes() {
+        let mut out = Publisher {
+            mappings: HashMap::new(),
+            lock: omnimeter_ipc::locking::SharedLock::new(&format!(
+                "Local\\OmniMeter.SvcTestLock.{}",
+                std::process::id()
+            ))
+            .expect("test lock"),
+            generation: 4242,
+            sessions_checked: Some(Instant::now()),
+        };
+        let mut counters = Counters::new();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let shared = crate::etw::Shared::new(tx);
+        counters.publish(&mut out, &shared);
+        assert_eq!(out.generation, 4242);
+        counters.publish(&mut out, &shared);
+        assert_eq!(out.generation, 4242);
     }
 }

@@ -920,4 +920,79 @@ mod tests {
         assert!((m.fps_01pct_low - 25.0).abs() < 0.1);
         assert_eq!(m.stutters, 1);
     }
+
+    #[test]
+    fn constant_generation_accumulates_app_history_and_restart_resets_baseline() {
+        let mut tracker = AppTracker::new();
+        tracker.snap.generation = 9833;
+        tracker.snap.updated_ms = 10_000;
+        tracker.snap.monotonic_ms = 10_000;
+        tracker
+            .snap
+            .adapters
+            .push(omnimeter_ipc::service_table::AdapterCounters {
+                luid: 7,
+                internet: ByteCounters { rx: 1_000, tx: 200 },
+            });
+        tracker.snap.flows = vec![FlowEntry {
+            pid: 4242,
+            session: tracker.own_session,
+            created: 100,
+            luid: 7,
+            total: ByteCounters {
+                rx: 500_000,
+                tx: 50_000,
+            },
+            internet: ByteCounters {
+                rx: 450_000,
+                tx: 40_000,
+            },
+            ..Default::default()
+        }];
+        omnimeter_ipc::service_table::write_image(
+            &mut tracker.snap.flows[0].image,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        );
+
+        let scope = Connection::All;
+        // Tick 1 seeds baselines while `same_generation` is initially false.
+        let t1 = tracker.consume_snapshot(&scope, &[7], false);
+        assert!(t1.history.is_empty());
+
+        // Tick 2 with the same publisher generation records exact app + WAN deltas.
+        tracker.snap.updated_ms = 11_000;
+        tracker.snap.monotonic_ms = 11_000;
+        tracker.snap.adapters[0].internet = ByteCounters {
+            rx: 121_000,
+            tx: 12_200,
+        };
+        tracker.snap.flows[0].total = ByteCounters {
+            rx: 620_000,
+            tx: 62_000,
+        };
+        tracker.snap.flows[0].internet = ByteCounters {
+            rx: 560_000,
+            tx: 51_000,
+        };
+        let t2 = tracker.consume_snapshot(&scope, &[7], false);
+        assert_eq!(t2.wan_bytes.rx, 120_000);
+        assert_eq!(t2.wan_bytes.tx, 12_000);
+        assert_eq!(t2.history.len(), 1);
+        assert_eq!(t2.history[0].rx, 120_000);
+        assert_eq!(t2.history[0].tx, 12_000);
+        assert_eq!(t2.history[0].wan_rx, 110_000);
+        assert_eq!(t2.history[0].wan_tx, 11_000);
+        assert!(t2.wan_rates.is_some());
+
+        // Simulated service restart (generation change) resets cleanly without re-counting old totals.
+        tracker.snap.generation = 9834;
+        tracker.snap.updated_ms = 12_000;
+        tracker.snap.monotonic_ms = 12_000;
+        tracker.snap.adapters[0].internet = ByteCounters { rx: 5_000, tx: 500 };
+        tracker.snap.flows[0].total = ByteCounters { rx: 5_000, tx: 500 };
+        tracker.snap.flows[0].internet = ByteCounters { rx: 5_000, tx: 500 };
+        let restart = tracker.consume_snapshot(&scope, &[7], false);
+        assert!(restart.history.is_empty());
+        assert_eq!(restart.wan_bytes.rx, 0);
+    }
 }

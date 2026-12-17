@@ -1631,6 +1631,7 @@ impl OmniStudio {
             3 => row.disk_total(),
             _ => row.total(),
         };
+        cat_rows.retain(|row| category_value(row) > 0);
         cat_rows.sort_by_key(|row| std::cmp::Reverse(category_value(row)));
         let apps_period_bytes: u64 = if showing_hour || self.hist_category_filter.is_some() {
             filtered_entries.iter().map(|e| e.row.total()).sum()
@@ -1740,6 +1741,22 @@ impl OmniStudio {
                             }),
                     ),
             )
+            .when(!filtered_entries.is_empty() || !cat_rows.is_empty() || disk_only_count > 0, |panel| {
+                panel.child(
+                    h_flex().px_4().child(segmented_tabs(
+                        "hist-app-sort",
+                        sort.min(3),
+                        SegSize::XSmall,
+                        sort_labels,
+                        cx.listener(|this, ix: &usize, _, cx| {
+                            this.hist_app_sort = (*ix).min(3);
+                            this.hist_apps_scroll.reset();
+                            cx.notify();
+                        }),
+                        cx,
+                    )),
+                )
+            })
             .when(tab_ix == 0 && filtered_entries.is_empty(), |t| {
                 let is_filtered_empty = self.hist_category_filter.is_some() && !merged_entries.is_empty();
                 let msg = if is_filtered_empty {
@@ -1797,22 +1814,6 @@ impl OmniStudio {
                                     })),
                             )
                         }),
-                )
-            })
-            .when(!filtered_entries.is_empty() || !cat_rows.is_empty(), |panel| {
-                panel.child(
-                    h_flex().px_4().child(segmented_tabs(
-                        "hist-app-sort",
-                        sort.min(3),
-                        SegSize::XSmall,
-                        sort_labels,
-                        cx.listener(|this, ix: &usize, _, cx| {
-                            this.hist_app_sort = (*ix).min(3);
-                            this.hist_apps_scroll.reset();
-                            cx.notify();
-                        }),
-                        cx,
-                    )),
                 )
             })
             .when(tab_ix == 0 && !filtered_entries.is_empty(), |panel| {
