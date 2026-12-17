@@ -4,8 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.5.0] — Live Tray Meters, Day-1 SRUM Onboarding, Portable x64 & Drill-Down Polish (`2026-12-17`)
 
-- Installer: `OmniMeter-Setup-2.5.0.exe` (`17,713,686 bytes`, SHA-256 `F241890D985EEB6144E4D1C1622F13AACFBED4BDB7CE92ABC0FBEF65AC1438BC`)
-- Portable ZIP: `OmniMeter-2.5.0-portable-x64.zip` (`23,927,769 bytes`, SHA-256 `14E0A91C437D6B8146EB3A9F7484274664F842F8B1D5E70E7566D8D882C693D5`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
+- Installer: `OmniMeter-Setup-2.5.0.exe` (`17,964,632 bytes`, SHA-256 `85428D716C68A01BAF092862B55C66078F1D9ACF47C12B776E8A4D56A104A9AA`)
+- Portable ZIP: `OmniMeter-2.5.0-portable-x64.zip` (`23,406,389 bytes`, SHA-256 `BE5061FC54311B0ACC2EEDFD4EB9EEAABF3F63D606DE3B27ADB72D1C82EDB721`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **Zero-Install Portable x64 Build & Optional Sibling Data Mode:** Added `OmniMeter-2.5.0-portable-x64.zip` with optional `portable.mode` marker (`<exe_dir>\OmniMeterData`) alongside the Inno Setup installer, Scoop portable manifest, Winget manifests, `.sha256` sidecar updater fallback, and Authenticode/SignPath CI hooks.
 - **Live System Tray Meter Icon (`TrayIconMode`):** Switch the notification-area tray icon between **Static Brand**, **CPU Load Meter**, and **Network Bars** from Preferences -> General or the tray context menu, with quantized GDI bitmap updates that eliminate idle handle churn.
 - **Day-1 OS SRUM Onboarding & Simple Mode Decluttering:** Surfaced a calm **Windows Pre-Install History (OS SRUM)** import card right on empty Day views in `Simple` mode (`Usage History` & `Screen Time`) while preserving explicit separate-estimate badging, and streamlined `Simple` KPI chrome in `Apps & Processes` and `Usage History`.

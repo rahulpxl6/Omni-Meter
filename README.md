@@ -221,11 +221,11 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download either the **Inno Setup Installer** (**`OmniMeter-Setup-2.5.0.exe`**, `17,713,686 bytes`) or the zero-install **Portable ZIP** (**`OmniMeter-2.5.0-portable-x64.zip`**, `23,927,769 bytes`, with optional `portable.mode` marker for sibling `./OmniMeterData` storage) for `Windows 11 / 10 1809+ x64` from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.5.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.5.0) *(includes `.sha256` sidecars and CycloneDX SBOM `sbom-rust.cdx.json`)*.
+Download either the **Inno Setup Installer** (**`OmniMeter-Setup-2.5.0.exe`**, `17,964,632 bytes`) or the zero-install **Portable ZIP** (**`OmniMeter-2.5.0-portable-x64.zip`**, `23,406,389 bytes`, with optional `portable.mode` marker for sibling `./OmniMeterData` storage) for `Windows 11 / 10 1809+ x64` from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.5.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.5.0) *(includes `.sha256` sidecars and CycloneDX SBOM `sbom-rust.cdx.json`)*.
 
 ```text
-Installer SHA-256: F241890D985EEB6144E4D1C1622F13AACFBED4BDB7CE92ABC0FBEF65AC1438BC
-Portable  SHA-256: 14E0A91C437D6B8146EB3A9F7484274664F842F8B1D5E70E7566D8D882C693D5
+Installer SHA-256: 85428D716C68A01BAF092862B55C66078F1D9ACF47C12B776E8A4D56A104A9AA
+Portable  SHA-256: BE5061FC54311B0ACC2EEDFD4EB9EEAABF3F63D606DE3B27ADB72D1C82EDB721
 ```
 
 - Installs (or runs portably) the background telemetry agent (`omnimeter.exe`, with optional live **CPU Load / Network Bars** notification-area tray meters), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).

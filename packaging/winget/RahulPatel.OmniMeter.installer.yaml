@@ -11,7 +11,7 @@ UpgradeBehavior: install
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.5.0/OmniMeter-Setup-2.5.0.exe
-  InstallerSha256: F241890D985EEB6144E4D1C1622F13AACFBED4BDB7CE92ABC0FBEF65AC1438BC
+  InstallerSha256: 85428D716C68A01BAF092862B55C66078F1D9ACF47C12B776E8A4D56A104A9AA
   ProductCode: '{B9F31A7E-8C24-4B5D-9E11-4A7C2D5F08A3}_is1'
 ManifestType: installer
 ManifestVersion: 1.9.0

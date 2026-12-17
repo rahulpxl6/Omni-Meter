@@ -21,7 +21,7 @@ Get-FileHash .\OmniMeter-Setup-2.5.0.exe -Algorithm SHA256
 Get-FileHash .\OmniMeter-2.5.0-portable-x64.zip -Algorithm SHA256
 ```
 
-Compare the output hash against the exact checksum published on the release page (`F241890D985EEB6144E4D1C1622F13AACFBED4BDB7CE92ABC0FBEF65AC1438BC` for the `v2.5.0` installer, `14E0A91C437D6B8146EB3A9F7484274664F842F8B1D5E70E7566D8D882C693D5` for `v2.5.0` portable x64).
+Compare the output hash against the exact checksum published on the release page (`85428D716C68A01BAF092862B55C66078F1D9ACF47C12B776E8A4D56A104A9AA` for the `v2.5.0` installer, `BE5061FC54311B0ACC2EEDFD4EB9EEAABF3F63D606DE3B27ADB72D1C82EDB721` for `v2.5.0` portable x64).
 
 ## Supported Versions
 
