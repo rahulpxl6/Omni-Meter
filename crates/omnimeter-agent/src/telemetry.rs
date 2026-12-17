@@ -715,7 +715,7 @@ impl Agent {
         };
         self.tray.update_tooltip(&tip);
         if self.cfg.limits.notify {
-            for (u, lvl) in self.notified.due(&usage) {
+            for (u, lvl) in self.notified.due_for_network(&self.network_key, &usage) {
                 let (title, msg) = limits::message_with_unit(&u, lvl, self.cfg.limits.decimal_gb);
                 self.record_alert(
                     "quota",

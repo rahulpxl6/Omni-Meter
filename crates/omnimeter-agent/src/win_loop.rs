@@ -468,6 +468,7 @@ pub(crate) unsafe extern "system" fn main_proc(
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             with(|a| {
                 a.widgets.clear();
+                crate::taskbar::reset_and_wake(&a.taskbars);
                 a.tray.recreate(a.cfg.show_tray_icon);
                 a.render_all();
             });

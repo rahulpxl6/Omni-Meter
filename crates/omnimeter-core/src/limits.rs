@@ -314,8 +314,28 @@ pub struct Notified {
     levels: HashMap<String, u32>,
 }
 
-fn key(u: &Usage) -> String {
-    format!("{:?}:{}", u.period, u.start)
+fn key(network_key: &str, u: &Usage) -> String {
+    let net = network_key.trim();
+    if net.is_empty() {
+        format!("{:?}:{}", u.period, u.start)
+    } else {
+        format!("{net}|{:?}:{}", u.period, u.start)
+    }
+}
+
+fn key_belongs_to_scope(k: &str, network_key: &str) -> bool {
+    let net = network_key.trim();
+    if net.is_empty() {
+        !k.contains('|')
+    } else {
+        k.strip_prefix(net)
+            .is_some_and(|rest| rest.starts_with('|'))
+    }
+}
+
+fn key_start_date(k: &str) -> Option<NaiveDate> {
+    let tail = k.rsplit(':').next()?;
+    NaiveDate::parse_from_str(tail, "%Y-%m-%d").ok()
 }
 
 impl Notified {
@@ -336,16 +356,33 @@ impl Notified {
     }
 
     pub fn due(&mut self, list: &[Usage]) -> Vec<(Usage, u32)> {
+        self.due_for_network("", list)
+    }
+
+    pub fn due_for_network(&mut self, network_key: &str, list: &[Usage]) -> Vec<(Usage, u32)> {
         let mut out = Vec::new();
-        let current: Vec<String> = list.iter().map(key).collect();
+        let current: Vec<String> = list.iter().map(|u| key(network_key, u)).collect();
+        let prune_cutoff = list
+            .iter()
+            .map(|u| u.start)
+            .max()
+            .unwrap_or_else(|| chrono::Local::now().date_naive())
+            - Duration::days(45);
         let before = self.levels.len();
-        self.levels.retain(|k, _| current.contains(k));
+        self.levels.retain(|k, _| {
+            if key_belongs_to_scope(k, network_key) {
+                current.contains(k)
+            } else {
+                key_start_date(k).is_some_and(|d| d >= prune_cutoff)
+            }
+        });
         let mut changed = self.levels.len() != before;
         for u in list {
+            let k = key(network_key, u);
             let lvl = level(u.fraction());
-            let seen = self.levels.get(&key(u)).copied().unwrap_or(0);
+            let seen = self.levels.get(&k).copied().unwrap_or(0);
             if lvl > seen {
-                self.levels.insert(key(u), lvl);
+                self.levels.insert(k, lvl);
                 changed = true;
                 out.push((*u, lvl));
             }
@@ -432,5 +469,47 @@ mod tests {
         );
         assert_eq!(quota_eta_secs(1_000_000_000, 2_000_000_000, 50.0), None);
         assert_eq!(format_eta(3660), "~1h 1m left");
+    }
+
+    #[test]
+    fn per_network_quota_latches_survive_network_switching() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let hotspot = vec![Usage {
+            period: Period::Day,
+            used: 850_000_000,
+            limit: 1_000_000_000,
+            resets: d + Duration::days(1),
+            start: d,
+        }];
+        let home_wifi = vec![Usage {
+            period: Period::Month,
+            used: 10_000_000_000,
+            limit: 100_000_000_000,
+            resets: NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+            start: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        }];
+
+        let mut notified = Notified::default();
+        let first = notified.due_for_network("wifi:Pixel5G", &hotspot);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, 80);
+
+        // Switch to unmetered Home Wi-Fi (no daily limit), then return to Pixel5G on the same day.
+        assert!(notified.due_for_network("wifi:Home", &home_wifi).is_empty());
+        assert!(
+            notified
+                .due_for_network("wifi:Pixel5G", &hotspot)
+                .is_empty(),
+            "returning to same network on same day must not re-fire 80% quota alert"
+        );
+
+        // Crossing 100% on Pixel5G still fires the 100% threshold cleanly.
+        let hotspot_full = vec![Usage {
+            used: 1_050_000_000,
+            ..hotspot[0]
+        }];
+        let escalated = notified.due_for_network("wifi:Pixel5G", &hotspot_full);
+        assert_eq!(escalated.len(), 1);
+        assert_eq!(escalated[0].1, 100);
     }
 }

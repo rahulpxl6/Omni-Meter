@@ -350,19 +350,51 @@ pub fn windows_animations_enabled() -> bool {
     on.as_bool()
 }
 
-pub fn log(msg: &str) {
+fn rotated_log_path(path: &std::path::Path, index: usize) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    std::path::PathBuf::from(name)
+}
+
+fn append_bounded_log(path: &std::path::Path, msg: &str, max_bytes: u64, backups: usize) {
     use std::io::Write;
-    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = crate::config::log_path();
-    if std::fs::metadata(&path)
-        .map(|m| m.len() > 1024 * 1024)
-        .unwrap_or(false)
-    {
-        let rotated = path.with_extension("log.1");
-        let _ = std::fs::remove_file(&rotated);
-        if std::fs::rename(&path, &rotated).is_err() {
-            let _ = std::fs::remove_file(&path);
+    let should_rotate = std::fs::metadata(path)
+        .map(|m| m.len() >= max_bytes)
+        .unwrap_or(false);
+    if should_rotate {
+        if let Some(parent) = path.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                let prefix = format!(
+                    "{}.",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(suffix) = fname.strip_prefix(&prefix) {
+                        if suffix.parse::<usize>().is_ok_and(|n| n > backups) {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        if backups == 0 {
+            let _ = std::fs::remove_file(path);
+        } else {
+            for idx in (1..=backups).rev() {
+                let src = if idx == 1 {
+                    path.to_path_buf()
+                } else {
+                    rotated_log_path(path, idx - 1)
+                };
+                if src.exists() {
+                    let dst = rotated_log_path(path, idx);
+                    let _ = std::fs::remove_file(&dst);
+                    if std::fs::rename(&src, &dst).is_err() {
+                        let _ = std::fs::remove_file(&src);
+                    }
+                }
+            }
         }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -377,6 +409,13 @@ pub fn log(msg: &str) {
             msg
         );
     }
+}
+
+pub fn log(msg: &str) {
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = crate::config::log_path();
+    append_bounded_log(&path, msg, 512 * 1024, 2);
 }
 
 fn collect_dos_drives() -> Vec<(String, String)> {
@@ -787,5 +826,41 @@ mod tests {
         assert!((normalize_text_scale_pct(150) - 1.5).abs() < 1e-5);
         assert!((normalize_text_scale_pct(200) - 2.0).abs() < 1e-5);
         assert!((normalize_text_scale_pct(400) - 2.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bounded_log_rotation_caps_file_count_and_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnimeter-logrot-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_file = dir.join("omnimeter.log");
+        let stale = rotated_log_path(&log_file, 3);
+        std::fs::write(&stale, b"stale overflow").unwrap();
+
+        let payload = "X".repeat(120);
+        for i in 0..25 {
+            append_bounded_log(&log_file, &format!("{i}:{payload}"), 300, 2);
+        }
+
+        assert!(log_file.exists());
+        assert!(rotated_log_path(&log_file, 1).exists());
+        assert!(rotated_log_path(&log_file, 2).exists());
+        assert!(
+            !stale.exists(),
+            "backups beyond cap must be pruned automatically"
+        );
+        let total_bytes: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        assert!(
+            total_bytes <= 1800,
+            "total rotated log footprint must stay tightly bounded: {total_bytes}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

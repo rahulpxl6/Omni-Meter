@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "omnimeter_agent"
+path = "src/lib.rs"
+
 [[bin]]
 name = "omnimeter"
 path = "src/main.rs"
@@ -15,3 +19,6 @@ omnimeter-sensors = { workspace = true }
 omnimeter-storage = { workspace = true }
 chrono = { workspace = true }
 windows = { workspace = true }
+
+[dev-dependencies]
+omnimeter-service = { path = "../omnimeter-service" }

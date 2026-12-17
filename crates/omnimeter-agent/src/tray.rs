@@ -148,6 +148,10 @@ impl Tray {
                 self.set_visible(false);
             }
         }
+        // Recover if an earlier NIM_ADD raced Explorer's TaskbarCreated startup.
+        if wanted && !self.added {
+            self.set_visible(true);
+        }
     }
 
     fn data(&self) -> NOTIFYICONDATAW {

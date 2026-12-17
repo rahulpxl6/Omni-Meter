@@ -8,7 +8,7 @@
 
 #![windows_subsystem = "windows"]
 
-mod apps;
+use omnimeter_agent::apps;
 mod render;
 mod sampling;
 mod scene;

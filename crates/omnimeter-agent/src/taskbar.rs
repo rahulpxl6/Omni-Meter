@@ -427,6 +427,7 @@ unsafe fn wait_for_taskbar_events(timeout_ms: u32) {
 }
 
 static WATCHER_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static WATCHER_FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
 
 fn watcher_wake_pair() -> &'static (Mutex<bool>, Condvar) {
     WATCHER_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
@@ -438,6 +439,14 @@ pub fn wake_layout_watcher() {
         *g = true;
         cv.notify_one();
     }
+}
+
+pub fn reset_and_wake(shared: &SharedTaskbars) {
+    if let Ok(mut list) = shared.lock() {
+        list.clear();
+    }
+    WATCHER_FORCE_REFRESH.store(true, Ordering::Release);
+    wake_layout_watcher();
 }
 
 pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> SharedTaskbars {
@@ -505,6 +514,12 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                 }
                 pump_sta_messages();
                 let now = Instant::now();
+                let force_refresh = WATCHER_FORCE_REFRESH.swap(false, Ordering::AcqRel);
+                if force_refresh {
+                    prev_list.clear();
+                    pending_dirty_at = None;
+                    settle_rescan_at = Some(now + Duration::from_millis(260));
+                }
                 if WIN_EVENT_DIRTY.swap(false, Ordering::AcqRel) {
                     pending_dirty_at.get_or_insert(now + Duration::from_millis(150));
                 }
@@ -512,7 +527,7 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                 if win_dirty {
                     pending_dirty_at = None;
                 }
-                if win_dirty || now >= discover_at {
+                if force_refresh || win_dirty || now >= discover_at {
                     entries = enumerate_taskbar_entries();
                     auto_hide = is_auto_hide_enabled();
                     discover_at = now + Duration::from_millis(1200);

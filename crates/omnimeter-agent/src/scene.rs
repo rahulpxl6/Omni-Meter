@@ -207,7 +207,19 @@ impl Agent {
         let pill_ping = self.recent_ping.map(|(_, _, rtt)| rtt).unwrap_or(f32::NAN);
         let alert_active = self.alert_active_until.is_some_and(|u| u > Instant::now());
         let fs_mon = active_fullscreen_monitor();
-        let tbs = self.taskbars.lock().map(|g| g.clone()).unwrap_or_default();
+        let tbs: Vec<_> = if floating {
+            Vec::new()
+        } else {
+            self.taskbars
+                .lock()
+                .map(|g| {
+                    g.iter()
+                        .filter(|tb| unsafe { IsWindow(tb.hwnd).as_bool() })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let target_tbs: Vec<_> = if floating {
             Vec::new()
         } else if cfg_eff.multi_monitor == MultiMonitorMode::AllTaskbars {

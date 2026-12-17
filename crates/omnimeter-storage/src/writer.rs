@@ -1002,13 +1002,26 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         };
                         let _ = ack.send(result.map_err(|error| error.to_string()));
                     }
-                    if disconnected || last_checkpoint.elapsed() >= Duration::from_secs(300) {
-                        let mode = if disconnected {
-                            "PRAGMA wal_checkpoint(TRUNCATE);"
-                        } else {
-                            "PRAGMA wal_checkpoint(PASSIVE);"
-                        };
-                        let _ = db.execute_batch(mode);
+                    if disconnected {
+                        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                        last_checkpoint = std::time::Instant::now();
+                    } else if !acknowledgements.is_empty()
+                        || last_checkpoint.elapsed() >= Duration::from_secs(300)
+                    {
+                        if let Ok((busy, log_frames, _)) =
+                            db.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| {
+                                Ok((
+                                    r.get::<_, i32>(0)?,
+                                    r.get::<_, i32>(1)?,
+                                    r.get::<_, i32>(2)?,
+                                ))
+                            })
+                        {
+                            let threshold = if acknowledgements.is_empty() { 256 } else { 1 };
+                            if busy == 0 && log_frames >= threshold {
+                                let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                            }
+                        }
                         last_checkpoint = std::time::Instant::now();
                     }
                     Ok(damaged)

@@ -127,6 +127,18 @@ impl AppTracker {
         }
     }
 
+    pub fn new_with_reader(reader: ServiceReader, own_session: u32) -> Self {
+        let mut tracker = Self::new();
+        tracker.reader = Some(reader);
+        tracker.own_session = own_session;
+        tracker
+    }
+
+    pub fn replace_reader(&mut self, reader: ServiceReader) {
+        self.reader = Some(reader);
+        self.stale_since = None;
+    }
+
     pub fn tick_with_vpn(
         &mut self,
         conn: &Connection,
@@ -229,7 +241,13 @@ impl AppTracker {
             self.live_scope = Some((conn.clone(), luids.to_vec(), internet_only));
         }
         let elapsed = previous_mono.map_or(0, |previous| mono_ms.saturating_sub(previous));
-        let counting = same_generation && same_adapter_selection && (1..=5000).contains(&elapsed);
+        // Suppress live rate calculation if wall clock jumped >15s while GetTickCount64 stayed <=5s
+        // (for instance standby/hibernate resume or VM pause) so cumulative sleep bytes don't spike speeds.
+        let wall_jumped = previous_ms.is_some_and(|pm| updated_ms.saturating_sub(pm) > 15_000);
+        let counting = same_generation
+            && same_adapter_selection
+            && (1..=5000).contains(&elapsed)
+            && !wall_jumped;
         // A delayed update within one archive minute still has exact cumulative bytes.
         let same_minute =
             previous_ms.is_some_and(|ms| ms.div_euclid(60_000) == updated_ms.div_euclid(60_000));
@@ -994,5 +1012,66 @@ mod tests {
         let restart = tracker.consume_snapshot(&scope, &[7], false);
         assert!(restart.history.is_empty());
         assert_eq!(restart.wan_bytes.rx, 0);
+    }
+
+    #[test]
+    fn sleep_wall_jump_suppresses_spike_rates() {
+        let mut tracker = AppTracker::new();
+        tracker.own_session = 1;
+        let scope = Connection::All;
+
+        tracker.snap = ServiceSnapshot {
+            version: omnimeter_ipc::service_table::SERVICE_VERSION,
+            generation: 55,
+            updated_ms: 965_000,
+            monotonic_ms: 10_000,
+            adapters: vec![AdapterCounters {
+                luid: 7,
+                internet: ByteCounters { rx: 1000, tx: 100 },
+            }],
+            flows: vec![FlowEntry {
+                pid: 400,
+                created: 10,
+                session: 1,
+                luid: 7,
+                total: ByteCounters { rx: 1000, tx: 100 },
+                internet: ByteCounters { rx: 1000, tx: 100 },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        omnimeter_ipc::service_table::write_image(
+            &mut tracker.snap.flows[0].image,
+            r"C:\Apps\sync.exe",
+        );
+
+        let t0 = tracker.consume_snapshot(&scope, &[7], false);
+        assert!(t0.wan_rates.is_none());
+
+        // Suppose system slept 45s inside the same minute (960_000..1_020_000) while GetTickCount64 advanced 1000ms.
+        tracker.snap.updated_ms = 1_010_000;
+        tracker.snap.monotonic_ms = 11_000;
+        tracker.snap.adapters[0].internet.rx = 501_000;
+        tracker.snap.flows[0].total.rx = 501_000;
+        tracker.snap.flows[0].internet.rx = 501_000;
+
+        let t1 = tracker.consume_snapshot(&scope, &[7], false);
+        assert!(t1.wan_rates.is_none());
+        assert!(t1.live.is_empty());
+        // Within the same minute, cumulative bytes still archive cleanly without inflating 1s speed.
+        assert_eq!(t1.wan_bytes.rx, 500_000);
+        assert_eq!(t1.history.len(), 1);
+        assert_eq!(t1.history[0].wan_rx, 500_000);
+
+        // Across a multi-minute suspend (120s forward jump), suppress both live speeds and backlog archive.
+        tracker.snap.updated_ms = 1_130_000;
+        tracker.snap.monotonic_ms = 12_000;
+        tracker.snap.adapters[0].internet.rx = 901_000;
+        tracker.snap.flows[0].total.rx = 901_000;
+        tracker.snap.flows[0].internet.rx = 901_000;
+        let t2 = tracker.consume_snapshot(&scope, &[7], false);
+        assert!(t2.wan_rates.is_none());
+        assert_eq!(t2.wan_bytes.rx, 0);
+        assert!(t2.history.is_empty());
     }
 }

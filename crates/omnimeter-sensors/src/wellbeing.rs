@@ -739,6 +739,15 @@ fn is_shell_class(class_name: &str) -> bool {
     )
 }
 
+fn should_keep_window_with_cloaking(cloaked: u32, on_current: bool, virtual_desktop: u8) -> bool {
+    // Exclude app-cloaked windows (suspended UWP frames) everywhere; keep shell-cloaked windows on
+    // other Virtual Desktops so background work/audio across desktops keeps accurate VD attribution.
+    if (cloaked & 0b001) != 0 {
+        return false;
+    }
+    !(cloaked != 0 && (on_current || virtual_desktop == 0))
+}
+
 fn window_cloaked_flags(hwnd: HWND) -> u32 {
     unsafe {
         let mut cloaked: u32 = 0;
@@ -1008,11 +1017,8 @@ pub fn sample_desktop_snapshot_with_opts(
                 return true.into();
             }
             let cloaked = window_cloaked_flags(hwnd);
-            if (cloaked & 0b011) != 0 {
-                return true.into();
-            }
             let (on_current, virtual_desktop) = window_desktop_info(ctx.vdm, hwnd);
-            if cloaked != 0 && (on_current || virtual_desktop == 0) {
+            if !should_keep_window_with_cloaking(cloaked, on_current, virtual_desktop) {
                 return true.into();
             }
             if on_current && virtual_desktop > 0 && ctx.current_desktop_idx == 0 {
@@ -1334,5 +1340,19 @@ mod tests {
             register_desktop_guid(0x1111_2222_3333_4444_5555_6666_7777_8888),
             first
         );
+    }
+
+    #[test]
+    fn virtual_desktop_cloaking_keeps_off_desktop_shell_windows() {
+        // Normal visible window on active desktop.
+        assert!(should_keep_window_with_cloaking(0, true, 1));
+        // Window cloaked by Explorer (`DWM_CLOAKED_SHELL = 0b010`) because it lives on Virtual Desktop 2.
+        assert!(should_keep_window_with_cloaking(0b010, false, 2));
+        // Hidden/cloaked shell window on the current desktop or unresolved desktop must still be excluded.
+        assert!(!should_keep_window_with_cloaking(0b010, true, 1));
+        assert!(!should_keep_window_with_cloaking(0b010, false, 0));
+        // Suspended/app-cloaked UWP windows (`DWM_CLOAKED_APP = 0b001`) stay excluded everywhere.
+        assert!(!should_keep_window_with_cloaking(0b001, false, 2));
+        assert!(!should_keep_window_with_cloaking(0b011, false, 2));
     }
 }

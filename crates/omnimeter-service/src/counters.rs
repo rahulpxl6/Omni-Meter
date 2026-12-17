@@ -467,6 +467,13 @@ pub struct Counters {
     adapters: Adapters,
     lan_policy: LanPolicy,
     names_checked: Option<Instant>,
+    isolated: bool,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Counters {
@@ -484,9 +491,50 @@ impl Counters {
             },
             lan_policy: policy,
             names_checked: None,
+            isolated: false,
         };
         c.adapters.refresh();
         c
+    }
+
+    pub fn new_isolated() -> Self {
+        Self {
+            procs: HashMap::new(),
+            flows: HashMap::new(),
+            adapter_internet: HashMap::new(),
+            adapters: Adapters {
+                by_addr: HashMap::new(),
+                subnets: HashMap::new(),
+                refreshed: Some(Instant::now()),
+            },
+            lan_policy: LanPolicy {
+                treat_cgnat_as_lan: false,
+                extra_cidrs: Vec::new(),
+                refreshed: Some(Instant::now()),
+            },
+            names_checked: None,
+            isolated: true,
+        }
+    }
+
+    pub fn register_ipv4_adapter(&mut self, addr: [u8; 4], prefix_len: u8, luid: u64) {
+        let addr = Addr::V4(addr);
+        self.adapters.by_addr.insert(addr, luid);
+        self.adapters
+            .subnets
+            .entry(luid)
+            .or_default()
+            .push((addr, prefix_len.min(32)));
+        self.adapters.refreshed = Some(Instant::now());
+    }
+
+    pub fn set_lan_policy(&mut self, treat_cgnat_as_lan: bool, extra_cidrs: &[&str]) {
+        self.lan_policy.treat_cgnat_as_lan = treat_cgnat_as_lan;
+        self.lan_policy.extra_cidrs = extra_cidrs
+            .iter()
+            .filter_map(|raw| CidrRule::parse(raw))
+            .collect();
+        self.lan_policy.refreshed = Some(Instant::now());
     }
 
     pub fn apply(&mut self, ev: RawEvent) {
@@ -647,6 +695,21 @@ impl Counters {
     }
 
     pub fn publish(&mut self, out: &mut Publisher, health: &crate::etw::Shared) {
+        self.publish_with_clock(
+            out,
+            health,
+            chrono::Utc::now().timestamp_millis(),
+            omnimeter_ipc::monotonic_ms(),
+        );
+    }
+
+    pub fn publish_with_clock(
+        &mut self,
+        out: &mut Publisher,
+        health: &crate::etw::Shared,
+        updated_ms: i64,
+        monotonic_ms: u64,
+    ) {
         let procs = &self.procs;
         let current = |pid: &u32, created: &u64| {
             procs.get(pid).is_some_and(|p| {
@@ -658,14 +721,16 @@ impl Counters {
         });
         self.procs
             .retain(|_, p| p.ended.is_none_or(|t| t.elapsed() < KEEP_ENDED));
-        if self
-            .adapters
-            .refreshed
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
-        {
-            self.adapters.refresh();
+        if !self.isolated {
+            if self
+                .adapters
+                .refreshed
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+            {
+                self.adapters.refresh();
+            }
+            self.lan_policy.refresh_if_due();
         }
-        self.lan_policy.refresh_if_due();
 
         // Prune adapter buckets that are no longer active and have zero recorded internet traffic.
         let active_luids: HashSet<u64> = self.adapters.by_addr.values().copied().collect();
@@ -720,16 +785,16 @@ impl Counters {
         let Some(_guard) = out.lock.acquire() else {
             return;
         };
-        Publisher::sync_sessions_fields(
-            &mut out.mappings,
-            &mut out.sessions_checked,
-            out.generation,
-        );
+        if out.sync_sessions {
+            Publisher::sync_sessions_fields(
+                &mut out.mappings,
+                &mut out.sessions_checked,
+                out.generation,
+            );
+        }
         // `generation` marks a service publisher lifetime (restart boundary) so AppTracker
         // resets flow baselines only when the service restarts — never increment per publish.
         let generation = out.generation;
-        let updated_ms = chrono::Utc::now().timestamp_millis();
-        let monotonic_ms = omnimeter_ipc::monotonic_ms();
         let error = u32::from(!health.active.load(Ordering::Acquire));
         let err_str = health.error();
         let events_lost = health.latest_lost.load(Ordering::Relaxed);
@@ -790,6 +855,7 @@ pub struct Publisher {
     lock: omnimeter_ipc::locking::SharedLock,
     generation: u64,
     sessions_checked: Option<Instant>,
+    sync_sessions: bool,
 }
 
 unsafe impl Send for Publisher {}
@@ -983,7 +1049,72 @@ impl Publisher {
             lock,
             generation,
             sessions_checked,
+            sync_sessions: true,
         })
+    }
+
+    pub fn create_local_for_test(
+        mapping_name: &str,
+        lock_name: &str,
+        session_id: u32,
+        generation: u64,
+    ) -> Result<Self, String> {
+        let lock = omnimeter_ipc::locking::SharedLock::new(lock_name)
+            .ok_or("Could not open local test writer telemetry lock")?;
+        let gen = generation.max(1);
+        let size = std::mem::size_of::<ServiceTable>();
+        let wide_name = HSTRING::from(mapping_name);
+        let mapping = unsafe {
+            let handle = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                size as u32,
+                &wide_name,
+            )
+            .map_err(|e| format!("local test shared table failed: {e}"))?;
+            let mapping = ServiceMapping::map(handle, FILE_MAP_ALL_ACCESS, size)
+                .ok_or_else(|| "local test mapping view failed".to_owned())?;
+            let t = &mut *mapping.ptr::<ServiceTable>();
+            let h = &mut t.header;
+            let writing = h.seq.fetch_or(1, Ordering::AcqRel) | 1;
+            fence(Ordering::Release);
+            h.magic = SERVICE_MAGIC;
+            h.version = SERVICE_VERSION;
+            h.generation = gen;
+            h.flow_count = 0;
+            h.adapter_count = 0;
+            h.truncated_flows = 0;
+            h.truncated_adapters = 0;
+            h.updated_ms = 0;
+            h.monotonic_ms = 0;
+            h.events_lost = 0;
+            h.error = 0;
+            h.counted = 0;
+            h.error_text[0] = 0;
+            h.seq.store(writing.wrapping_add(1), Ordering::Release);
+            mapping
+        };
+        let mut mappings = HashMap::new();
+        mappings.insert(
+            session_id,
+            SessionTableMapping {
+                user_sid: String::new(),
+                mapping,
+            },
+        );
+        Ok(Self {
+            mappings,
+            lock,
+            generation: gen,
+            sessions_checked: Some(Instant::now()),
+            sync_sessions: false,
+        })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn sync_sessions_fields(
@@ -1198,8 +1329,9 @@ mod tests {
             .expect("test lock"),
             generation: 4242,
             sessions_checked: Some(Instant::now()),
+            sync_sessions: false,
         };
-        let mut counters = Counters::new();
+        let mut counters = Counters::new_isolated();
         let (tx, _rx) = std::sync::mpsc::sync_channel(4);
         let shared = crate::etw::Shared::new(tx);
         counters.publish(&mut out, &shared);
