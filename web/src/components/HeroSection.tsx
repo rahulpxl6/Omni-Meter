@@ -8,20 +8,10 @@ import { LATEST_RELEASE } from "@/data/release";
 import { useViewDensity } from "@/components/ViewDensityProvider";
 import { BorderBeam } from "@/components/shaders/BorderBeam";
 import { ScrambleText } from "@/components/shaders/ScrambleText";
-import {
-  type ShaderMode,
-  ThermalDitherCanvas,
-} from "@/components/shaders/ThermalDitherCanvas";
-
-const SHADER_LABELS: { id: ShaderMode; label: string }[] = [
-  { id: "bayer", label: "BAYER 8x8" },
-  { id: "ascii", label: "ASCII MATRIX" },
-  { id: "paper", label: "THERMAL CONTOUR" },
-];
+import { ThermalDitherCanvas } from "@/components/shaders/ThermalDitherCanvas";
 
 export function HeroSection() {
   const { isSimple } = useViewDensity();
-  const [shaderMode, setShaderMode] = useState<ShaderMode>("bayer");
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [pulse, setPulse] = useState({
     down: "14.8",
@@ -31,15 +21,6 @@ export function HeroSection() {
     ping: 14,
     history: [7.2, 9.4, 8.1, 12.6, 10.4, 15.8, 13.2, 11.9, 16.4, 14.2, 12.8, 14.8],
   });
-
-  useEffect(() => {
-    const onShaderEvent = (e: Event) => {
-      const detail = (e as CustomEvent<ShaderMode>).detail;
-      if (detail) setShaderMode(detail);
-    };
-    window.addEventListener("omnimeter:shader-mode", onShaderEvent);
-    return () => window.removeEventListener("omnimeter:shader-mode", onShaderEvent);
-  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -67,9 +48,9 @@ export function HeroSection() {
 
   return (
     <section className="relative overflow-hidden border-b border-white/[0.08] bg-hairline-grid">
-      {/* Real-time GPU-friendly ordered dither / ASCII / thermal horizon shader */}
+      {/* Real-time GPU-friendly thermal contour ribbon backdrop */}
       <ThermalDitherCanvas
-        mode={shaderMode}
+        mode="paper"
         className="absolute inset-0 h-full w-full opacity-95"
       />
       <div
@@ -98,29 +79,14 @@ export function HeroSection() {
             </Link>
           </div>
 
-          <div
-            className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/10 bg-[#111216]/95 p-1 backdrop-blur-md"
-            role="group"
-            aria-label="Hero backdrop shader mode"
-          >
+          <div className="inline-flex max-w-full items-center gap-1 rounded-full border border-white/10 bg-[#111216]/95 p-1 backdrop-blur-md">
             <span className="hidden items-center gap-1 px-2 font-mono text-[10px] text-[#98a0ad] sm:inline-flex">
               <Sparkles className="h-3 w-3 text-[#f87171]" />
               SHADER
             </span>
-            {SHADER_LABELS.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setShaderMode(m.id)}
-                className={`whitespace-nowrap rounded-full px-2 py-1 font-mono text-[9.5px] transition sm:px-2.5 sm:text-[10px] ${
-                  shaderMode === m.id
-                    ? "bg-white text-[#09090b] font-semibold"
-                    : "text-[#98a0ad] hover:text-white"
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
+            <span className="whitespace-nowrap rounded-full bg-white px-2.5 py-1 font-mono text-[9.5px] font-semibold text-[#09090b] sm:text-[10px]">
+              THERMAL CONTOUR
+            </span>
           </div>
         </div>
 

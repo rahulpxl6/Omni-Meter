@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 import { LATEST_RELEASE } from "@/data/release";
 import { useViewDensity } from "@/components/ViewDensityProvider";
-import type { ShaderMode } from "@/components/shaders/ThermalDitherCanvas";
 
 interface PaletteCommand {
   id: string;
@@ -53,11 +52,6 @@ export function WebCommandPalette() {
       window.removeEventListener("omnimeter:open-palette", onCustomOpen);
     };
   }, []);
-
-  const setShader = (mode: ShaderMode) => {
-    window.dispatchEvent(new CustomEvent("omnimeter:shader-mode", { detail: mode }));
-    setOpen(false);
-  };
 
   const commands: PaletteCommand[] = useMemo(
     () => [
@@ -173,33 +167,6 @@ export function WebCommandPalette() {
           toggleDensity();
           setOpen(false);
         },
-      },
-      {
-        id: "shader-bayer",
-        group: "Hero Shader Engine",
-        label: "Shader Mode: Bayer 8x8 Dither Field",
-        hint: "dithercn",
-        keywords: "shader bayer dither matrix canvas",
-        icon: <Sparkles className="h-4 w-4 text-[#f87171]" />,
-        run: () => setShader("bayer"),
-      },
-      {
-        id: "shader-ascii",
-        group: "Hero Shader Engine",
-        label: "Shader Mode: ASCII Telemetry Matrix",
-        hint: "asciicn",
-        keywords: "shader ascii glyph matrix terminal",
-        icon: <Sparkles className="h-4 w-4 text-[#38bdf8]" />,
-        run: () => setShader("ascii"),
-      },
-      {
-        id: "shader-paper",
-        group: "Hero Shader Engine",
-        label: "Shader Mode: Thermal Paper Horizon",
-        hint: "paper-shaders",
-        keywords: "shader paper fluid contour wave",
-        icon: <Sparkles className="h-4 w-4 text-[#fbbf24]" />,
-        run: () => setShader("paper"),
       },
     ],
     [router, isSimple, toggleDensity]
