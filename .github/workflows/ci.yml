@@ -54,7 +54,7 @@ jobs:
         run: |
           python -c "import json, datetime, subprocess; meta=json.loads(subprocess.check_output(['cargo','metadata','--format-version','1','--locked'])); comps=[{'type':'library','name':p['name'],'version':p['version'],'purl':'pkg:cargo/'+p['name']+'@'+p['version'],**({'licenses':[{'license':{'expression':p['license']}}]} if p.get('license') else {})} for p in meta.get('packages',[])]; bom={'bomFormat':'CycloneDX','specVersion':'1.5','version':1,'metadata':{'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat()},'components':comps}; json.dump(bom, open('target/sbom-rust.cdx.json','w', encoding='utf-8'), indent=2)"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: sbom-rust
