@@ -45,13 +45,13 @@ const NODE_SPECS: Record<NodeId, NodeSpec> = {
     rgb: "56, 189, 248",
     fx: 0.5,
     fy: 0.16,
-    primitive: "Global\\OmniMeter.Service.v4.S<sid> (4,096 flows) · \\\\.\\pipe\\OmniMeter.Control.v1",
+    primitive: "Global\\OmniMeter.Service.v5.S<sid> (4,096 flows) · \\\\.\\pipe\\OmniMeter.Control.v1",
     guarantee: "SID-isolated shared tables track WAN vs. LAN traffic cleanly with per-user access control.",
   },
   agent: {
     id: "agent",
     title: "omnimeter.exe",
-    badge: "ALWAYS-ON AGENT · ~23 MB PRIVATE · 1 HZ",
+    badge: "ALWAYS-ON AGENT · ~24 MB PRIVATE · 1 HZ",
     accent: "#f87171",
     rgb: "248, 113, 113",
     fx: 0.5,
@@ -67,7 +67,7 @@ const NODE_SPECS: Record<NodeId, NodeSpec> = {
     rgb: "251, 191, 36",
     fx: 0.24,
     fy: 0.84,
-    primitive: "Local\\OmniMeter.Bus.v14 (3,600-sample POD Ring Buffer)",
+    primitive: "Local\\OmniMeter.Bus.v15 (3,600-sample POD Ring Buffer)",
     guarantee: "Generation + monotonic head dirty-check lets Studio render up to 120 FPS with zero redundant copies.",
   },
   db: {
@@ -92,7 +92,7 @@ const FLOW_MODES: {
   {
     id: "steady",
     label: "1 Hz Shared Ring",
-    summary: "Agent publishes CPU/GPU/Net/Battery frames via seqlock into Local\\OmniMeter.Bus.v14 for Pill & Studio.",
+    summary: "Agent publishes CPU/GPU/Net/Battery frames via seqlock into Local\\OmniMeter.Bus.v15 for Pill & Studio.",
     focusNode: "agent",
   },
   {
@@ -129,7 +129,7 @@ const ARCH_CARDS = [
     accent: "#fbbf24",
     tag: "SEQLOCK SHM",
     title: "Seqlock 3,600-Sample Ring Bus",
-    body: "Local\\OmniMeter.Bus.v14 uses pure #[repr(C)] POD fields, writer-serialized seqlock crash recovery, and generation dirty-checks so 120 FPS readers never re-copy stale ticks.",
+    body: "Local\\OmniMeter.Bus.v15 uses pure #[repr(C)] POD fields, writer-serialized seqlock crash recovery, and generation dirty-checks so 120 FPS readers never re-copy stale ticks.",
   },
   {
     icon: Laptop,
@@ -221,7 +221,7 @@ export function AsciiArchitecture() {
               ) : (
                 <>
                   Seqlock shared memory bus (
-                  <code className="font-mono text-white">Local\OmniMeter.Bus.v14</code>) decouples
+                  <code className="font-mono text-white">Local\OmniMeter.Bus.v15</code>) decouples
                   collection from rendering so the desktop pill keeps ticking smoothly at 1 Hz even
                   when Studio is closed.
                 </>
@@ -485,7 +485,7 @@ export function AsciiArchitecture() {
                       : "border-white/10 bg-[#0a0b0f]/95 text-[#98a0ad]"
                   }`}
                 >
-                  {isSimple ? "Live Memory Feed (Zero Lag)" : "Local\\OmniMeter.Bus.v14 (Seqlock Ring)"}
+                  {isSimple ? "Live Memory Feed (Zero Lag)" : "Local\\OmniMeter.Bus.v15 (Seqlock Ring)"}
                 </span>
                 <span
                   className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${

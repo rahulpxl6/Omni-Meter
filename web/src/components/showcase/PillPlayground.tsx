@@ -849,7 +849,7 @@ export function PillPlayground() {
                     <Wifi className="h-3.5 w-3.5 opacity-75" />
                     <div className="text-right leading-tight opacity-80">
                       <div>14:22</div>
-                      <div className="text-[9px]">Dec 10</div>
+                      <div className="text-[9px]">Dec 17</div>
                     </div>
                   </div>
                 </div>

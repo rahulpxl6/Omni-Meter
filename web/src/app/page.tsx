@@ -5,6 +5,7 @@ import { TelemetryBento } from "@/components/showcase/TelemetryBento";
 import { CommandHudShowcase } from "@/components/showcase/CommandHudShowcase";
 import { ScreenTimeMatrix } from "@/components/showcase/ScreenTimeMatrix";
 import { AsciiArchitecture } from "@/components/showcase/AsciiArchitecture";
+import { ComparisonSection } from "@/components/showcase/ComparisonSection";
 import { DownloadBanner } from "@/components/DownloadBanner";
 import { ScrollShaderDivider } from "@/components/shaders/ScrollShaderDivider";
 
@@ -26,6 +27,7 @@ export default function HomePage() {
         accent="#fbbf24"
       />
       <AsciiArchitecture />
+      <ComparisonSection />
       <DownloadBanner />
     </>
   );

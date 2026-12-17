@@ -1,14 +1,25 @@
 # OmniMeter Roadmap
 
-## Shipped Highlights (Up to v2.4.0)
+## Shipped Milestones (`v2.2.0` – `v2.5.0`)
 
-- **v2.4.0 Architecture & Feature Pass:** Session-isolated IPC v14 / Service v4 DACLs, PE/WinVerifyTrust elevation verification, non-blocking overlapped named pipes, CGNAT/custom CIDR LAN separation, Gaming OSD v2 (rolling 1% Low FPS, live frame-time sparkline, bottleneck badge & fullscreen auto-show), hover taskbar flyout card, per-app Pill profile auto-switching, AES-256-GCM / DPAPI `.ombak` encrypted backups + pre-restore safety snapshots, cancellable CSV/JSON exports with formula neutralization, custom database folder relocation, Usage History Range A vs B comparison & Zoom slices, missing-data `"No Agent Data / Offline"` chart indicators, Global Privacy Pause, and live Searchable Preferences + customizable Overview layout.
-- **v2.3.0:** SMBIOS Type 3 Desktop/Laptop chassis adaptation, continuous Pill counter baselines across drags & layout switches, NaN guards, and Studio sidebar z-layering.
-- **v2.2.0:** Hardened SemVer/HTTPS updater, monotonic sensor freshness, PDH u32 checks, non-blocking SQLite write queues, DST rollover alignment.
+- **`v2.5.0` — Portable x64, Tray Meter Modes, Day-1 SRUM & End-to-End Hardening (`2026-12-17`):**
+  - **Distribution & Packaging:** Zero-install `OmniMeter-2.5.0-portable-x64.zip` with optional `portable.mode` sibling `./OmniMeterData` storage, `.sha256` sidecar updater fallback, updated Scoop (portable) + Winget v1.9 manifests, and ready-to-enable Authenticode / SignPath CI workflow hooks.
+  - **Live System Tray Meter Icon (`TrayIconMode`):** Switch the notification-area tray icon between **Static Brand**, **CPU Load Meter**, and dual **Network Bars** from Preferences or the tray menu using quantized bitmap caching.
+  - **Day-1 Onboarding & Analytics Polish:** Clean **Windows Pre-Install History (OS SRUM)** import card on empty Day views in `Simple` mode (kept strictly separate from live ETW data), zero-flicker Usage History / Screen Time hour drill-downs, one-click `View Process I/O apps` recovery, custom category pills in History, and unified category override helpers.
+  - **Pipeline & Host Stability:** End-to-end `Counters -> ServiceReader -> AppTracker -> SQLite` multi-tick + WAL soak tests, rotating `omnimeter.log` bounds, sleep/wake monotonic counter clamping, `#[cfg(test)]` log directory isolation, updated screenshots, demo walkthrough, and `BENCHMARKS.md` comparisons.
+- **`v2.4.1` – `v2.4.2` — Simple vs. Pro UX, IPC `Bus.v15` / `Service.v5` & Telemetry Depth:**
+  - Fixed `Service.v5` publisher generation continuity for accurate per-app Usage History Day rollups, WAN rates, and Gaming OSD FPS.
+  - Introduced **Simple** vs **Pro** Studio density, WCAG AA contrast auditing (`Auto-Fix Contrast`), NVMe Power-On Hours (`PoH`), Kernel Paged/Non-Paged pools, Packet Loss % + DNS Latency History charts, manual TLS 10 MB / 4 MB throughput verification, 1 Hz Gaming OSD recorder, DB table footprint breakdown, and redacted Support Bundle export.
+- **`v2.4.0` — Security Hardening, Gaming OSD v2, Encrypted `.ombak` Backups & Range Compare:**
+  - Session-isolated shared-memory DACLs, bounded overlapped named pipes, PE/`WinVerifyTrust` service checks, CGNAT/custom CIDR LAN separation, Gaming OSD v2 (`1%` & `0.1%` Low FPS + frame-time sparkline + bottleneck badge), Pill hover summary flyout, per-app Pill profile switching, AES-256-GCM / DPAPI encrypted `.ombak` backups with pre-restore snapshots, Usage History Range A vs B comparison & Zoom slices, hatched offline gap bands, Global Privacy Pause, and Searchable Preferences (`Ctrl+F`).
+- **`v2.2.0` – `v2.3.0` — SMBIOS Chassis Adaptation & Core Reliability:**
+  - SMBIOS Type 3 Desktop AC vs. Laptop BMS adaptation, continuous Pill baselines across drags & placement switches, finite sensor quality guards, `F1`/`Ctrl+9` Visual Guide + 9-step Interactive Tour, and hardened SemVer/HTTPS updater.
 
-## Upcoming Priorities
+---
 
-- **Authenticode Release Signing:** Wire EV / trusted code-signing certificate secrets in `.github/workflows/release.yml` so installers carry verified signatures on SmartScreen.
-- **Winget & Scoop Publication:** Publish verified `v2.4.0+` manifests directly to `microsoft/winget-pkgs` and community Scoop buckets.
-- **Extended Hardware Validation Matrix:** Expand test logs across Intel Arc discrete GPUs, Core Ultra hybrid P/E/LP-E topologies, and ARM64 emulation/native targets.
-- **Live Notification Area Icon Customization & Compact Chart Pan:** Keyboard/mouse range scrubbing across multi-week SQLite windows and community Pill theme import presets.
+## Upcoming Priorities (`Phase 6` — Multi-Hardware Validation & Upstream Registries)
+
+- **Multi-Hardware Matrix Validation:** Verify **Intel + NVIDIA Optimus** (RTD3 zero-watt dGPU sleep preservation + NVML readings), **Intel Arc** discrete GPUs, Core Ultra hybrid P/E/LP-E CPU topologies, and battery-less **Desktop AC + mixed-DPI multi-monitor** setups across extended runs.
+- **Gaming OSD & Standard-Account QA:** Validate `Present/s`, `1% Low`, and `0.1% Low` side-by-side against **PresentMon** on DX11/DX12 titles, alongside non-admin standard Windows accounts and Fast User Switching isolation tests.
+- **SignPath Foundation Enrollment & Upstream Package Registries:** Enroll for free open-source Authenticode signing (`SIGNPATH_API_TOKEN` / `SIGNPATH_ORGANIZATION_ID`) to remove SmartScreen unknown-publisher prompts, and submit verified `v2.5.0+` manifests upstream to **`microsoft/winget-pkgs`** and community Scoop buckets.
+- **ARM64 Native Support Evaluation:** Investigate Windows on ARM64 sensor compatibility and clean GPUI target builds once multi-x64 verification is complete.

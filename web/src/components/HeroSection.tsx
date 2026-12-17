@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { ArrowDownToLine, ArrowUpRight, BookOpen, Check, Copy, Cpu, Sparkles } from "lucide-react";
+import { ArrowDownToLine, ArrowUpRight, BookOpen, Check, Copy, Cpu, Monitor, Play, Sparkles } from "lucide-react";
 import { LATEST_RELEASE } from "@/data/release";
 import { useViewDensity } from "@/components/ViewDensityProvider";
 import { BorderBeam } from "@/components/shaders/BorderBeam";
@@ -13,6 +13,7 @@ import { ThermalDitherCanvas } from "@/components/shaders/ThermalDitherCanvas";
 export function HeroSection() {
   const { isSimple } = useViewDensity();
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [stageMode, setStageMode] = useState<"demo" | "static">("demo");
   const [pulse, setPulse] = useState({
     down: "14.8",
     up: "2.4",
@@ -188,7 +189,7 @@ export function HeroSection() {
               <div className="sm:pl-3">
                 <div className="text-[10px] text-[#98a0ad]">SELF-COST</div>
                 <div className="mt-0.5 whitespace-nowrap font-semibold text-white tnum">
-                  ~23 MB · Local
+                  ~24.4 MB · Local
                 </div>
               </div>
             </div>
@@ -250,23 +251,67 @@ export function HeroSection() {
                 <div className="flex min-w-0 items-center gap-1.5 truncate font-mono text-[#98a0ad]">
                   <span className="truncate text-white font-medium">OmniMeter Studio</span>
                   <span>·</span>
-                  <span className="truncate">Live Monitor</span>
+                  <span className="truncate">
+                    {stageMode === "demo" ? "19s Walkthrough" : "Live Monitor"}
+                  </span>
                 </div>
-                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[10px] text-[#34d399]">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
-                  Live · Wi-Fi
-                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="inline-flex rounded-lg border border-white/10 bg-black/60 p-0.5 font-mono text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setStageMode("demo")}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition ${
+                        stageMode === "demo"
+                          ? "bg-[#f87171]/20 text-[#fca5a5]"
+                          : "text-[#98a0ad] hover:text-white"
+                      }`}
+                    >
+                      <Play className="h-2.5 w-2.5" />
+                      <span>Demo</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStageMode("static")}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition ${
+                        stageMode === "static"
+                          ? "bg-white/[0.12] text-white"
+                          : "text-[#98a0ad] hover:text-white"
+                      }`}
+                    >
+                      <Monitor className="h-2.5 w-2.5" />
+                      <span>Still</span>
+                    </button>
+                  </div>
+                  <span className="hidden items-center gap-1.5 rounded-full border border-[#34d399]/30 bg-[#34d399]/10 px-2 py-0.5 font-mono text-[10px] text-[#34d399] sm:inline-flex">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
+                    Live · Wi-Fi
+                  </span>
+                </div>
               </div>
 
-              <div className="relative mt-2 overflow-hidden rounded-xl border border-white/[0.08] bg-black">
-                <Image
-                  src="/images/live-monitor.png"
-                  alt="OmniMeter Studio Live Monitor running on Windows 11"
-                  width={1200}
-                  height={760}
-                  priority
-                  className="h-auto w-full object-cover"
-                />
+              <div className="relative mt-2 overflow-hidden rounded-xl border border-white/[0.08] bg-[#08090c]">
+                {stageMode === "demo" ? (
+                  <video
+                    autoPlay
+                    loop
+                    muted
+                    playsInline
+                    poster="/images/live-monitor.png"
+                    className="h-auto w-full object-contain"
+                  >
+                    <source src="/images/demo-walkthrough.webm" type="video/webm" />
+                    <source src="/images/demo-walkthrough.mp4" type="video/mp4" />
+                  </video>
+                ) : (
+                  <Image
+                    src="/images/live-monitor.png"
+                    alt="OmniMeter Studio Live Monitor running on Windows 11"
+                    width={1242}
+                    height={821}
+                    priority
+                    className="h-auto w-full object-cover"
+                  />
+                )}
               </div>
 
               {/* Floating Direct2D Taskbar Pill preview card */}

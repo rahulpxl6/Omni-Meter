@@ -1837,7 +1837,7 @@ impl PillRenderer {
                                 );
                             }
                             if let Ok(vl) = self.layout(
-                                &ellipsis(text, 44),
+                                &ellipsis(text, 52),
                                 &fmts.inline_val,
                                 dip_w - 64.0,
                                 18.0,
@@ -2163,5 +2163,411 @@ mod tests {
         };
         let (_, w, h) = r.draw_hover_flyout(&fly, 1.0).expect("draw_hover_flyout");
         assert!(w >= 300 && h >= 110);
+    }
+
+    fn export_surface_rgba(path: &std::path::Path, r: &PillRenderer, w: i32, h: i32) {
+        let surface = r.surface.as_ref().expect("dib surface");
+        let n = (w as usize) * (h as usize) * 4;
+        // SAFETY: `surface` owns a top-down `w * h * 4` byte DIB buffer initialized by Direct2D.
+        let bgra = unsafe { std::slice::from_raw_parts(surface.bits, n) };
+        let mut out = Vec::with_capacity(8 + n);
+        out.extend_from_slice(&(w as u32).to_le_bytes());
+        out.extend_from_slice(&(h as u32).to_le_bytes());
+        for &[b, g, red, a] in bgra.as_chunks::<4>().0 {
+            if a == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                out.extend_from_slice(&[red, g, b, 255]);
+            } else {
+                let af = f32::from(a);
+                let ur = (f32::from(red) * 255.0 / af).round().clamp(0.0, 255.0) as u8;
+                let ug = (f32::from(g) * 255.0 / af).round().clamp(0.0, 255.0) as u8;
+                let ub = (f32::from(b) * 255.0 / af).round().clamp(0.0, 255.0) as u8;
+                out.extend_from_slice(&[ur, ug, ub, a]);
+            }
+        }
+        std::fs::write(path, out).expect("write rgba frame");
+    }
+
+    #[test]
+    #[ignore]
+    fn export_direct2d_showcase_frames() {
+        let Ok(out_dir) = std::env::var("OMNIMETER_SHOWCASE_OUT") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(out_dir);
+        std::fs::create_dir_all(&dir).expect("create showcase dir");
+        let mut r = PillRenderer::new().expect("create PillRenderer");
+        let spark: VecDeque<f32> = [
+            1.4e6, 3.8e6, 12.2e6, 24.5e6, 18.1e6, 9.4e6, 28.0e6, 46.8e6, 41.2e6, 33.6e6, 21.8e6,
+            44.2e6, 49.5e6, 39.0e6,
+        ]
+        .into_iter()
+        .collect();
+
+        let render_pill = |r: &mut PillRenderer,
+                           name: &str,
+                           cfg: &Config,
+                           down_bps: f64,
+                           up_bps: f64,
+                           ping_ms: f32,
+                           cpu_pct: f32,
+                           cpu_temp_c: f32,
+                           gpu_pct: f32,
+                           gpu_temp_c: f32,
+                           disk_bps: f32,
+                           focus_active: bool,
+                           dark: bool| {
+            let (w, h) = r
+                .measure(cfg, &cfg.chips, true, 2.0, None)
+                .expect("measure showcase pill");
+            let scene = PillScene {
+                cfg,
+                chips: &cfg.chips,
+                down: RowState {
+                    speed: down_bps,
+                    ..Default::default()
+                },
+                up: RowState {
+                    speed: up_bps,
+                    ..Default::default()
+                },
+                ping_ms,
+                cpu_pct,
+                cpu_temp_c,
+                ram_used_gb: 16.4,
+                ram_total_gb: 32.0,
+                ram_used_bytes: 17_609_365_914,
+                ram_total_bytes: 34_359_738_368,
+                gpu_pct,
+                gpu_temp_c,
+                disk_bps,
+                battery_pct: 82.0,
+                fps: f32::NAN,
+                screen_secs: 4 * 3600 + 18 * 60,
+                focus_active,
+                focus_remaining_secs: if focus_active { 23 * 60 + 45 } else { 0 },
+                focus_total_secs: if focus_active { 25 * 60 } else { 0 },
+                daily_screen_limit_secs: 8 * 3600,
+                tracking_paused: false,
+                alert_active: false,
+                limit_fraction: Some(0.32),
+                spark_down: &spark,
+                dark,
+                floating: true,
+                hover: 0.0,
+                scale: 2.0,
+            };
+            r.draw(&scene, w, h).expect("draw showcase pill");
+            export_surface_rgba(&dir.join(format!("{name}.rgba")), r, w, h);
+        };
+
+        let mut stacked = Config {
+            theme: omnimeter_core::config::ThemePreset::ObsidianDither,
+            layout: MeterLayout::Stacked,
+            chips: vec![
+                MetricChip::Net,
+                MetricChip::Cpu,
+                MetricChip::Ram,
+                MetricChip::Gpu,
+                MetricChip::Disk,
+            ],
+            ..Default::default()
+        };
+        render_pill(
+            &mut r,
+            "pill-stacked",
+            &stacked,
+            46_800_000.0,
+            6_400_000.0,
+            11.0,
+            24.0,
+            58.0,
+            38.0,
+            55.0,
+            18_400_000.0,
+            false,
+            true,
+        );
+
+        let inline_cyber = Config {
+            theme: omnimeter_core::config::ThemePreset::CyberHud,
+            layout: MeterLayout::Inline,
+            pill_appearance: omnimeter_core::config::PillAppearance {
+                shape: omnimeter_core::config::PillShape::Capsule,
+                ..Default::default()
+            },
+            chips: vec![
+                MetricChip::Net,
+                MetricChip::Ping,
+                MetricChip::Cpu,
+                MetricChip::Ram,
+            ],
+            ..Default::default()
+        };
+        render_pill(
+            &mut r,
+            "pill-capsule-inline",
+            &inline_cyber,
+            28_400_000.0,
+            2_100_000.0,
+            11.0,
+            18.0,
+            53.0,
+            19.0,
+            49.0,
+            0.0,
+            false,
+            true,
+        );
+
+        let cyber_stacked = Config {
+            theme: omnimeter_core::config::ThemePreset::CyberHud,
+            layout: MeterLayout::Stacked,
+            chips: vec![
+                MetricChip::Net,
+                MetricChip::Ping,
+                MetricChip::Cpu,
+                MetricChip::Gpu,
+            ],
+            ..Default::default()
+        };
+        render_pill(
+            &mut r,
+            "pill-cyberhud",
+            &cyber_stacked,
+            68_400_000.0,
+            9_200_000.0,
+            9.0,
+            34.0,
+            62.0,
+            45.0,
+            58.0,
+            0.0,
+            false,
+            true,
+        );
+
+        let aurora = Config {
+            theme: omnimeter_core::config::ThemePreset::AuroraTeal,
+            layout: MeterLayout::Stacked,
+            chips: vec![
+                MetricChip::Net,
+                MetricChip::Cpu,
+                MetricChip::Ram,
+                MetricChip::Focus,
+            ],
+            ..Default::default()
+        };
+        render_pill(
+            &mut r,
+            "pill-aurora-teal",
+            &aurora,
+            14_600_000.0,
+            1_400_000.0,
+            13.0,
+            22.0,
+            54.0,
+            16.0,
+            48.0,
+            0.0,
+            true,
+            true,
+        );
+
+        let crimson = Config {
+            theme: omnimeter_core::config::ThemePreset::CrimsonNoir,
+            layout: MeterLayout::Stacked,
+            chips: vec![
+                MetricChip::Net,
+                MetricChip::Cpu,
+                MetricChip::Gpu,
+                MetricChip::Disk,
+            ],
+            ..Default::default()
+        };
+        render_pill(
+            &mut r,
+            "pill-crimson-noir",
+            &crimson,
+            94_200_000.0,
+            11_400_000.0,
+            18.0,
+            84.0,
+            79.0,
+            91.0,
+            76.0,
+            410_000_000.0,
+            false,
+            true,
+        );
+
+        let amber = Config {
+            theme: omnimeter_core::config::ThemePreset::SolarAmber,
+            layout: MeterLayout::Stacked,
+            chips: vec![
+                MetricChip::Net,
+                MetricChip::Cpu,
+                MetricChip::Battery,
+                MetricChip::Focus,
+            ],
+            ..Default::default()
+        };
+        render_pill(
+            &mut r,
+            "pill-amber-focus",
+            &amber,
+            8_400_000.0,
+            920_000.0,
+            14.0,
+            19.0,
+            56.0,
+            12.0,
+            47.0,
+            0.0,
+            false,
+            true,
+        );
+
+        let light = Config {
+            theme: omnimeter_core::config::ThemePreset::FluentLight,
+            layout: MeterLayout::Inline,
+            pill_appearance: omnimeter_core::config::PillAppearance {
+                shape: omnimeter_core::config::PillShape::Capsule,
+                ..Default::default()
+            },
+            chips: vec![
+                MetricChip::Net,
+                MetricChip::Ping,
+                MetricChip::Cpu,
+                MetricChip::Ram,
+            ],
+            ..Default::default()
+        };
+        render_pill(
+            &mut r,
+            "pill-fluent-light",
+            &light,
+            22_800_000.0,
+            3_100_000.0,
+            12.0,
+            16.0,
+            51.0,
+            14.0,
+            46.0,
+            0.0,
+            false,
+            false,
+        );
+
+        stacked.pill_grouping = omnimeter_core::config::PillGrouping::Separate;
+        stacked.pill_appearance.shape = omnimeter_core::config::PillShape::Capsule;
+        for (tag, chip) in [
+            ("pill-sep-net", MetricChip::Net),
+            ("pill-sep-rtt", MetricChip::Ping),
+            ("pill-sep-cpu", MetricChip::Cpu),
+            ("pill-sep-ram", MetricChip::Ram),
+        ] {
+            stacked.chips = vec![chip];
+            render_pill(
+                &mut r,
+                tag,
+                &stacked,
+                24_800_000.0,
+                3_200_000.0,
+                11.0,
+                21.0,
+                55.0,
+                36.0,
+                53.0,
+                0.0,
+                false,
+                true,
+            );
+        }
+
+        let osd_cfg = Config {
+            osd_show_fps: true,
+            osd_show_01pct_low: true,
+            osd_show_stutters: true,
+            osd_show_frametime_graph: true,
+            osd_show_bottleneck: true,
+            osd_chips: vec![
+                MetricChip::Cpu,
+                MetricChip::Gpu,
+                MetricChip::Ram,
+                MetricChip::Ping,
+                MetricChip::Net,
+            ],
+            ..Default::default()
+        };
+        let frametimes: Vec<f32> = vec![
+            6.9, 7.0, 7.1, 7.0, 7.2, 6.8, 7.0, 8.6, 7.1, 7.0, 6.9, 7.0, 7.3, 7.0, 6.9, 7.1, 7.0,
+            9.2, 7.1, 7.0, 6.9, 7.0, 7.1, 7.0,
+        ];
+        let oscene = OsdScene {
+            cfg: &osd_cfg,
+            fps: 142.0,
+            frametime_ms: 7.0,
+            fps_1pct_low: 118.0,
+            fps_01pct_low: 94.0,
+            frametime_p99_ms: 8.8,
+            fps_stutters: 1,
+            frametimes: &frametimes,
+            cpu_pct: 48.0,
+            cpu_temp_c: 62.0,
+            gpu_pct: 84.0,
+            gpu_temp_c: 71.0,
+            gpu_power_w: 185.0,
+            vram_used_bytes: 5_200_000_000,
+            vram_total_bytes: 8_589_934_592,
+            ram_used_bytes: 19_542_100_000,
+            ram_total_bytes: 34_359_738_368,
+            disk_bps: 28_000_000.0,
+            battery_pct: 84.0,
+            down_bps: 42_600_000.0,
+            up_bps: 6_800_000.0,
+            ping_ms: 13.0,
+            screen_secs: 8_280,
+            focus_active: false,
+            focus_remaining_secs: 0,
+            dark: true,
+        };
+        let (_, ow, oh) = r.draw_osd(&oscene, 2.0).expect("draw showcase osd");
+        export_surface_rgba(&dir.join("gaming-osd-v2.rgba"), &r, ow, oh);
+
+        let fly_cfg = Config::default();
+        let fly = HoverFlyoutScene {
+            cfg: &fly_cfg,
+            app_name: "Brave",
+            context: "GitHub — OmniMeter",
+            category: "Work & Dev",
+            top_app_name: "brave.exe",
+            top_down_bps: 14_200_000.0,
+            top_up_bps: 820_000.0,
+            top_cpu_pct: 12.5,
+            cpu_pct: 28.0,
+            cpu_temp_c: 58.0,
+            gpu_pct: 19.0,
+            gpu_temp_c: 49.0,
+            ram_used_bytes: 13_314_398_618,
+            ram_total_bytes: 34_359_738_368,
+            ping_ms: 14.0,
+            dns_rtt_ms: 8.0,
+            has_battery: true,
+            battery_pct: 82.0,
+            battery_watts: -11.5,
+            ac_online: false,
+            screen_secs: 8_280,
+            focus_active: true,
+            focus_remaining_secs: 23 * 60 + 45,
+            active_preset: Some("Dev Workstation"),
+            auto_compacted: false,
+            dark: true,
+        };
+        let (_, fw, fh) = r
+            .draw_hover_flyout(&fly, 2.0)
+            .expect("draw showcase flyout");
+        export_surface_rgba(&dir.join("pill-hover-flyout.rgba"), &r, fw, fh);
     }
 }

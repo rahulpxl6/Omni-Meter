@@ -212,19 +212,19 @@ export function StudioAtlasStage() {
                       }`}
                     >
                       {isOverlayBar ? (
-                        <div className="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-xl border border-white/10 bg-[radial-gradient(ellipse_at_top_right,rgba(52,211,153,0.14),rgba(10,12,18,0.96)_60%)] p-4 sm:p-6">
-                          <div className="flex items-start justify-between gap-4">
-                            <span className="rounded-md border border-white/10 bg-black/60 px-2.5 py-1 font-mono text-[10px] text-[#98a0ad]">
+                        <div className="relative flex h-full w-full flex-col justify-between gap-3 overflow-hidden rounded-xl border border-white/10 bg-[radial-gradient(ellipse_at_top_right,rgba(52,211,153,0.14),rgba(10,12,18,0.96)_60%)] p-4 sm:p-6">
+                          <div className="flex flex-col gap-3">
+                            <span className="w-fit rounded-md border border-white/10 bg-black/60 px-2.5 py-1 font-mono text-[10px] text-[#98a0ad]">
                               BORDERLESS DX12 VIEWPORT · CLICK-THROUGH OVERLAY (WS_EX_TRANSPARENT)
                             </span>
-                            <div className="rounded-xl border border-[#34d399]/30 bg-black/75 p-2 shadow-2xl">
+                            <div className="w-fit max-w-full rounded-xl border border-[#34d399]/30 bg-black/75 p-2 shadow-2xl">
                               <Image
                                 src={screen.image}
                                 alt={`${screen.title} inside OmniMeter Studio`}
-                                width={640}
-                                height={96}
+                                width={1777}
+                                height={60}
                                 loading="eager"
-                                className="h-auto max-h-14 w-auto object-contain"
+                                className="h-auto max-h-10 w-auto max-w-full object-contain"
                               />
                             </div>
                           </div>

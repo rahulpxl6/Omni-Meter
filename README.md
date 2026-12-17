@@ -12,11 +12,19 @@
 [![Platform](https://img.shields.io/badge/Windows_11%2F10-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
 [![License](https://img.shields.io/badge/License-MIT-18181b?style=flat-square)](LICENSE)
 
-[**Live Website**](https://omni-meter.vercel.app) &nbsp;·&nbsp; [**Download Installer**](https://omni-meter.vercel.app/changelog#download) &nbsp;·&nbsp; [**Visual Docs**](https://omni-meter.vercel.app/docs) &nbsp;·&nbsp; [**Architecture**](ARCHITECTURE.md) &nbsp;·&nbsp; [**Privacy**](PRIVACY.md) &nbsp;·&nbsp; [**Compatibility**](COMPATIBILITY.md) &nbsp;·&nbsp; [**Benchmarks**](docs/BENCHMARKS.md) &nbsp;·&nbsp; [**Methodology**](docs/ACCURACY.md) &nbsp;·&nbsp; [**Changelog**](CHANGELOG.md)
+[**Live Website**](https://omni-meter.vercel.app) &nbsp;·&nbsp; [**Download Installer / Portable**](https://omni-meter.vercel.app/changelog#download) &nbsp;·&nbsp; [**Visual Docs**](https://omni-meter.vercel.app/docs) &nbsp;·&nbsp; [**Architecture**](ARCHITECTURE.md) &nbsp;·&nbsp; [**Privacy**](PRIVACY.md) &nbsp;·&nbsp; [**Compatibility**](COMPATIBILITY.md) &nbsp;·&nbsp; [**Benchmarks**](docs/BENCHMARKS.md) &nbsp;·&nbsp; [**Methodology**](docs/ACCURACY.md) &nbsp;·&nbsp; [**Roadmap**](ROADMAP.md) &nbsp;·&nbsp; [**Changelog**](CHANGELOG.md)
 
 <br />
 
+<img src="assets/screenshots/demo-walkthrough.gif" alt="OmniMeter v2.5.0 Interactive Walkthrough — Live Monitor, Taskbar Pill Morph, Hover Flyout, Ctrl+K HUD, Simple to Pro & Gaming OSD v2" width="820" />
+
+<br /><br />
+
+<details>
+<summary><strong>Static Full-Resolution Studio Overview (<code>1242x821</code>)</strong></summary>
+<br />
 <img src="assets/screenshots/live-monitor.png" alt="OmniMeter Studio — Live Monitor" width="920" />
+</details>
 
 </div>
 
@@ -110,10 +118,15 @@ OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
-      <strong>Click-Through Gaming OSD v2 (<code>Ctrl+Alt+O</code>) · <code>WS_EX_TRANSPARENT</code> Overlay</strong><br />
-      <sub>Live DXGI <code>Present/s</code> frame pacing (<code>142 · 7.0ms</code>), GPU package wattage (<code>185W</code>), VRAM, CPU thermals, ping &amp; net without DLL injection</sub><br /><br />
-      <img src="assets/screenshots/gaming-osd-v2.png" alt="Click-Through Gaming OSD v2 with Present/s FPS" width="760" />
+    <td width="50%" align="center">
+      <strong>Hover Summary Flyout &amp; Tray Meter Icon</strong><br />
+      <sub>Hover any Pill for active app, top WAN rate, CPU/GPU/RAM/DNS &amp; Focus status — or switch the tray icon to live CPU / Net bars</sub><br /><br />
+      <img src="assets/screenshots/pill-hover-flyout.png" alt="OmniMeter Direct2D Hover Summary Flyout" width="380" />
+    </td>
+    <td width="50%" align="center">
+      <strong>Click-Through Gaming OSD v2 (<code>Ctrl+Alt+O</code>)</strong><br />
+      <sub>Live DXGI <code>Present/s</code> (<code>142 · 1% 118 · 0.1% 94 · 7.0ms</code>), frame-time sparkline, GPU <code>185W</code> &amp; bottleneck badge without DLL injection</sub><br /><br />
+      <img src="assets/screenshots/gaming-osd-v2.png" alt="Click-Through Gaming OSD v2 with Present/s, 1% Low FPS & Sparkline" width="380" />
     </td>
   </tr>
 </table>
@@ -140,13 +153,29 @@ OmniMeter automatically reads **SMBIOS Type 3 System Enclosure** firmware tables
 | **Laptop / Notebook / 2-in-1** | Shows **Battery Health (%)**, Full vs. Design Wh, cycle count, live pack voltage/watts &amp; **Battery Longevity Analyzer** *(with OEM 80% cap checks)* | Tracks **On-Battery Screen Time share** + full **AC vs. Battery** chart breakdown | Full `Battery` chip &amp; `80% AC / 20% Low` notification threshold controls |
 | **Desktop PC + USB HID UPS** | Detects `VALID_BATTERY` automatically and keeps live backup charge &amp; power draw visible | Preserves battery-mode Screen Time accounting during outages | Retains optional Battery/Power chip |
 
-### Native Footprint vs. WebView Utilities
+### Measured Footprint & How OmniMeter Compares
 
 | Metric | OmniMeter Agent (`omnimeter.exe`) | OmniMeter Studio (`omnimeter-studio.exe`) | Typical Electron / WebView Monitor |
 | :--- | :--- | :--- | :--- |
-| **Private / Working Set RAM** | **~23.5 MB private** *(61.2 MB WS · [benchmarks](docs/BENCHMARKS.md))* | **~57.0 MB private** *(99.1 MB WS · DX11 · 712 ms launch)* | 320–580 MB |
-| **Idle CPU Usage** | **~0.21%** *(0.214% measured across 12 threads · [benchmarks](docs/BENCHMARKS.md))* | **0% background** *(closes to tray)* | 2–5% background Chromium |
+| **Private / Working Set RAM** | **24.44 MB private** *(59.67 MB WS · peak 26.51 MB · [benchmarks](docs/BENCHMARKS.md))* | **55.43 MB private** *(86.81 MB WS · DX11 · 981 ms cold open)* | 320–580 MB |
+| **Idle CPU Usage** | **0.249%** *(measured across 12 threads · 15s steady run)* | **0% background** *(closes cleanly to tray)* | 2–5% background Chromium |
 | **Working-Set Control** | Trim idle process pages via `EmptyWorkingSet` (`Ctrl+K` / `Ctrl+Alt+Space`) without touching OS standby | Live Working Set vs. Standby Cache split | Rarely exposed |
+
+<details>
+<summary><strong>Capability Matrix — OmniMeter vs. TrafficMonitor, GlassWire &amp; Windows Task Manager</strong></summary>
+
+| Capability | OmniMeter `v2.5.0` | TrafficMonitor | GlassWire | Task Manager |
+| :--- | :---: | :---: | :---: | :---: |
+| **Install / Package Size** | `17.1 MB` setup / `22.3 MB` ZIP | ~`1.4–2 MB` ZIP | ~`115–120 MB` setup | OS built-in |
+| **Direct2D Taskbar Pill + Hover Flyout + Live Tray Icon** | Yes *(12 themes, Separate chips)* | Taskbar skin widget | Mini graph viewer | Tray tooltip only |
+| **Kernel ETW Per-App WAN vs. LAN Attribution** | **Yes** *(CGNAT/CIDR aware)* | Adapter totals | WFP packet log *(24h Free)* | Live total only |
+| **Hookless 1% / 0.1% Low Gaming OSD** | **Yes** *(zero DLL injection)* | No | No | Xbox Game Bar |
+| **Multitasking Screen Time + Privacy Pause + SRUM Import** | **Yes** *(local 21-table SQLite)* | No | No | Store app CPU only |
+| **License** | **MIT Open Source** | **MIT Open Source** | Proprietary Freemium | Windows Proprietary |
+
+See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for host methodology and [`docs/LAUNCH_KIT.md`](docs/LAUNCH_KIT.md) for release notes.
+
+</details>
 
 ---
 
@@ -204,6 +233,18 @@ Hit `Ctrl+Alt+Space` globally from **any full-screen app or editor** for a Rayca
       <strong>Network &amp; Ping Diagnostics (<code>Ctrl+5</code>)</strong><br />
       <sub>Dual IPv4/IPv6 monitoring, WAN vs LAN isolation, Gateway + WAN ICMP jitter, Wi-Fi PHY/RSSI/channel, interactive Traceroute &amp; timed DNS lookup, and active TCP/UDP sockets.</sub><br /><br />
       <img src="assets/screenshots/network-ping.png" alt="Network & Ping Diagnostics" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Simple Mode Overview (Clean Out-of-the-Box Default)</strong><br />
+      <sub>Calm first-run workspace hiding advanced diagnostics &amp; clutter until you flip the single-click <code>Simple / Pro</code> toggle.</sub><br /><br />
+      <img src="assets/screenshots/simple-overview.png" alt="OmniMeter Studio Simple Mode Overview" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Day-1 OS SRUM Pre-Install Onboarding</strong><br />
+      <sub>New installs immediately invite importing Windows' local SRUM baseline (<code>powercfg /srumutil</code>) while tagging it strictly separate from live ETW counters.</sub><br /><br />
+      <img src="assets/screenshots/simple-day1-srum.png" alt="Day-1 Windows OS SRUM Baseline Onboarding Card" />
     </td>
   </tr>
 </table>
