@@ -581,7 +581,7 @@ impl OmniStudio {
         cx: &mut Context<Self>,
     ) {
         self.st_scale = HistScale::Day;
-        self.st_anchor = Local::now().date_naive();
+        self.st_anchor = self.cfg.wellbeing.logical_day_of(Local::now());
         self.st_pinned_hour = None;
         self.st_hour_apps.clear();
         self.st_hour_contexts.clear();
@@ -740,17 +740,53 @@ impl OmniStudio {
                 .background_spawn(async move {
                     let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
                     let db = db.unchecked_transaction().map_err(|e| e.to_string())?;
+                    let mut report_progress = |done, tot| {
+                        prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
+                        prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
+                    };
+                    let check_cancelled = || {
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "Export cancelled",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    };
                     let count = match mode {
-                        1 => tsdb::export_focus_apps_csv(&db, &out, &from, &to),
-                        2 => tsdb::export_focus_contexts_csv(&db, &out, &from, &to),
-                        3 => {
+                        1 => tsdb::export_focus_apps_csv_with_cancel(
+                            &db,
+                            &out,
+                            &from,
+                            &to,
+                            &cancel,
+                            &mut report_progress,
+                        ),
+                        2 => tsdb::export_focus_contexts_csv_with_cancel(
+                            &db,
+                            &out,
+                            &from,
+                            &to,
+                            &cancel,
+                            &mut report_progress,
+                        ),
+                        3 => (|| -> std::io::Result<usize> {
+                            check_cancelled()?;
+                            report_progress(0, 4);
                             let (scale_name, buckets) = match scale {
                                 HistScale::Day => ("day", tsdb::focus_hours_of_logical_day(&db, anchor, rollover_hr)),
                                 HistScale::Month => ("month", tsdb::focus_days_of_month(&db, anchor.year(), anchor.month())),
                                 HistScale::Year => ("year", tsdb::focus_months_of_year(&db, anchor.year())),
                                 HistScale::All => ("all", tsdb::focus_years_summary(&db)),
                             };
+                            check_cancelled()?;
+                            report_progress(1, 4);
                             let day = (scale == HistScale::Day).then(|| tsdb::focus_day_totals(&db, &from));
+                            let top_apps = tsdb::focus_apps_between(&db, &from, &to);
+                            check_cancelled()?;
+                            report_progress(2, 4);
+                            let contexts = tsdb::focus_contexts_between(&db, &from, &to);
                             let payload = serde_json::json!({
                                 "scale": scale_name,
                                 "anchor": anchor.to_string(),
@@ -762,35 +798,39 @@ impl OmniStudio {
                                 "longest_streak_secs": day.as_ref().map_or_else(
                                     || buckets.iter().map(|r| r.longest_streak_secs).max().unwrap_or(0), |r| r.longest_streak_secs),
                                 "buckets": buckets,
-                                "top_apps": tsdb::focus_apps_between(&db, &from, &to),
-                                "contexts": tsdb::focus_contexts_between(&db, &from, &to),
+                                "top_apps": top_apps,
+                                "contexts": contexts,
                             });
-                            serde_json::to_string_pretty(&payload)
-                                .map_err(std::io::Error::other)
-                                .and_then(|s| config::write_atomic(&out, &s))
-                                .map(|()| buckets.len())
-                        }
+                            let json = serde_json::to_string_pretty(&payload)
+                                .map_err(std::io::Error::other)?;
+                            check_cancelled()?;
+                            report_progress(3, 4);
+                            config::write_atomic(&out, &json)?;
+                            report_progress(4, 4);
+                            Ok(buckets.len())
+                        })(),
                         4 => tsdb::export_weekly_digest_csv_with_cancel(
                             &db,
                             &out,
                             digest_anchor,
                             &cancel,
-                            &mut |done, tot| {
-                                prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
-                                prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
-                            },
+                            &mut report_progress,
                         ),
                         5 => tsdb::export_weekly_digest_json_with_cancel(
                             &db,
                             &out,
                             digest_anchor,
                             &cancel,
-                            &mut |done, tot| {
-                                prog_bg.0.store(done, std::sync::atomic::Ordering::Release);
-                                prog_bg.1.store(tot, std::sync::atomic::Ordering::Release);
-                            },
+                            &mut report_progress,
                         ),
-                        _ => tsdb::export_focus_range_csv(&db, &out, &from, &to),
+                        _ => tsdb::export_focus_range_csv_with_cancel(
+                            &db,
+                            &out,
+                            &from,
+                            &to,
+                            &cancel,
+                            &mut report_progress,
+                        ),
                     }
                     .map_err(|e| {
                         if e.kind() == std::io::ErrorKind::Interrupted {
@@ -1043,74 +1083,6 @@ impl OmniStudio {
         .detach();
     }
 
-    pub(crate) fn reload_history(&mut self) {
-        self.history_day_total = None;
-        self.captured_period_bytes = 0;
-        let today_key_s = tsdb::day_key(Local::now().date_naive());
-        let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-            self.hist_rows.clear();
-            self.hist_apps.clear();
-            self.hist_hour_apps.clear();
-            self.hist_db_today = (today_key_s, 0, 0);
-            self.hist_refreshed_at = Instant::now();
-            return;
-        };
-        let today_db = tsdb::day_totals(&db, &today_key_s);
-        self.hist_db_today = (today_key_s, today_db.0, today_db.1);
-        self.hist_refreshed_at = Instant::now();
-        if self.hist_scale == HistScale::Day {
-            self.history_day_total = Some(tsdb::day_totals(&db, &tsdb::day_key(self.hist_anchor)));
-        }
-        self.hist_rows = match self.hist_scale {
-            HistScale::Day => tsdb::hours_of_day(&db, self.hist_anchor),
-            HistScale::Month => {
-                tsdb::days_of_month(&db, self.hist_anchor.year(), self.hist_anchor.month())
-            }
-            HistScale::Year => tsdb::months_of_year(&db, self.hist_anchor.year()),
-            HistScale::All => tsdb::years_summary(&db),
-        };
-        let (from, to) = match self.hist_scale {
-            HistScale::Day => {
-                let k = tsdb::day_key(self.hist_anchor);
-                (k.clone(), k)
-            }
-            HistScale::Month => {
-                tsdb::month_bounds(self.hist_anchor.year(), self.hist_anchor.month())
-            }
-            HistScale::Year => (
-                format!("{:04}-01-01", self.hist_anchor.year()),
-                format!("{:04}-12-31", self.hist_anchor.year()),
-            ),
-            HistScale::All => ("0000-00-00".into(), "9999-99-99".into()),
-        };
-        self.hist_apps = tsdb::apps_between(&db, &from, &to);
-        if self.cfg.exclude_lan_from_app_history {
-            for app in &mut self.hist_apps {
-                app.rx = app.wan_rx;
-                app.tx = app.wan_tx;
-            }
-            self.hist_apps
-                .retain(|app| app.total() > 0 || app.disk_read > 0 || app.disk_write > 0);
-            self.hist_apps
-                .sort_by_key(|app| std::cmp::Reverse(app.total()));
-        }
-        self.captured_period_bytes = self.hist_apps.iter().map(|app| app.total()).sum();
-        if self.hist_scale == HistScale::Day {
-            if let Some(hr) = self.hist_pinned_hour {
-                self.hist_hour_apps = query_hour_apps_from_conn(
-                    &db,
-                    self.hist_anchor,
-                    hr,
-                    self.cfg.exclude_lan_from_app_history,
-                );
-            } else {
-                self.hist_hour_apps.clear();
-            }
-        } else {
-            self.hist_hour_apps.clear();
-        }
-    }
-
     pub(crate) fn step_history(&mut self, delta: i32, cx: &mut Context<Self>) {
         let today = Local::now().date_naive();
         let d = self.hist_anchor;
@@ -1151,16 +1123,6 @@ impl OmniStudio {
         self.reload_history_async(cx);
     }
 
-    pub(crate) fn maybe_reload_recent_minutes(&mut self, force: bool) {
-        if !force && self.db_minute_last.elapsed() < Duration::from_secs(5) {
-            return;
-        }
-        self.db_minute_last = Instant::now();
-        if let Ok(db) = tsdb::open_readonly(&config::db_path()) {
-            self.db_minute_cache = tsdb::recent_minutes(&db, 65);
-        }
-    }
-
     pub(crate) fn rebuild_live_points(&mut self) {
         self.points = series::live_series(
             &self.snap.samples,
@@ -1171,39 +1133,63 @@ impl OmniStudio {
         );
     }
 
+    fn history_period_includes_today(&self, today: NaiveDate) -> bool {
+        period_includes_today(self.hist_scale, self.hist_anchor, today)
+    }
+
+    fn screentime_period_includes_today(&self, logical_today: NaiveDate) -> bool {
+        period_includes_today(self.st_scale, self.st_anchor, logical_today)
+    }
+
     pub(crate) fn poll_bus(&mut self, cx: &mut Context<Self>) {
         let now_local = Local::now();
         let now_min = now_local.timestamp() / 60;
         let now_day = now_local.date_naive();
-        if now_min != self.hist_last_minute_key || now_day != self.hist_last_date {
-            if now_day != self.hist_last_date && self.hist_anchor == self.hist_last_date {
+        let now_logical_day = self.cfg.wellbeing.logical_day_of(now_local);
+        let hist_day_rolled = now_day != self.hist_last_date;
+        let st_day_rolled = now_logical_day != self.st_last_logical_date;
+        if now_min != self.hist_last_minute_key || hist_day_rolled || st_day_rolled {
+            if hist_day_rolled && self.hist_anchor == self.hist_last_date {
                 self.hist_anchor = now_day;
+            }
+            if st_day_rolled {
+                if self.st_anchor == self.st_last_logical_date {
+                    self.st_anchor = now_logical_day;
+                }
+                self.st_weekly_digest_loaded = false;
             }
             self.hist_last_minute_key = now_min;
             self.hist_last_date = now_day;
+            self.st_last_logical_date = now_logical_day;
             self.hist_pending_refresh_at = Some(Instant::now() + Duration::from_secs(1));
         }
+        let hist_needs_refresh = self.history_period_includes_today(now_day)
+            || self.history_loaded_period != Some((self.hist_scale, self.hist_anchor));
+        let st_needs_refresh = self.screentime_period_includes_today(now_logical_day)
+            || self.screen_loaded_period != Some((self.st_scale, self.st_anchor));
         if self
             .hist_pending_refresh_at
             .is_some_and(|at| Instant::now() >= at)
         {
             self.hist_pending_refresh_at = None;
-            if self.page == StudioPage::History {
+            if self.page == StudioPage::History && hist_needs_refresh {
                 self.reload_history_async(cx);
                 self.refresh_quota_usage(cx);
                 cx.notify();
-            } else if self.page == StudioPage::ScreenTime {
+            } else if self.page == StudioPage::ScreenTime && st_needs_refresh {
                 self.reload_screentime_async(cx);
                 cx.notify();
             }
         }
         if self.page == StudioPage::History
+            && hist_needs_refresh
             && !self.history_busy
             && self.hist_refreshed_at.elapsed() >= Duration::from_secs(2)
         {
             self.reload_history_async(cx);
         }
         if self.page == StudioPage::ScreenTime
+            && st_needs_refresh
             && !self.st_busy
             && self.st_refreshed_at.elapsed() >= Duration::from_secs(2)
         {
@@ -1258,6 +1244,7 @@ impl OmniStudio {
         let Some(reader) = self.reader.as_ref() else {
             return;
         };
+        let had_specs = !self.snap.specs.cpu_brand.is_empty();
         let read_res = if self.live_window_secs <= 300 {
             let max_tail = (self.live_window_secs + 12).min(3600);
             reader.read_tail_if_changed(self.cursor, max_tail, &mut self.snap)
@@ -1265,6 +1252,9 @@ impl OmniStudio {
             reader.read_if_changed(self.cursor, &mut self.snap)
         };
         if let Ok(true) = read_res {
+            if !had_specs && !self.snap.specs.cpu_brand.is_empty() && !self.is_desktop_ac_pc() {
+                self.scan_battery_env_async(false, cx);
+            }
             self.was_fresh = self.snap.is_fresh();
             self.cursor = Some((self.snap.generation, self.snap.head));
             if let Some(latest) = self.snap.latest() {
@@ -1305,12 +1295,21 @@ impl OmniStudio {
                 }
                 self.rebuild_live_points();
                 self.live_points_dirty = false;
-            } else if self.page == StudioPage::Overview {
+            } else {
                 self.live_points_dirty = true;
             }
 
             cx.notify();
         }
+    }
+}
+
+fn period_includes_today(scale: HistScale, anchor: NaiveDate, today: NaiveDate) -> bool {
+    match scale {
+        HistScale::Day => anchor == today,
+        HistScale::Month => (anchor.year(), anchor.month()) == (today.year(), today.month()),
+        HistScale::Year => anchor.year() == today.year(),
+        HistScale::All => true,
     }
 }
 

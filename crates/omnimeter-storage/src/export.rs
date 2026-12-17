@@ -189,6 +189,27 @@ pub fn export_focus_range_csv(
     from_day: &str,
     to_day: &str,
 ) -> std::io::Result<usize> {
+    let cancel = AtomicBool::new(false);
+    export_focus_range_csv_with_cancel(c, out_path, from_day, to_day, &cancel, &mut |_, _| {})
+}
+
+pub fn export_focus_range_csv_with_cancel(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> std::io::Result<usize> {
+    check_cancel(cancel)?;
+    let expected_days: usize = c
+        .query_row(
+            "SELECT COUNT(*) FROM focus_day WHERE day >= ?1 AND day <= ?2",
+            params![from_day, to_day],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
     let mut st = c
         .prepare("SELECT day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs FROM focus_day WHERE day >= ?1 AND day <= ?2 ORDER BY day")
         .map_err(std::io::Error::other)?;
@@ -214,9 +235,15 @@ pub fn export_focus_range_csv(
         })
         .map_err(std::io::Error::other)?;
     for line in rows {
+        if count.is_multiple_of(32) {
+            check_cancel(cancel)?;
+            on_progress(count, expected_days.max(count));
+        }
         csv.push_str(&line.map_err(std::io::Error::other)?);
         count += 1;
     }
+    check_cancel(cancel)?;
+    on_progress(count, count);
     write_atomic_text(out_path, &csv)?;
     Ok(count)
 }
@@ -227,11 +254,30 @@ pub fn export_focus_apps_csv(
     from_day: &str,
     to_day: &str,
 ) -> std::io::Result<usize> {
+    let cancel = AtomicBool::new(false);
+    export_focus_apps_csv_with_cancel(c, out_path, from_day, to_day, &cancel, &mut |_, _| {})
+}
+
+pub fn export_focus_apps_csv_with_cancel(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> std::io::Result<usize> {
+    check_cancel(cancel)?;
     let apps = focus_apps_between(c, from_day, to_day);
+    let total = apps.len();
+    on_progress(0, total);
     let mut csv = String::from(
         "app_name,exe_path,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs,net_rx_bytes,net_tx_bytes\n",
     );
-    for a in &apps {
+    for (idx, a) in apps.iter().enumerate() {
+        if idx.is_multiple_of(32) {
+            check_cancel(cancel)?;
+            on_progress(idx, total);
+        }
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape(&a.name),
@@ -249,8 +295,10 @@ pub fn export_focus_apps_csv(
             a.net_tx,
         ));
     }
+    check_cancel(cancel)?;
+    on_progress(total, total);
     write_atomic_text(out_path, &csv)?;
-    Ok(apps.len())
+    Ok(total)
 }
 
 pub fn export_focus_contexts_csv(
@@ -259,9 +307,28 @@ pub fn export_focus_contexts_csv(
     from_day: &str,
     to_day: &str,
 ) -> std::io::Result<usize> {
+    let cancel = AtomicBool::new(false);
+    export_focus_contexts_csv_with_cancel(c, out_path, from_day, to_day, &cancel, &mut |_, _| {})
+}
+
+pub fn export_focus_contexts_csv_with_cancel(
+    c: &Connection,
+    out_path: &Path,
+    from_day: &str,
+    to_day: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> std::io::Result<usize> {
+    check_cancel(cancel)?;
     let rows = focus_contexts_between(c, from_day, to_day);
+    let total = rows.len();
+    on_progress(0, total);
     let mut csv = String::from("host_app,context,exe_path,foreground_secs,split_secs,background_audio_secs,legacy_activity_secs,switches\n");
-    for r in &rows {
+    for (idx, r) in rows.iter().enumerate() {
+        if idx.is_multiple_of(32) {
+            check_cancel(cancel)?;
+            on_progress(idx, total);
+        }
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
             csv_escape(&r.app_name),
@@ -274,8 +341,10 @@ pub fn export_focus_contexts_csv(
             r.switches,
         ));
     }
+    check_cancel(cancel)?;
+    on_progress(total, total);
     write_atomic_text(out_path, &csv)?;
-    Ok(rows.len())
+    Ok(total)
 }
 
 #[derive(Serialize)]

@@ -318,16 +318,24 @@ fn query_cpu_clocks(logical_count: usize) -> CoreClockSummary {
     if !st.is_ok() || info.is_empty() {
         return CoreClockSummary::default();
     }
-    let avg_cur_mhz = info.iter().map(|i| i.current_mhz as f32).sum::<f32>() / info.len() as f32;
-    let max_mhz = info.iter().map(|i| i.max_mhz).max().unwrap_or(0) as f32;
-    let min_limit_mhz = info
+    let active: Vec<_> = info
+        .iter()
+        .filter(|i| i.max_mhz > 0 || i.current_mhz > 0)
+        .collect();
+    if active.is_empty() {
+        return CoreClockSummary::default();
+    }
+    let avg_cur_mhz =
+        active.iter().map(|i| i.current_mhz as f32).sum::<f32>() / active.len() as f32;
+    let max_mhz = active.iter().map(|i| i.max_mhz).max().unwrap_or(0) as f32;
+    let min_limit_mhz = active
         .iter()
         .filter(|i| i.mhz_limit > 0)
         .map(|i| i.mhz_limit)
         .min()
         .unwrap_or(0) as f32;
     let mut per_core = vec![(avg_cur_mhz, max_mhz); logical_count];
-    for item in &info {
+    for item in active {
         let idx = item.number as usize;
         if idx < per_core.len() {
             per_core[idx] = (item.current_mhz as f32, item.max_mhz as f32);
@@ -359,7 +367,7 @@ fn detect_core_topology(logical_count: usize) -> (u32, u32, Vec<u8>) {
     if len == 0 {
         return (0, 0, Vec::new());
     }
-    let mut buf = vec![0u8; len as usize];
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
     let ok = unsafe {
         GetLogicalProcessorInformationEx(
             RelationProcessorCore,
@@ -371,22 +379,44 @@ fn detect_core_topology(logical_count: usize) -> (u32, u32, Vec<u8>) {
     if !ok {
         return (0, 0, Vec::new());
     }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const u8, (len as usize).min(buf.len() * 8))
+    };
+    let anon_off = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let min_proc_sz = anon_off
+        + std::mem::offset_of!(
+            windows::Win32::System::SystemInformation::PROCESSOR_RELATIONSHIP,
+            GroupMask
+        )
+        + std::mem::size_of::<windows::Win32::System::SystemInformation::GROUP_AFFINITY>();
     let mut core_entries: Vec<(u8, u16, usize)> = Vec::new();
     let mut offset = 0usize;
-    while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= len as usize {
-        let entry = unsafe {
-            &*(buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
-        };
-        if entry.Size == 0 {
+    while offset + 8 <= bytes.len() {
+        let size =
+            u32::from_ne_bytes(bytes[offset + 4..offset + 8].try_into().unwrap_or([0; 4])) as usize;
+        if size < 8 || offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
             break;
         }
-        unsafe {
-            let proc_rel = &entry.Anonymous.Processor;
-            let grp = proc_rel.GroupMask[0].Group;
-            let mask = proc_rel.GroupMask[0].Mask;
-            core_entries.push((proc_rel.EfficiencyClass, grp, mask));
+        if size >= min_proc_sz {
+            let eff = bytes[offset
+                + anon_off
+                + std::mem::offset_of!(
+                    windows::Win32::System::SystemInformation::PROCESSOR_RELATIONSHIP,
+                    EfficiencyClass
+                )];
+            let grp_off = offset
+                + anon_off
+                + std::mem::offset_of!(
+                    windows::Win32::System::SystemInformation::PROCESSOR_RELATIONSHIP,
+                    GroupMask
+                );
+            let ga = unsafe {
+                std::ptr::read_unaligned(bytes.as_ptr().add(grp_off)
+                    as *const windows::Win32::System::SystemInformation::GROUP_AFFINITY)
+            };
+            core_entries.push((eff, ga.Group, ga.Mask));
         }
-        offset += entry.Size as usize;
+        offset += size;
     }
     assign_core_kinds(logical_count, &core_entries)
 }

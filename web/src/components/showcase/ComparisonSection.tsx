@@ -9,29 +9,29 @@ import { LATEST_RELEASE, SITE_META } from "@/data/release";
 const HOST_METRICS = [
   {
     label: "Background Private RAM",
-    value: "24.44 MB",
-    sub: "59.67 MB WS · peak 26.51 MB",
+    value: "23.43 MB",
+    sub: "58.54 MB WS · peak 25.95 MB",
     accent: "#34d399",
     icon: Cpu,
   },
   {
     label: "Idle Agent CPU",
-    value: "0.249%",
-    sub: "15s sample across 12 threads",
+    value: "0.16%",
+    sub: "12s sample across 12 threads",
     accent: "#38bdf8",
     icon: Gauge,
   },
   {
     label: "Studio Cold Open",
-    value: "981 ms",
-    sub: "55.43 MB private · 0% closed",
+    value: "641 ms",
+    sub: "52.75 MB private · 0% closed",
     accent: "#fbbf24",
     icon: ShieldCheck,
   },
   {
     label: "Windows x64 Packages",
-    value: "17.13 MB",
-    sub: "Setup .exe · 22.32 MB Portable ZIP",
+    value: "17.35 MB",
+    sub: "Setup .exe · 23.33 MB Portable ZIP",
     accent: "#f87171",
     icon: HardDrive,
   },
@@ -53,7 +53,7 @@ const COMPARISON_ROWS: {
   },
   {
     feature: "Installer / Portable Package",
-    omni: "17.13 MB setup · 22.32 MB ZIP",
+    omni: "17.35 MB setup · 23.33 MB ZIP",
     trafficMonitor: "~1.4 – 2 MB portable ZIP",
     glassWire: "~115 – 120 MB setup",
     taskMgr: "Built into Windows",
@@ -114,7 +114,7 @@ export function ComparisonSection() {
             </h2>
             <p className="max-w-2xl text-sm text-[#98a0ad] sm:text-base">
               {isSimple
-                ? "Measured directly on Windows 11 x64 (`v2.5.0`) — see how OmniMeter compares against lightweight tray widgets, firewall suites, and Task Manager."
+                ? `Measured directly on Windows 11 x64 (${LATEST_RELEASE.tag}) — see how OmniMeter compares against lightweight tray widgets, firewall suites, and Task Manager.`
                 : `Measured directly on Windows 11 (Ryzen 5 5600H, 12 threads, ${LATEST_RELEASE.tag}) via scripts/benchmark.ps1 alongside published competitor specifications.`}
             </p>
           </div>

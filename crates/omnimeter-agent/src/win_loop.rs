@@ -326,24 +326,18 @@ pub(crate) unsafe extern "system" fn main_proc(
         WM_APP_TOGGLE_TRACKING => {
             with(|a| {
                 let original = a.cfg.clone();
-                let mut edited = original.clone();
-                edited.wellbeing.paused = !edited.wellbeing.paused;
-                if config::save_changes(&original, &edited).is_ok() {
-                    a.reload_cfg_from_disk(false);
-                    a.sampler.request(&a.cfg);
-                }
+                a.cfg.wellbeing.paused = !a.cfg.wellbeing.paused;
+                a.persist_settings(&original);
+                a.sampler.request(&a.cfg);
             });
             LRESULT(0)
         }
         WM_APP_TOGGLE_PRIVACY_PAUSE => {
             with(|a| {
                 let original = a.cfg.clone();
-                let mut edited = original.clone();
-                edited.privacy_pause = !edited.privacy_pause;
-                if config::save_changes(&original, &edited).is_ok() {
-                    a.reload_cfg_from_disk(false);
-                    a.sampler.request(&a.cfg);
-                }
+                a.cfg.privacy_pause = !a.cfg.privacy_pause;
+                a.persist_settings(&original);
+                a.sampler.request(&a.cfg);
             });
             LRESULT(0)
         }
@@ -394,7 +388,11 @@ pub(crate) unsafe extern "system" fn main_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            with(|a| a.render_all());
+            with(|a| {
+                a.tray.refresh_dpi();
+                a.sync_tray_icon();
+                a.render_all();
+            });
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -851,12 +849,10 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
             _ => {}
         }
         if dirty_cfg {
-            match config::save_changes(&original, &cfg) {
-                Ok(_) => {
-                    let _ = PostMessageW(hwnd, WM_APP_RELOAD, WPARAM(0), LPARAM(0));
-                }
-                Err(error) => sys::log(&format!("Settings were not saved: {error}")),
-            }
+            with(|a| {
+                a.cfg = cfg;
+                a.persist_settings(&original);
+            });
         }
     }
 }

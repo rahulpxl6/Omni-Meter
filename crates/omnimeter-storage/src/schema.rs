@@ -347,18 +347,19 @@ fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<
     tx.execute("DELETE FROM app_hour WHERE app=?1", [src_id])?;
     tx.execute("DELETE FROM app_day WHERE app=?1", [src_id])?;
     tx.execute(
-        "INSERT INTO app_focus_hour(ts,app,active_secs,visible_secs,bg_work_secs,minimized_secs)
-         SELECT ts,?1,active_secs,visible_secs,bg_work_secs,minimized_secs FROM app_focus_hour WHERE app=?2
+        "INSERT INTO app_focus_hour(ts,app,active_secs,visible_secs,bg_work_secs,minimized_secs,remote_secs)
+         SELECT ts,?1,active_secs,visible_secs,bg_work_secs,minimized_secs,remote_secs FROM app_focus_hour WHERE app=?2
          ON CONFLICT(ts,app) DO UPDATE SET
            active_secs=active_secs+excluded.active_secs,
            visible_secs=visible_secs+excluded.visible_secs,
            bg_work_secs=bg_work_secs+excluded.bg_work_secs,
-           minimized_secs=minimized_secs+excluded.minimized_secs",
+           minimized_secs=minimized_secs+excluded.minimized_secs,
+           remote_secs=remote_secs+excluded.remote_secs",
         params![dst_id, src_id],
     )?;
     tx.execute(
-        "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,switches,longest_streak_secs)
-         SELECT day,?1,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,switches,longest_streak_secs FROM app_focus_day WHERE app=?2
+        "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
+         SELECT day,?1,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs FROM app_focus_day WHERE app=?2
          ON CONFLICT(day,app) DO UPDATE SET
            active_secs=active_secs+excluded.active_secs,
            visible_secs=visible_secs+excluded.visible_secs,
@@ -366,6 +367,7 @@ fn merge_app_ids(tx: &Connection, src_id: i64, dst_id: i64) -> rusqlite::Result<
            minimized_secs=minimized_secs+excluded.minimized_secs,
            battery_secs=battery_secs+excluded.battery_secs,
            late_secs=late_secs+excluded.late_secs,
+           remote_secs=remote_secs+excluded.remote_secs,
            switches=switches+excluded.switches,
            longest_streak_secs=max(longest_streak_secs,excluded.longest_streak_secs)",
         params![dst_id, src_id],

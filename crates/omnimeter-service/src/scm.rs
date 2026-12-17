@@ -169,11 +169,12 @@ fn harden_path_acl(path: &std::path::Path) -> Result<(), u32> {
         .map_err(|e| err_code(&e))?;
         let wp = HSTRING::from(path.as_os_str());
         let res = SetFileSecurityW(&wp, DACL_SECURITY_INFORMATION, sd);
+        let err = if res.as_bool() { 0 } else { GetLastError().0 };
         let _ = LocalFree(HLOCAL(sd.0));
-        if res.as_bool() {
+        if err == 0 {
             Ok(())
         } else {
-            Err(GetLastError().0)
+            Err(err)
         }
     }
 }
@@ -181,7 +182,7 @@ fn harden_path_acl(path: &std::path::Path) -> Result<(), u32> {
 pub fn configure_lan_policy(include_cgnat: bool, cidrs: &str) -> u32 {
     unsafe {
         let mut key = HKEY::default();
-        if RegCreateKeyExW(
+        let create_err = RegCreateKeyExW(
             HKEY_LOCAL_MACHINE,
             w!("SOFTWARE\\OmniMeter\\Telemetry"),
             0,
@@ -191,10 +192,9 @@ pub fn configure_lan_policy(include_cgnat: bool, cidrs: &str) -> u32 {
             None,
             &mut key,
             None,
-        )
-        .0 != 0
-        {
-            return GetLastError().0;
+        );
+        if create_err.0 != 0 {
+            return create_err.0;
         }
         let val = u32::from(include_cgnat);
         let r1 = RegSetValueExW(
@@ -281,11 +281,153 @@ unsafe fn rollback_service_binary(
     if replaced_from_backup && backup.exists() {
         let bak_w = HSTRING::from(backup.as_os_str());
         let dst_w = HSTRING::from(target.as_os_str());
-        let _ = MoveFileExW(
-            &bak_w,
-            &dst_w,
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        for attempt in 0..5 {
+            if MoveFileExW(
+                &bak_w,
+                &dst_w,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .is_ok()
+            {
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+struct ServiceConfigBackup {
+    service_type: ENUM_SERVICE_TYPE,
+    start_type: SERVICE_START_TYPE,
+    error_control: SERVICE_ERROR,
+    binary_path: Vec<u16>,
+    load_order_group: Vec<u16>,
+    dependencies: Vec<u16>,
+    start_name: Vec<u16>,
+    display_name: Vec<u16>,
+    description: Option<Vec<u16>>,
+}
+
+unsafe fn wide_z(ptr: PWSTR) -> Vec<u16> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    let mut len = 0usize;
+    while len < 4096 && *ptr.0.add(len) != 0 {
+        len += 1;
+    }
+    let mut out = std::slice::from_raw_parts(ptr.0, len).to_vec();
+    out.push(0);
+    out
+}
+
+unsafe fn wide_zz(ptr: PWSTR) -> Vec<u16> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    let mut len = 0usize;
+    while len + 1 < 4096 {
+        if *ptr.0.add(len) == 0 && *ptr.0.add(len + 1) == 0 {
+            let mut out = std::slice::from_raw_parts(ptr.0, len + 2).to_vec();
+            if out.len() < 2 {
+                out.resize(2, 0);
+            }
+            return out;
+        }
+        len += 1;
+    }
+    Vec::new()
+}
+
+unsafe fn snapshot_service_config(svc: &Handle) -> Option<ServiceConfigBackup> {
+    let mut needed = 0u32;
+    let _ = QueryServiceConfigW(svc.0, None, 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    let cfg_ptr = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+    if QueryServiceConfigW(svc.0, Some(cfg_ptr), needed, &mut needed).is_err() {
+        return None;
+    }
+    let cfg = &*cfg_ptr;
+    let mut desc_needed = 0u32;
+    let _ = QueryServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, None, &mut desc_needed);
+    let description = if desc_needed > 0 {
+        let mut dbuf = vec![0u64; (desc_needed as usize).div_ceil(8)];
+        let slice =
+            std::slice::from_raw_parts_mut(dbuf.as_mut_ptr() as *mut u8, desc_needed as usize);
+        if QueryServiceConfig2W(
+            svc.0,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some(slice),
+            &mut desc_needed,
+        )
+        .is_ok()
+        {
+            let d = &*(dbuf.as_ptr() as *const SERVICE_DESCRIPTIONW);
+            (!d.lpDescription.is_null()).then(|| wide_z(d.lpDescription))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some(ServiceConfigBackup {
+        service_type: cfg.dwServiceType,
+        start_type: cfg.dwStartType,
+        error_control: cfg.dwErrorControl,
+        binary_path: wide_z(cfg.lpBinaryPathName),
+        load_order_group: wide_z(cfg.lpLoadOrderGroup),
+        dependencies: wide_zz(cfg.lpDependencies),
+        start_name: wide_z(cfg.lpServiceStartName),
+        display_name: wide_z(cfg.lpDisplayName),
+        description,
+    })
+}
+
+unsafe fn restore_service_config(svc: &Handle, backup: Option<&ServiceConfigBackup>) {
+    let Some(b) = backup else {
+        return;
+    };
+    let to_pcwstr = |v: &[u16]| {
+        if v.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(v.as_ptr())
+        }
+    };
+    let _ = ChangeServiceConfigW(
+        svc.0,
+        b.service_type,
+        b.start_type,
+        b.error_control,
+        to_pcwstr(&b.binary_path),
+        to_pcwstr(&b.load_order_group),
+        None,
+        to_pcwstr(&b.dependencies),
+        to_pcwstr(&b.start_name),
+        PCWSTR::null(),
+        to_pcwstr(&b.display_name),
+    );
+    if let Some(desc) = &b.description {
+        let mut copy = desc.clone();
+        let info = SERVICE_DESCRIPTIONW {
+            lpDescription: PWSTR(copy.as_mut_ptr()),
+        };
+        let _ = ChangeServiceConfig2W(
+            svc.0,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some(&info as *const _ as *const _),
         );
+    }
+}
+
+unsafe fn rollback_service_creation(created_new: bool, svc: &Handle) {
+    if created_new {
+        let _ = DeleteService(svc.0);
     }
 }
 
@@ -302,6 +444,9 @@ fn try_install() -> Result<(), u32> {
         let existing = OpenServiceW(scm.0, SERVICE_NAME, SERVICE_ALL_ACCESS)
             .ok()
             .map(Handle);
+        let prev_config = existing
+            .as_ref()
+            .and_then(|svc| snapshot_service_config(svc));
         if let Some(svc) = &existing {
             stop_and_wait(svc)?;
         }
@@ -323,9 +468,11 @@ fn try_install() -> Result<(), u32> {
                 let _ = std::fs::remove_file(&staged);
                 return Err(193);
             }
+            let _ = std::fs::remove_file(&backup);
             if target.exists() {
-                let _ = std::fs::copy(&target, &backup);
-                replaced_from_backup = backup.exists();
+                std::fs::copy(&target, &backup)
+                    .map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
+                replaced_from_backup = true;
             }
             let src_w = HSTRING::from(staged.as_os_str());
             let dst_w = HSTRING::from(target.as_os_str());
@@ -352,12 +499,16 @@ fn try_install() -> Result<(), u32> {
                 let _ = std::fs::remove_file(&backup);
                 return Err(last_err);
             }
-            harden_path_acl(&target)?;
+            if let Err(code) = harden_path_acl(&target) {
+                rollback_service_binary(replaced_from_backup, &backup, &target);
+                return Err(code);
+            }
             if omnimeter_ipc::trust::verify_executable_trust(&target, false).is_err() {
                 rollback_service_binary(replaced_from_backup, &backup, &target);
                 return Err(193);
             }
         }
+        let created_new = existing.is_none();
         let command = HSTRING::from(format!("\"{}\"", target.display()));
         let svc_res: Result<Handle, u32> = match existing {
             Some(svc) => ChangeServiceConfigW(
@@ -401,6 +552,15 @@ fn try_install() -> Result<(), u32> {
             }
         };
 
+        let rollback_upgrade = |svc: &Handle| {
+            if created_new {
+                rollback_service_creation(true, svc);
+            } else {
+                restore_service_config(svc, prev_config.as_ref());
+            }
+            rollback_service_binary(replaced_from_backup, &backup, &target);
+        };
+
         let mut desc: Vec<u16> = DESCRIPTION
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -413,7 +573,7 @@ fn try_install() -> Result<(), u32> {
             SERVICE_CONFIG_DESCRIPTION,
             Some(&info as *const _ as *const _),
         ) {
-            rollback_service_binary(replaced_from_backup, &backup, &target);
+            rollback_upgrade(&svc);
             return Err(err_code(&e));
         }
 
@@ -428,7 +588,7 @@ fn try_install() -> Result<(), u32> {
             SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
             Some(&pinfo as *const _ as *const _),
         ) {
-            rollback_service_binary(replaced_from_backup, &backup, &target);
+            rollback_upgrade(&svc);
             return Err(err_code(&e));
         }
 
@@ -458,13 +618,13 @@ fn try_install() -> Result<(), u32> {
             SERVICE_CONFIG_FAILURE_ACTIONS,
             Some(&fail_cfg as *const _ as *const _),
         ) {
-            rollback_service_binary(replaced_from_backup, &backup, &target);
+            rollback_upgrade(&svc);
             return Err(err_code(&e));
         }
 
         if let Err(e) = StartServiceW(svc.0, None) {
             let code = err_code(&e);
-            rollback_service_binary(replaced_from_backup, &backup, &target);
+            rollback_upgrade(&svc);
             return Err(code);
         }
         let _ = std::fs::remove_file(&backup);
@@ -474,10 +634,9 @@ fn try_install() -> Result<(), u32> {
 
 pub fn uninstall() -> u32 {
     unsafe {
-        let Ok(scm) =
-            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map(Handle)
-        else {
-            return 5;
+        let scm = match OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) {
+            Ok(h) => Handle(h),
+            Err(e) => return err_code(&e),
         };
         match OpenServiceW(
             scm.0,

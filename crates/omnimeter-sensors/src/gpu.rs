@@ -23,7 +23,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
     DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
@@ -99,7 +101,26 @@ struct NvmlApi {
 
 impl NvmlApi {
     unsafe fn load() -> Option<Self> {
-        let lib = LoadLibraryW(w!("nvml.dll")).ok()?;
+        let mut lib = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok();
+        if lib.is_none() {
+            if let Some(pf) =
+                std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))
+            {
+                let candidate = std::path::PathBuf::from(pf)
+                    .join("NVIDIA Corporation")
+                    .join("NVSMI")
+                    .join("nvml.dll");
+                if omnimeter_ipc::trust::is_safe_local_executable(&candidate).is_ok() {
+                    lib = LoadLibraryExW(
+                        &windows::core::HSTRING::from(candidate.as_os_str()),
+                        None,
+                        Default::default(),
+                    )
+                    .ok();
+                }
+            }
+        }
+        let lib = lib?;
         let mut guard = LibGuard(Some(lib));
         let init: NvmlInitFn =
             std::mem::transmute(GetProcAddress(lib, windows::core::s!("nvmlInit_v2"))?);
@@ -164,7 +185,7 @@ impl NvmlApi {
             let power_w = self
                 .power
                 .filter(|f| unsafe { f(dev, &mut power_mw) } == 0)
-                .map_or(0.0, |_| power_mw as f32 / 1000.0);
+                .map_or(f32::NAN, |_| power_mw as f32 / 1000.0);
             let mut core_mhz = 0u32;
             let mut mem_mhz = 0u32;
             if let Some(f) = self.clock {
@@ -199,7 +220,7 @@ impl NvmlApi {
                 temp_c: if temp_ok && (1..=150).contains(&temp) {
                     temp as f32
                 } else {
-                    0.0
+                    f32::NAN
                 },
                 power_w,
                 fan_rpm,
@@ -285,7 +306,7 @@ struct AdlApi {
 
 impl AdlApi {
     unsafe fn load() -> Option<Self> {
-        let lib = LoadLibraryW(w!("atiadlxx.dll")).ok()?;
+        let lib = LoadLibraryExW(w!("atiadlxx.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         let mut guard = LibGuard(Some(lib));
         let create: Adl2CreateFn = std::mem::transmute(GetProcAddress(
             lib,
@@ -347,6 +368,14 @@ impl AdlApi {
         adapters.retain(|a| a.present != 0 && (a.vendor == 1002 || a.vendor == 0x1002));
         adapters.sort_by_key(|a| (a.bus, a.device, a.function));
         adapters.dedup_by_key(|a| (a.bus, a.device, a.function));
+        let amd_dxgi_count = devices
+            .iter()
+            .filter(|(g, _)| {
+                let low = g.name.to_ascii_lowercase();
+                low.contains("amd") || low.contains("radeon")
+            })
+            .count();
+        let single_amd_fallback = adapters.len() == 1 && amd_dxgi_count == 1;
         let matching: Vec<_> = adapters
             .iter()
             .filter_map(|a| {
@@ -359,7 +388,20 @@ impl AdlApi {
                     .iter()
                     .filter(|(g, _)| g.name.eq_ignore_ascii_case(&name))
                     .count();
-                (matches == 1).then_some((a.index, name))
+                if matches == 1 {
+                    Some((a.index, name))
+                } else if single_amd_fallback {
+                    let dxgi_name = devices
+                        .iter()
+                        .find(|(g, _)| {
+                            let low = g.name.to_ascii_lowercase();
+                            low.contains("amd") || low.contains("radeon")
+                        })
+                        .map(|(g, _)| g.name.clone())?;
+                    Some((a.index, dxgi_name))
+                } else {
+                    None
+                }
             })
             .collect();
         let mut gpus = Vec::new();
@@ -463,7 +505,7 @@ impl AdlApi {
             }
         }
 
-        if gpu.temp_c <= 0.0 {
+        if !gpu.temp_c.is_finite() || gpu.temp_c <= 0.0 {
             if let Some(odn) = self.odn_temp {
                 let mut milli_c = 0i32;
                 if unsafe { odn(self.ctx, adapter_index, 1, &mut milli_c) } == 0 {
@@ -790,10 +832,12 @@ impl GpuSampler {
                 };
                 if let Some((existing, _)) = matched {
                     existing.util_3d_pct = n.util_3d_pct;
-                    if n.temp_c > 0.0 {
+                    if n.temp_c.is_finite() && n.temp_c > 0.0 {
                         existing.temp_c = n.temp_c;
                     }
-                    existing.power_w = n.power_w;
+                    if n.power_w.is_finite() && n.power_w >= 0.0 {
+                        existing.power_w = n.power_w;
+                    }
                     if n.fan_rpm > 0 {
                         existing.fan_rpm = n.fan_rpm;
                     }
@@ -861,10 +905,13 @@ impl GpuSampler {
                     .iter_mut()
                     .find(|(g, _)| g.name.eq_ignore_ascii_case(&a.name))
                 {
-                    if a.temp_c > 0.0 {
+                    if a.temp_c.is_finite() && a.temp_c > 0.0 {
                         existing.temp_c = a.temp_c;
                     }
-                    if existing.hotspot_c <= 0.0 {
+                    if (!existing.hotspot_c.is_finite() || existing.hotspot_c <= 0.0)
+                        && a.hotspot_c.is_finite()
+                        && a.hotspot_c > 0.0
+                    {
                         existing.hotspot_c = a.hotspot_c;
                     }
                     if existing.core_mhz == 0 {
@@ -873,7 +920,10 @@ impl GpuSampler {
                     if a.mem_mhz > 0 {
                         existing.mem_mhz = a.mem_mhz;
                     }
-                    if existing.power_w <= 0.0 {
+                    if (!existing.power_w.is_finite() || existing.power_w <= 0.0)
+                        && a.power_w.is_finite()
+                        && a.power_w >= 0.0
+                    {
                         existing.power_w = a.power_w;
                     }
                     if existing.util_3d_pct < 0.0 && a.util_3d_pct >= 0.0 {
@@ -1083,10 +1133,8 @@ fn windows_adapter_metrics_keep_the_reported_units() {
         ..Default::default()
     };
     apply_windows_performance(&mut gpu, &data);
-    assert_eq!(
-        (gpu.temp_c, gpu.mem_mhz, gpu.fan_rpm, gpu.power_w),
-        (52.7, 1200, 1700, 0.0)
-    );
+    assert_eq!((gpu.temp_c, gpu.mem_mhz, gpu.fan_rpm), (52.7, 1200, 1700));
+    assert!(gpu.power_w.is_nan());
 }
 
 #[cfg(test)]
@@ -1105,7 +1153,7 @@ fn compare_windows_and_selected_gpu_sensors() {
             "vendor={vendor:04x} luid={luid} {} Windows={}C selected={}C memory-clock={}MHz",
             gpu.name, gpu.temp_c, measured.temp_c, measured.mem_mhz
         );
-        assert!((0.0..=150.0).contains(&measured.temp_c));
+        assert!(!measured.temp_c.is_finite() || (0.0..=150.0).contains(&measured.temp_c));
     }
     println!("CPU driver reading: {:?}", sampler.aux_sensors().cpu_temp_c);
 }

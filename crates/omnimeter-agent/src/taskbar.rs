@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WAIT_EVENT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, SetWinEventHook, TreeScope_Descendants,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
@@ -68,7 +69,8 @@ impl TaskbarInfo {
             .unwrap_or(self.rect.right - px(if self.primary { 260 } else { 190 }))
             .min(self.rect.right)
             - gap;
-        if width <= 0 || width > right - left || (self.primary && self.buttons.is_empty()) {
+        let unready_geometry = self.buttons.is_empty() && (self.primary || self.tray.is_none());
+        if width <= 0 || width > right - left || unready_geometry {
             return None;
         }
 
@@ -407,11 +409,24 @@ unsafe fn pump_sta_messages() {
     }
 }
 
+static WATCHER_WAKE_EVENT: OnceLock<usize> = OnceLock::new();
+
+fn watcher_wake_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    let raw = *WATCHER_WAKE_EVENT.get_or_init(|| unsafe {
+        CreateEventW(None, false, false, None)
+            .map(|h| h.0 as usize)
+            .unwrap_or(0)
+    });
+    (raw != 0).then_some(windows::Win32::Foundation::HANDLE(raw as *mut _))
+}
+
 unsafe fn wait_for_taskbar_events(timeout_ms: u32) {
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let wake_ev = watcher_wake_event();
     loop {
         pump_sta_messages();
-        if WIN_EVENT_DIRTY.load(Ordering::Acquire) {
+        if WIN_EVENT_DIRTY.load(Ordering::Acquire) || WATCHER_FORCE_REFRESH.load(Ordering::Acquire)
+        {
             break;
         }
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -419,9 +434,17 @@ unsafe fn wait_for_taskbar_events(timeout_ms: u32) {
             break;
         }
         let ms = rem.as_millis().min(u128::from(timeout_ms)) as u32;
-        let r = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_ALERTABLE);
-        if r != WAIT_OBJECT_0 {
-            break;
+        if let Some(ev) = wake_ev {
+            let handles = [ev];
+            let r = MsgWaitForMultipleObjectsEx(Some(&handles), ms, QS_ALLINPUT, MWMO_ALERTABLE);
+            if r != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                break;
+            }
+        } else {
+            let r = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_ALERTABLE);
+            if r != WAIT_OBJECT_0 {
+                break;
+            }
         }
     }
 }
@@ -438,6 +461,11 @@ pub fn wake_layout_watcher() {
     if let Ok(mut g) = m.lock() {
         *g = true;
         cv.notify_one();
+    }
+    if let Some(ev) = watcher_wake_event() {
+        unsafe {
+            let _ = SetEvent(ev);
+        }
     }
 }
 
@@ -556,12 +584,11 @@ pub fn spawn_layout_watcher(docked_active: Arc<AtomicBool>, agent: HWND) -> Shar
                 }
 
                 let needs_geometry = geometry.iter().any(|&(h, primary, _, visible)| {
-                    primary
-                        && visible
+                    visible
                         && prev_list
                             .iter()
                             .find(|p| p.hwnd == h)
-                            .is_none_or(|p| p.buttons.is_empty())
+                            .is_none_or(|p| p.buttons.is_empty() && (primary || p.tray.is_none()))
                 });
                 let on_screen = geometry.iter().any(|&(_, _, _, visible)| visible);
                 // On the first reveal there may be no safe cached placement. Query immediately

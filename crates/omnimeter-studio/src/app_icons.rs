@@ -77,6 +77,17 @@ impl Default for AppIconCache {
 }
 
 impl AppIconCache {
+    fn touch_order(order: &mut VecDeque<String>, cache_key: &str) {
+        if let Some(pos) = order.iter().position(|k| k == cache_key) {
+            order.remove(pos);
+        }
+        order.push_back(cache_key.to_string());
+    }
+
+    fn touch_lru(&mut self, cache_key: &str) {
+        Self::touch_order(&mut self.order, cache_key);
+    }
+
     pub fn drain_loaded(&mut self) -> bool {
         let Some(w) = self.worker.as_ref() else {
             return false;
@@ -84,18 +95,19 @@ impl AppIconCache {
         let mut loaded = false;
         while let Ok((cache_key, img)) = w.res_rx.try_recv() {
             self.pending.remove(&cache_key);
-            if let Some(pos) = self.order.iter().position(|k| k == &cache_key) {
-                self.order.remove(pos);
-            }
-            while self.entries.len() >= MAX_CACHED_ICONS {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                } else {
-                    self.entries.clear();
-                    break;
+            if self.entries.contains_key(&cache_key) {
+                Self::touch_order(&mut self.order, &cache_key);
+            } else {
+                while self.entries.len() >= MAX_CACHED_ICONS {
+                    if let Some(oldest) = self.order.pop_front() {
+                        self.entries.remove(&oldest);
+                    } else {
+                        self.entries.clear();
+                        break;
+                    }
                 }
+                self.order.push_back(cache_key.clone());
             }
-            self.order.push_back(cache_key.clone());
             self.entries.insert(cache_key, img);
             loaded = true;
         }
@@ -106,6 +118,7 @@ impl AppIconCache {
         self.running_paths.clear();
         self.entries
             .retain(|k, v| v.is_some() || k.contains('\\') || k.contains('/'));
+        self.order.retain(|k| self.entries.contains_key(k));
         for path in paths {
             if !Path::new(&path).is_absolute() {
                 continue;
@@ -152,8 +165,9 @@ impl AppIconCache {
             return None;
         };
         let cache_key = hint_path.to_ascii_lowercase();
-        if let Some(cached) = self.entries.get(&cache_key) {
-            return cached.clone();
+        if let Some(cached) = self.entries.get(&cache_key).cloned() {
+            self.touch_lru(&cache_key);
+            return cached;
         }
         if self.pending.insert(cache_key.clone()) {
             let worker = self.worker.get_or_insert_with(IconWorker::spawn);
@@ -324,6 +338,8 @@ fn extract_exe_icon(path: &str) -> Option<Arc<RenderImage>> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn maps_historical_device_paths_without_matching_partial_volume_names() {
         let drives = [(r"\Device\HarddiskVolume3".into(), "C:".into())];
@@ -340,6 +356,28 @@ mod tests {
                 &drives
             ),
             None
+        );
+    }
+
+    #[test]
+    fn set_running_paths_prunes_order_and_touch_lru_updates_recency() {
+        let mut cache = AppIconCache::default();
+        cache.entries.insert("stale.exe".into(), None);
+        cache.order.push_back("stale.exe".into());
+        cache.entries.insert(r"c:\app\a.exe".into(), None);
+        cache.order.push_back(r"c:\app\a.exe".into());
+        cache.entries.insert(r"c:\app\b.exe".into(), None);
+        cache.order.push_back(r"c:\app\b.exe".into());
+
+        cache.set_running_paths(vec![r"C:\App\A.exe".into()]);
+        assert!(!cache.entries.contains_key("stale.exe"));
+        assert!(!cache.order.iter().any(|k| k == "stale.exe"));
+        assert_eq!(cache.order.len(), 2);
+
+        let _ = cache.icon_for("a.exe", r"C:\App\A.exe");
+        assert_eq!(
+            cache.order.back().map(String::as_str),
+            Some(r"c:\app\a.exe")
         );
     }
 }

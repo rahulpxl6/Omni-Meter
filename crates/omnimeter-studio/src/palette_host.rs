@@ -2,9 +2,7 @@ use crate::hud::{
     next_theme_preset, PaletteAction, PaletteInspect, PaletteInspectCmd, PendingKill,
     HUD_WINDOW_TITLE,
 };
-use crate::{
-    is_telemetry_service_running, shutdown_all_processes, theme_engine, ActivityTabMode, OmniStudio,
-};
+use crate::{is_telemetry_service_running, theme_engine, ActivityTabMode, OmniStudio};
 use gpui_kit::prelude::*;
 use gpui_kit::{ClipboardItem, Context, Entity, Window};
 use omnimeter_core::config::{self};
@@ -104,6 +102,7 @@ impl OmniStudio {
     pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.pending_kill = None;
+        self.pending_service_action = None;
         self.pending_palette_focus = false;
         self.pending_palette_reset = false;
         self.pending_root_focus = true;
@@ -459,8 +458,16 @@ impl OmniStudio {
                 self.save_and_apply(window, cx);
             }
             PaletteAction::QuitAll => {
-                shutdown_all_processes();
-                cx.quit();
+                if self.quitting {
+                    return;
+                }
+                self.quitting = true;
+                self.status_is_err = false;
+                self.status_toast = Some("Stopping OmniMeter...".into());
+                self.close_palette(cx);
+                self.capture_window_bounds(window);
+                self.persist_studio_ui_prefs();
+                crate::begin_shutdown_and_quit(cx);
             }
             PaletteAction::FindTaskToEnd => {
                 self.status_is_err = false;
@@ -484,6 +491,7 @@ impl OmniStudio {
             PaletteAction::InspectProcess(p) => {
                 self.palette_inspect = Some(PaletteInspect::Process(p));
                 self.pending_kill = None;
+                self.pending_service_action = None;
                 self.pending_root_focus = true;
                 self.status_is_err = false;
             }
@@ -495,6 +503,7 @@ impl OmniStudio {
                     binary_path: None,
                 });
                 self.pending_kill = None;
+                self.pending_service_action = None;
                 self.pending_root_focus = true;
                 self.status_is_err = false;
                 cx.spawn(async move |this, cx| {
@@ -577,14 +586,17 @@ impl OmniStudio {
             PaletteInspectCmd::Back => {
                 self.palette_inspect = None;
                 self.pending_kill = None;
+                self.pending_service_action = None;
                 self.pending_palette_focus = true;
             }
             PaletteInspectCmd::KillProcess { pid, tree } => {
                 self.pending_kill = Some(PendingKill::Process { pid, tree });
+                self.pending_service_action = None;
                 self.status_is_err = false;
             }
             PaletteInspectCmd::KillAllByName(name) => {
                 self.pending_kill = Some(PendingKill::AllByName(name));
+                self.pending_service_action = None;
                 self.status_is_err = false;
             }
             PaletteInspectCmd::CancelKill => {
@@ -617,12 +629,20 @@ impl OmniStudio {
                 self.navigate_to_page(StudioPage::Activity, cx);
                 self.selected_pid = Some(pid);
             }
+            PaletteInspectCmd::RequestServiceAction { name, action } => {
+                self.pending_service_action = Some((name, action));
+                self.status_is_err = false;
+            }
+            PaletteInspectCmd::CancelServiceAction => {
+                self.pending_service_action = None;
+            }
             PaletteInspectCmd::ControlService { name, action } => {
                 if self.svc_ctrl_busy {
                     return;
                 }
                 self.svc_ctrl_busy = true;
                 self.pending_kill = None;
+                self.pending_service_action = None;
                 self.status_is_err = false;
                 self.status_toast = Some(format!("Updating service {name}..."));
                 let expect = name.clone();

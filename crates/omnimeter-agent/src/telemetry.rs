@@ -59,6 +59,13 @@ impl Agent {
     }
 
     pub(crate) fn load_totals(&mut self) {
+        self.drain_pending_writes();
+        if !self.demo {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if self.writer.send(WriteMsg::Flush(tx)).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_millis(150));
+            }
+        }
         let now = Local::now();
         let date = now.date_naive();
         let day = now.format("%Y-%m-%d").to_string();
@@ -289,13 +296,27 @@ impl Agent {
         self.drain_pending_writes();
         let (tx, rx) = std::sync::mpsc::channel();
         if self.writer.send(WriteMsg::Flush(tx)).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_millis(800));
+            let _ = rx.recv_timeout(Duration::from_millis(150));
         }
-        let wb_day = self.cfg.wellbeing.logical_day_key(Local::now());
+        let wb_date = self.cfg.wellbeing.logical_day_of(Local::now());
+        let wb_day = wb_date.format("%Y-%m-%d").to_string();
         if self.wellbeing.day != wb_day {
             self.load_totals();
         } else if let Ok(c) = tsdb::open_readonly(&config::db_path()) {
             self.refresh_category_today_totals(&c, &wb_day);
+        }
+        let daily_cap_mins = self.cfg.wellbeing.effective_daily_limit_mins(wb_date);
+        if daily_cap_mins == 0 {
+            self.wellbeing.daily_notified_80 = false;
+            self.wellbeing.daily_notified_100 = false;
+        } else {
+            let cap_secs = u64::from(daily_cap_mins) * 60;
+            if self.wellbeing.today_active_secs * 5 < cap_secs * 4 {
+                self.wellbeing.daily_notified_80 = false;
+            }
+            if self.wellbeing.today_active_secs < cap_secs {
+                self.wellbeing.daily_notified_100 = false;
+            }
         }
         self.wellbeing.app_limit_80.retain(|k| {
             self.cfg.wellbeing.app_limit_for(k).is_some_and(|r| {
@@ -510,15 +531,28 @@ impl Agent {
         let desired_net_meta = (self.network_key.clone(), eff_rday, today_str.clone());
         if self.net_period_meta.as_ref() != Some(&desired_net_meta) && !self.network_key.is_empty()
         {
+            if self.bucket.day != today_str
+                && self.bucket.sample_count > 0
+                && !self.demo
+                && self.writer.status() != 2
+            {
+                self.flush_bucket();
+                self.drain_pending_writes();
+                let (tx, rx) = std::sync::mpsc::channel();
+                if self.writer.send(WriteMsg::Flush(tx)).is_ok() {
+                    let _ = rx.recv_timeout(Duration::from_millis(100));
+                }
+            }
             if let Ok(c) = tsdb::open_readonly(&config::db_path()) {
                 let p_start = tsdb::day_key(limits::month_start(today_date, eff_rday));
                 let yesterday_k = tsdb::day_key(today_date - chrono::Duration::days(1));
                 let mut t =
                     tsdb::network_totals_for_range(&c, &self.network_key, &today_str, &today_str);
-                if self
-                    .bucket
-                    .network_key
-                    .eq_ignore_ascii_case(&self.network_key)
+                if self.bucket.day == today_str
+                    && self
+                        .bucket
+                        .network_key
+                        .eq_ignore_ascii_case(&self.network_key)
                 {
                     t.0 += self.bucket.rx;
                     t.1 += self.bucket.tx;
@@ -629,14 +663,17 @@ impl Agent {
             self.motion_ok = sys::windows_animations_enabled();
         }
 
-        let mut usage = if let Some(rule) = active_rule {
-            let mut list = limits::network_rule_usages(
+        let scoped_usage: Vec<(bool, limits::Usage)> = if let Some(rule) = active_rule {
+            let mut list: Vec<(bool, limits::Usage)> = limits::network_rule_usages(
                 &self.cfg.limits,
                 &rule,
                 today_date,
                 self.net_today,
                 net_month_total,
-            );
+            )
+            .into_iter()
+            .map(|u| (true, u))
+            .collect();
             // Inherit global limits for any period not explicitly specified by the per-network rule.
             let global = limits::usages(
                 &self.cfg.limits,
@@ -652,8 +689,8 @@ impl Agent {
                 ),
             );
             for gu in global {
-                if !list.iter().any(|u| u.period == gu.period) {
-                    list.push(gu);
+                if !list.iter().any(|(_, u)| u.period == gu.period) {
+                    list.push((false, gu));
                 }
             }
             list
@@ -671,8 +708,11 @@ impl Agent {
                     self.totals.period_before.1 + self.totals.today.1,
                 ),
             )
+            .into_iter()
+            .map(|u| (false, u))
+            .collect()
         };
-        let _ = &mut usage;
+        let usage: Vec<limits::Usage> = scoped_usage.iter().map(|&(_, u)| u).collect();
         self.limit_bar = limits::for_bar(&self.cfg.limits, &usage).map(|u| u.fraction() as f32);
         self.tray.tidy(self.cfg.show_tray_icon);
         let tip_rates = sample.display_net_speeds(self.cfg.exclude_lan_from_live_speeds);
@@ -716,7 +756,10 @@ impl Agent {
         self.tray.update_tooltip(&tip);
         self.sync_tray_icon();
         if self.cfg.limits.notify {
-            for (u, lvl) in self.notified.due_for_network(&self.network_key, &usage) {
+            for (u, lvl) in self
+                .notified
+                .due_for_scoped(&self.network_key, &scoped_usage)
+            {
                 let (title, msg) = limits::message_with_unit(&u, lvl, self.cfg.limits.decimal_gb);
                 self.record_alert(
                     "quota",
@@ -744,9 +787,13 @@ impl Agent {
             }
         }
 
+        let alert_dt = self
+            .last_alert_tick
+            .replace(Instant::now())
+            .map_or(1u32, |prev| prev.elapsed().as_secs().clamp(1, 5) as u32);
         if self.cfg.alerts.enabled && !self.cfg.privacy_pause {
             if sample.cpu_pct >= self.cfg.alerts.cpu_sustained_pct {
-                self.high_cpu_secs += 1;
+                self.high_cpu_secs = self.high_cpu_secs.saturating_add(alert_dt);
             } else {
                 self.high_cpu_secs = 0;
             }
@@ -1001,7 +1048,7 @@ impl Agent {
                     self.idle_bg_secs = 0;
                     self.idle_bg_app_bytes.clear();
                 } else {
-                    self.idle_bg_secs = self.idle_bg_secs.saturating_add(1);
+                    self.idle_bg_secs = self.idle_bg_secs.saturating_add(alert_dt);
                     for app in &traffic.history {
                         if self.cfg.wellbeing.is_excluded_app(&app.key, &app.name) {
                             continue;
@@ -1347,6 +1394,8 @@ impl Agent {
             });
             self.totals.day = self.bucket.day.clone();
             self.totals.today = (0, 0);
+            self.net_today = (0, 0);
+            self.net_period_meta = None;
         }
         if month_key != self.totals.month {
             self.totals.month = month_key;

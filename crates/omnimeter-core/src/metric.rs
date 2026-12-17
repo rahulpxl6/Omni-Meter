@@ -210,7 +210,7 @@ pub fn cpu_power_metric(snap: &BusSnapshot, s: &TelemetrySample) -> Metric<f32> 
     };
     positive_f32(
         s.cpu_power_w,
-        (s.valid_mask & VALID_CPU_POWER) != 0 || s.cpu_power_w > 0.0,
+        (s.valid_mask & VALID_CPU_POWER) != 0 || (s.cpu_power_w.is_finite() && s.cpu_power_w > 0.0),
         src,
         s.thermal_timestamp_ms,
         snap.is_fresh(),

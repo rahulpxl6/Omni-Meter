@@ -1,3 +1,4 @@
+use crate::app_icons::AppIconCache;
 use crate::hud::inspector::PalettePanelData;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::command::{CommandGroup, CommandItem};
@@ -7,8 +8,9 @@ use gpui_kit::{div, px, App, Div, Hsla, ParentElement, SharedString, Styled, Win
 use omnimeter_core::config::{self, ThemePreset};
 use omnimeter_core::format::{self, UnitMode};
 use omnimeter_ipc::control::{self, ControlCommand};
-use omnimeter_ipc::shm::StudioPage;
+use omnimeter_ipc::shm::{BusSnapshot, StudioPage};
 use omnimeter_sensors::processes::{ProcessEntry, ServiceAction, ServiceEntry, ServiceState};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -66,7 +68,7 @@ impl PendingKill {
 
     pub(crate) fn matches_pid(&self, name: &str, pid: u32) -> bool {
         match self {
-            Self::AllByName(target) => target == name,
+            Self::AllByName(target) => target.eq_ignore_ascii_case(name),
             Self::Process { pid: target, .. } => *target == pid,
         }
     }
@@ -82,6 +84,8 @@ pub(crate) enum PaletteInspectCmd {
     OpenPath(String),
     CopyText(String),
     FilterInActivity(u32),
+    RequestServiceAction { name: String, action: ServiceAction },
+    CancelServiceAction,
     ControlService { name: String, action: ServiceAction },
 }
 
@@ -325,10 +329,10 @@ fn app_command_row(
     badge: Option<SharedString>,
     path: &str,
     name: &str,
-    data: &PalettePanelData<'_>,
+    icon_cache: &Rc<RefCell<AppIconCache>>,
 ) -> CommandItem {
     // Capture the cached image because command rows can be measured more than once.
-    let image = data.icon_cache.borrow_mut().icon_for(path, name);
+    let image = icon_cache.borrow_mut().icon_for(path, name);
     let title_s: SharedString = title.into();
     let sub_s: SharedString = subtitle.into();
     CommandItem::new()
@@ -385,18 +389,45 @@ fn matches_all_tokens(fields: &[&str], query: &str) -> bool {
     has_token
 }
 
+pub(crate) struct PaletteQueryCtx<'a> {
+    pub snap: &'a BusSnapshot,
+    pub cfg: &'a config::Config,
+    pub app_groups: &'a [AppGroupSummary],
+    pub procs: &'a [ProcessEntry],
+    pub svcs: &'a [ServiceEntry],
+    pub icon_cache: &'a Rc<RefCell<AppIconCache>>,
+}
+
 pub(crate) fn build_palette_entries(
     query: &str,
     data: &PalettePanelData<'_>,
 ) -> (Vec<CommandGroup>, Vec<Vec<PaletteAction>>) {
-    let q = query.trim().to_ascii_lowercase();
+    let ctx = PaletteQueryCtx {
+        snap: data.snap,
+        cfg: data.cfg,
+        app_groups: data.app_groups,
+        procs: data.procs,
+        svcs: data.svcs,
+        icon_cache: data.icon_cache,
+    };
+    build_palette_entries_for_ctx(query, &ctx)
+}
+
+pub(crate) fn build_palette_entries_for_ctx(
+    query: &str,
+    data: &PaletteQueryCtx<'_>,
+) -> (Vec<CommandGroup>, Vec<Vec<PaletteAction>>) {
+    let q_raw = query.trim_start().to_ascii_lowercase();
+    let q = q_raw.trim_end().to_string();
     let is_search = !q.is_empty();
-    let kill_prefix = q
+    let kill_prefix = q_raw
         .strip_prefix("kill ")
-        .or_else(|| q.strip_prefix("end "))
-        .or_else(|| q.strip_prefix("stop "))
+        .or_else(|| q_raw.strip_prefix("end "))
         .map(str::trim);
-    let kill_intent = kill_prefix.is_some() || matches!(q.as_str(), "end" | "kill" | "stop");
+    let stop_prefix = q_raw.strip_prefix("stop ").map(str::trim);
+    let end_mode = kill_prefix.is_some() || matches!(q.as_str(), "end" | "kill");
+    let stop_mode = stop_prefix.is_some() || q == "stop";
+    let kill_intent = end_mode || stop_mode;
 
     let mut groups: Vec<CommandGroup> = Vec::new();
     let mut actions: Vec<Vec<PaletteAction>> = Vec::new();
@@ -1087,13 +1118,20 @@ pub(crate) fn build_palette_entries(
             let badge: SharedString =
                 format::bytes_with_unit(g.total_ram, data.cfg.limits.decimal_gb).into();
             app_group = app_group.item(
-                app_command_row(g.name.clone(), net_tag, Some(badge), &g.path, &g.name, data)
-                    .keywords([
-                        g.name.clone(),
-                        g.path.clone(),
-                        "inspect".into(),
-                        "app".into(),
-                    ]),
+                app_command_row(
+                    g.name.clone(),
+                    net_tag,
+                    Some(badge),
+                    &g.path,
+                    &g.name,
+                    data.icon_cache,
+                )
+                .keywords([
+                    g.name.clone(),
+                    g.path.clone(),
+                    "inspect".into(),
+                    "app".into(),
+                ]),
             );
             app_acts.push(PaletteAction::InspectProcess(first_proc.clone()));
             if app_acts.len() >= app_cap {
@@ -1102,10 +1140,13 @@ pub(crate) fn build_palette_entries(
         }
     }
 
-    // Only an explicit end-task query offers group termination.
+    // Only an explicit end/stop query offers group termination at top priority.
     let mut kill_group = CommandGroup::new().label("End Task · All processes with this name");
     let mut kill_acts = Vec::new();
-    if let Some(term) = kill_prefix.filter(|term| !term.is_empty()) {
+    let end_term = kill_prefix
+        .or(stop_prefix)
+        .or_else(|| matches!(q.as_str(), "end" | "kill").then_some(""));
+    if let Some(term) = end_term {
         for g in data.app_groups {
             if is_system_noise(&g.name)
                 || matches!(
@@ -1184,7 +1225,7 @@ pub(crate) fn build_palette_entries(
                     Some(format::bytes_with_unit(p.ram_bytes, data.cfg.limits.decimal_gb).into()),
                     &p.path,
                     &p.name,
-                    data,
+                    data.icon_cache,
                 )
                 .keywords([p.name.clone(), pid_s, p.path.clone()]),
             );
@@ -1206,7 +1247,12 @@ pub(crate) fn build_palette_entries(
     for s in data.svcs {
         let nl = s.name.to_ascii_lowercase();
         if is_search {
-            let term = kill_prefix.unwrap_or(&q);
+            let term = stop_prefix
+                .or(kill_prefix)
+                .unwrap_or(if stop_mode { "" } else { &q });
+            if stop_mode && term.is_empty() && s.state != ServiceState::Running {
+                continue;
+            }
             if !term.is_empty()
                 && !matches_all_tokens(
                     &[&s.display_name, &s.name, s.state.label(), "service"],
@@ -1241,8 +1287,10 @@ pub(crate) fn build_palette_entries(
     // * Explicit `kill <app>` / `end <app>` -> Fast End Task at #1
     // * Empty default -> Navigation -> System Commands -> Active Applications -> Key Services
     // * General search -> Navigation/Commands -> Matching Apps -> PIDs -> Services
-    let ordered: Vec<(CommandGroup, Vec<PaletteAction>)> = if kill_intent {
-        if kill_prefix.is_some() {
+    let ordered: Vec<(CommandGroup, Vec<PaletteAction>)> = if stop_mode {
+        vec![(svc_group, svc_acts), (kill_group, kill_acts)]
+    } else if kill_intent {
+        if !kill_acts.is_empty() || kill_prefix.is_some() {
             vec![(kill_group, kill_acts)]
         } else {
             vec![(act_group, act_acts)]
@@ -1292,5 +1340,43 @@ mod command_feedback_tests {
             command_feedback(Ok(control::ControlReply::ok("accepted"))),
             PaletteAction::Message(_)
         ));
+    }
+
+    #[test]
+    fn end_and_stop_prefixes_surface_expected_targets() {
+        let procs = vec![ProcessEntry {
+            pid: 1234,
+            name: "chrome.exe".into(),
+            path: "C:\\Program Files\\Google\\Chrome\\chrome.exe".into(),
+            ..Default::default()
+        }];
+        let groups = build_app_groups(&procs);
+        let svcs = vec![ServiceEntry {
+            name: "wuauserv".into(),
+            display_name: "Windows Update".into(),
+            state: ServiceState::Running,
+            pid: 900,
+        }];
+        let snap = BusSnapshot::default();
+        let cfg = config::Config::default();
+        let cache = std::rc::Rc::new(std::cell::RefCell::new(AppIconCache::default()));
+        let ctx = PaletteQueryCtx {
+            snap: &snap,
+            cfg: &cfg,
+            app_groups: &groups,
+            procs: &procs,
+            svcs: &svcs,
+            icon_cache: &cache,
+        };
+        let (_, end_acts) = build_palette_entries_for_ctx("end ", &ctx);
+        assert!(end_acts
+            .iter()
+            .flatten()
+            .any(|a| matches!(a, PaletteAction::KillAllByName(n) if n == "chrome.exe")));
+        let (_, stop_acts) = build_palette_entries_for_ctx("stop wuauserv", &ctx);
+        assert!(stop_acts
+            .iter()
+            .flatten()
+            .any(|a| matches!(a, PaletteAction::InspectService(s) if s.name == "wuauserv")));
     }
 }

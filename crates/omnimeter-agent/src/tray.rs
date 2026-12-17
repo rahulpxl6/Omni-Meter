@@ -6,7 +6,7 @@ use omnimeter_core::pill_layout::{BRAND_BG_RGB, BRAND_BORDER_RGB, BRAND_CORAL_RG
 use omnimeter_core::sys::APP_USER_MODEL_ID;
 use omnimeter_ipc::{set_wide, shm::StudioPage};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
 use windows::core::{IInspectable, HSTRING, PCWSTR};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
@@ -32,6 +32,16 @@ pub enum ToastStyle {
     Telemetry,
     Warning,
     Wellbeing,
+}
+
+impl ToastStyle {
+    const fn index(self) -> usize {
+        match self {
+            Self::Telemetry => 0,
+            Self::Warning => 1,
+            Self::Wellbeing => 2,
+        }
+    }
 }
 
 pub type AlertTarget = (StudioPage, Option<&'static str>);
@@ -73,6 +83,7 @@ pub(crate) struct TrayVisualKey {
     primary: u8,
     secondary: u8,
     dark_taskbar: bool,
+    size: u16,
 }
 
 /// Logarithmic bar quantization (0 = idle, 1..=12 = ~1 KB/s .. 100+ MB/s) so idle noise never churns GDI handles.
@@ -85,7 +96,12 @@ pub(crate) fn net_bar_level(bps: f64) -> u8 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tray_visual_key(input: TrayIconInput) -> Option<TrayVisualKey> {
+    tray_visual_key_sized(input, 16)
+}
+
+pub(crate) fn tray_visual_key_sized(input: TrayIconInput, size: u16) -> Option<TrayVisualKey> {
     match input.mode {
         TrayIconMode::Static => None,
         TrayIconMode::CpuLoad => {
@@ -107,6 +123,7 @@ pub(crate) fn tray_visual_key(input: TrayIconInput) -> Option<TrayVisualKey> {
                 primary: q.min(20),
                 secondary: tier,
                 dark_taskbar: input.dark_taskbar,
+                size,
             })
         }
         TrayIconMode::NetBandwidth => Some(TrayVisualKey {
@@ -114,6 +131,7 @@ pub(crate) fn tray_visual_key(input: TrayIconInput) -> Option<TrayVisualKey> {
             primary: net_bar_level(input.down_bps),
             secondary: net_bar_level(input.up_bps),
             dark_taskbar: input.dark_taskbar,
+            size,
         }),
     }
 }
@@ -136,7 +154,6 @@ pub struct Tray {
     dynamic_icon: Option<HICON>,
     visual_key: Option<TrayVisualKey>,
     added: bool,
-    temporary_until: Option<Instant>,
     tip: String,
     balloon_target: Option<AlertTarget>,
 }
@@ -154,9 +171,32 @@ impl Tray {
             dynamic_icon: None,
             visual_key: None,
             added: false,
-            temporary_until: None,
             tip: "OmniMeter".into(),
             balloon_target: None,
+        }
+    }
+
+    pub fn refresh_dpi(&mut self) {
+        let next_default = unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            #[allow(clippy::manual_dangling_ptr)]
+            LoadIconMetric(hinst, PCWSTR(1 as *const u16), LIM_SMALL).unwrap_or_default()
+        };
+        if !next_default.is_invalid() {
+            let old = std::mem::replace(&mut self.default_icon, next_default);
+            if !old.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(old);
+                }
+            }
+        }
+        self.visual_key = None;
+        if self.added && self.dynamic_icon.is_none() {
+            let mut nid = self.data();
+            nid.uFlags = NIF_ICON;
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
         }
     }
 
@@ -165,7 +205,12 @@ impl Tray {
     }
 
     pub fn update_live_icon(&mut self, input: TrayIconInput) {
-        let next_key = tray_visual_key(input);
+        if !self.added {
+            self.visual_key = None;
+            return;
+        }
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
+        let next_key = tray_visual_key_sized(input, size as u16);
         if self.visual_key == next_key {
             return;
         }
@@ -175,7 +220,6 @@ impl Tray {
                 self.dynamic_icon.take()
             }
             Some(k) => {
-                let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
                 let bgra = render_dynamic_tray_bgra(size, k);
                 let Some(next_icon) = build_dynamic_tray_hicon(size, &bgra) else {
                     return;
@@ -245,8 +289,7 @@ impl Tray {
         };
         let warning = style == ToastStyle::Warning;
         if !self.added {
-            self.set_visible(true);
-            self.temporary_until = Some(Instant::now() + Duration::from_secs(30));
+            return;
         }
         let mut nid = self.data();
         nid.uFlags |= NIF_INFO;
@@ -264,14 +307,6 @@ impl Tray {
     }
 
     pub fn tidy(&mut self, wanted: bool) {
-        if let Some(until) = self.temporary_until {
-            if wanted {
-                self.temporary_until = None;
-            } else if Instant::now() >= until {
-                self.temporary_until = None;
-                self.set_visible(false);
-            }
-        }
         // Recover if an earlier NIM_ADD raced Explorer's TaskbarCreated startup.
         if wanted && !self.added {
             self.set_visible(true);
@@ -590,7 +625,25 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
 }
 
+static TOAST_LOGO_URIS: [OnceLock<Option<String>>; 3] = [const { OnceLock::new() }; 3];
+
+pub(crate) fn prewarm_toast_logos() {
+    for style in [
+        ToastStyle::Telemetry,
+        ToastStyle::Warning,
+        ToastStyle::Wellbeing,
+    ] {
+        let _ = ensure_toast_logo_uri(style);
+    }
+}
+
 fn ensure_toast_logo_uri(style: ToastStyle) -> Option<String> {
+    TOAST_LOGO_URIS[style.index()]
+        .get_or_init(|| build_toast_logo_uri(style))
+        .clone()
+}
+
+fn build_toast_logo_uri(style: ToastStyle) -> Option<String> {
     let (file_name, accent) = match style {
         ToastStyle::Warning => ("toast-warn-v3.png", [245u8, 168, 54]),
         ToastStyle::Wellbeing => ("toast-wellbeing-v3.png", [96u8, 196, 168]),
@@ -829,6 +882,15 @@ mod tests {
             ..static_in
         })
         .unwrap();
+        let net_k_hi_dpi = tray_visual_key_sized(
+            TrayIconInput {
+                mode: TrayIconMode::NetBandwidth,
+                ..static_in
+            },
+            32,
+        )
+        .unwrap();
+        assert_ne!(net_k, net_k_hi_dpi);
         let px_net = render_dynamic_tray_bgra(24, net_k);
         assert_eq!(px_net.len(), 24 * 24 * 4);
         let hicon = build_dynamic_tray_hicon(24, &px_net).expect("dynamic HICON should construct");

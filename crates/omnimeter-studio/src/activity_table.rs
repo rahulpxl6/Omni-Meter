@@ -788,7 +788,10 @@ impl TableDelegate for ActivityTable {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        self.columns[col_ix].clone()
+        self.columns
+            .get(col_ix)
+            .cloned()
+            .unwrap_or_else(|| Column::new("name", "Name"))
     }
 
     fn fit_column(

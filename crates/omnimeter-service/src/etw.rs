@@ -6,10 +6,11 @@ use super::counters::RawEvent;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc::SyncSender, Mutex};
+use std::sync::{mpsc::SyncSender, Mutex, OnceLock};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::*;
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
 pub const NETWORK: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
 pub const PROCESS: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
@@ -30,9 +31,28 @@ struct NetLayout {
 }
 
 type NetLayoutMap = HashMap<(u16, u8, u8, u8), Option<NetLayout>>;
+type DxgiLayoutMap = HashMap<(u16, u8, u8, u8), Option<usize>>;
 
 thread_local! {
     static NET_LAYOUTS: RefCell<NetLayoutMap> = RefCell::new(HashMap::new());
+    static DXGI_LAYOUTS: RefCell<DxgiLayoutMap> = RefCell::new(HashMap::new());
+}
+
+fn qpc_freq_hz() -> i64 {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        if unsafe { QueryPerformanceFrequency(&mut f) }.is_ok() && f > 0 {
+            f
+        } else {
+            10_000_000
+        }
+    })
+}
+
+fn qpc_to_us(ticks: i64) -> i64 {
+    let freq = qpc_freq_hz() as i128;
+    ((ticks as i128 * 1_000_000) / freq) as i64
 }
 
 pub struct Shared {
@@ -272,12 +292,81 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     } else if provider == DXGI && rec.EventHeader.EventDescriptor.Id == 42 {
         let pid = rec.EventHeader.ProcessId;
         if pid > 4 {
+            let swapchain = dxgi_swapchain(rec);
             shared.send(RawEvent::Present {
                 pid,
-                timestamp_us: rec.EventHeader.TimeStamp / 10,
+                swapchain,
+                timestamp_us: qpc_to_us(rec.EventHeader.TimeStamp),
             });
         }
     }
+}
+
+unsafe fn dxgi_swapchain(rec: &EVENT_RECORD) -> u64 {
+    let d = &rec.EventHeader.EventDescriptor;
+    let pointer = if rec.EventHeader.Flags as u32 & EVENT_HEADER_FLAG_64_BIT_HEADER != 0 {
+        8u8
+    } else {
+        4u8
+    };
+    let offset = DXGI_LAYOUTS.with(|cell| {
+        let mut layouts = cell.borrow_mut();
+        *layouts
+            .entry((d.Id, d.Version, d.Opcode, pointer))
+            .or_insert_with(|| dxgi_swapchain_layout(rec, pointer as usize))
+    });
+    let Some(off) = offset else {
+        return 0;
+    };
+    let data = payload(rec);
+    if pointer == 8 {
+        data.get(off..off + 8)
+            .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+    } else {
+        read_u32(data, off).map_or(0, u64::from)
+    }
+}
+
+unsafe fn dxgi_swapchain_layout(rec: &EVENT_RECORD, ptr_len: usize) -> Option<usize> {
+    let info = event_info(rec)?;
+    let byte_len = info.len() * std::mem::size_of::<u64>();
+    if byte_len < std::mem::size_of::<TRACE_EVENT_INFO>() {
+        return None;
+    }
+    let base = info.as_ptr() as *const u8;
+    let ti = &*(base as *const TRACE_EVENT_INFO);
+    let array_off = ti.EventPropertyInfoArray.as_ptr() as usize - base as usize;
+    let max_props = byte_len.saturating_sub(array_off) / std::mem::size_of::<EVENT_PROPERTY_INFO>();
+    let prop_count = (ti.TopLevelPropertyCount as usize).min(max_props);
+    let props = std::slice::from_raw_parts(ti.EventPropertyInfoArray.as_ptr(), prop_count);
+    let mut at = 0usize;
+    for p in props {
+        if p.Flags.0 & (PropertyStruct.0 | PropertyParamLength.0 | PropertyParamCount.0) != 0 {
+            break;
+        }
+        let in_type = p.Anonymous1.nonStructType.InType as i32;
+        let len = match _TDH_IN_TYPE(in_type) {
+            TDH_INTYPE_INT8 | TDH_INTYPE_UINT8 => 1,
+            TDH_INTYPE_INT16 | TDH_INTYPE_UINT16 => 2,
+            TDH_INTYPE_INT32 | TDH_INTYPE_UINT32 | TDH_INTYPE_HEXINT32 | TDH_INTYPE_BOOLEAN => 4,
+            TDH_INTYPE_INT64 | TDH_INTYPE_UINT64 | TDH_INTYPE_HEXINT64 | TDH_INTYPE_FILETIME => 8,
+            TDH_INTYPE_POINTER | TDH_INTYPE_SIZET => ptr_len,
+            TDH_INTYPE_GUID => 16,
+            TDH_INTYPE_BINARY => p.Anonymous3.length as usize,
+            _ => break,
+        };
+        let name = wide_at(base, byte_len, p.NameOffset);
+        if name.eq_ignore_ascii_case("pIDXGISwapChain") || name.eq_ignore_ascii_case("SwapChain") {
+            return Some(at);
+        }
+        let count = if p.Flags.0 & PropertyParamFixedCount.0 != 0 {
+            p.Anonymous2.count.max(1) as usize
+        } else {
+            1
+        };
+        at += len * count;
+    }
+    None
 }
 
 unsafe fn payload(rec: &EVENT_RECORD) -> &[u8] {

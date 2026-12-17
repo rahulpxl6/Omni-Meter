@@ -555,7 +555,7 @@ impl OmniStudio {
                     ),
             )
             .when_some(self.osd_bench_last.clone(), |panel, summary| {
-                let peak_ft = summary.frametimes_ms.iter().copied().fold(0.0_f32, f32::max);
+                let peak_ft = summary.peak_frametime_ms;
                 let ft_note = if peak_ft > 0.0 {
                     format!(" · Peak {peak_ft:.1} ms")
                 } else {

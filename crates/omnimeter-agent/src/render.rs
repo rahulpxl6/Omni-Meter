@@ -1872,6 +1872,8 @@ impl PillRenderer {
 
 impl Drop for PillRenderer {
     fn drop(&mut self) {
+        self.fmts = None;
+        self.bundled_fonts = None;
         if let Some(loader) = self._mem_loader.take() {
             if let Ok(base) = loader.cast::<IDWriteFontFileLoader>() {
                 unsafe {

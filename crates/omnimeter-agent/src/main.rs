@@ -35,7 +35,7 @@ use render::PillRenderer;
 use scene::{ink, read_battery_saver};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskbar::SharedTaskbars;
@@ -46,6 +46,7 @@ use widget::Widget;
 use win_loop::main_proc;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
@@ -114,10 +115,17 @@ fn main_window() -> Option<HWND> {
     }
 }
 
+pub(crate) enum ConfigSaveMsg {
+    Save(Box<Config>, Box<Config>),
+    Flush(mpsc::Sender<()>),
+}
+
 pub(crate) struct Agent {
     pub(crate) hwnd: HWND,
     pub(crate) cfg: Config,
     pub(crate) cfg_mtime: Option<std::time::SystemTime>,
+    pub(crate) cfg_save_tx: mpsc::Sender<ConfigSaveMsg>,
+    pub(crate) cfg_save_pending: Arc<AtomicUsize>,
     pub(crate) sampler: sampling::Sampler,
     pub(crate) probe_target: Arc<Mutex<String>>,
     pub(crate) throttled: Arc<AtomicBool>,
@@ -192,6 +200,7 @@ pub(crate) struct Agent {
     pub(crate) limit_bar: Option<f32>,
     pub(crate) alert_cooldowns: HashMap<&'static str, Instant>,
     pub(crate) alert_active_until: Option<Instant>,
+    pub(crate) last_alert_tick: Option<Instant>,
     pub(crate) high_cpu_secs: u32,
     pub(crate) battery_high_latched: bool,
     pub(crate) battery_low_latched: bool,
@@ -241,8 +250,43 @@ impl Agent {
         widget::set_wait_double_click(
             cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble,
         );
+        let _ = std::thread::Builder::new()
+            .name("omnimeter-toast-prewarm".into())
+            .spawn(tray::prewarm_toast_logos);
+        let (cfg_save_tx, cfg_save_rx) = mpsc::channel::<ConfigSaveMsg>();
+        let cfg_save_pending = Arc::new(AtomicUsize::new(0));
+        let pending_ctr = Arc::clone(&cfg_save_pending);
+        let hwnd_cfg = hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("omnimeter-cfg-save".into())
+            .spawn(move || {
+                while let Ok(msg) = cfg_save_rx.recv() {
+                    match msg {
+                        ConfigSaveMsg::Save(orig, edited) => {
+                            if let Err(error) = config::save_changes(&orig, &edited) {
+                                sys::log(&format!("Settings were not saved: {error}"));
+                            }
+                            if pending_ctr.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(hwnd_cfg as *mut _),
+                                        WM_APP_RELOAD,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        ConfigSaveMsg::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
         let mut agent = Self {
             hwnd,
+            cfg_save_tx,
+            cfg_save_pending,
             sampler: sampling::Sampler::new(
                 hwnd,
                 probe_state,
@@ -339,6 +383,7 @@ impl Agent {
             limit_bar: None,
             alert_cooldowns: HashMap::new(),
             alert_active_until: None,
+            last_alert_tick: None,
             high_cpu_secs: 0,
             battery_high_latched: false,
             battery_low_latched: false,
@@ -388,17 +433,30 @@ impl Agent {
     }
 
     pub(crate) fn persist_settings(&mut self, original: &Config) {
-        match config::save_changes(original, &self.cfg) {
-            Ok(saved) => {
-                self.cfg = saved;
-                self.cfg_mtime = std::fs::metadata(config::config_path())
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-                self.apply_config_diff(original, false);
-            }
-            Err(error) => {
-                self.cfg = original.clone();
-                sys::log(&format!("Settings were not saved: {error}"));
+        let target = self.cfg.clone();
+        self.apply_config_diff(original, false);
+        self.cfg_save_pending.fetch_add(1, Ordering::AcqRel);
+        if self
+            .cfg_save_tx
+            .send(ConfigSaveMsg::Save(
+                Box::new(original.clone()),
+                Box::new(target.clone()),
+            ))
+            .is_err()
+        {
+            self.cfg_save_pending.fetch_sub(1, Ordering::AcqRel);
+            match config::save_changes(original, &target) {
+                Ok(saved) => {
+                    self.cfg = saved;
+                    self.cfg_mtime = std::fs::metadata(config::config_path())
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+                }
+                Err(error) => {
+                    self.cfg = original.clone();
+                    self.apply_config_diff(&target, false);
+                    sys::log(&format!("Settings were not saved: {error}"));
+                }
             }
         }
     }
@@ -643,10 +701,11 @@ impl Agent {
                         i64::from(cfg.maintenance.auto_backup_interval_days) * 86_400_000;
                     if last_ms <= 0 || now_ms.saturating_sub(last_ms) >= interval_ms {
                         let dir = cfg.resolved_backup_dir();
-                        match tsdb::run_scheduled_backup(
+                        match tsdb::run_scheduled_backup_with_opts(
                             &db_path,
                             &dir,
                             cfg.maintenance.auto_backup_keep as usize,
+                            cfg.maintenance.encrypt_auto_backups,
                         ) {
                             Ok(path) => {
                                 let p_str = path.to_string_lossy().into_owned();
@@ -761,11 +820,13 @@ impl Agent {
     fn tick(&mut self) {
         self.ticks += 1;
         // Fallback config reload in case an external writer/elevated Studio updated config.toml.
-        let disk_mtime = std::fs::metadata(config::config_path())
-            .ok()
-            .and_then(|m| m.modified().ok());
-        if disk_mtime.is_some() && disk_mtime != self.cfg_mtime {
-            self.reload_cfg_from_disk(false);
+        if self.ticks.is_multiple_of(5) && self.cfg_save_pending.load(Ordering::Acquire) == 0 {
+            let disk_mtime = std::fs::metadata(config::config_path())
+                .ok()
+                .and_then(|m| m.modified().ok());
+            if disk_mtime.is_some() && disk_mtime != self.cfg_mtime {
+                self.reload_cfg_from_disk(false);
+            }
         }
         self.drain_pending_writes();
         if self.sampler.pending {
@@ -845,6 +906,10 @@ impl Agent {
         self.receive_sample();
         self.flush_battery();
         self.flush_bucket();
+        let (cfg_tx, cfg_rx) = mpsc::channel();
+        if self.cfg_save_tx.send(ConfigSaveMsg::Flush(cfg_tx)).is_ok() {
+            let _ = cfg_rx.recv_timeout(Duration::from_secs(2));
+        }
         while let Some(msg) = self.pending_writes.pop_front() {
             if self.writer.send(msg).is_err() {
                 break;
@@ -878,6 +943,17 @@ fn main() {
     }
 
     unsafe {
+        struct ComApartment(bool);
+        impl Drop for ComApartment {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComApartment(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_USER_MODEL_ID));
         sys::register_aumid();

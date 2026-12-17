@@ -71,6 +71,7 @@ struct HwSnapshot {
     disk_at: Option<Instant>,
     disk_temp_at: Option<Instant>,
     package_at: Option<Instant>,
+    power_at: Option<Instant>,
     gpu_timestamp_ms: i64,
     disk_timestamp_ms: i64,
     disk_temp_timestamp_ms: i64,
@@ -133,10 +134,13 @@ fn spawn_hw_worker(hw_policy: Arc<AtomicU8>) -> (Arc<Mutex<HwSnapshot>>, mpsc::S
                 {
                     last_disk_temp_ts = disk.temperature_timestamp_ms;
                     last_disk_temp_at = Some(Instant::now());
-                } else if last_disk_temp_at.is_none() && disks.iter().any(|d| d.temp_c > 0.0) {
+                } else if last_disk_temp_at.is_none()
+                    && disks.iter().any(|d| d.temp_c.is_finite() && d.temp_c > 0.0)
+                {
                     last_disk_temp_at = Some(Instant::now());
                 }
                 let pwr = power.sample();
+                let power_at = Instant::now();
                 let mut therm = thermal.sample(&gpu.aux_sensors(), &disks);
                 let thermal_at = Instant::now();
                 let thermal_ts = chrono::Utc::now().timestamp_millis();
@@ -207,6 +211,7 @@ fn spawn_hw_worker(hw_policy: Arc<AtomicU8>) -> (Arc<Mutex<HwSnapshot>>, mpsc::S
                         disk_at,
                         disk_temp_at: last_disk_temp_at,
                         package_at: pkg_at,
+                        power_at: Some(power_at),
                         gpu_timestamp_ms: gpu_ts,
                         disk_timestamp_ms: disk_ts,
                         disk_temp_timestamp_ms: disk.temperature_timestamp_ms,
@@ -280,7 +285,7 @@ impl Sampler {
             probe_mode,
             session_locked,
         } = ctrl;
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("omnimeter-sampler".into())
             .spawn(move || {
                 let mut net = NetSampler::new();
@@ -317,6 +322,9 @@ impl Sampler {
                     if reset_baselines {
                         net.reset_baselines();
                         net.force_refresh();
+                        apps.reset_baselines();
+                        cpu = CpuSampler::new();
+                        disk_io = ProcessIoSampler::default();
                         let _ = wake_hw.try_send(());
                     } else if resync_adapters {
                         net.force_refresh();
@@ -420,38 +428,47 @@ impl Sampler {
                     if hw.gpu_at.is_some_and(|at| at.elapsed() > hw_stale) {
                         for g in &mut hw.gpus {
                             g.util_3d_pct = -1.0;
-                            g.temp_c = 0.0;
-                            g.hotspot_c = 0.0;
-                            g.power_w = 0.0;
+                            g.temp_c = f32::NAN;
+                            g.hotspot_c = f32::NAN;
+                            g.power_w = f32::NAN;
                             g.vram_used_bytes = u64::MAX;
                         }
-                        hw.thermal.soc_temp_c = 0.0;
+                        hw.thermal.soc_temp_c = f32::NAN;
                         if hw.package_source == 1 {
-                            hw.thermal.cpu_temp_c = 0.0;
+                            hw.thermal.cpu_temp_c = f32::NAN;
                             hw.package_source = 0;
                         }
                         if hw.package_power_source == 2 {
-                            hw.thermal.cpu_power_w = 0.0;
+                            hw.thermal.cpu_power_w = f32::NAN;
                             hw.package_power_source = 0;
                         }
                     }
                     if hw.package_at.is_some_and(|at| at.elapsed() > hw_stale) {
-                        hw.thermal.cpu_temp_c = 0.0;
-                        hw.thermal.cpu_power_w = 0.0;
+                        hw.thermal.cpu_temp_c = f32::NAN;
+                        hw.thermal.cpu_power_w = f32::NAN;
                         hw.package_source = 0;
                         hw.package_power_source = 0;
                     }
                     if hw.disk_temp_at.is_some_and(|at| at.elapsed() > Duration::from_secs(28)) {
                         for d in &mut hw.disks {
-                            d.temp_c = 0.0;
+                            d.temp_c = f32::NAN;
                         }
-                        hw.thermal.nvme_max_temp_c = 0.0;
+                        hw.thermal.nvme_max_temp_c = f32::NAN;
                     }
                     if hw.disk_at.is_some_and(|at| at.elapsed() > hw_stale) {
                         for d in &mut hw.disks {
                             d.read_bps = f32::NAN;
                             d.write_bps = f32::NAN;
+                            d.active_pct = f32::NAN;
+                            d.latency_ms = f32::NAN;
                         }
+                    }
+                    if hw.power_at.is_some_and(|at| at.elapsed() > hw_stale) {
+                        hw.power.remaining_valid = false;
+                        hw.power.watts_valid = false;
+                        hw.power.watts = f32::NAN;
+                        hw.power.life_secs = None;
+                        hw.power.temp_c = f32::NAN;
                     }
 
                     let wan_opt = traffic.wan_rates;
@@ -534,38 +551,48 @@ impl Sampler {
                     if selected_gpu.util_3d_pct >= 0.0 {
                         valid_mask |= VALID_GPU;
                     }
-                    if hw.power.remaining_valid {
-                        valid_mask |= VALID_BATTERY_REMAINING;
-                    }
-                    if hw.power.watts_valid {
-                        valid_mask |= VALID_BATTERY_POWER;
-                    }
                     if hw.power.has_battery {
                         valid_mask |= VALID_BATTERY;
-                    }
-                    if hw.power.design_mwh > 0 && hw.power.full_mwh > 0 {
-                        valid_mask |= VALID_BATTERY_HEALTH;
+                        if hw.power.remaining_valid {
+                            valid_mask |= VALID_BATTERY_REMAINING;
+                        }
+                        if hw.power.watts_valid && hw.power.watts.is_finite() {
+                            valid_mask |= VALID_BATTERY_POWER;
+                        }
+                        if hw.power.design_mwh > 0 && hw.power.full_mwh > 0 {
+                            valid_mask |= VALID_BATTERY_HEALTH;
+                        }
+                        if hw.power.temp_c.is_finite() && hw.power.temp_c > 0.0 {
+                            valid_mask |= VALID_BATTERY_TEMP;
+                        }
                     }
                     if !probe.wifi_ssid.is_empty() {
                         valid_mask |= VALID_WIFI;
                     }
-                    if hw.thermal.cpu_temp_c > 0.0 {
+                    if hw.thermal.cpu_temp_c.is_finite() && hw.thermal.cpu_temp_c > 0.0 {
                         valid_mask |= VALID_CPU_TEMP;
                     }
-                    if hw.thermal.cpu_power_w > 0.0 {
+                    if hw.thermal.cpu_power_w.is_finite() && hw.thermal.cpu_power_w > 0.0 {
                         valid_mask |= VALID_CPU_POWER;
                     }
-                    if hw.thermal.board_temp_c > 0.0 {
+                    if hw.thermal.board_temp_c.is_finite() && hw.thermal.board_temp_c > 0.0 {
                         valid_mask |= VALID_BOARD_TEMP;
                     }
-                    if hw.thermal.nvme_max_temp_c > 0.0 {
+                    if hw.thermal.soc_temp_c.is_finite() && hw.thermal.soc_temp_c > 0.0 {
+                        valid_mask |= VALID_SOC_TEMP;
+                    }
+                    if hw.thermal.nvme_max_temp_c.is_finite() && hw.thermal.nvme_max_temp_c > 0.0
+                    {
                         valid_mask |= VALID_NVME_TEMP;
                     }
-                    if selected_gpu.hotspot_c > 0.0 {
+                    if selected_gpu.hotspot_c.is_finite() && selected_gpu.hotspot_c > 0.0 {
                         valid_mask |= VALID_GPU_HOTSPOT;
                     }
-                    if selected_gpu.power_w > 0.0 {
+                    if selected_gpu.power_w.is_finite() && selected_gpu.power_w > 0.0 {
                         valid_mask |= VALID_GPU_POWER;
+                    }
+                    if !demo && traffic.etw_incomplete {
+                        valid_mask |= FLAG_ETW_INCOMPLETE;
                     }
                     if (valid_mask
                         & (VALID_CPU_TEMP
@@ -573,7 +600,8 @@ impl Sampler {
                             | VALID_BOARD_TEMP
                             | VALID_NVME_TEMP
                             | VALID_GPU_HOTSPOT
-                            | VALID_GPU_POWER))
+                            | VALID_GPU_POWER
+                            | VALID_SOC_TEMP))
                         != 0
                     {
                         valid_mask |= VALID_THERMAL;
@@ -627,17 +655,61 @@ impl Sampler {
                         wan_up_bps: wan_opt.map_or(0.0, |x| x[1]),
                         cpu_pct: cpu_r.total_pct,
                         cpu_mhz: cpu_r.current_mhz,
-                        cpu_temp_c: hw.thermal.cpu_temp_c,
-                        cpu_power_w: hw.thermal.cpu_power_w,
-                        soc_temp_c: hw.thermal.soc_temp_c,
-                        board_temp_c: hw.thermal.board_temp_c,
-                        nvme_max_temp_c: hw.thermal.nvme_max_temp_c,
-                        gpu_hotspot_c: selected_gpu.hotspot_c,
+                        cpu_temp_c: if hw.thermal.cpu_temp_c.is_finite() && hw.thermal.cpu_temp_c > 0.0
+                        {
+                            hw.thermal.cpu_temp_c
+                        } else {
+                            f32::NAN
+                        },
+                        cpu_power_w: if hw.thermal.cpu_power_w.is_finite()
+                            && hw.thermal.cpu_power_w > 0.0
+                        {
+                            hw.thermal.cpu_power_w
+                        } else {
+                            f32::NAN
+                        },
+                        soc_temp_c: if hw.thermal.soc_temp_c.is_finite() && hw.thermal.soc_temp_c > 0.0
+                        {
+                            hw.thermal.soc_temp_c
+                        } else {
+                            f32::NAN
+                        },
+                        board_temp_c: if hw.thermal.board_temp_c.is_finite()
+                            && hw.thermal.board_temp_c > 0.0
+                        {
+                            hw.thermal.board_temp_c
+                        } else {
+                            f32::NAN
+                        },
+                        nvme_max_temp_c: if hw.thermal.nvme_max_temp_c.is_finite()
+                            && hw.thermal.nvme_max_temp_c > 0.0
+                        {
+                            hw.thermal.nvme_max_temp_c
+                        } else {
+                            f32::NAN
+                        },
+                        gpu_hotspot_c: if selected_gpu.hotspot_c.is_finite()
+                            && selected_gpu.hotspot_c > 0.0
+                        {
+                            selected_gpu.hotspot_c
+                        } else {
+                            f32::NAN
+                        },
                         ram_used_bytes: mem_r.used_bytes,
                         ram_total_bytes: mem_r.total_bytes,
                         gpu_pct: selected_gpu.util_3d_pct,
-                        gpu_temp_c: selected_gpu.temp_c,
-                        gpu_power_w: selected_gpu.power_w,
+                        gpu_temp_c: if selected_gpu.temp_c.is_finite() && selected_gpu.temp_c > 0.0
+                        {
+                            selected_gpu.temp_c
+                        } else {
+                            f32::NAN
+                        },
+                        gpu_power_w: if selected_gpu.power_w.is_finite() && selected_gpu.power_w > 0.0
+                        {
+                            selected_gpu.power_w
+                        } else {
+                            f32::NAN
+                        },
                         gpu_core_mhz: selected_gpu.core_mhz,
                         vram_used_bytes: selected_gpu.vram_used_bytes,
                         vram_total_bytes: selected_gpu.vram_total_bytes,
@@ -667,10 +739,25 @@ impl Sampler {
                         fps_01pct_low: fps_metrics.fps_01pct_low,
                         fps_stutters: fps_metrics.stutters,
                         battery_pct: hw.power.percent,
-                        battery_watts: hw.power.watts,
+                        battery_watts: if valid_mask & VALID_BATTERY_POWER != 0 {
+                            hw.power.watts
+                        } else {
+                            f32::NAN
+                        },
                         battery_health_pct: hw.power.health_pct,
-                        battery_temp_c: hw.power.temp_c,
-                        battery_voltage_v: hw.power.voltage_v,
+                        battery_temp_c: if valid_mask & VALID_BATTERY_TEMP != 0 {
+                            hw.power.temp_c
+                        } else {
+                            f32::NAN
+                        },
+                        battery_voltage_v: if hw.power.has_battery
+                            && hw.power.voltage_v.is_finite()
+                            && hw.power.voltage_v > 0.0
+                        {
+                            hw.power.voltage_v
+                        } else {
+                            f32::NAN
+                        },
                         battery_cycles: hw.power.cycle_count,
                         battery_design_mwh: hw.power.design_mwh,
                         battery_full_mwh: hw.power.full_mwh,
@@ -772,7 +859,9 @@ impl Sampler {
                     }
                 }
             })
-            .expect("start telemetry worker");
+        {
+            omnimeter_core::sys::log(&format!("Failed to start telemetry worker: {error}"));
+        }
         Self {
             requests,
             frames,

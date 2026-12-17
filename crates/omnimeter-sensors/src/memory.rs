@@ -188,9 +188,14 @@ pub fn smbios_ram_speed_mts() -> u32 {
     if got < 16 || got > size {
         return 0;
     }
-    let data = &buf[8..got as usize];
+    parse_smbios_ram_speed_mts(&buf[8..got as usize])
+}
+
+/// Extracts effective memory bus speed (MT/s) from raw SMBIOS structures, returning the lowest
+/// non-zero configured clock when populated DIMMs run at mixed speeds.
+fn parse_smbios_ram_speed_mts(data: &[u8]) -> u32 {
     let mut i = 0usize;
-    let mut common_speed = None;
+    let mut effective_speed: Option<u32> = None;
     while i + 4 <= data.len() {
         let typ = data[i];
         let len = data[i + 1] as usize;
@@ -201,10 +206,10 @@ pub fn smbios_ram_speed_mts() -> u32 {
             let size_mb = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
             if size_mb != 0 && size_mb != 0xFFFF {
                 let configured = configured_speed(&data[i..i + len]);
-                if common_speed.is_some_and(|previous| previous != configured) {
-                    return 0;
+                if configured > 0 {
+                    effective_speed =
+                        Some(effective_speed.map_or(configured, |cur| cur.min(configured)));
                 }
-                common_speed = Some(configured);
             }
         }
         let mut next = i + len;
@@ -213,7 +218,7 @@ pub fn smbios_ram_speed_mts() -> u32 {
         }
         i = next + 2;
     }
-    common_speed.unwrap_or(0)
+    effective_speed.unwrap_or(0)
 }
 
 fn configured_speed(device: &[u8]) -> u32 {
@@ -283,5 +288,22 @@ mod tests {
         assert_eq!(r.used_bytes + r.avail_bytes, r.total_bytes);
         assert!(r.standby_bytes <= r.total_bytes);
         assert!(r.commit_limit_bytes >= r.total_bytes || r.commit_limit_bytes > 0);
+    }
+
+    #[test]
+    fn mixed_dimm_speeds_pick_lowest_populated_clock() {
+        let make_dimm = |size_mb: u16, cfg_mts: u16| -> Vec<u8> {
+            let mut rec = vec![0u8; 0x22 + 2];
+            rec[0] = 17;
+            rec[1] = 0x22;
+            rec[0x0C..0x0E].copy_from_slice(&size_mb.to_le_bytes());
+            rec[0x20..0x22].copy_from_slice(&cfg_mts.to_le_bytes());
+            rec
+        };
+        let mut table = Vec::new();
+        table.extend(make_dimm(16_384, 5600));
+        table.extend(make_dimm(16_384, 4800));
+        table.extend(make_dimm(0, 0)); // empty slot ignored
+        assert_eq!(parse_smbios_ram_speed_mts(&table), 4800);
     }
 }

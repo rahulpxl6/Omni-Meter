@@ -252,7 +252,7 @@ impl OmniStudio {
                 .child(latency_cell)
         };
 
-        let cpu_pct_disp = if self.cfg.animations && self.display_cpu.is_finite() {
+        let cpu_pct_disp = if self.cfg.effective_animations() && self.display_cpu.is_finite() {
             self.display_cpu
         } else {
             cpu_pct_disp
@@ -300,7 +300,7 @@ impl OmniStudio {
             },
         );
 
-        let ram_pct_disp = if self.cfg.animations && self.display_ram.is_finite() {
+        let ram_pct_disp = if self.cfg.effective_animations() && self.display_ram.is_finite() {
             self.display_ram
         } else {
             ram_pct
@@ -425,7 +425,7 @@ impl OmniStudio {
             gpu_util_raw
         } else if !gpu_util_raw.is_finite() {
             f32::NAN
-        } else if self.cfg.animations && self.display_gpu.is_finite() {
+        } else if self.cfg.effective_animations() && self.display_gpu.is_finite() {
             self.display_gpu
         } else {
             gpu_util_raw

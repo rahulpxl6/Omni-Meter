@@ -207,18 +207,23 @@ impl ServiceReader {
         unsafe {
             let handle = OpenFileMappingW(FILE_MAP_READ.0, false, name).ok()?;
             let mapping = ServiceMapping::map(handle, FILE_MAP_READ, size)?;
-            let header = &*mapping.ptr::<ServiceHeader>();
-            for _ in 0..16 {
-                let s1 = header.seq.load(Ordering::Acquire);
+            let header = mapping.ptr::<ServiceHeader>();
+            let seq = &*std::ptr::addr_of!((*header).seq);
+            for _ in 0..32 {
+                let s1 = seq.load(Ordering::Acquire);
                 if s1 & 1 != 0 {
                     std::thread::yield_now();
                     continue;
                 }
                 fence(Ordering::Acquire);
-                let magic = std::ptr::read_volatile(&header.magic);
-                let version = std::ptr::read_volatile(&header.version);
+                let magic = std::ptr::read_volatile(std::ptr::addr_of!((*header).magic));
+                let version = std::ptr::read_volatile(std::ptr::addr_of!((*header).version));
                 fence(Ordering::Acquire);
-                if header.seq.load(Ordering::Acquire) == s1 {
+                if seq.load(Ordering::Acquire) == s1 {
+                    if magic == 0 && version == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
                     if magic != SERVICE_MAGIC || version != SERVICE_VERSION {
                         return None;
                     }

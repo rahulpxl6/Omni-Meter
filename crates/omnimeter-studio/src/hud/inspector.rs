@@ -87,13 +87,16 @@ fn info_cell(label: &str, value: impl Into<String>, mono: bool, cx: &App) -> Div
 
 fn render_inspector(
     target: &PaletteInspect,
-    procs: &[ProcessEntry],
-    icon_cache: &Rc<RefCell<AppIconCache>>,
-    pending_kill: Option<&PendingKill>,
+    data: &PalettePanelData<'_>,
     on_cmd: InspectCmdHandler,
-    cfg: &config::Config,
     cx: &App,
 ) -> impl IntoElement {
+    let procs = data.procs;
+    let icon_cache = data.icon_cache;
+    let pending_kill = data.pending_kill;
+    let pending_service_action = data.pending_service_action;
+    let svc_ctrl_busy = data.svc_ctrl_busy;
+    let cfg = data.cfg;
     let cb_back = on_cmd.clone();
     match target {
         PaletteInspect::Process(p) => {
@@ -368,9 +371,14 @@ fn render_inspector(
             let name_stop = entry.name.clone();
             let name_restart = entry.name.clone();
             let bin_open = binary_path.clone().unwrap_or_default();
+            let pending_svc = pending_service_action
+                .filter(|(n, _)| n.eq_ignore_ascii_case(&entry.name))
+                .map(|(_, act)| *act);
             let cb_start = on_cmd.clone();
             let cb_stop = on_cmd.clone();
             let cb_restart = on_cmd.clone();
+            let cb_confirm_svc = on_cmd.clone();
+            let cb_cancel_svc = on_cmd.clone();
             let cb_open = on_cmd.clone();
             let cb_copy = on_cmd;
 
@@ -479,93 +487,165 @@ fn render_inspector(
                                 .child("Service Lifecycle Controls"),
                         )
                         .child(
-                            h_flex()
-                                .flex_wrap()
+                            v_flex()
                                 .gap_2()
-                                .when(!running, |row| {
-                                    row.child(
-                                        Button::new("svc-start")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Play)
-                                            .label("Start Service")
-                                            .on_click(move |_, w, cx| {
-                                                cb_start(
-                                                    PaletteInspectCmd::ControlService {
-                                                        name: name_start.clone(),
-                                                        action: ServiceAction::Start,
-                                                    },
-                                                    w,
-                                                    cx,
-                                                )
-                                            }),
-                                    )
-                                })
-                                .when(running, |row| {
-                                    row.child(
-                                        Button::new("svc-stop")
-                                            .danger()
-                                            .small()
-                                            .icon(IconName::Square)
-                                            .label("Stop Service")
-                                            .on_click(move |_, w, cx| {
-                                                cb_stop(
-                                                    PaletteInspectCmd::ControlService {
-                                                        name: name_stop.clone(),
-                                                        action: ServiceAction::Stop,
-                                                    },
-                                                    w,
-                                                    cx,
-                                                )
-                                            }),
+                                .when_some(pending_svc, |panel, pending_act| {
+                                    let svc_confirm_name = entry.name.clone();
+                                    let act_verb = match pending_act {
+                                        ServiceAction::Start => "Start",
+                                        ServiceAction::Stop => "Stop",
+                                        ServiceAction::Restart => "Restart",
+                                    };
+                                    panel.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(cx.theme().red.opacity(0.11))
+                                            .border_1()
+                                            .border_color(cx.theme().red.opacity(0.35))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().red)
+                                                    .child(format!(
+                                                        "{act_verb} service '{}'?",
+                                                        entry.display_name
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("svc-confirm")
+                                                    .danger()
+                                                    .small()
+                                                    .disabled(svc_ctrl_busy)
+                                                    .label(format!("Confirm {act_verb}"))
+                                                    .on_click(move |_, w, cx| {
+                                                        cb_confirm_svc(
+                                                            PaletteInspectCmd::ControlService {
+                                                                name: svc_confirm_name.clone(),
+                                                                action: pending_act,
+                                                            },
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("svc-cancel")
+                                                    .outline()
+                                                    .small()
+                                                    .disabled(svc_ctrl_busy)
+                                                    .label("Cancel")
+                                                    .on_click(move |_, w, cx| {
+                                                        cb_cancel_svc(
+                                                            PaletteInspectCmd::CancelServiceAction,
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    }),
+                                            ),
                                     )
                                 })
                                 .child(
-                                    Button::new("svc-restart")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::RefreshCw)
-                                        .label("Restart Service")
-                                        .on_click(move |_, w, cx| {
-                                            cb_restart(
-                                                PaletteInspectCmd::ControlService {
-                                                    name: name_restart.clone(),
-                                                    action: ServiceAction::Restart,
-                                                },
-                                                w,
-                                                cx,
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .when(!running, |row| {
+                                            row.child(
+                                                Button::new("svc-start")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(svc_ctrl_busy)
+                                                    .icon(IconName::Play)
+                                                    .label("Start Service")
+                                                    .on_click(move |_, w, cx| {
+                                                        cb_start(
+                                                            PaletteInspectCmd::ControlService {
+                                                                name: name_start.clone(),
+                                                                action: ServiceAction::Start,
+                                                            },
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    }),
                                             )
-                                        }),
-                                )
-                                .when(!bin_open.is_empty(), |row| {
-                                    row.child(
-                                        Button::new("svc-open-bin")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .label("Open Binary Folder")
-                                            .on_click(move |_, w, cx| {
-                                                cb_open(
-                                                    PaletteInspectCmd::OpenPath(bin_open.clone()),
-                                                    w,
-                                                    cx,
-                                                )
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    Button::new("svc-copy")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Copy)
-                                        .label("Copy Details")
-                                        .on_click(move |_, w, cx| {
-                                            cb_copy(
-                                                PaletteInspectCmd::CopyText(copy_text.clone()),
-                                                w,
-                                                cx,
+                                        })
+                                        .when(running, |row| {
+                                            row.child(
+                                                Button::new("svc-stop")
+                                                    .danger()
+                                                    .small()
+                                                    .disabled(svc_ctrl_busy)
+                                                    .icon(IconName::Square)
+                                                    .label("Stop Service")
+                                                    .on_click(move |_, w, cx| {
+                                                        cb_stop(
+                                                            PaletteInspectCmd::RequestServiceAction {
+                                                                name: name_stop.clone(),
+                                                                action: ServiceAction::Stop,
+                                                            },
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    }),
                                             )
-                                        }),
+                                        })
+                                        .child(
+                                            Button::new("svc-restart")
+                                                .outline()
+                                                .small()
+                                                .disabled(svc_ctrl_busy)
+                                                .icon(IconName::RefreshCw)
+                                                .label("Restart Service")
+                                                .on_click(move |_, w, cx| {
+                                                    cb_restart(
+                                                        PaletteInspectCmd::RequestServiceAction {
+                                                            name: name_restart.clone(),
+                                                            action: ServiceAction::Restart,
+                                                        },
+                                                        w,
+                                                        cx,
+                                                    )
+                                                }),
+                                        )
+                                        .when(!bin_open.is_empty(), |row| {
+                                            row.child(
+                                                Button::new("svc-open-bin")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("Open Binary Folder")
+                                                    .on_click(move |_, w, cx| {
+                                                        cb_open(
+                                                            PaletteInspectCmd::OpenPath(
+                                                                bin_open.clone(),
+                                                            ),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("svc-copy")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::Copy)
+                                                .label("Copy Details")
+                                                .on_click(move |_, w, cx| {
+                                                    cb_copy(
+                                                        PaletteInspectCmd::CopyText(
+                                                            copy_text.clone(),
+                                                        ),
+                                                        w,
+                                                        cx,
+                                                    )
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -582,6 +662,8 @@ pub(crate) struct PalettePanelData<'a> {
     pub svcs: &'a [ServiceEntry],
     pub inspect: Option<&'a PaletteInspect>,
     pub pending_kill: Option<&'a PendingKill>,
+    pub pending_service_action: Option<&'a (String, ServiceAction)>,
+    pub svc_ctrl_busy: bool,
     pub icon_cache: &'a Rc<RefCell<AppIconCache>>,
     pub status_msg: Option<&'a str>,
     pub status_is_err: bool,
@@ -867,7 +949,7 @@ pub(crate) fn build_palette_panel(
                             PendingKill::AllByName(name) => data
                                 .app_groups
                                 .iter()
-                                .find(|g| &g.name == name)
+                                .find(|g| g.name.eq_ignore_ascii_case(name))
                                 .map(|g| g.count),
                             _ => None,
                         };
@@ -940,16 +1022,7 @@ pub(crate) fn build_palette_panel(
                 }),
         )
         .child(if let Some(target) = data.inspect {
-            render_inspector(
-                target,
-                data.procs,
-                data.icon_cache,
-                data.pending_kill,
-                on_inspect_cmd,
-                data.cfg,
-                cx,
-            )
-            .into_any_element()
+            render_inspector(target, &data, on_inspect_cmd, cx).into_any_element()
         } else {
             div()
                 .flex_1()

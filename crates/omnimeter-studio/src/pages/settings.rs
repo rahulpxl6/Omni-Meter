@@ -609,7 +609,7 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
-            if self.cfg.palette_size == PaletteSizeMode::Custom {
+            if self.cfg.palette_size == PaletteSizeMode::Custom || searching {
                 push_settings_row(
                     &mut general_rows,
                     &search_q,
@@ -881,6 +881,8 @@ impl OmniStudio {
                                     .update(cx, |s, cx| s.set_value("", window, cx));
                                 this.confirm_clear_history = false;
                                 this.confirm_reset_defaults = false;
+                                this.confirm_clear_alerts = false;
+                                this.confirm_reset_db_dir = false;
                                 if section == SettingsSection::Quotas {
                                     this.refresh_quota_usage(cx);
                                 }
@@ -1851,7 +1853,7 @@ impl OmniStudio {
                                                         this.load_alert_events_async(cx);
                                                     })),
                                             )
-                                            .when(!self.alert_events.is_empty(), |r| {
+                                            .when(!self.alert_events.is_empty() && !self.confirm_clear_alerts, |r| {
                                                 r.child(
                                                     Button::new("alerts-clear")
                                                         .xsmall()
@@ -1859,7 +1861,31 @@ impl OmniStudio {
                                                         .icon(IconName::Trash)
                                                         .label("Clear Timeline")
                                                         .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_clear_alerts = true;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .when(!self.alert_events.is_empty() && self.confirm_clear_alerts, |r| {
+                                                r.child(
+                                                    Button::new("alerts-clear-confirm")
+                                                        .xsmall()
+                                                        .danger()
+                                                        .icon(IconName::Trash)
+                                                        .label("Confirm Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_clear_alerts = false;
                                                             this.clear_alert_events_async(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("alerts-clear-cancel")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_clear_alerts = false;
+                                                            cx.notify();
                                                         })),
                                                 )
                                             }),
@@ -1984,10 +2010,12 @@ impl OmniStudio {
                                 Button::new("lim-d-inc")
                                     .small()
                                     .outline()
+                                    .disabled(self.cfg.limits.daily.gb >= 10_000.0)
                                     .accessibility_label("Increase daily traffic limit")
                                     .label("+")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cfg.limits.daily.gb += 1.0;
+                                        this.cfg.limits.daily.gb =
+                                            (this.cfg.limits.daily.gb + 1.0).min(10_000.0);
                                         this.save_and_apply(window, cx);
                                     })),
                             )
@@ -2040,10 +2068,12 @@ impl OmniStudio {
                                 Button::new("lim-w-inc")
                                     .small()
                                     .outline()
+                                    .disabled(self.cfg.limits.weekly.gb >= 50_000.0)
                                     .accessibility_label("Increase weekly traffic limit")
                                     .label("+")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cfg.limits.weekly.gb += 5.0;
+                                        this.cfg.limits.weekly.gb =
+                                            (this.cfg.limits.weekly.gb + 5.0).min(50_000.0);
                                         this.save_and_apply(window, cx);
                                     })),
                             )
@@ -2085,8 +2115,8 @@ impl OmniStudio {
                                         this.save_and_apply(window, cx);
                                     })))
                                     .child(stepper_value_badge(format!("{:.0} {cap_unit}", self.cfg.limits.monthly.gb), cx))
-                                    .child(Button::new("lim-m-inc").small().outline().accessibility_label("Increase monthly traffic limit").label("+").on_click(cx.listener(|this, _, window, cx| {
-                                        this.cfg.limits.monthly.gb += 25.0;
+                                    .child(Button::new("lim-m-inc").small().outline().disabled(self.cfg.limits.monthly.gb >= 100_000.0).accessibility_label("Increase monthly traffic limit").label("+").on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.limits.monthly.gb = (this.cfg.limits.monthly.gb + 25.0).min(100_000.0);
                                         this.save_and_apply(window, cx);
                                     }))),
                             )
@@ -3003,11 +3033,16 @@ impl OmniStudio {
                                             .ghost()
                                             .icon(IconName::FolderOpen)
                                             .label("Open folder")
-                                            .on_click(cx.listener(move |_, _, _, _| {
-                                                let _ = std::fs::create_dir_all(&bak_dir);
-                                                let _ = std::process::Command::new("explorer.exe")
-                                                    .arg(&bak_dir)
-                                                    .spawn();
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                let dir = bak_dir.clone();
+                                                cx.background_spawn(async move {
+                                                    let _ = std::fs::create_dir_all(&dir);
+                                                    let _ =
+                                                        std::process::Command::new("explorer.exe")
+                                                            .arg(&dir)
+                                                            .spawn();
+                                                })
+                                                .detach();
                                             })),
                                     ),
                             )
@@ -3150,11 +3185,16 @@ impl OmniStudio {
                                             .ghost()
                                             .icon(IconName::FolderOpen)
                                             .label("Open folder")
-                                            .on_click(cx.listener(move |_, _, _, _| {
-                                                let _ = std::fs::create_dir_all(&exp_dir);
-                                                let _ = std::process::Command::new("explorer.exe")
-                                                    .arg(&exp_dir)
-                                                    .spawn();
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                let dir = exp_dir.clone();
+                                                cx.background_spawn(async move {
+                                                    let _ = std::fs::create_dir_all(&dir);
+                                                    let _ =
+                                                        std::process::Command::new("explorer.exe")
+                                                            .arg(&dir)
+                                                            .spawn();
+                                                })
+                                                .detach();
                                             })),
                                     ),
                             )
@@ -3209,19 +3249,50 @@ impl OmniStudio {
                                         }
                                     })),
                             )
-                            .when(self.custom_db_dir.is_some(), |r| {
-                                r.child(
-                                    Button::new("db-reset-btn")
-                                        .small()
-                                        .ghost()
-                                        .disabled(self.maintenance_busy)
-                                        .icon(IconName::RotateCcw)
-                                        .label("Reset Default")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.migrate_db_folder_async(None, cx);
-                                        })),
-                                )
-                            })
+                            .when(
+                                self.custom_db_dir.is_some() && !self.confirm_reset_db_dir,
+                                |r| {
+                                    r.child(
+                                        Button::new("db-reset-btn")
+                                            .small()
+                                            .ghost()
+                                            .disabled(self.maintenance_busy)
+                                            .icon(IconName::RotateCcw)
+                                            .label("Reset Default")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_reset_db_dir = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
+                            .when(
+                                self.custom_db_dir.is_some() && self.confirm_reset_db_dir,
+                                |r| {
+                                    r.child(
+                                        Button::new("db-reset-confirm")
+                                            .small()
+                                            .danger()
+                                            .disabled(self.maintenance_busy)
+                                            .label("Confirm Reset Default")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_reset_db_dir = false;
+                                                this.migrate_db_folder_async(None, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("db-reset-cancel")
+                                            .small()
+                                            .outline()
+                                            .disabled(self.maintenance_busy)
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_reset_db_dir = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
                             .into_any_element(),
                         Some(hairline.opacity(0.6)),
                         cx,
@@ -4087,7 +4158,7 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
-            if self.cfg.wellbeing.daily_screen_limit_mins > 0 {
+            if self.cfg.wellbeing.daily_screen_limit_mins > 0 || searching {
                 push_settings_row(
                     &mut wb2_rows,
                     &search_q,
@@ -4153,9 +4224,22 @@ impl OmniStudio {
                                     cx,
                                 ))
                                 .child(
+                                    Button::new("set-wb-bed-start-dec")
+                                        .xsmall()
+                                        .outline()
+                                        .accessibility_label("Move bedtime start one hour earlier")
+                                        .label("Start -1h")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cfg.wellbeing.bedtime_start_hour =
+                                                (this.cfg.wellbeing.bedtime_start_hour + 23) % 24;
+                                            this.save_and_apply(window, cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("set-wb-bed-start")
                                         .xsmall()
                                         .outline()
+                                        .accessibility_label("Move bedtime start one hour later")
                                         .label("Start +1h")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cfg.wellbeing.bedtime_start_hour = (this.cfg.wellbeing.bedtime_start_hour + 1) % 24;
@@ -4163,9 +4247,22 @@ impl OmniStudio {
                                         })),
                                 )
                                 .child(
+                                    Button::new("set-wb-bed-end-dec")
+                                        .xsmall()
+                                        .outline()
+                                        .accessibility_label("Move bedtime end one hour earlier")
+                                        .label("End -1h")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cfg.wellbeing.bedtime_end_hour =
+                                                (this.cfg.wellbeing.bedtime_end_hour + 23) % 24;
+                                            this.save_and_apply(window, cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("set-wb-bed-end")
                                         .xsmall()
                                         .outline()
+                                        .accessibility_label("Move bedtime end one hour later")
                                         .label("End +1h")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cfg.wellbeing.bedtime_end_hour = (this.cfg.wellbeing.bedtime_end_hour + 1) % 24;
@@ -4240,7 +4337,7 @@ impl OmniStudio {
                     .into_any_element()
                 },
             );
-            if self.cfg.wellbeing.weekend_schedule_enabled {
+            if self.cfg.wellbeing.weekend_schedule_enabled || searching {
                 push_settings_row(
                     &mut wb2_rows,
                     &search_q,
@@ -4333,9 +4430,28 @@ impl OmniStudio {
                                         cx,
                                     ))
                                     .child(
+                                        Button::new("set-wb-wknd-bed-start-dec")
+                                            .xsmall()
+                                            .outline()
+                                            .accessibility_label(
+                                                "Move weekend bedtime start one hour earlier",
+                                            )
+                                            .label("Start -1h")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cfg.wellbeing.weekend_bedtime_start_hour =
+                                                    (this.cfg.wellbeing.weekend_bedtime_start_hour
+                                                        + 23)
+                                                        % 24;
+                                                this.save_and_apply(window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("set-wb-wknd-bed-start")
                                             .xsmall()
                                             .outline()
+                                            .accessibility_label(
+                                                "Move weekend bedtime start one hour later",
+                                            )
                                             .label("Start +1h")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.wellbeing.weekend_bedtime_start_hour =
@@ -4346,9 +4462,28 @@ impl OmniStudio {
                                             })),
                                     )
                                     .child(
+                                        Button::new("set-wb-wknd-bed-end-dec")
+                                            .xsmall()
+                                            .outline()
+                                            .accessibility_label(
+                                                "Move weekend bedtime end one hour earlier",
+                                            )
+                                            .label("End -1h")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cfg.wellbeing.weekend_bedtime_end_hour =
+                                                    (this.cfg.wellbeing.weekend_bedtime_end_hour
+                                                        + 23)
+                                                        % 24;
+                                                this.save_and_apply(window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("set-wb-wknd-bed-end")
                                             .xsmall()
                                             .outline()
+                                            .accessibility_label(
+                                                "Move weekend bedtime end one hour later",
+                                            )
                                             .label("End +1h")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.cfg.wellbeing.weekend_bedtime_end_hour =

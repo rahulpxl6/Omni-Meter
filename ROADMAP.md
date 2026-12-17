@@ -1,7 +1,11 @@
 # OmniMeter Roadmap
 
-## Shipped Milestones (`v2.2.0` – `v2.5.0`)
+## Shipped Milestones (`v2.2.0` – `v2.6.0`)
 
+- **`v2.6.0` — Deep Audit Hardening, Sensor NaN Purity & Studio Async Polish (`2026-12-17`):**
+  - **IPC & Service Resilience:** Monotonic `sensor_age`, `FLAG_ETW_INCOMPLETE` per-interval event-drop tracking + `AppTracker::reset_baselines()`, expanded `9`-instance control pipe server, and transactional `QUERY_SERVICE_CONFIGW` + `SERVICE_DESCRIPTIONW` rollback during `OmniMeterTelemetry` upgrades.
+  - **Sensor & Driver Correctness:** Pure `NaN` representation for unavailable `ThermalReading`, `PowerReading`, `LiveGpu`, and `LiveDisk` metrics, distinct `PawnIoDeviceState::ModulesLoadedNoReading` diagnostics, mixed-DIMM lowest-clock SMBIOS fallback, `saturating_mul` display sort guards, and SCManager post-timeout verification for elevated service controls.
+  - **Studio Startup (`641 ms`) & Accessibility:** Non-blocking startup adapter/SMBIOS probes and async Visual Guide preview decoding, persisted `Apps & Processes` column masks/widths, off-page buffer trimming, last-cached System & Health fallback when the agent is paused, Bedtime `-1h` steppers, quota caps, per-IP rDNS pending states, restore modal focus/`Tab` trapping, and keyboard/ARIA accessibility on charts and tour controls.
 - **`v2.5.0` — Portable x64, Tray Meter Modes, Day-1 SRUM & End-to-End Hardening (`2026-12-17`):**
   - **Distribution & Packaging:** Zero-install `OmniMeter-2.5.0-portable-x64.zip` with optional `portable.mode` sibling `./OmniMeterData` storage, `.sha256` sidecar updater fallback, updated Scoop (portable) + Winget v1.9 manifests, and ready-to-enable Authenticode / SignPath CI workflow hooks.
   - **Live System Tray Meter Icon (`TrayIconMode`):** Switch the notification-area tray icon between **Static Brand**, **CPU Load Meter**, and dual **Network Bars** from Preferences or the tray menu using quantized bitmap caching.

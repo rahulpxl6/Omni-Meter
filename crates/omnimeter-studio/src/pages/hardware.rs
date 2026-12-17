@@ -123,7 +123,7 @@ impl OmniStudio {
         };
         let gpu_asleep = self.snap.gpus.len() > 1
             && !(gpu0.util_3d_pct.is_finite() && gpu0.util_3d_pct >= 0.0)
-            && gpu_kpi_temp <= 0.0
+            && !(gpu_kpi_temp.is_finite() && gpu_kpi_temp > 0.0)
             && gpu_kpi_mhz == 0;
         let gpu_temp_headline = if gpu_kpi_temp > 0.0 {
             format::temp_c(gpu_kpi_temp)
@@ -366,7 +366,7 @@ impl OmniStudio {
         // Compact Thermal sensor bars (with eased progress fill when animations are active)
         let mut thermal_rows: Vec<(String, String, f32, f32, gpui_kit::Hsla)> = Vec::new();
         if latest.cpu_temp_c > 0.0 {
-            let disp = if self.cfg.animations && self.display_cpu_temp > 0.0 {
+            let disp = if self.cfg.effective_animations() && self.display_cpu_temp > 0.0 {
                 self.display_cpu_temp
             } else {
                 latest.cpu_temp_c
@@ -380,7 +380,7 @@ impl OmniStudio {
             ));
         }
         if latest.soc_temp_c > 0.0 {
-            let disp = if self.cfg.animations && self.display_soc_temp > 0.0 {
+            let disp = if self.cfg.effective_animations() && self.display_soc_temp > 0.0 {
                 self.display_soc_temp
             } else {
                 latest.soc_temp_c
@@ -395,7 +395,7 @@ impl OmniStudio {
         }
         if gpu_kpi_temp > 0.0 {
             let disp = if selected_gpu.is_none_or(|(idx, _)| idx == 0)
-                && self.cfg.animations
+                && self.cfg.effective_animations()
                 && self.display_gpu_temp > 0.0
             {
                 self.display_gpu_temp
@@ -427,7 +427,7 @@ impl OmniStudio {
             ));
         }
         if latest.board_temp_c > 0.0 {
-            let disp = if self.cfg.animations && self.display_board_temp > 0.0 {
+            let disp = if self.cfg.effective_animations() && self.display_board_temp > 0.0 {
                 self.display_board_temp
             } else {
                 latest.board_temp_c
@@ -455,7 +455,7 @@ impl OmniStudio {
             ));
         }
         if latest.battery_temp_c > 0.0 {
-            let disp = if self.cfg.animations && self.display_bat_temp > 0.0 {
+            let disp = if self.cfg.effective_animations() && self.display_bat_temp > 0.0 {
                 self.display_bat_temp
             } else {
                 latest.battery_temp_c
@@ -499,7 +499,10 @@ impl OmniStudio {
             .when(thermal_rows.is_empty(), |col| {
                 col.child(div().py_3().text_xs().text_color(cx.theme().muted_foreground).child("No thermal sensors exposed."))
             })
-            .when(latest.cpu_temp_c <= 0.0 && latest.cpu_temp_diag != 0, |col| {
+            .when(
+                !(latest.cpu_temp_c.is_finite() && latest.cpu_temp_c > 0.0)
+                    && latest.cpu_temp_diag != 0,
+                |col| {
                 col.child(
                     div()
                         .pt_1()
@@ -766,7 +769,7 @@ impl OmniStudio {
                                     )),
                             )
                             .child(Progress::new("hw-bat-health").xsmall().color(bat_health_col).value(
-                                (if self.cfg.animations && self.display_bat_health > 0.0 { self.display_bat_health } else { latest.battery_health_pct }).clamp(0.0, 100.0)
+                                (if self.cfg.effective_animations() && self.display_bat_health > 0.0 { self.display_bat_health } else { latest.battery_health_pct }).clamp(0.0, 100.0)
                             )),
                     )
                 })
@@ -1375,13 +1378,13 @@ impl OmniStudio {
                         )
                     ));
                 }
-                if fresh && d.active_pct >= 0.5 {
+                if fresh && d.active_pct.is_finite() && d.active_pct >= 0.5 {
                     health_parts.push(format!("Active {:.0}%", d.active_pct));
                 }
-                if fresh && d.latency_ms >= 0.1 {
+                if fresh && d.latency_ms.is_finite() && d.latency_ms >= 0.1 {
                     health_parts.push(format!("{:.1} ms", d.latency_ms));
                 }
-                if fresh && d.wear_pct > 0.0 {
+                if fresh && d.wear_pct.is_finite() && d.wear_pct > 0.0 {
                     health_parts.push(format!("Wear {:.0}%", d.wear_pct));
                 }
                 if fresh && d.smart_valid && d.smart_written_bytes > 0 {
@@ -1705,10 +1708,7 @@ impl OmniStudio {
                                             .icon(IconName::RefreshCw)
                                             .label("Scan")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.scan_battery_env();
-                                                this.status_toast = Some("Battery health & OEM power state scanned".into());
-                                                this.status_is_err = false;
-                                                cx.notify();
+                                                this.scan_battery_env_async(true, cx);
                                             })),
                                     )
                                      .child(
@@ -1874,7 +1874,7 @@ impl OmniStudio {
                                                 Ok(msg) => {
                                                     this.status_toast = Some(msg);
                                                     this.status_is_err = false;
-                                                    this.scan_battery_env_async(cx);
+                                                    this.scan_battery_env_async(false, cx);
                                                 }
                                                 Err(err) => {
                                                     this.status_toast = Some(err);
@@ -2086,7 +2086,12 @@ impl OmniStudio {
                     false,
                 ),
             ];
+            let interval_incomplete =
+                (latest.valid_mask & omnimeter_ipc::shm::FLAG_ETW_INCOMPLETE) != 0;
             let etw_badge = match self.snap.apps_state {
+                AppsServiceState::Counting if interval_incomplete => {
+                    format!("ETW Incomplete ({} lost)", self.snap.etw_events_lost)
+                }
                 AppsServiceState::Counting if self.snap.etw_events_lost > 0 => {
                     format!("ETW Active · {} lost", self.snap.etw_events_lost)
                 }
@@ -2126,7 +2131,7 @@ impl OmniStudio {
                                 ))
                                 .child(meta_chip(
                                     &etw_badge,
-                                    Some(if self.snap.etw_events_lost > 0 {
+                                    Some(if interval_incomplete || self.snap.etw_events_lost > 0 {
                                         cx.theme().yellow
                                     } else {
                                         cx.theme().green
@@ -2230,64 +2235,76 @@ impl OmniStudio {
                     let chart_pts_len = chart_pts.len();
                     let green = cx.theme().green;
                     let amber = cx.theme().chart_4;
+                    let ring = cx.theme().ring;
                     p.child(
-                        div().w_full().h(px(120.)).child(
-                            TelemetryAreaChart::new(
-                                "hw-bat-health-chart",
-                                chart_pts,
-                                |b: &omnimeter_storage::BatteryDayRow| {
-                                    if b.day.len() >= 10 {
-                                        b.day[5..10].to_string().into()
-                                    } else {
-                                        b.day.clone().into()
-                                    }
-                                },
-                            )
-                            .series(
-                                ChartSeries::new(
-                                    "Min Health %",
-                                    green,
-                                    2.0,
+                        div()
+                            .id("hw-bat-health-wrap")
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.border_1().border_color(ring).rounded_md())
+                            .aria_label(format!(
+                                "Battery wear and health trend chart across {chart_pts_len} days"
+                            ))
+                            .w_full()
+                            .h(px(120.))
+                            .child(
+                                TelemetryAreaChart::new(
+                                    "hw-bat-health-chart",
+                                    chart_pts,
                                     |b: &omnimeter_storage::BatteryDayRow| {
-                                        f64::from(b.min_health_pct)
+                                        let short: String = b.day.chars().skip(5).take(5).collect();
+                                        if short.len() == 5 {
+                                            short.into()
+                                        } else {
+                                            b.day.clone().into()
+                                        }
                                     },
                                 )
-                                .fill_alpha(0.24, 0.02),
-                            )
-                            .series(
-                                ChartSeries::new(
-                                    "Avg Health %",
-                                    amber,
-                                    1.5,
-                                    |b: &omnimeter_storage::BatteryDayRow| {
-                                        f64::from(b.avg_health_pct)
-                                    },
-                                )
-                                .fill_alpha(0.0, 0.0),
-                            )
-                            .y_domain(floor_pct.min(90.0), 100.0)
-                            .y_tick_count(4)
-                            .x_tick_count(if chart_pts_len >= 10 {
-                                5
-                            } else {
-                                chart_pts_len
-                            })
-                            .y_tick_format(|v| format!("{v:.0}%"))
-                            .tooltip_value(
-                                |b: &omnimeter_storage::BatteryDayRow,
-                                 _,
-                                 _|
-                                 -> gpui_kit::SharedString {
-                                    format!(
-                                        "{:.1}% min ({} cyc · {:.1}W drain)",
-                                        b.min_health_pct,
-                                        b.cycles,
-                                        b.avg_discharge_w.abs()
+                                .series(
+                                    ChartSeries::new(
+                                        "Min Health %",
+                                        green,
+                                        2.0,
+                                        |b: &omnimeter_storage::BatteryDayRow| {
+                                            f64::from(b.min_health_pct)
+                                        },
                                     )
-                                    .into()
-                                },
+                                    .fill_alpha(0.24, 0.02),
+                                )
+                                .series(
+                                    ChartSeries::new(
+                                        "Avg Health %",
+                                        amber,
+                                        1.5,
+                                        |b: &omnimeter_storage::BatteryDayRow| {
+                                            f64::from(b.avg_health_pct)
+                                        },
+                                    )
+                                    .fill_alpha(0.0, 0.0),
+                                )
+                                .y_domain(floor_pct.min(90.0), 100.0)
+                                .y_tick_count(4)
+                                .x_tick_count(if chart_pts_len >= 10 {
+                                    5
+                                } else {
+                                    chart_pts_len
+                                })
+                                .y_tick_format(|v| format!("{v:.0}%"))
+                                .tooltip_value(
+                                    |b: &omnimeter_storage::BatteryDayRow,
+                                     _,
+                                     _|
+                                     -> gpui_kit::SharedString {
+                                        format!(
+                                            "{:.1}% min ({} cyc · {:.1}W drain)",
+                                            b.min_health_pct,
+                                            b.cycles,
+                                            b.avg_discharge_w.abs()
+                                        )
+                                        .into()
+                                    },
+                                ),
                             ),
-                        ),
                     )
                 })
                 .child(
@@ -2486,12 +2503,20 @@ impl OmniStudio {
                     .flex_wrap()
                     .when(!chassis_lbl.is_empty(), |b| b.child(meta_chip(&chassis_lbl, Some(cx.theme().primary), cx)))
                     .when(fresh, |b| b.child(meta_chip(&format!("Up {uptime_fmt}"), Some(cx.theme().green), cx)))
+                    .when(!fresh && self.snap.latest().is_some(), |b| {
+                        b.child(meta_chip(
+                            &format!("Stale · {}", latest.sensor_age(latest.timestamp_ms)),
+                            Some(cx.theme().yellow),
+                            cx,
+                        ))
+                    })
                     .when(fresh && latest.nvme_max_temp_c > 0.0, |b| b.child(meta_chip(&format!("Disk temperature · {}", latest.sensor_age(latest.disk_temperature_timestamp_ms)), None, cx)))
                     .when(!specs.power_plan.is_empty(), |b| b.child(meta_chip(&specs.power_plan, None, cx)))
                     .into_any_element(),
                 cx,
             ))
             .map(|page| {
+                let has_cached_sample = self.snap.latest().is_some();
                 if fresh {
                     page.child(kpi_band)
                         .child(bottleneck_panel)
@@ -2505,45 +2530,66 @@ impl OmniStudio {
                         .when_some(displays_panel, |p, dp| p.child(dp))
                         .child(io_specs_panel)
                 } else {
-                    page.child(
-                        hairline_panel(cx)
-                            .p_4()
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_3()
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(if self.snap.latest().is_some() {
-                                                "Live hardware sensors paused"
+                    let banner = hairline_panel(cx)
+                        .p_4()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(if has_cached_sample {
+                                            "Agent offline · showing last cached hardware readings"
+                                        } else {
+                                            "Waiting for hardware readings"
+                                        }))
+                                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                                            if has_cached_sample {
+                                                format!(
+                                                    "Last captured {}. Start the background agent to resume live thermal, power, and clock updates.",
+                                                    latest.sensor_age(latest.timestamp_ms)
+                                                )
+                                            } else if desktop_ac {
+                                                "Live thermals, package power, and clocks resume automatically when the background agent is running.".to_string()
                                             } else {
-                                                "Waiting for hardware readings"
-                                            }))
-                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                                if desktop_ac {
-                                                    "Live thermals, package power, and clocks resume automatically when the background agent is running."
-                                                } else {
-                                                    "Live thermals, battery draw, and clocks resume automatically when the background agent is running."
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("hw-start-agent")
-                                            .primary()
-                                            .small()
-                                            .label("Start agent")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.launch_agent();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when(!specs.cpu_brand.is_empty(), |p| p.child(specs_pair).child(io_specs_panel))
+                                                "Live thermals, battery draw, and clocks resume automatically when the background agent is running.".to_string()
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("hw-start-agent")
+                                        .primary()
+                                        .small()
+                                        .label("Start agent")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.launch_agent();
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    let with_banner = page.child(banner);
+                    if has_cached_sample {
+                        with_banner
+                            .child(kpi_band)
+                            .child(bottleneck_panel)
+                            .child(dual_health)
+                            .when(!desktop_ac, |p| p.child(advisor_panel))
+                            .when_some(battery_history_panel, |p, bh| p.child(bh))
+                            .when_some(sleep_drain_panel, |p, sd| p.child(sd))
+                            .when_some(app_energy_panel, |p, ae| p.child(ae))
+                            .when(!self.cfg.studio_basic_mode, |p| p.child(coverage_panel))
+                            .child(specs_pair)
+                            .when_some(displays_panel, |p, dp| p.child(dp))
+                            .child(io_specs_panel)
+                    } else {
+                        with_banner.when(!specs.cpu_brand.is_empty(), |p| {
+                            p.child(specs_pair).child(io_specs_panel)
+                        })
+                    }
                 }
             })
     }
@@ -2564,7 +2610,7 @@ fn group_disk_thermals(disks: &[omnimeter_ipc::shm::LiveDisk]) -> Vec<GroupedDis
     }
     let mut groups: Vec<DiskGroupAcc> = Vec::new();
     for d in disks {
-        if d.temp_c <= 0.0 {
+        if !d.temp_c.is_finite() || d.temp_c <= 0.0 {
             continue;
         }
         let model = d.model.trim().to_string();

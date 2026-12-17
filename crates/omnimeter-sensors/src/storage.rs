@@ -113,6 +113,8 @@ impl DiskSampler {
                         } else {
                             disk.read_bps = f32::NAN;
                             disk.write_bps = f32::NAN;
+                            disk.active_pct = f32::NAN;
+                            disk.latency_ms = f32::NAN;
                         }
                         prev.read = read_bytes;
                         prev.write = write_bytes;
@@ -125,6 +127,8 @@ impl DiskSampler {
                 } else {
                     disk.read_bps = f32::NAN;
                     disk.write_bps = f32::NAN;
+                    disk.active_pct = f32::NAN;
+                    disk.latency_ms = f32::NAN;
                     self.prev.insert(
                         disk.mount.clone(),
                         PrevPerf {
@@ -141,6 +145,8 @@ impl DiskSampler {
             } else {
                 disk.read_bps = f32::NAN;
                 disk.write_bps = f32::NAN;
+                disk.active_pct = f32::NAN;
+                disk.latency_ms = f32::NAN;
                 self.prev.remove(&disk.mount);
             }
         }
@@ -186,8 +192,8 @@ fn sample_volume_geometry() -> Vec<LiveDisk> {
         if ok && total > 0 {
             let mut model = mount.clone();
             let mut bus_type = String::new();
-            let mut temp_c = 0.0_f32;
-            let mut wear_pct = 0.0_f32;
+            let mut temp_c = f32::NAN;
+            let mut wear_pct = f32::NAN;
             let mut smart_written_bytes = 0u64;
             let mut smart_media_errors = 0u32;
             let mut smart_unsafe_shutdowns = 0u32;
@@ -631,8 +637,8 @@ pub fn physical_drive_ata_smart(index: u32) -> Option<NvmeSmartHealth> {
 /// Queries NVMe SMART Health Log (`0x02`) telemetry via Windows native IOCTL.
 pub fn physical_drive_nvme_smart(index: u32) -> Option<NvmeSmartHealth> {
     use windows::Win32::System::Ioctl::{
-        ProtocolTypeNvme, StorageDeviceProtocolSpecificProperty, STORAGE_PROTOCOL_DATA_DESCRIPTOR,
-        STORAGE_PROTOCOL_SPECIFIC_DATA,
+        ProtocolTypeNvme, StorageDeviceProtocolSpecificProperty, STORAGE_PROPERTY_ID,
+        STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA, STORAGE_QUERY_TYPE,
     };
     let path = HSTRING::from(format!(r"\\.\PhysicalDrive{index}"));
     let h = unsafe {
@@ -652,32 +658,37 @@ pub fn physical_drive_nvme_smart(index: u32) -> Option<NvmeSmartHealth> {
     }
     #[repr(C)]
     struct NvmeHealthQuery {
-        query: STORAGE_PROPERTY_QUERY,
+        property_id: STORAGE_PROPERTY_ID,
+        query_type: STORAGE_QUERY_TYPE,
         protocol: STORAGE_PROTOCOL_SPECIFIC_DATA,
         data: [u8; 512],
     }
-    let mut buf = vec![0u8; std::mem::size_of::<NvmeHealthQuery>()];
-    unsafe {
-        let q = &mut *(buf.as_mut_ptr() as *mut STORAGE_PROPERTY_QUERY);
-        q.PropertyId = StorageDeviceProtocolSpecificProperty;
-        q.QueryType = PropertyStandardQuery;
-        let p = &mut *(q.AdditionalParameters.as_mut_ptr() as *mut STORAGE_PROTOCOL_SPECIFIC_DATA);
-        p.ProtocolType = ProtocolTypeNvme;
-        p.DataType = 2; // NVMeDataTypeLogPage
-        p.ProtocolDataRequestValue = 2; // SMART / Health Information Log
-        p.ProtocolDataRequestSubValue = 0;
-        p.ProtocolDataOffset = std::mem::size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32;
-        p.ProtocolDataLength = 512;
+    #[repr(C)]
+    struct NvmeHealthReply {
+        desc: STORAGE_PROTOCOL_DATA_DESCRIPTOR,
+        data: [u8; 512],
     }
+    let mut query: NvmeHealthQuery = unsafe { std::mem::zeroed() };
+    query.property_id = StorageDeviceProtocolSpecificProperty;
+    query.query_type = PropertyStandardQuery;
+    query.protocol.ProtocolType = ProtocolTypeNvme;
+    query.protocol.DataType = 2; // NVMeDataTypeLogPage
+    query.protocol.ProtocolDataRequestValue = 2; // SMART / Health Information Log
+    query.protocol.ProtocolDataRequestSubValue = 0;
+    query.protocol.ProtocolDataOffset =
+        std::mem::size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32;
+    query.protocol.ProtocolDataLength = 512;
+
+    let mut reply: NvmeHealthReply = unsafe { std::mem::zeroed() };
     let mut bytes = 0u32;
     let ok = unsafe {
         DeviceIoControl(
             h,
             IOCTL_STORAGE_QUERY_PROPERTY,
-            Some(buf.as_ptr() as *const _),
-            buf.len() as u32,
-            Some(buf.as_mut_ptr() as *mut _),
-            buf.len() as u32,
+            Some((&query as *const NvmeHealthQuery).cast()),
+            std::mem::size_of::<NvmeHealthQuery>() as u32,
+            Some((&mut reply as *mut NvmeHealthReply).cast()),
+            std::mem::size_of::<NvmeHealthReply>() as u32,
             Some(&mut bytes),
             None,
         )
@@ -689,10 +700,15 @@ pub fn physical_drive_nvme_smart(index: u32) -> Option<NvmeSmartHealth> {
     if !ok || (bytes as usize) < std::mem::size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() + 176 {
         return None;
     }
-    let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_PROTOCOL_DATA_DESCRIPTOR) };
-    let data_off = desc.ProtocolSpecificData.ProtocolDataOffset as usize
+    let reply_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&reply as *const NvmeHealthReply).cast::<u8>(),
+            std::mem::size_of::<NvmeHealthReply>(),
+        )
+    };
+    let data_off = reply.desc.ProtocolSpecificData.ProtocolDataOffset as usize
         + std::mem::offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
-    buf.get(data_off..).and_then(decode_nvme_smart_log)
+    reply_bytes.get(data_off..).and_then(decode_nvme_smart_log)
 }
 
 /// Queries NVMe SMART Health Log (`0x02`) PercentageUsed (0..=100+ %) via Windows native IOCTL.

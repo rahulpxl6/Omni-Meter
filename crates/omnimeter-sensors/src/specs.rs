@@ -22,7 +22,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GetTickCount64, RelationAll,
-    RelationCache, RelationProcessorCore, FIRMWARE_TABLE_PROVIDER,
+    RelationCache, RelationProcessorCore, CACHE_RELATIONSHIP, FIRMWARE_TABLE_PROVIDER,
+    LOGICAL_PROCESSOR_RELATIONSHIP, PROCESSOR_RELATIONSHIP,
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
@@ -229,7 +230,12 @@ pub fn collect_displays() -> Vec<omnimeter_ipc::shm::LiveDisplay> {
             is_primary,
         });
     }
-    out.sort_by_key(|d| (!d.is_primary, std::cmp::Reverse(d.width_px * d.height_px)));
+    out.sort_by_key(|d| {
+        (
+            !d.is_primary,
+            std::cmp::Reverse(d.width_px.saturating_mul(d.height_px)),
+        )
+    });
     out
 }
 
@@ -488,7 +494,7 @@ fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
     if len == 0 {
         return (0, threads, 0, 0, 0, 0, 0);
     }
-    let mut buf = vec![0u8; len as usize];
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
     let ok = unsafe {
         GetLogicalProcessorInformationEx(
             RelationAll,
@@ -501,21 +507,38 @@ fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
         return (0, threads, 0, 0, 0, 0, 0);
     }
 
+    let bytes = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const u8, (len as usize).min(buf.len() * 8))
+    };
+    let anon_off = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
     let mut classes = Vec::new();
     let mut l1_bytes = 0u64;
     let mut l2_bytes = 0u64;
     let mut l3_bytes = 0u64;
     let mut off = 0usize;
-    while off + 8 <= len as usize {
-        let entry =
-            unsafe { &*(buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
-        if entry.Size == 0 {
+    while off + 8 <= bytes.len() {
+        let rel = LOGICAL_PROCESSOR_RELATIONSHIP(i32::from_ne_bytes(
+            bytes[off..off + 4].try_into().unwrap_or([0; 4]),
+        ));
+        let size =
+            u32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap_or([0; 4])) as usize;
+        if size < 8 || off.checked_add(size).is_none_or(|end| end > bytes.len()) {
             break;
         }
-        if entry.Relationship == RelationProcessorCore {
-            classes.push(unsafe { entry.Anonymous.Processor.EfficiencyClass });
-        } else if entry.Relationship == RelationCache {
-            let cache = unsafe { entry.Anonymous.Cache };
+        if rel == RelationProcessorCore {
+            let eff_off =
+                off + anon_off + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, EfficiencyClass);
+            if eff_off < off + size {
+                classes.push(bytes[eff_off]);
+            }
+        } else if rel == RelationCache
+            && size >= anon_off + std::mem::size_of::<CACHE_RELATIONSHIP>()
+        {
+            let cache = unsafe {
+                std::ptr::read_unaligned(
+                    bytes.as_ptr().add(off + anon_off) as *const CACHE_RELATIONSHIP
+                )
+            };
             match cache.Level {
                 1 => l1_bytes += cache.CacheSize as u64,
                 2 => l2_bytes += cache.CacheSize as u64,
@@ -523,7 +546,7 @@ fn query_cpu_topology_cache() -> (u32, u32, u32, u32, u32, u32, u32) {
                 _ => {}
             }
         }
-        off += entry.Size as usize;
+        off += size;
     }
 
     let phys = classes.len() as u32;

@@ -11,8 +11,10 @@ use std::os::windows::process::CommandExt;
 use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::{s, w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, NTSTATUS};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, NTSTATUS, WAIT_OBJECT_0};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
     QueryServiceConfigW, QueryServiceStatus, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW,
@@ -83,7 +85,7 @@ type NtQuerySystemInfoFn =
 fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
     static FN: OnceLock<Option<NtQuerySystemInfoFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("ntdll.dll")).ok()?;
+        let lib = LoadLibraryExW(w!("ntdll.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         let p = GetProcAddress(lib, s!("NtQuerySystemInformation"))?;
         Some(std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
@@ -166,32 +168,65 @@ pub enum ServiceAction {
     Restart,
 }
 
-fn query_process_buffer(buf: &mut Vec<u8>) -> bool {
+fn query_process_buffer(buf: &mut Vec<u64>) -> bool {
     let Some(nt_query) = nt_query_system_info() else {
         return false;
     };
     let mut needed = 0u32;
     for _ in 0..4 {
+        let byte_len = buf.len() * std::mem::size_of::<u64>();
         let status = unsafe {
             nt_query(
                 SYSTEM_PROCESS_INFORMATION,
                 buf.as_mut_ptr() as *mut core::ffi::c_void,
-                buf.len() as u32,
+                byte_len as u32,
                 &mut needed,
             )
         };
         if status.0 >= 0 {
             return true;
         }
-        let next_len = (needed as usize).max(buf.len() * 2).saturating_add(65_536);
-        buf.resize(next_len, 0);
+        let next_bytes = (needed as usize).max(byte_len * 2).saturating_add(65_536);
+        buf.resize(next_bytes.div_ceil(std::mem::size_of::<u64>()), 0);
     }
     false
 }
 
+fn read_process_image_name(
+    pid: u32,
+    image: &UnicodeString,
+    buf_start: usize,
+    buf_end: usize,
+) -> String {
+    if pid == 4 {
+        return "System".to_string();
+    }
+    let blen = image.length as usize;
+    let bptr = image.buffer as usize;
+    if blen >= 2
+        && !image.buffer.is_null()
+        && bptr.is_multiple_of(std::mem::align_of::<u16>())
+        && bptr >= buf_start
+        && bptr.checked_add(blen).is_some_and(|end| end <= buf_end)
+    {
+        let slice = unsafe { std::slice::from_raw_parts(image.buffer, blen / 2) };
+        String::from_utf16_lossy(slice)
+    } else {
+        format!("pid-{pid}")
+    }
+}
+
+fn next_proc_offset(offset: usize, next_entry_offset: u32, proc_align: usize) -> Option<usize> {
+    let step = usize::try_from(next_entry_offset).ok()?;
+    if step == 0 || !step.is_multiple_of(proc_align) {
+        return None;
+    }
+    offset.checked_add(step)
+}
+
 /// Stateful, low-memory process sampler that reuses a scratch buffer and prunes dead PIDs.
 pub struct ProcessMonitor {
-    buf: Vec<u8>,
+    buf: Vec<u64>,
     prev_ticks: HashMap<(u32, i64), (i64, u64, u64, u32)>,
     prev_at: Option<Instant>,
     path_cache: HashMap<(u32, i64), String>,
@@ -201,7 +236,7 @@ pub struct ProcessMonitor {
 impl Default for ProcessMonitor {
     fn default() -> Self {
         Self {
-            buf: vec![0u8; 256 * 1024],
+            buf: vec![0u64; (256 * 1024) / std::mem::size_of::<u64>()],
             prev_ticks: HashMap::with_capacity(256),
             prev_at: None,
             path_cache: HashMap::with_capacity(256),
@@ -215,6 +250,9 @@ impl ProcessMonitor {
         if !query_process_buffer(&mut self.buf) {
             return Vec::new();
         }
+        let byte_len = self.buf.len() * std::mem::size_of::<u64>();
+        let buf_start = self.buf.as_ptr() as usize;
+        let buf_end = buf_start + byte_len;
 
         // Index ETW apps by PID once per snapshot for O(1) network telemetry merge.
         let mut net_by_pid: HashMap<u32, &LiveApp> = HashMap::with_capacity(etw_apps.len());
@@ -238,9 +276,11 @@ impl ProcessMonitor {
         let mut out = Vec::with_capacity(256);
         let mut offset = 0usize;
 
-        while offset + std::mem::size_of::<SystemProcessInformation>() <= self.buf.len() {
-            let entry =
-                unsafe { &*(self.buf.as_ptr().add(offset) as *const SystemProcessInformation) };
+        let proc_align = std::mem::align_of::<SystemProcessInformation>();
+        while offset + std::mem::size_of::<SystemProcessInformation>() <= byte_len {
+            let entry = unsafe {
+                &*((self.buf.as_ptr() as *const u8).add(offset) as *const SystemProcessInformation)
+            };
             let pid = entry.unique_process_id as u32;
 
             if pid > 0 {
@@ -269,19 +309,7 @@ impl ProcessMonitor {
                         _ => (0.0, 0.0, 0.0, 0.0),
                     };
 
-                let raw_name = if pid == 4 {
-                    "System".to_string()
-                } else if entry.image_name.length > 0 && !entry.image_name.buffer.is_null() {
-                    let slice = unsafe {
-                        std::slice::from_raw_parts(
-                            entry.image_name.buffer,
-                            (entry.image_name.length as usize) / 2,
-                        )
-                    };
-                    String::from_utf16_lossy(slice)
-                } else {
-                    format!("pid-{pid}")
-                };
+                let raw_name = read_process_image_name(pid, &entry.image_name, buf_start, buf_end);
 
                 let etw = net_by_pid.get(&pid).copied();
                 let path = if let Some(a) = etw.filter(|a| !a.key.is_empty()) {
@@ -327,10 +355,10 @@ impl ProcessMonitor {
                 });
             }
 
-            if entry.next_entry_offset == 0 {
+            let Some(next) = next_proc_offset(offset, entry.next_entry_offset, proc_align) else {
                 break;
-            }
-            offset = offset.saturating_add(entry.next_entry_offset as usize);
+            };
+            offset = next;
         }
 
         // Prune dead PIDs so long-running Studio instances retain flat memory usage.
@@ -343,7 +371,7 @@ impl ProcessMonitor {
 
 /// Lightweight per-process disk I/O & hard-fault delta tracker for Agent SHM & 1-minute SQLite history.
 pub struct ProcessIoSampler {
-    buf: Vec<u8>,
+    buf: Vec<u64>,
     prev_io: HashMap<(u32, i64), (u64, u64)>,
     prev_ticks: HashMap<(u32, i64), i64>,
     prev_faults: HashMap<(u32, i64), u32>,
@@ -354,7 +382,7 @@ pub struct ProcessIoSampler {
 impl Default for ProcessIoSampler {
     fn default() -> Self {
         Self {
-            buf: vec![0u8; 256 * 1024],
+            buf: vec![0u64; (256 * 1024) / std::mem::size_of::<u64>()],
             prev_io: HashMap::with_capacity(256),
             prev_ticks: HashMap::with_capacity(256),
             prev_faults: HashMap::with_capacity(256),
@@ -369,6 +397,9 @@ impl ProcessIoSampler {
         if !query_process_buffer(&mut self.buf) {
             return Vec::new();
         }
+        let byte_len = self.buf.len() * std::mem::size_of::<u64>();
+        let buf_start = self.buf.as_ptr() as usize;
+        let buf_end = buf_start + byte_len;
         let now = Instant::now();
         let wall_secs = self
             .prev_at
@@ -382,9 +413,11 @@ impl ProcessIoSampler {
         let mut out = Vec::new();
         let mut offset = 0usize;
 
-        while offset + std::mem::size_of::<SystemProcessInformation>() <= self.buf.len() {
-            let entry =
-                unsafe { &*(self.buf.as_ptr().add(offset) as *const SystemProcessInformation) };
+        let proc_align = std::mem::align_of::<SystemProcessInformation>();
+        while offset + std::mem::size_of::<SystemProcessInformation>() <= byte_len {
+            let entry = unsafe {
+                &*((self.buf.as_ptr() as *const u8).add(offset) as *const SystemProcessInformation)
+            };
             let pid = entry.unique_process_id as u32;
             if pid > 0 {
                 let identity = (pid, entry.create_time);
@@ -416,20 +449,8 @@ impl ProcessIoSampler {
                         .get(&identity)
                         .map_or(0, |&prev_hf| hf.wrapping_sub(prev_hf));
                     if dr > 0 || dw > 0 || cpu_pct >= 0.5 || d_hf > 0 {
-                        let name = if pid == 4 {
-                            "System".to_string()
-                        } else if entry.image_name.length > 0 && !entry.image_name.buffer.is_null()
-                        {
-                            let slice = unsafe {
-                                std::slice::from_raw_parts(
-                                    entry.image_name.buffer,
-                                    (entry.image_name.length as usize) / 2,
-                                )
-                            };
-                            String::from_utf16_lossy(slice)
-                        } else {
-                            format!("pid-{pid}")
-                        };
+                        let name =
+                            read_process_image_name(pid, &entry.image_name, buf_start, buf_end);
                         let path = if let Some(cached) =
                             self.path_cache.get(&identity).filter(|s| !s.is_empty())
                         {
@@ -462,10 +483,10 @@ impl ProcessIoSampler {
                     }
                 }
             }
-            if entry.next_entry_offset == 0 {
+            let Some(next) = next_proc_offset(offset, entry.next_entry_offset, proc_align) else {
                 break;
-            }
-            offset = offset.saturating_add(entry.next_entry_offset as usize);
+            };
+            offset = next;
         }
 
         self.path_cache.retain(|pid, _| alive.contains(pid));
@@ -532,9 +553,13 @@ fn run_elevated(exe: &str, args: &str) -> Result<u32, String> {
             .map_err(|_| "Administrator UAC approval was declined or cancelled".to_string())?;
         let mut code = 0u32;
         if !info.hProcess.is_invalid() {
-            let _ = windows::Win32::System::Threading::WaitForSingleObject(info.hProcess, 15_000);
-            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+            let wait =
+                windows::Win32::System::Threading::WaitForSingleObject(info.hProcess, 30_000);
+            let got_code = GetExitCodeProcess(info.hProcess, &mut code).is_ok();
             let _ = CloseHandle(info.hProcess);
+            if wait != WAIT_OBJECT_0 || !got_code {
+                return Err("Elevated action timed out or failed before completion".into());
+            }
         }
         Ok(code)
     }
@@ -856,21 +881,69 @@ pub fn control_service(name: &str, action: ServiceAction) -> Result<String, Stri
         return Ok(format!("{action:?} succeeded for {name}"));
     }
 
+    let query_service_state =
+        || -> Option<windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE> {
+            unsafe {
+                let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).ok()?;
+                let wname = HSTRING::from(name);
+                let state = OpenServiceW(scm, &wname, SERVICE_QUERY_STATUS)
+                    .ok()
+                    .and_then(|svc| {
+                        let mut st = SERVICE_STATUS::default();
+                        let ok = QueryServiceStatus(svc, &mut st).is_ok();
+                        let _ = CloseServiceHandle(svc);
+                        ok.then_some(st.dwCurrentState)
+                    });
+                let _ = CloseServiceHandle(scm);
+                state
+            }
+        };
+
     let quoted = format!("\"{}\"", name.replace('"', ""));
-    let code = match action {
-        ServiceAction::Start => run_elevated(&system_exe("net.exe"), &format!("start {quoted}"))?,
-        ServiceAction::Stop => run_elevated(&system_exe("net.exe"), &format!("stop {quoted}"))?,
-        ServiceAction::Restart => run_elevated(
-            &system_exe("cmd.exe"),
-            &format!("/c net stop {quoted} & net start {quoted}"),
-        )?,
+    let res = match action {
+        ServiceAction::Start => run_elevated(&system_exe("net.exe"), &format!("start {quoted}")),
+        ServiceAction::Stop => run_elevated(&system_exe("net.exe"), &format!("stop {quoted}")),
+        ServiceAction::Restart => {
+            let ps_name = name.replace(['"', '`', '$', '\0'], "").replace('\'', "''");
+            let script = format!("Restart-Service -Name '{ps_name}' -Force -ErrorAction Stop");
+            let encoded = encode_powershell_command(&script);
+            run_elevated(
+                &system_exe(r"WindowsPowerShell\v1.0\powershell.exe"),
+                &format!(
+                    "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}"
+                ),
+            )
+        }
     };
-    if code != 0 {
-        return Err(format!(
-            "Service {action:?} for {name} exited with code {code}"
-        ));
+    let reached_target = |state| match action {
+        ServiceAction::Start | ServiceAction::Restart => state == SERVICE_RUNNING,
+        ServiceAction::Stop => state == SERVICE_STOPPED,
+    };
+    match res {
+        Ok(0) => Ok(format!("{action:?} completed for {name}")),
+        Ok(code) => {
+            if query_service_state().is_some_and(reached_target) {
+                Ok(format!("{action:?} verified active for {name}"))
+            } else {
+                Err(format!(
+                    "Service {action:?} for {name} exited with code {code}"
+                ))
+            }
+        }
+        Err(err) => {
+            if let Some(st) = query_service_state() {
+                if reached_target(st) {
+                    return Ok(format!("{action:?} verified active for {name}"));
+                }
+                if matches!(st, SERVICE_START_PENDING | SERVICE_STOP_PENDING) {
+                    return Err(format!(
+                        "{err} (service {name} is still transitioning state)"
+                    ));
+                }
+            }
+            Err(err)
+        }
     }
-    Ok(format!("{action:?} completed for {name}"))
 }
 
 /// Reveals an executable or file inside Windows Explorer.
@@ -935,6 +1008,34 @@ fn is_startup_approved_enabled(
     }
 }
 
+fn encode_powershell_command(script: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let v = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[(v >> 18) & 0x3F] as char);
+        out.push(B64[(v >> 12) & 0x3F] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(v >> 6) & 0x3F] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[v & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn read_run_registry_scope(
     root: windows::Win32::System::Registry::HKEY,
     run_key: &str,
@@ -952,11 +1053,11 @@ fn read_run_registry_scope(
             return;
         }
         let mut index = 0u32;
+        let mut name_buf = vec![0u16; 512];
+        let mut data_buf = vec![0u8; 4096];
         loop {
-            let mut name_buf = [0u16; 256];
             let mut name_len = name_buf.len() as u32;
             let mut val_type = 0u32;
-            let mut data_buf = [0u8; 2048];
             let mut data_len = data_buf.len() as u32;
             let err = RegEnumValueW(
                 h,
@@ -968,10 +1069,21 @@ fn read_run_registry_scope(
                 Some(data_buf.as_mut_ptr()),
                 Some(&mut data_len),
             );
-            index += 1;
+            if err == ERROR_MORE_DATA && data_buf.len() < 65_536 {
+                let next_cap = ((data_len as usize).max(data_buf.len() * 2)).min(65_536);
+                if next_cap > data_buf.len() {
+                    data_buf.resize(next_cap, 0);
+                    continue;
+                }
+            }
             if err.is_err() {
+                if err == ERROR_MORE_DATA {
+                    index += 1;
+                    continue;
+                }
                 break;
             }
+            index += 1;
             if !matches!(val_type, 1 | 2) {
                 continue;
             }

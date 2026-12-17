@@ -60,6 +60,7 @@ pub enum RawEvent {
     },
     Present {
         pid: u32,
+        swapchain: u64,
         timestamp_us: i64,
     },
 }
@@ -209,16 +210,8 @@ impl Addr {
 
     fn same_subnet(self, peer: Self, prefix: u8) -> bool {
         match (self, peer) {
-            (Addr::V4(a), Addr::V4(b)) if prefix == 0 => {
-                let _ = (a, b);
-                true
-            }
             (Addr::V4(a), Addr::V4(b)) if (1..=32).contains(&prefix) => {
                 (u32::from_be_bytes(a) ^ u32::from_be_bytes(b)) >> (32 - prefix) == 0
-            }
-            (Addr::V6(a), Addr::V6(b)) if prefix == 0 => {
-                let _ = (a, b);
-                true
             }
             (Addr::V6(a), Addr::V6(b)) if (1..=128).contains(&prefix) => {
                 (u128::from_be_bytes(a) ^ u128::from_be_bytes(b)) >> (128 - prefix) == 0
@@ -448,7 +441,9 @@ impl Adapters {
                                 ua.OnLinkPrefixLength
                             };
                             self.by_addr.insert(addr, luid);
-                            self.subnets.entry(luid).or_default().push((addr, prefix));
+                            if prefix > 0 {
+                                self.subnets.entry(luid).or_default().push((addr, prefix));
+                            }
                         }
                     }
                     u = ua.Next;
@@ -611,12 +606,21 @@ impl Counters {
                     }
                 }
             }
-            RawEvent::Present { pid, timestamp_us } => {
+            RawEvent::Present {
+                pid,
+                swapchain,
+                timestamp_us,
+            } => {
                 if !self.procs.contains_key(&pid) {
                     self.learn_names(pid);
                 }
                 let created = self.procs.get(&pid).map_or(0, |p| p.created);
-                let f = self.flows.entry((pid, created, 0)).or_default();
+                let flow_luid = if swapchain == 0 {
+                    0
+                } else {
+                    swapchain | (1u64 << 63)
+                };
+                let f = self.flows.entry((pid, created, flow_luid)).or_default();
                 f.present_count = f.present_count.saturating_add(1);
                 if f.last_present_ts_us > 0 && timestamp_us > f.last_present_ts_us {
                     let delta = (timestamp_us - f.last_present_ts_us).min(2_000_000) as u32;
@@ -694,6 +698,46 @@ impl Counters {
         }
     }
 
+    fn sweep_dead_procs(&mut self) {
+        if self.isolated
+            || self
+                .names_checked
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        self.names_checked = Some(Instant::now());
+        unsafe {
+            let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+            let mut count = 0u32;
+            if WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count)
+                .is_ok()
+            {
+                if !info.is_null() && count > 0 {
+                    let mut live_pids = HashSet::with_capacity(count as usize);
+                    for p in std::slice::from_raw_parts(info, count as usize) {
+                        live_pids.insert(p.ProcessId);
+                        self.procs.entry(p.ProcessId).or_insert_with(|| Proc {
+                            created: 0,
+                            session: p.SessionId,
+                            image: p.pProcessName.to_string().unwrap_or_default(),
+                            ended: None,
+                        });
+                    }
+                    let now = Instant::now();
+                    for (&pid, proc_) in &mut self.procs {
+                        if pid > 4 && !live_pids.contains(&pid) && proc_.ended.is_none() {
+                            proc_.ended = Some(now);
+                        }
+                    }
+                }
+                if !info.is_null() {
+                    WTSFreeMemory(info as *mut _);
+                }
+            }
+        }
+    }
+
     pub fn publish(&mut self, out: &mut Publisher, health: &crate::etw::Shared) {
         self.publish_with_clock(
             out,
@@ -710,6 +754,7 @@ impl Counters {
         updated_ms: i64,
         monotonic_ms: u64,
     ) {
+        self.sweep_dead_procs();
         let procs = &self.procs;
         let current = |pid: &u32, created: &u64| {
             procs.get(pid).is_some_and(|p| {
@@ -803,7 +848,7 @@ impl Counters {
         for (&session_id, smap) in &out.mappings {
             let mut session_flows: Vec<(Option<Instant>, FlowEntry)> = all_entries
                 .iter()
-                .filter(|(s, _, e)| *s == session_id || e.pid == 0 || e.pid == 4)
+                .filter(|(s, _, e)| *s == session_id || *s == 0 || e.pid <= 4)
                 .map(|&(_, last, e)| (last, e))
                 .collect();
             let total_session_flows = session_flows.len();
@@ -1276,12 +1321,14 @@ mod tests {
         for _ in 0..31 {
             agg.apply(RawEvent::Present {
                 pid: 9001,
+                swapchain: 0,
                 timestamp_us: ts,
             });
             ts += 16_000;
         }
         agg.apply(RawEvent::Present {
             pid: 9001,
+            swapchain: 0,
             timestamp_us: ts - 16_000 + 42_000,
         });
         let f = agg.flows.get(&(9001, 123, 0)).unwrap();
@@ -1289,11 +1336,30 @@ mod tests {
         assert_eq!(f.present_stutters, 1);
         assert_eq!(f.present_p99_us, 42_000);
         assert_eq!(f.present_p999_us, 42_000);
+
+        // Second independent swap-chain on the same PID does not interleave with swapchain 0.
+        agg.apply(RawEvent::Present {
+            pid: 9001,
+            swapchain: 0xAA00,
+            timestamp_us: 1_000_000,
+        });
+        agg.apply(RawEvent::Present {
+            pid: 9001,
+            swapchain: 0xAA00,
+            timestamp_us: 1_008_000,
+        });
+        assert_eq!(
+            agg.flows
+                .get(&(9001, 123, 0xAA00 | (1u64 << 63)))
+                .unwrap()
+                .present_last_us,
+            8_000
+        );
     }
 
     #[test]
     fn present_ring_distinguishes_p99_and_p999_over_1000_frames() {
-        let mut agg = Counters::new();
+        let mut agg = Counters::new_isolated();
         agg.apply(RawEvent::ProcSeen {
             pid: 9002,
             created: 55,
@@ -1304,6 +1370,7 @@ mod tests {
         for i in 0..1001 {
             agg.apply(RawEvent::Present {
                 pid: 9002,
+                swapchain: 0,
                 timestamp_us: ts,
             });
             // Deltas 0..990 = 10ms, 990..998 (8 frames) = 28ms, 998..1000 (2 frames = top 0.2%) = 60ms.

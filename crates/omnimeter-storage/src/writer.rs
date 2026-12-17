@@ -736,10 +736,32 @@ impl HistoryWriter {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "pending_kind", rename_all = "snake_case")]
+pub(crate) enum PendingAux<'a> {
+    Battery {
+        payload: std::borrow::Cow<'a, BatterySample>,
+    },
+    Sleep {
+        payload: std::borrow::Cow<'a, BatterySleepSessionRow>,
+    },
+    Outage {
+        payload: std::borrow::Cow<'a, OutageEventRow>,
+    },
+    Alert {
+        payload: std::borrow::Cow<'a, AlertEventRow>,
+    },
+    Meta {
+        key: std::borrow::Cow<'a, str>,
+        val: std::borrow::Cow<'a, str>,
+    },
+}
+
 // The untagged traffic tuple remains compatible with journals made by older releases.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum PendingBucket<'a> {
+    Aux(PendingAux<'a>),
     Traffic(
         std::borrow::Cow<'a, MinuteRecord>,
         std::borrow::Cow<'a, AppMinute>,
@@ -832,6 +854,12 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
         let ts = match &bucket {
             PendingBucket::Traffic(minute, _) => minute.ts,
             PendingBucket::Focus(focus) => focus.hour,
+            PendingBucket::Aux(aux) => match aux {
+                PendingAux::Sleep { payload } => payload.sleep_ts,
+                PendingAux::Outage { payload } => payload.start_ts,
+                PendingAux::Alert { payload } => payload.ts,
+                PendingAux::Battery { .. } | PendingAux::Meta { .. } => Local::now().timestamp(),
+            },
         };
         let tx = conn.transaction()?;
         let inserted = tx.execute(
@@ -845,6 +873,13 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
                     write_app_rows(&tx, &apps)?;
                 }
                 PendingBucket::Focus(focus) => write_focus_rows(&tx, &focus)?,
+                PendingBucket::Aux(aux) => match aux {
+                    PendingAux::Battery { payload } => upsert_battery_day(&tx, &payload)?,
+                    PendingAux::Sleep { payload } => insert_battery_sleep_session(&tx, &payload)?,
+                    PendingAux::Outage { payload } => insert_outage_event(&tx, &payload)?,
+                    PendingAux::Alert { payload } => insert_alert_event(&tx, &payload)?,
+                    PendingAux::Meta { key, val } => crate::schema::set_meta(&tx, &key, &val)?,
+                },
             }
         }
         tx.commit()?;
@@ -865,10 +900,16 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
     let (tx, rx) = mpsc::sync_channel::<WriteMsg>(16);
     let status = std::sync::Arc::new(AtomicU32::new(0));
     let health = status.clone();
-    std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("omnimeter-tsdb".into())
         .spawn(move || {
             const MAX_BACKLOG: usize = 1440;
+            fn push_capped<T>(q: &mut std::collections::VecDeque<T>, item: T) {
+                if q.len() >= MAX_BACKLOG {
+                    q.pop_front();
+                }
+                q.push_back(item);
+            }
             let directory = path.with_extension("pending");
             let mut conn = None;
             let mut unsaved = std::collections::VecDeque::new();
@@ -877,8 +918,27 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             let mut pending_sleep = std::collections::VecDeque::new();
             let mut pending_outages = std::collections::VecDeque::new();
             let mut pending_alerts = std::collections::VecDeque::new();
-            let mut pending_meta: Vec<(String, String)> = Vec::new();
-            let mut retention = None;
+            let mut pending_meta: std::collections::VecDeque<(String, String)> =
+                std::collections::VecDeque::new();
+            let mut retention: Option<(u32, u32, Option<u32>)> = None;
+            fn merge_retention(
+                slot: &mut Option<(u32, u32, Option<u32>)>,
+                keep_days: u32,
+                hourly_days: u32,
+                context_days: Option<u32>,
+            ) {
+                *slot = Some(match *slot {
+                    Some(prev) => (
+                        prev.0.min(keep_days),
+                        prev.1.min(hourly_days),
+                        match (prev.2, context_days) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        },
+                    ),
+                    None => (keep_days, hourly_days, context_days),
+                });
+            }
             let mut acknowledgements = Vec::new();
             let mut history_clears = Vec::new();
             let mut last_checkpoint = std::time::Instant::now();
@@ -886,27 +946,23 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             loop {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(WriteMsg::Bucket(minute, apps)) => {
-                        if unsaved.len() >= MAX_BACKLOG {
-                            unsaved.pop_front();
-                        }
-                        unsaved.push_back((minute, apps));
+                        push_capped(&mut unsaved, (minute, apps));
                     }
                     Ok(WriteMsg::Focus(focus)) => {
-                        if pending_focus.len() >= MAX_BACKLOG {
-                            pending_focus.pop_front();
-                        }
-                        pending_focus.push_back(focus);
+                        push_capped(&mut pending_focus, focus);
                     }
-                    Ok(WriteMsg::Battery(b)) => pending_battery.push_back(b),
-                    Ok(WriteMsg::SleepDrain(s)) => pending_sleep.push_back(s),
-                    Ok(WriteMsg::Outage(o)) => pending_outages.push_back(o),
-                    Ok(WriteMsg::Alert(ev)) => pending_alerts.push_back(ev),
-                    Ok(WriteMsg::SetMeta(k, v)) => pending_meta.push((k, v)),
+                    Ok(WriteMsg::Battery(b)) => push_capped(&mut pending_battery, b),
+                    Ok(WriteMsg::SleepDrain(s)) => push_capped(&mut pending_sleep, s),
+                    Ok(WriteMsg::Outage(o)) => push_capped(&mut pending_outages, o),
+                    Ok(WriteMsg::Alert(ev)) => push_capped(&mut pending_alerts, ev),
+                    Ok(WriteMsg::SetMeta(k, v)) => push_capped(&mut pending_meta, (k, v)),
                     Ok(WriteMsg::Prune {
                         keep_days,
                         hourly_days,
                         context_days,
-                    }) => retention = Some((keep_days, hourly_days, context_days)),
+                    }) => {
+                        merge_retention(&mut retention, keep_days, hourly_days, context_days);
+                    }
                     Ok(WriteMsg::ClearHistory { titles_only, ack }) => {
                         history_clears.push((titles_only, ack))
                     }
@@ -919,27 +975,23 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                 while let Ok(extra) = rx.try_recv() {
                     match extra {
                         WriteMsg::Bucket(minute, apps) => {
-                            if unsaved.len() >= MAX_BACKLOG {
-                                unsaved.pop_front();
-                            }
-                            unsaved.push_back((minute, apps));
+                            push_capped(&mut unsaved, (minute, apps));
                         }
                         WriteMsg::Focus(focus) => {
-                            if pending_focus.len() >= MAX_BACKLOG {
-                                pending_focus.pop_front();
-                            }
-                            pending_focus.push_back(focus);
+                            push_capped(&mut pending_focus, focus);
                         }
-                        WriteMsg::Battery(b) => pending_battery.push_back(b),
-                        WriteMsg::SleepDrain(s) => pending_sleep.push_back(s),
-                        WriteMsg::Outage(o) => pending_outages.push_back(o),
-                        WriteMsg::Alert(ev) => pending_alerts.push_back(ev),
-                        WriteMsg::SetMeta(k, v) => pending_meta.push((k, v)),
+                        WriteMsg::Battery(b) => push_capped(&mut pending_battery, b),
+                        WriteMsg::SleepDrain(s) => push_capped(&mut pending_sleep, s),
+                        WriteMsg::Outage(o) => push_capped(&mut pending_outages, o),
+                        WriteMsg::Alert(ev) => push_capped(&mut pending_alerts, ev),
+                        WriteMsg::SetMeta(k, v) => push_capped(&mut pending_meta, (k, v)),
                         WriteMsg::Prune {
                             keep_days,
                             hourly_days,
                             context_days,
-                        } => retention = Some((keep_days, hourly_days, context_days)),
+                        } => {
+                            merge_retention(&mut retention, keep_days, hourly_days, context_days);
+                        }
                         WriteMsg::ClearHistory { titles_only, ack } => {
                             history_clears.push((titles_only, ack))
                         }
@@ -964,31 +1016,59 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         )?;
                         pending_focus.pop_front();
                     }
-                    if conn.is_none() {
-                        conn = Some(open_writer(&path)?);
-                    }
-                    let db = conn.as_mut().expect("connection initialized");
-                    let damaged = drain_buckets(db, &directory)?;
                     while let Some(bat) = pending_battery.front() {
-                        upsert_battery_day(db, bat)?;
+                        stage_bucket(
+                            &directory,
+                            &PendingBucket::Aux(PendingAux::Battery {
+                                payload: std::borrow::Cow::Borrowed(bat),
+                            }),
+                        )?;
                         pending_battery.pop_front();
                     }
                     while let Some(sd) = pending_sleep.front() {
-                        insert_battery_sleep_session(db, sd)?;
+                        stage_bucket(
+                            &directory,
+                            &PendingBucket::Aux(PendingAux::Sleep {
+                                payload: std::borrow::Cow::Borrowed(sd),
+                            }),
+                        )?;
                         pending_sleep.pop_front();
                     }
                     while let Some(out) = pending_outages.front() {
-                        insert_outage_event(db, out)?;
+                        stage_bucket(
+                            &directory,
+                            &PendingBucket::Aux(PendingAux::Outage {
+                                payload: std::borrow::Cow::Borrowed(out),
+                            }),
+                        )?;
                         pending_outages.pop_front();
                     }
                     while let Some(ev) = pending_alerts.front() {
-                        insert_alert_event(db, ev)?;
+                        stage_bucket(
+                            &directory,
+                            &PendingBucket::Aux(PendingAux::Alert {
+                                payload: std::borrow::Cow::Borrowed(ev),
+                            }),
+                        )?;
                         pending_alerts.pop_front();
                     }
-                    while let Some((k, v)) = pending_meta.first().cloned() {
-                        crate::schema::set_meta(db, &k, &v)?;
-                        pending_meta.remove(0);
+                    while let Some((k, v)) = pending_meta.front() {
+                        stage_bucket(
+                            &directory,
+                            &PendingBucket::Aux(PendingAux::Meta {
+                                key: std::borrow::Cow::Borrowed(k.as_str()),
+                                val: std::borrow::Cow::Borrowed(v.as_str()),
+                            }),
+                        )?;
+                        pending_meta.pop_front();
                     }
+                    if conn.is_none() {
+                        conn = Some(open_writer(&path)?);
+                    }
+                    let db = conn
+                        .as_mut()
+                        .ok_or_else(|| io_error("writer connection lost"))?;
+                    let damaged = drain_buckets(db, &directory)?;
                     if let Some((days, hourly_days, context_days)) = retention {
                         prune(db, days, hourly_days, context_days)?;
                         retention = None;
@@ -1037,9 +1117,6 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                         for (_, ack) in history_clears.drain(..) {
                             let _ = ack.send(Err(err.to_string()));
                         }
-                        for ack in acknowledgements.drain(..) {
-                            let _ = ack.send(());
-                        }
                         health.store(
                             if unsaved.len() + pending_focus.len() >= 120 {
                                 2
@@ -1053,11 +1130,17 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                     }
                 }
                 if disconnected {
+                    for ack in acknowledgements.drain(..) {
+                        let _ = ack.send(());
+                    }
                     break;
                 }
             }
-        })
-        .expect("spawn omnimeter-tsdb");
+        });
+    if let Err(err) = spawn_res {
+        omnimeter_core::sys::log(&format!("Failed to spawn omnimeter-tsdb thread: {err}"));
+        status.store(2, Ordering::Release);
+    }
     HistoryWriter { sender: tx, status }
 }
 

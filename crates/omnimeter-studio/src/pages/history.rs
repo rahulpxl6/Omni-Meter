@@ -1,8 +1,9 @@
 use crate::brand::{studio_app_icon, tabular_nums};
 use crate::charts::StackedTrafficChart;
 use crate::pages::{
-    archive_heading, category_color, chart_readout_slot, eff_viewport_w, pick_open_csv_path,
-    pick_save_csv_path, pick_save_json_path, segmented_tabs, step_chart_focus, SegSize,
+    archive_heading, category_color, chart_readout_slot, custom_category_color, eff_viewport_w,
+    pick_open_csv_path, pick_save_csv_path, pick_save_json_path, segmented_tabs, step_chart_focus,
+    SegSize,
 };
 use crate::{
     hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, HistScale, HistoryMetric,
@@ -87,7 +88,8 @@ struct HistoryAppEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HistoryCategoryRow {
-    category: AppCategory,
+    label: String,
+    built_in: Option<AppCategory>,
     rx: u64,
     tx: u64,
     disk_read: u64,
@@ -182,12 +184,17 @@ fn merge_history_apps(
 }
 
 fn aggregate_history_categories(entries: &[HistoryAppEntry]) -> Vec<HistoryCategoryRow> {
-    let mut buckets: HashMap<AppCategory, HistoryCategoryRow> = HashMap::new();
+    let mut buckets: HashMap<String, HistoryCategoryRow> = HashMap::new();
     for e in entries {
+        let (key_lbl, built_in) = match e.custom_category.as_deref() {
+            Some(custom) => (custom.to_string(), None),
+            None => (e.category.label().to_string(), Some(e.category)),
+        };
         let b = buckets
-            .entry(e.category)
+            .entry(key_lbl.to_ascii_lowercase())
             .or_insert_with(|| HistoryCategoryRow {
-                category: e.category,
+                label: key_lbl,
+                built_in,
                 rx: 0,
                 tx: 0,
                 disk_read: 0,
@@ -204,7 +211,7 @@ fn aggregate_history_categories(entries: &[HistoryAppEntry]) -> Vec<HistoryCateg
     out.sort_by(|a, b| {
         b.total()
             .cmp(&a.total())
-            .then_with(|| a.category.label().cmp(b.category.label()))
+            .then_with(|| a.label.cmp(&b.label))
     });
     out
 }
@@ -332,9 +339,9 @@ impl OmniStudio {
                 this.maintenance_busy = false;
                 this.status_is_err = result.is_err();
                 if restoring && result.is_ok() {
-                    this.reload_history();
+                    this.reload_history_async(cx);
                     this.reload_screentime_async(cx);
-                    this.maybe_reload_recent_minutes(true);
+                    this.maybe_reload_recent_minutes_async(true, cx);
                 }
                 this.status_toast =
                     Some(result.unwrap_or_else(|e| format!("History operation failed: {e}")));
@@ -1659,9 +1666,22 @@ impl OmniStudio {
         let mut cat_rows = aggregate_history_categories(&merged_entries);
         let sort_labels = ["Total network", "Download", "Upload", "Process I/O"];
         let sort = self.hist_app_sort.min(sort_labels.len() - 1);
+        let active_cat_label: Option<String> = self
+            .hist_custom_category_filter
+            .clone()
+            .or_else(|| self.hist_category_filter.map(|c| c.label().to_string()));
         let category_filtered: Vec<&HistoryAppEntry> = merged_entries
             .iter()
-            .filter(|e| self.hist_category_filter.is_none_or(|c| e.category == c))
+            .filter(|e| {
+                if let Some(ref custom) = self.hist_custom_category_filter {
+                    e.custom_category
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(custom))
+                } else {
+                    self.hist_category_filter
+                        .is_none_or(|c| e.custom_category.is_none() && e.category == c)
+                }
+            })
             .collect();
         let disk_only_count = category_filtered
             .iter()
@@ -1692,7 +1712,7 @@ impl OmniStudio {
         };
         cat_rows.retain(|row| category_value(row) > 0);
         cat_rows.sort_by_key(|row| std::cmp::Reverse(category_value(row)));
-        let apps_period_bytes: u64 = if showing_hour || self.hist_category_filter.is_some() {
+        let apps_period_bytes: u64 = if showing_hour || active_cat_label.is_some() {
             filtered_entries.iter().map(|e| e.row.total()).sum()
         } else {
             self.captured_period_bytes
@@ -1757,15 +1777,16 @@ impl OmniStudio {
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
-                            .when_some(self.hist_category_filter, |row, filter_cat| {
+                            .when_some(active_cat_label.clone(), |row, filter_lbl| {
                                 row.child(
                                     Button::new("hist-cat-clear")
                                         .xsmall()
                                         .outline()
-                                        .label(format!("{} ×", filter_cat.label()))
+                                        .label(format!("{filter_lbl} ×"))
                                         .tooltip("Clear category filter")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.hist_category_filter = None;
+                                            this.hist_custom_category_filter = None;
                                             this.hist_apps_scroll.reset();
                                             cx.notify();
                                         })),
@@ -1818,7 +1839,7 @@ impl OmniStudio {
             })
             .when(tab_ix == 0 && filtered_entries.is_empty(), |t| {
                 let is_loading_hour = showing_hour && self.hist_hour_loading;
-                let is_filtered_empty = self.hist_category_filter.is_some() && !merged_entries.is_empty();
+                let is_filtered_empty = active_cat_label.is_some() && !merged_entries.is_empty();
                 let show_disk_fallback = !is_loading_hour && !is_filtered_empty && sort != 3 && disk_only_count > 0;
                 let msg = if is_loading_hour {
                     "Loading selected hour breakdown…".to_string()
@@ -1871,8 +1892,9 @@ impl OmniStudio {
                                     .xsmall()
                                     .outline()
                                     .label("Clear category filter")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                         this.hist_category_filter = None;
+                                        this.hist_custom_category_filter = None;
                                         this.hist_apps_scroll.reset();
                                         cx.notify();
                                     })),
@@ -2132,10 +2154,24 @@ impl OmniStudio {
                         let selected_total = category_value(cr);
                         let share_pct = (selected_total as f32 / cat_total_bytes as f32 * 100.0).clamp(0.0, 100.0);
                         let bar_scale = (selected_total as f32 / max_cat_bytes as f32).clamp(0.0, 1.0);
-                        let col = category_color(cr.category, is_dark);
-                        let selected = self.hist_category_filter == Some(cr.category);
+                        let built_in_cat = cr.built_in;
+                        let col = match built_in_cat {
+                            Some(cat) => category_color(cat, is_dark),
+                            None => custom_category_color(&cr.label, is_dark),
+                        };
+                        let selected = match built_in_cat {
+                            Some(cat) => {
+                                self.hist_custom_category_filter.is_none()
+                                    && self.hist_category_filter == Some(cat)
+                            }
+                            None => self
+                                .hist_custom_category_filter
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&cr.label)),
+                        };
                         let hover_bg = cx.theme().secondary_hover;
-                        let cat = cr.category;
+                        let lbl_click = cr.label.clone();
+                        let lbl_key = cr.label.clone();
                         let noun = if cr.app_count == 1 { "app" } else { "apps" };
                         let mut sub_bits = Vec::new();
                         if tot > 0 {
@@ -2149,7 +2185,7 @@ impl OmniStudio {
                             sub_bits.push(format!("Process I/O {}", format::bytes_with_unit(disk_tot, dec)));
                         }
                         let sub_str = sub_bits.join(" · ");
-                        let tip = format!("Click to filter Top Apps to {}", cat.label());
+                        let tip = format!("Click to filter Top Apps to {}", cr.label);
                         let row_body = v_flex()
                             .gap_1p5()
                             .child(
@@ -2166,7 +2202,7 @@ impl OmniStudio {
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(cat.label()))
+                                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).truncate().child(cr.label.clone()))
                                             .child(div().flex_shrink_0().text_size(px(10.5)).text_color(cx.theme().muted_foreground).child(format!("({} {noun})", cr.app_count))),
                                     )
                                     .child(
@@ -2210,7 +2246,7 @@ impl OmniStudio {
                             cx,
                         )
                         .role(Role::Button)
-                        .aria_label(format!("Filter Top Apps by {}", cat.label()))
+                        .aria_label(format!("Filter Top Apps by {}", cr.label))
                         .focusable()
                         .tab_stop(true)
                         .cursor_pointer()
@@ -2220,22 +2256,52 @@ impl OmniStudio {
                         .when(selected, |r| r.bg(col.opacity(0.10)))
                         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.hist_category_filter = if this.hist_category_filter == Some(cat) {
-                                None
-                            } else {
-                                Some(cat)
-                            };
+                            match built_in_cat {
+                                Some(cat) => {
+                                    this.hist_custom_category_filter = None;
+                                    this.hist_category_filter =
+                                        if this.hist_category_filter == Some(cat) {
+                                            None
+                                        } else {
+                                            Some(cat)
+                                        };
+                                }
+                                None => {
+                                    this.hist_category_filter = None;
+                                    let already = this
+                                        .hist_custom_category_filter
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&lbl_click));
+                                    this.hist_custom_category_filter =
+                                        if already { None } else { Some(lbl_click.clone()) };
+                                }
+                            }
                             this.hist_apps_tab = 0;
                             this.hist_apps_scroll.reset();
                             cx.notify();
                         }))
                         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                             if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                this.hist_category_filter = if this.hist_category_filter == Some(cat) {
-                                    None
-                                } else {
-                                    Some(cat)
-                                };
+                                match built_in_cat {
+                                    Some(cat) => {
+                                        this.hist_custom_category_filter = None;
+                                        this.hist_category_filter =
+                                            if this.hist_category_filter == Some(cat) {
+                                                None
+                                            } else {
+                                                Some(cat)
+                                            };
+                                    }
+                                    None => {
+                                        this.hist_category_filter = None;
+                                        let already = this
+                                            .hist_custom_category_filter
+                                            .as_deref()
+                                            .is_some_and(|s| s.eq_ignore_ascii_case(&lbl_key));
+                                        this.hist_custom_category_filter =
+                                            if already { None } else { Some(lbl_key.clone()) };
+                                    }
+                                }
                                 this.hist_apps_tab = 0;
                                 this.hist_apps_scroll.reset();
                                 cx.stop_propagation();
@@ -2420,6 +2486,7 @@ impl OmniStudio {
                                             .accessibility_label("Close traffic trend")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.hist_selected_app = None;
+                                                this.hist_app_focus_bar = None;
                                                 this.hist_app_series.clear();
                                                 cx.notify();
                                             })),
@@ -2436,15 +2503,51 @@ impl OmniStudio {
                         let primary_col = cx.theme().primary;
                         let bar_hover = cx.theme().secondary_hover;
                         let muted_col = cx.theme().muted;
+                        let focus_ring = cx.theme().ring;
+                        let days_len = days_30.len();
+                        let focus_bar = self.hist_app_focus_bar.filter(|&ix| ix < days_len);
+                        let app_readout = if let Some((fd, frx, ftx)) =
+                            focus_bar.and_then(|ix| days_30.get(ix))
+                        {
+                            format!(
+                                "Focused {} · {} (↓ {} · ↑ {})",
+                                fd.format("%b %d"),
+                                format::bytes_with_unit(*frx + *ftx, dec),
+                                format::bytes_with_unit(*frx, dec),
+                                format::bytes_with_unit(*ftx, dec),
+                            )
+                        } else {
+                            "Tab to focus chart · ←/→ inspect day · Esc clear".to_string()
+                        };
                         v_flex()
                             .w_full()
                             .gap_1p5()
                             .child(
                                 h_flex()
-                                    .h(px(52.))
+                                    .id("hist-app-chart")
+                                    .role(Role::Image)
+                                    .aria_label("30-day application traffic chart. Use Left and Right arrow keys to inspect days, Escape to clear focus.")
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .focus_visible(move |s| s.border_color(focus_ring))
+                                    .h(px(56.))
                                     .w_full()
+                                    .px_0p5()
                                     .items_end()
                                     .gap(px(3.))
+                                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                        let cur = this.hist_app_focus_bar.filter(|&i| i < days_len);
+                                        if let Some(next_ix) =
+                                            step_chart_focus(cur, ev.keystroke.key.as_str(), days_len)
+                                        {
+                                            this.hist_app_focus_bar = next_ix;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }))
                                     .children(days_30.into_iter().enumerate().map(
                                         |(di, (d, rx, tx))| {
                                             let tot = rx + tx;
@@ -2455,6 +2558,7 @@ impl OmniStudio {
                                             } else {
                                                 2.0
                                             };
+                                            let is_focused = focus_bar == Some(di);
                                             let day_lbl = d.format("%b %d").to_string();
                                             let tip = if tot > 0 {
                                                 format!(
@@ -2473,21 +2577,37 @@ impl OmniStudio {
                                                 .flex()
                                                 .items_end()
                                                 .rounded_sm()
+                                                .when(is_focused, |b| b.bg(focus_ring.opacity(0.18)))
                                                 .hover(move |s| s.bg(bar_hover.opacity(0.65)))
                                                 .tooltip(move |w, cx| {
                                                     Tooltip::new(tip.clone()).build(w, cx)
                                                 })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.hist_app_focus_bar =
+                                                        if this.hist_app_focus_bar == Some(di) {
+                                                            None
+                                                        } else {
+                                                            Some(di)
+                                                        };
+                                                    cx.notify();
+                                                }))
                                                 .child(
                                                     div()
                                                         .w_full()
                                                         .h(px(bar_h))
                                                         .when(tot > 0, |b| {
-                                                            b.rounded_t_sm()
-                                                                .bg(primary_col.opacity(0.86))
+                                                            b.rounded_t_sm().bg(if is_focused {
+                                                                focus_ring
+                                                            } else {
+                                                                primary_col.opacity(0.86)
+                                                            })
                                                         })
                                                         .when(tot == 0, |b| {
-                                                            b.rounded_full()
-                                                                .bg(muted_col.opacity(0.65))
+                                                            b.rounded_full().bg(if is_focused {
+                                                                focus_ring.opacity(0.75)
+                                                            } else {
+                                                                muted_col.opacity(0.65)
+                                                            })
                                                         }),
                                                 )
                                         },
@@ -2509,6 +2629,30 @@ impl OmniStudio {
                                         ))
                                     })
                                     .child("Today"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(chart_readout_slot(
+                                        app_readout.clone(),
+                                        focus_bar.is_some(),
+                                        cx,
+                                    ))
+                                    .when(focus_bar.is_some(), |r| {
+                                        r.child(
+                                            div()
+                                                .w(px(1.))
+                                                .h(px(1.))
+                                                .overflow_hidden()
+                                                .child(LiveRegion::new(
+                                                    "hist-app-aria",
+                                                    app_readout,
+                                                )),
+                                        )
+                                    }),
                             )
                             .into_any_element()
                     })
@@ -2753,7 +2897,7 @@ impl OmniStudio {
                                             }
                                         })),
                                 )
-                                .when(srum_count > 0, |r| {
+                                .when(srum_count > 0 && !self.confirm_clear_srum, |r| {
                                     r.child(
                                         Button::new("hist-srum-clear")
                                             .xsmall()
@@ -2762,7 +2906,33 @@ impl OmniStudio {
                                             .icon(IconName::Trash)
                                             .label("Clear")
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_srum = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(srum_count > 0 && self.confirm_clear_srum, |r| {
+                                    r.child(
+                                        Button::new("hist-srum-clear-confirm")
+                                            .xsmall()
+                                            .danger()
+                                            .disabled(self.srum_busy)
+                                            .icon(IconName::Trash)
+                                            .label("Confirm Clear SRUM")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_srum = false;
                                                 this.clear_srum_history_async(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("hist-srum-clear-cancel")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(self.srum_busy)
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_srum = false;
+                                                cx.notify();
                                             })),
                                     )
                                 }),
@@ -3018,10 +3188,21 @@ mod tests {
 
         let cats = aggregate_history_categories(&merged);
         assert_eq!(cats.len(), 2);
-        assert_eq!(cats[0].category, AppCategory::Browsers);
+        assert_eq!(cats[0].built_in, Some(AppCategory::Browsers));
         assert_eq!(cats[0].total(), 2_400);
-        assert_eq!(cats[1].category, AppCategory::AiResearch);
+        assert_eq!(cats[1].built_in, Some(AppCategory::AiResearch));
         assert_eq!(cats[1].total(), 1_063);
+
+        let mut custom_wb = config::WellbeingConfig::default();
+        custom_wb.set_app_custom_category(
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            "Research Stack",
+        );
+        let custom_merged = merge_history_apps(&rows, &custom_wb, &focus);
+        let custom_cats = aggregate_history_categories(&custom_merged);
+        assert_eq!(custom_cats[0].label, "Research Stack");
+        assert_eq!(custom_cats[0].built_in, None);
+        assert_eq!(custom_cats[0].total(), 2_400);
     }
 
     #[test]

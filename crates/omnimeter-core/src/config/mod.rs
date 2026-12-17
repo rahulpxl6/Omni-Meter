@@ -322,6 +322,8 @@ pub struct Config {
     pub auto_update: bool,
     pub studio_bounds: Option<(i32, i32, i32, i32)>,
     pub studio_sidebar_collapsed: bool,
+    pub studio_activity_col_mask: u16,
+    pub studio_activity_col_widths: BTreeMap<String, f32>,
     pub tour_completed: bool,
     pub limits: Limits,
     pub alerts: AlertRules,
@@ -404,6 +406,8 @@ impl Default for Config {
             auto_update: true,
             studio_bounds: None,
             studio_sidebar_collapsed: false,
+            studio_activity_col_mask: 0x00FF,
+            studio_activity_col_widths: BTreeMap::new(),
             tour_completed: false,
             limits: Limits::default(),
             alerts: AlertRules::default(),
@@ -942,6 +946,15 @@ fn sanitize(mut c: Config) -> Config {
     if let Some((x, y, w, h)) = c.studio_bounds {
         c.studio_bounds = Some((x, y, w.clamp(640, 7680), h.clamp(520, 4320)));
     }
+    let masked = c.studio_activity_col_mask & 0x00FF;
+    c.studio_activity_col_mask = if masked == 0 { 0x00FF } else { masked };
+    c.studio_activity_col_widths = std::mem::take(&mut c.studio_activity_col_widths)
+        .into_iter()
+        .filter_map(|(k, w)| {
+            let key = k.trim().to_string();
+            (!key.is_empty() && w.is_finite()).then(|| (key, w.clamp(40.0, 1200.0)))
+        })
+        .collect();
     c.palette_custom_width = c.palette_custom_width.clamp(420, 1080);
     c.palette_custom_height = c.palette_custom_height.clamp(360, 860);
     c.osd_opacity = c.osd_opacity.clamp(30, 100);

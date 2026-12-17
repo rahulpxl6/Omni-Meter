@@ -1,6 +1,6 @@
 use crate::models::io_error;
 use crate::schema::{open_readonly, table_has_column};
-use chrono::Local;
+use chrono::{Local, Timelike};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +305,14 @@ fn create_pre_restore_snapshot(dst: &Connection) -> rusqlite::Result<Option<Path
     Ok(Some(safety))
 }
 
+fn local_hour_bucket(ts: i64) -> i64 {
+    if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
+        let loc = dt.with_timezone(&Local);
+        return ts - i64::from(loc.minute()) * 60 - i64::from(loc.second());
+    }
+    ts.div_euclid(3600) * 3600
+}
+
 fn restore_archive(
     dst: &mut Connection,
     src_path: &Path,
@@ -332,7 +340,7 @@ fn restore_archive(
     let tx = dst.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if opts.replace_existing {
         tx.execute_batch(
-            "DELETE FROM minute; DELETE FROM minute_samples; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day;
+            "DELETE FROM minute; DELETE FROM minute_samples; DELETE FROM committed_bucket; DELETE FROM day; DELETE FROM app_hour; DELETE FROM app_day;
              DELETE FROM alert_events; DELETE FROM focus_completion; DELETE FROM focus_hour; DELETE FROM focus_day; DELETE FROM app_focus_hour;
              DELETE FROM app_focus_day; DELETE FROM context_focus_day; DELETE FROM context_focus_hour; DELETE FROM app;
              DELETE FROM network_day; DELETE FROM outage_events; DELETE FROM battery_day; DELETE FROM battery_sleep_sessions; DELETE FROM srum_app_day;",
@@ -354,8 +362,7 @@ fn restore_archive(
          UNION SELECT date(ts,'unixepoch','localtime') FROM alert_events
          UNION SELECT date(ts,'unixepoch','localtime') FROM focus_completion
          UNION SELECT date(start_ts,'unixepoch','localtime') FROM outage_events
-         UNION SELECT date(sleep_ts,'unixepoch','localtime') FROM battery_sleep_sessions
-         UNION SELECT day FROM srum_app_day"
+         UNION SELECT date(sleep_ts,'unixepoch','localtime') FROM battery_sleep_sessions"
     )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let merge_partial_days = opts.merge_missing_hours && !opts.replace_existing;
     let days_with_granular: std::collections::HashSet<String> = if merge_partial_days {
@@ -371,12 +378,14 @@ fn restore_archive(
     };
     let occupied_hours: std::collections::HashSet<i64> = if merge_partial_days {
         tx.prepare(
-            "SELECT DISTINCT (ts / 3600) * 3600 FROM minute
-             UNION SELECT DISTINCT (ts / 3600) * 3600 FROM app_hour
-             UNION SELECT DISTINCT (ts / 3600) * 3600 FROM focus_hour",
+            "SELECT DISTINCT ts FROM minute
+             UNION SELECT DISTINCT ts FROM app_hour
+             UNION SELECT DISTINCT ts FROM focus_hour",
         )?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .filter_map(Result::ok)
+        .map(local_hour_bucket)
+        .collect()
     } else {
         std::collections::HashSet::new()
     };
@@ -419,7 +428,12 @@ fn restore_archive(
         (
             "minute",
             "ts,rx,tx,peak_rx,peak_tx",
-            ",wan_rx,wan_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,loss_pct,dns_avg_ms",
+            ",wan_rx,wan_tx,cpu_avg,cpu_peak,ram_peak_bytes,gpu_peak,max_temp_c,ping_avg_ms,ping_p95_ms,coverage_secs,temp_samples,ping_samples,valid_mask,loss_pct,dns_avg_ms",
+        ),
+        (
+            "srum_app_day",
+            "day,app_key,app_name,rx_bytes,tx_bytes,screen_secs,energy_mwh",
+            "",
         ),
         (
             "network_day",
@@ -563,6 +577,7 @@ fn restore_archive(
                 | "focus_day"
                 | "app_focus_day"
                 | "context_focus_day"
+                | "srum_app_day"
         );
         let mut rows = read.query([])?;
         while let Some(row) = rows.next()? {
@@ -585,7 +600,7 @@ fn restore_archive(
             let mut row_hour_ts = None;
             if is_partial_merge {
                 if let Some(rusqlite::types::Value::Integer(ts)) = values.first() {
-                    let hour_ts = ts.div_euclid(3600) * 3600;
+                    let hour_ts = local_hour_bucket(*ts);
                     if occupied_hours.contains(&hour_ts) {
                         continue;
                     }
@@ -637,8 +652,9 @@ fn restore_archive(
                 )?;
                 tx.execute(
                     "INSERT INTO app_day(day,app,rx,tx,wan_rx,wan_tx,disk_read,disk_write)
-                     SELECT ?1, app, rx, tx, wan_rx, wan_tx, disk_read, disk_write
-                     FROM app_hour WHERE ts = ?2
+                     SELECT ?1, app, SUM(rx), SUM(tx), SUM(wan_rx), SUM(wan_tx), SUM(disk_read), SUM(disk_write)
+                     FROM app_hour WHERE ts >= ?2 AND ts < ?3
+                     GROUP BY app
                      ON CONFLICT(day, app) DO UPDATE SET
                        rx = app_day.rx + excluded.rx,
                        tx = app_day.tx + excluded.tx,
@@ -646,12 +662,12 @@ fn restore_archive(
                        wan_tx = app_day.wan_tx + excluded.wan_tx,
                        disk_read = app_day.disk_read + excluded.disk_read,
                        disk_write = app_day.disk_write + excluded.disk_write",
-                    params![day, h_ts],
+                    params![day, h_ts, h_end],
                 )?;
                 tx.execute(
                     "INSERT INTO focus_day(day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
-                     SELECT ?1, active_secs, visible_secs, bg_work_secs, 0, battery_secs, 0, remote_secs, switches, active_secs
-                     FROM focus_hour WHERE ts = ?2
+                     SELECT ?1, COALESCE(SUM(active_secs),0), COALESCE(SUM(visible_secs),0), COALESCE(SUM(bg_work_secs),0), 0, COALESCE(SUM(battery_secs),0), 0, COALESCE(SUM(remote_secs),0), COALESCE(SUM(switches),0), COALESCE(MAX(active_secs),0)
+                     FROM focus_hour WHERE ts >= ?2 AND ts < ?3 HAVING COUNT(*) > 0
                      ON CONFLICT(day) DO UPDATE SET
                        active_secs = focus_day.active_secs + excluded.active_secs,
                        visible_secs = focus_day.visible_secs + excluded.visible_secs,
@@ -659,31 +675,33 @@ fn restore_archive(
                        battery_secs = focus_day.battery_secs + excluded.battery_secs,
                        remote_secs = focus_day.remote_secs + excluded.remote_secs,
                        switches = focus_day.switches + excluded.switches",
-                    params![day, h_ts],
+                    params![day, h_ts, h_end],
                 )?;
                 tx.execute(
                     "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
-                     SELECT ?1, app, active_secs, visible_secs, bg_work_secs, minimized_secs, 0, 0, remote_secs, 0, active_secs
-                     FROM app_focus_hour WHERE ts = ?2
+                     SELECT ?1, app, SUM(active_secs), SUM(visible_secs), SUM(bg_work_secs), SUM(minimized_secs), 0, 0, SUM(remote_secs), 0, MAX(active_secs)
+                     FROM app_focus_hour WHERE ts >= ?2 AND ts < ?3
+                     GROUP BY app
                      ON CONFLICT(day, app) DO UPDATE SET
                        active_secs = app_focus_day.active_secs + excluded.active_secs,
                        visible_secs = app_focus_day.visible_secs + excluded.visible_secs,
                        bg_work_secs = app_focus_day.bg_work_secs + excluded.bg_work_secs,
                        minimized_secs = app_focus_day.minimized_secs + excluded.minimized_secs,
                        remote_secs = app_focus_day.remote_secs + excluded.remote_secs",
-                    params![day, h_ts],
+                    params![day, h_ts, h_end],
                 )?;
                 tx.execute(
                     "INSERT INTO context_focus_day(day,app,context,active_secs,visible_secs,bg_audio_secs,foreground_secs,switches)
-                     SELECT ?1, app, context, active_secs, visible_secs, bg_audio_secs, foreground_secs, switches
-                     FROM context_focus_hour WHERE ts = ?2
+                     SELECT ?1, app, context, SUM(active_secs), SUM(visible_secs), SUM(bg_audio_secs), SUM(foreground_secs), SUM(switches)
+                     FROM context_focus_hour WHERE ts >= ?2 AND ts < ?3
+                     GROUP BY app, context
                      ON CONFLICT(day, app, context) DO UPDATE SET
                        active_secs = context_focus_day.active_secs + excluded.active_secs,
                        visible_secs = context_focus_day.visible_secs + excluded.visible_secs,
                        bg_audio_secs = context_focus_day.bg_audio_secs + excluded.bg_audio_secs,
                        foreground_secs = context_focus_day.foreground_secs + excluded.foreground_secs,
                        switches = context_focus_day.switches + excluded.switches",
-                    params![day, h_ts],
+                    params![day, h_ts, h_end],
                 )?;
             }
         }

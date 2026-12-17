@@ -286,11 +286,15 @@ impl Agent {
                 let mut cascade_y = origin.1;
                 let mut row_max_h = 0i32;
                 for (w, &chip) in self.widgets.iter_mut().zip(&chips_list) {
-                    let hint_pos = self
-                        .cfg
-                        .separate_positions
-                        .get(chip.key())
-                        .copied()
+                    let live_pos = w.is_dragging().then(|| {
+                        let r = w.screen_rect();
+                        (
+                            r.left + (r.right - r.left) / 2,
+                            r.top + (r.bottom - r.top) / 2,
+                        )
+                    });
+                    let hint_pos = live_pos
+                        .or_else(|| self.cfg.separate_positions.get(chip.key()).copied())
                         .unwrap_or((cascade_x, cascade_y));
                     let scale =
                         monitor_scale_for_point(hint_pos.0, hint_pos.1).unwrap_or_else(|| {
@@ -319,7 +323,11 @@ impl Agent {
                             cascade_x += pw + gap_px;
                             pos
                         };
-                        let scale = monitor_scale_for_point(target_x, target_y).unwrap_or(scale);
+                        let scale = if let Some(lp) = live_pos {
+                            monitor_scale_for_point(lp.0, lp.1).unwrap_or(scale)
+                        } else {
+                            monitor_scale_for_point(target_x, target_y).unwrap_or(scale)
+                        };
                         let (pw, ph) = renderer
                             .measure(cfg_eff, &slice, true, scale, None)
                             .unwrap_or((pw, ph));
@@ -389,10 +397,17 @@ impl Agent {
                     }
                 }
                 if let Some(w) = self.widgets.first_mut() {
-                    let hint_pos = self
-                        .cfg
-                        .floating_pos
-                        .unwrap_or_else(|| Widget::default_floating_origin(260, 40));
+                    let hint_pos = if w.is_dragging() {
+                        let r = w.screen_rect();
+                        (
+                            r.left + (r.right - r.left) / 2,
+                            r.top + (r.bottom - r.top) / 2,
+                        )
+                    } else {
+                        self.cfg
+                            .floating_pos
+                            .unwrap_or_else(|| Widget::default_floating_origin(260, 40))
+                    };
                     let scale =
                         monitor_scale_for_point(hint_pos.0, hint_pos.1).unwrap_or_else(|| {
                             unsafe { GetDpiForWindow(w.hwnd) }.max(96) as f32 / 96.0

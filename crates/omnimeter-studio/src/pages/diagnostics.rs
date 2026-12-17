@@ -1,6 +1,9 @@
 use crate::brand::{rssi_accent, tabular_nums};
 use crate::charts::{smooth_sparkline, ChartSeries, TelemetryAreaChart};
-use crate::pages::{eff_viewport_w, info_popover, section_heading, truncate_middle};
+use crate::pages::{
+    chart_readout_slot, eff_viewport_w, info_popover, section_heading, step_chart_focus,
+    truncate_middle,
+};
 use crate::{
     hairline_panel, inset_well, meta_chip, page_header_for, page_spacing, OmniStudio, SocketFilter,
     STUDIO_CONTENT_MAX,
@@ -8,6 +11,7 @@ use crate::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::*;
@@ -570,7 +574,17 @@ impl OmniStudio {
                 };
                 let red = cx.theme().red;
                 let blue = cx.theme().chart_2;
+                let focus_ring = cx.theme().ring;
                 let pt_count = pts.len();
+                let focus_ix = self.diag_focus_ix.filter(|&i| i < pt_count);
+                let readout = if let Some(pt) = focus_ix.and_then(|i| pts.get(i)) {
+                    format!(
+                        "Focused {} · Loss {:.1}% · DNS {:.1} ms",
+                        pt.label, pt.loss_pct, pt.dns_ms
+                    )
+                } else {
+                    "Tab to focus chart · ←/→ inspect minute · Esc clear".to_string()
+                };
                 page.child(
                     hairline_panel(cx)
                         .w_full()
@@ -624,31 +638,83 @@ impl OmniStudio {
                             )
                         })
                         .child(
-                            div().w_full().h(px(120.)).child(
-                                TelemetryAreaChart::new(
-                                    "diag-loss-dns-chart",
-                                    pts,
-                                    |p: &LossDnsPt| p.label.clone().into(),
-                                )
-                                .series(
-                                    ChartSeries::new("Loss %", red, 2.0, |p: &LossDnsPt| p.loss_pct)
+                            div()
+                                .id("diag-loss-dns-hit")
+                                .role(Role::Image)
+                                .aria_label("Packet loss and DNS latency history chart. Use Left and Right arrow keys to inspect minutes, Escape to clear.")
+                                .focusable()
+                                .tab_stop(true)
+                                .rounded_md()
+                                .border_1()
+                                .border_color(gpui_kit::transparent_black())
+                                .focus_visible(move |s| s.border_color(focus_ring))
+                                .w_full()
+                                .h(px(120.))
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    let cur = this.diag_focus_ix.filter(|&i| i < pt_count);
+                                    if let Some(next_ix) =
+                                        step_chart_focus(cur, ev.keystroke.key.as_str(), pt_count)
+                                    {
+                                        this.diag_focus_ix = next_ix;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    TelemetryAreaChart::new(
+                                        "diag-loss-dns-chart",
+                                        pts,
+                                        |p: &LossDnsPt| p.label.clone().into(),
+                                    )
+                                    .interactive(!self.palette_open && self.palette_t <= 0.01)
+                                    .focused_index(focus_ix)
+                                    .series(
+                                        ChartSeries::new("Loss %", red, 2.0, |p: &LossDnsPt| {
+                                            p.loss_pct
+                                        })
                                         .fill_alpha(0.24, 0.02),
-                                )
-                                .series(
-                                    ChartSeries::new("DNS ms", blue, 1.8, |p: &LossDnsPt| p.dns_ms)
+                                    )
+                                    .series(
+                                        ChartSeries::new("DNS ms", blue, 1.8, |p: &LossDnsPt| {
+                                            p.dns_ms
+                                        })
                                         .fill_alpha(0.14, 0.01),
-                                )
-                                .y_domain(0.0, y_hi)
-                                .y_tick_count(4)
-                                .x_tick_count(if pt_count >= 10 { 5 } else { pt_count })
-                                .y_tick_format(|v| format!("{v:.0}"))
-                                .tooltip_value(
-                                    |p: &LossDnsPt, _, _| -> gpui_kit::SharedString {
-                                        format!("Loss {:.1}% · DNS {:.1} ms", p.loss_pct, p.dns_ms)
+                                    )
+                                    .y_domain(0.0, y_hi)
+                                    .y_tick_count(4)
+                                    .x_tick_count(if pt_count >= 10 { 5 } else { pt_count })
+                                    .y_tick_format(|v| format!("{v:.0}"))
+                                    .tooltip_value(
+                                        |p: &LossDnsPt, _, _| -> gpui_kit::SharedString {
+                                            format!(
+                                                "Loss {:.1}% · DNS {:.1} ms",
+                                                p.loss_pct, p.dns_ms
+                                            )
                                             .into()
-                                    },
+                                        },
+                                    ),
                                 ),
-                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(chart_readout_slot(
+                                    readout.clone(),
+                                    focus_ix.is_some(),
+                                    cx,
+                                ))
+                                .when(focus_ix.is_some(), |r| {
+                                    r.child(
+                                        div()
+                                            .w(px(1.))
+                                            .h(px(1.))
+                                            .overflow_hidden()
+                                            .child(LiveRegion::new("diag-loss-dns-aria", readout)),
+                                    )
+                                }),
                         ),
                 )
             })
@@ -1371,12 +1437,13 @@ impl OmniStudio {
                                         .flex_wrap()
                                         .when(has_remote && !self.rdns_cache.contains_key(&remote_ip), |r| {
                                             let ip = remote_ip.clone();
+                                            let ip_pending = self.rdns_pending.contains(&remote_ip);
                                             r.child(
                                                 Button::new("sock-rdns")
                                                     .xsmall()
                                                     .outline()
-                                                    .disabled(self.rdns_busy)
-                                                    .label(if self.rdns_busy { "Resolving…" } else { "Resolve Host" })
+                                                    .disabled(ip_pending)
+                                                    .label(if ip_pending { "Resolving…" } else { "Resolve Host" })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.resolve_socket_host(ip.clone(), cx);
                                                     })),

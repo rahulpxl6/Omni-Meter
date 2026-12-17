@@ -19,9 +19,10 @@ use omnimeter_core::config::{OsdShortcut, PaletteShortcut, Placement};
 use omnimeter_ipc::shm::{
     StudioPage, HOTKEY_OSD_UNAVAILABLE, HOTKEY_PALETTE_UNAVAILABLE, VALID_THERMAL,
 };
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum AtlasImage {
     LiveMonitor,
     AppsProcesses,
@@ -59,53 +60,92 @@ fn decode_preview_png(bytes: &[u8], max_w: u32) -> Option<(Arc<RenderImage>, u32
     ))
 }
 
+enum AtlasSlot {
+    Loading,
+    Ready(Option<(Arc<RenderImage>, u32, u32)>),
+}
+
+static ATLAS_IMAGE_CACHE: OnceLock<Mutex<HashMap<AtlasImage, AtlasSlot>>> = OnceLock::new();
+
 impl AtlasImage {
-    fn preview(self) -> Option<(Arc<RenderImage>, u32, u32)> {
-        macro_rules! cached_png {
-            ($path:literal, $max_w:expr) => {{
-                static CELL: OnceLock<Option<(Arc<RenderImage>, u32, u32)>> = OnceLock::new();
-                CELL.get_or_init(|| decode_preview_png(include_bytes!($path), $max_w))
-                    .clone()
-            }};
-        }
+    fn source_spec(self) -> (&'static [u8], u32) {
         match self {
-            Self::LiveMonitor => {
-                cached_png!("../../../../assets/screenshots/live-monitor.png", 760)
-            }
-            Self::AppsProcesses => {
-                cached_png!("../../../../assets/screenshots/apps-processes.png", 760)
-            }
-            Self::SystemHealth => {
-                cached_png!("../../../../assets/screenshots/system-health.png", 760)
-            }
-            Self::UsageHistory => {
-                cached_png!("../../../../assets/screenshots/usage-history.png", 760)
-            }
-            Self::ScreenTime => {
-                cached_png!("../../../../assets/screenshots/screen-time.png", 760)
-            }
-            Self::NetworkPing => {
-                cached_png!("../../../../assets/screenshots/network-ping.png", 760)
-            }
-            Self::PillStudio => {
-                cached_png!("../../../../assets/screenshots/pill-studio.png", 760)
-            }
-            Self::CommandHud => {
-                cached_png!("../../../../assets/screenshots/command-hud.png", 760)
-            }
-            Self::GamingOsd => {
-                cached_png!("../../../../assets/screenshots/gaming-osd.png", 480)
-            }
-            Self::PillStacked => {
-                cached_png!("../../../../assets/screenshots/pill-stacked.png", 420)
-            }
-            Self::PillCapsuleInline => {
-                cached_png!(
-                    "../../../../assets/screenshots/pill-capsule-inline.png",
-                    420
-                )
+            Self::LiveMonitor => (
+                include_bytes!("../../../../assets/screenshots/live-monitor.png"),
+                760,
+            ),
+            Self::AppsProcesses => (
+                include_bytes!("../../../../assets/screenshots/apps-processes.png"),
+                760,
+            ),
+            Self::SystemHealth => (
+                include_bytes!("../../../../assets/screenshots/system-health.png"),
+                760,
+            ),
+            Self::UsageHistory => (
+                include_bytes!("../../../../assets/screenshots/usage-history.png"),
+                760,
+            ),
+            Self::ScreenTime => (
+                include_bytes!("../../../../assets/screenshots/screen-time.png"),
+                760,
+            ),
+            Self::NetworkPing => (
+                include_bytes!("../../../../assets/screenshots/network-ping.png"),
+                760,
+            ),
+            Self::PillStudio => (
+                include_bytes!("../../../../assets/screenshots/pill-studio.png"),
+                760,
+            ),
+            Self::CommandHud => (
+                include_bytes!("../../../../assets/screenshots/command-hud.png"),
+                760,
+            ),
+            Self::GamingOsd => (
+                include_bytes!("../../../../assets/screenshots/gaming-osd.png"),
+                480,
+            ),
+            Self::PillStacked => (
+                include_bytes!("../../../../assets/screenshots/pill-stacked.png"),
+                420,
+            ),
+            Self::PillCapsuleInline => (
+                include_bytes!("../../../../assets/screenshots/pill-capsule-inline.png"),
+                420,
+            ),
+        }
+    }
+
+    fn preview_async(self, cx: &Context<OmniStudio>) -> Option<(Arc<RenderImage>, u32, u32)> {
+        let cache = ATLAS_IMAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut should_spawn = false;
+        if let Ok(mut guard) = cache.lock() {
+            match guard.get(&self) {
+                Some(AtlasSlot::Ready(img)) => return img.clone(),
+                Some(AtlasSlot::Loading) => return None,
+                None => {
+                    guard.insert(self, AtlasSlot::Loading);
+                    should_spawn = true;
+                }
             }
         }
+        if should_spawn {
+            cx.spawn(async move |this, cx| {
+                let decoded = cx
+                    .background_spawn(async move {
+                        let (bytes, max_w) = self.source_spec();
+                        decode_preview_png(bytes, max_w)
+                    })
+                    .await;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(self, AtlasSlot::Ready(decoded));
+                }
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+        None
     }
 }
 
@@ -302,9 +342,36 @@ fn bullet_list(items: &[&str], dot_color: Hsla, cx: &App) -> Div {
     }))
 }
 
-fn preview_frame(image: AtlasImage, max_box_w: f32, max_box_h: f32, cx: &App) -> AnyElement {
-    let Some((ri, pw, ph)) = image.preview() else {
-        return div().into_any_element();
+fn preview_frame(
+    image: AtlasImage,
+    max_box_w: f32,
+    max_box_h: f32,
+    cx: &Context<OmniStudio>,
+) -> AnyElement {
+    let Some((ri, pw, ph)) = image.preview_async(cx) else {
+        let ph_w = (max_box_h * 1.6).min(max_box_w).round();
+        return div()
+            .w_full()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .bg(cx.theme().background.opacity(0.6))
+            .p_2()
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(
+                div()
+                    .w(px(ph_w))
+                    .h(px(max_box_h.round()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Rendering preview…"),
+            )
+            .into_any_element();
     };
     let ratio = (ph as f32 / (pw.max(1) as f32)).clamp(0.1, 2.0);
     let mut disp_w = max_box_w;
@@ -514,10 +581,14 @@ impl OmniStudio {
                                     .items_center()
                                     .children((0..total).map(|i| {
                                         let active = i == step_ix;
+                                        let ring = cx.theme().ring;
                                         div()
                                             .id(("tour-dot", i))
                                             .role(Role::Button)
                                             .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(move |s| s.border_1().border_color(ring))
+                                            .aria_label(format!("Tour step {} of {}", i + 1, total))
                                             .cursor_pointer()
                                             .h(px(7.))
                                             .w(px(if active { 18. } else { 7. }))
@@ -527,6 +598,17 @@ impl OmniStudio {
                                             } else {
                                                 cx.theme().border
                                             })
+                                            .on_key_down(cx.listener(
+                                                move |this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                                                    if matches!(
+                                                        ev.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    ) {
+                                                        this.go_tour_step(i, cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.go_tour_step(i, cx);
                                             }))

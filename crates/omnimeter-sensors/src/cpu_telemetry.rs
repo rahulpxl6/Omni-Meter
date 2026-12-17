@@ -22,7 +22,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 // Intel Thermal & RAPL MSR addresses (Intel 64 and IA-32 SDM Vol. 4)
 const MSR_IA32_THERM_STATUS: u64 = 0x0000_019C;
@@ -68,6 +70,7 @@ pub enum PawnIoDeviceState {
     NotInstalled,
     AccessDenied,
     Accessible,
+    ModulesLoadedNoReading,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -277,11 +280,6 @@ fn candidate_pawnio_dirs() -> Vec<PathBuf> {
             dirs.push(parent.join("modules"));
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join("OmniMeter");
-        dirs.push(base.join("pawnio"));
-        dirs.push(base.join("modules"));
-    }
     for env_key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(pf) = std::env::var_os(env_key) {
             let root = PathBuf::from(pf);
@@ -341,11 +339,14 @@ impl PawnIoHandle {
             return Err(dev);
         }
         let dirs = candidate_pawnio_dirs();
-        let dll_path = find_file_in_dirs(&dirs, "PawnIOLib.dll");
+        let dll_path = find_file_in_dirs(&dirs, "PawnIOLib.dll")
+            .filter(|p| omnimeter_ipc::trust::is_safe_local_executable(p).is_ok());
         let lib = unsafe {
             match dll_path {
-                Some(ref p) => LoadLibraryW(&HSTRING::from(p.as_os_str())),
-                None => LoadLibraryW(w!("PawnIOLib.dll")),
+                Some(ref p) => {
+                    LoadLibraryExW(&HSTRING::from(p.as_os_str()), None, Default::default())
+                }
+                None => LoadLibraryExW(w!("PawnIOLib.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32),
             }
         }
         .map_err(|_| PawnIoDeviceState::Accessible)?;
@@ -557,6 +558,7 @@ impl PawnIoHandle {
 }
 
 type IpgInitFn = unsafe extern "C" fn() -> bool;
+type IpgShutdownFn = unsafe extern "C" fn();
 type IpgReadSampleFn = unsafe extern "C" fn() -> bool;
 type IpgGetTempFn = unsafe extern "C" fn(i32, *mut i32) -> bool;
 type IpgGetNumMsrsFn = unsafe extern "C" fn(*mut i32) -> bool;
@@ -566,6 +568,7 @@ type IpgGetPowerDataFn = unsafe extern "C" fn(i32, i32, *mut f64, *mut i32) -> b
 
 struct IntelPowerGadgetHandle {
     lib: HMODULE,
+    shutdown: Option<IpgShutdownFn>,
     read_sample: IpgReadSampleFn,
     get_temp: IpgGetTempFn,
     get_power: Option<IpgGetPowerDataFn>,
@@ -577,6 +580,9 @@ unsafe impl Send for IntelPowerGadgetHandle {}
 impl Drop for IntelPowerGadgetHandle {
     fn drop(&mut self) {
         unsafe {
+            if let Some(shutdown_fn) = self.shutdown {
+                shutdown_fn();
+            }
             if !self.lib.is_invalid() {
                 let _ = FreeLibrary(self.lib);
             }
@@ -587,7 +593,7 @@ impl Drop for IntelPowerGadgetHandle {
 fn find_ipg_dll() -> Option<PathBuf> {
     if let Some(ipg) = std::env::var_os("IPG_Dir") {
         let p = Path::new(&ipg).join("EnergyLib64.dll");
-        if p.is_file() {
+        if omnimeter_ipc::trust::verify_executable_trust(&p, false).is_ok() {
             return Some(p);
         }
     }
@@ -601,7 +607,7 @@ fn find_ipg_dll() -> Option<PathBuf> {
                 "Power Gadget 3.0",
             ] {
                 let p = intel_dir.join(sub).join("EnergyLib64.dll");
-                if p.is_file() {
+                if omnimeter_ipc::trust::is_safe_local_executable(&p).is_ok() {
                     return Some(p);
                 }
             }
@@ -613,8 +619,19 @@ fn find_ipg_dll() -> Option<PathBuf> {
 impl IntelPowerGadgetHandle {
     fn try_open() -> Option<Self> {
         let path = find_ipg_dll()?;
-        let lib = unsafe { LoadLibraryW(&HSTRING::from(path.as_os_str())) }.ok()?;
-        let (init_fn, read_fn, temp_fn, num_msrs_fn, msr_name_fn, msr_func_fn, power_fn) = unsafe {
+        let lib =
+            unsafe { LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, Default::default()) }
+                .ok()?;
+        let (
+            init_fn,
+            shutdown_fn,
+            read_fn,
+            temp_fn,
+            num_msrs_fn,
+            msr_name_fn,
+            msr_func_fn,
+            power_fn,
+        ) = unsafe {
             let Some(p_init) = GetProcAddress(lib, s!("IntelEnergyLibInitialize")) else {
                 let _ = FreeLibrary(lib);
                 return None;
@@ -629,6 +646,9 @@ impl IntelPowerGadgetHandle {
             };
             (
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgInitFn>(p_init),
+                GetProcAddress(lib, s!("IntelEnergyLibShutdown")).map(|p| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgShutdownFn>(p)
+                }),
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, IpgReadSampleFn>(
                     p_read,
                 ),
@@ -651,6 +671,9 @@ impl IntelPowerGadgetHandle {
         };
         if !unsafe { init_fn() } || !unsafe { read_fn() } {
             unsafe {
+                if let Some(shutdown_fn) = shutdown_fn {
+                    shutdown_fn();
+                }
                 let _ = FreeLibrary(lib);
             }
             return None;
@@ -680,6 +703,7 @@ impl IntelPowerGadgetHandle {
         }
         Some(Self {
             lib,
+            shutdown: shutdown_fn,
             read_sample: read_fn,
             get_temp: temp_fn,
             get_power: power_fn,
@@ -750,7 +774,7 @@ impl CpuTelemetryReader {
         if self.pawnio.is_none() {
             match PawnIoHandle::try_open(&self.cpu) {
                 Ok(h) => {
-                    self.pawnio_state = PawnIoDeviceState::Accessible;
+                    self.pawnio_state = PawnIoDeviceState::ModulesLoadedNoReading;
                     self.pawnio = Some(h);
                 }
                 Err(st) => {
@@ -782,11 +806,7 @@ impl CpuTelemetryReader {
                     temp_source,
                     power_w,
                     power_source,
-                    diag_code: if temp_c.is_some() {
-                        DIAG_NONE
-                    } else {
-                        DIAG_PAWNIO_MODULES_MISSING
-                    },
+                    diag_code: DIAG_NONE,
                     thermal_throttle,
                     prochot_active,
                 };
@@ -821,6 +841,7 @@ impl CpuTelemetryReader {
         let diag_code = match self.pawnio_state {
             PawnIoDeviceState::AccessDenied => DIAG_PAWNIO_ACCESS_DENIED,
             PawnIoDeviceState::Accessible => DIAG_PAWNIO_MODULES_MISSING,
+            PawnIoDeviceState::ModulesLoadedNoReading => DIAG_NONE,
             PawnIoDeviceState::NotInstalled => DIAG_DRIVER_MISSING,
         };
         CpuTelemetrySample {

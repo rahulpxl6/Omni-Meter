@@ -426,6 +426,33 @@ type WinHttpQueryDataAvailableFn = unsafe extern "system" fn(HInternet, *mut u32
 type WinHttpReadDataFn = unsafe extern "system" fn(HInternet, *mut c_void, u32, *mut u32) -> BOOL;
 type WinHttpCloseHandleFn = unsafe extern "system" fn(HInternet) -> BOOL;
 
+fn attach_sha256_sidecar(outcome: &mut UpdateCheckOutcome, body: &str, current_version: &str) {
+    let missing_sha = match outcome {
+        UpdateCheckOutcome::UpdateAvailable(info) | UpdateCheckOutcome::UpToDate(info) => {
+            info.sha256.is_none()
+        }
+        _ => false,
+    };
+    if !missing_sha {
+        return;
+    }
+    if let Some(sidecar_url) = find_sha256_sidecar_url(body) {
+        if let Ok((host, side_path)) = parse_https_url(&sidecar_url) {
+            if let Ok((200, sum_text)) = winhttp_https_get(&host, &side_path, current_version) {
+                if let Some(hex) = parse_sha256_sum_file(&sum_text) {
+                    match outcome {
+                        UpdateCheckOutcome::UpdateAvailable(info)
+                        | UpdateCheckOutcome::UpToDate(info) => {
+                            info.sha256 = Some(hex);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn check_for_updates(repo_input: &str, current_version: &str) -> UpdateCheckOutcome {
     let repo = match normalize_github_repo(if repo_input.trim().is_empty() {
         DEFAULT_GITHUB_REPO
@@ -442,9 +469,10 @@ pub fn check_for_updates(repo_input: &str, current_version: &str) -> UpdateCheck
             OFFICIAL_RELEASE_PATH,
             current_version,
         ) {
-            let outcome = parse_github_release_json(&repo, current_version, &body);
+            let mut outcome = parse_github_release_json(&repo, current_version, &body);
             match outcome {
                 UpdateCheckOutcome::UpdateAvailable(_) | UpdateCheckOutcome::UpToDate(_) => {
+                    attach_sha256_sidecar(&mut outcome, &body, current_version);
                     // Official manifest succeeded cleanly; avoid redundant unauthenticated GitHub calls.
                     return outcome;
                 }
@@ -469,31 +497,7 @@ pub fn check_github_release(repo_input: &str, current_version: &str) -> UpdateCh
     match winhttp_https_get("api.github.com", &path, current_version) {
         Ok((200, body)) => {
             let mut outcome = parse_github_release_json(&repo, current_version, &body);
-            let missing_sha = match &outcome {
-                UpdateCheckOutcome::UpdateAvailable(info) | UpdateCheckOutcome::UpToDate(info) => {
-                    info.sha256.is_none()
-                }
-                _ => false,
-            };
-            if missing_sha {
-                if let Some(sidecar_url) = find_sha256_sidecar_url(&body) {
-                    if let Ok((host, side_path)) = parse_https_url(&sidecar_url) {
-                        if let Ok((200, sum_text)) =
-                            winhttp_https_get(&host, &side_path, current_version)
-                        {
-                            if let Some(hex) = parse_sha256_sum_file(&sum_text) {
-                                match &mut outcome {
-                                    UpdateCheckOutcome::UpdateAvailable(info)
-                                    | UpdateCheckOutcome::UpToDate(info) => {
-                                        info.sha256 = Some(hex);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            attach_sha256_sidecar(&mut outcome, &body, current_version);
             outcome
         }
         Ok((404, _)) => UpdateCheckOutcome::NoReleasePublished {
@@ -908,13 +912,18 @@ fn winhttp_https_request(
     .as_bool();
     let expected_total = if ok_cl { u64::from(content_len) } else { 0 };
 
+    let mut total_read: u64 = 0;
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             return Err("Cancelled by user".into());
         }
         let mut avail: u32 = 0;
-        if !unsafe { fn_query_avail(req_guard.0, &mut avail) }.as_bool() || avail == 0 {
+        if !unsafe { fn_query_avail(req_guard.0, &mut avail) }.as_bool() {
+            let err = unsafe { windows::Win32::Foundation::GetLastError().0 };
+            return Err(format!("WinHTTP query failed from {host} (error {err})"));
+        }
+        if avail == 0 {
             break;
         }
         let to_read = (avail as usize).min(chunk.len());
@@ -928,11 +937,20 @@ fn winhttp_https_request(
             )
         }
         .as_bool()
-            || read == 0
         {
+            let err = unsafe { windows::Win32::Foundation::GetLastError().0 };
+            return Err(format!("WinHTTP read failed from {host} (error {err})"));
+        }
+        if read == 0 {
             break;
         }
+        total_read = total_read.saturating_add(u64::from(read));
         on_chunk(&chunk[..read as usize], expected_total)?;
+    }
+    if expected_total > 0 && total_read < expected_total {
+        return Err(format!(
+            "Truncated HTTPS response from {host}: received {total_read} of {expected_total} bytes"
+        ));
     }
     Ok(status_code)
 }

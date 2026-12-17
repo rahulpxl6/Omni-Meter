@@ -17,15 +17,15 @@ OmniMeter is engineered to run **100% locally** on Windows 11 / Windows 10 (1809
 Every release artifact published on [GitHub Releases](https://github.com/rahulpxl6/Omni-Meter/releases) and [`omni-meter.vercel.app/changelog`](https://omni-meter.vercel.app/changelog) includes **SHA-256 checksums** and `.sha256` sidecars. Verify before running:
 
 ```powershell
-Get-FileHash .\OmniMeter-Setup-2.5.0.exe -Algorithm SHA256
-Get-FileHash .\OmniMeter-2.5.0-portable-x64.zip -Algorithm SHA256
+Get-FileHash .\OmniMeter-Setup-2.6.0.exe -Algorithm SHA256
+Get-FileHash .\OmniMeter-2.6.0-portable-x64.zip -Algorithm SHA256
 ```
 
-Compare the output hash against the exact checksum published on the release page (`85428D716C68A01BAF092862B55C66078F1D9ACF47C12B776E8A4D56A104A9AA` for the `v2.5.0` installer, `BE5061FC54311B0ACC2EEDFD4EB9EEAABF3F63D606DE3B27ADB72D1C82EDB721` for `v2.5.0` portable x64).
+Compare the output hash against the exact checksum published on the release page (`F49BFF3F4A2FE7B889BB5DF7F98E983D3A0AB208E9C6F3D16BE2C0DC4818DE33` for the `v2.6.0` installer, `F0C950EDFC8109BC65109C9F7EBD68F9788EB4CCE934DF1F510F179461973779` for `v2.6.0` portable x64).
 
 ## Supported Versions
 
-Security and stability fixes are shipped for the latest minor release line (`2.5.x`).
+Security and stability fixes are shipped for the latest minor release line (`2.6.x`).
 
 ## Reporting a Vulnerability
 

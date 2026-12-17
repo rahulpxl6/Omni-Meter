@@ -9,7 +9,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use windows::core::{s, w, GUID, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 /// `WinVerifyTrust` return status indicating no signature was present on the binary.
 pub const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
@@ -77,7 +79,11 @@ unsafe fn load_sym<T>(lib: HMODULE, name: PCSTR, label: &str) -> Result<T, Strin
 /// Ensures `path` points to a local non-reparse regular file (never a UNC share, symlink, or junction).
 pub fn is_safe_local_executable(path: &Path) -> Result<(), String> {
     let raw = path.to_string_lossy();
-    if raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\") {
+    let raw_lower = raw.to_ascii_lowercase();
+    if raw.starts_with("//")
+        || raw_lower.starts_with(r"\\?\unc\")
+        || (raw.starts_with(r"\\") && !raw_lower.starts_with(r"\\?\"))
+    {
         return Err(format!(
             "Refusing remote/UNC executable path: {}",
             path.display()
@@ -98,14 +104,17 @@ pub fn is_safe_local_executable(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    if let Some(parent) = path.parent() {
-        if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+    for anc in path.ancestors().skip(1) {
+        if anc.parent().is_none() || anc.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(pmeta) = std::fs::symlink_metadata(anc) {
             if pmeta.file_type().is_symlink()
                 || (pmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             {
                 return Err(format!(
                     "Refusing executable inside symlink/reparse directory: {}",
-                    parent.display()
+                    anc.display()
                 ));
             }
         }
@@ -151,8 +160,8 @@ pub fn verify_authenticode_signature(path: &Path) -> AuthenticodeStatus {
         GUID::from_u128(0x00AA_C56B_CD44_11D0_8CC2_00C0_4FC2_95EE);
 
     let Ok(lib) = (unsafe {
-        // SAFETY: Loading standard Windows system library `wintrust.dll`.
-        LoadLibraryW(w!("wintrust.dll"))
+        // SAFETY: Loading standard Windows system library `wintrust.dll` explicitly from System32.
+        LoadLibraryExW(w!("wintrust.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
     }) else {
         return AuthenticodeStatus::Unavailable("wintrust.dll unavailable".into());
     };
@@ -261,6 +270,14 @@ mod tests {
     fn rejects_unc_paths_and_non_pe_files() {
         assert!(is_safe_local_executable(Path::new(
             r"\\attacker-share\drop\omnimeter-service.exe"
+        ))
+        .is_err());
+        assert!(is_safe_local_executable(Path::new(
+            r"\\?\UNC\attacker-share\drop\omnimeter-service.exe"
+        ))
+        .is_err());
+        assert!(is_safe_local_executable(Path::new(
+            r"//attacker-share/drop/omnimeter-service.exe"
         ))
         .is_err());
 

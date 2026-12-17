@@ -132,11 +132,17 @@ impl OmniStudio {
             None
         };
 
-        use omnimeter_ipc::shm::AppsServiceState;
+        use omnimeter_ipc::shm::{AppsServiceState, FLAG_ETW_INCOMPLETE};
         let capture_live = self.snap.is_fresh()
             && self.snap.apps_state == AppsServiceState::Counting
             && self.snap.apps_exclude_lan == self.cfg.exclude_lan_from_live_speeds;
-        let capture_status = if capture_live && self.snap.etw_events_lost > 0 {
+        let interval_incomplete = self
+            .snap
+            .latest()
+            .is_some_and(|s| (s.valid_mask & FLAG_ETW_INCOMPLETE) != 0);
+        let capture_status = if capture_live && interval_incomplete {
+            "Capture active · interval incomplete"
+        } else if capture_live && self.snap.etw_events_lost > 0 {
             "Capture active · events dropped"
         } else if capture_live {
             "Capture active"
@@ -494,6 +500,8 @@ impl OmniStudio {
                                                                     next
                                                                 };
                                                                 let m = this.activity_col_mask;
+                                                                this.cfg.studio_activity_col_mask = m;
+                                                                this.persist_studio_ui_prefs();
                                                                 this.activity_table.update(cx, |t, cx| {
                                                                     t.delegate_mut().set_col_mask(m);
                                                                     t.refresh(cx);
@@ -705,6 +713,7 @@ impl OmniStudio {
                                             this.selected_proc_snapshot = None;
                                             this.selected_proc_exited = false;
                                             this.pending_kill = None;
+                                            this.activity_table.update(cx, |t, cx| t.clear_selection(cx));
                                             cx.notify();
                                         })),
                                 ),
@@ -958,6 +967,7 @@ impl OmniStudio {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.selected_service = None;
                                             this.pending_service_action = None;
+                                            this.activity_table.update(cx, |t, cx| t.clear_selection(cx));
                                             cx.notify();
                                         })),
                                 ),
@@ -1337,10 +1347,27 @@ impl OmniStudio {
                                                         .label("Clear Filter")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.activity_search.update(cx, |inp, cx| inp.set_value("", window, cx));
-                                                            this.activity_table.update(cx, |t, cx| {
+                                                            let still_visible = this.activity_table.update(cx, |t, cx| {
                                                                 t.delegate_mut().set_filter(String::new());
                                                                 t.refresh(cx);
+                                                                t.delegate()
+                                                                    .selection_row(
+                                                                        this.selected_pid,
+                                                                        this.selected_app_group.as_deref(),
+                                                                        this.selected_service.as_deref(),
+                                                                    )
+                                                                    .is_some()
                                                             });
+                                                            if !still_visible {
+                                                                this.selected_pid = None;
+                                                                this.selected_proc_snapshot = None;
+                                                                this.selected_proc_exited = false;
+                                                                this.selected_app_group = None;
+                                                                this.selected_service = None;
+                                                                this.pending_kill = None;
+                                                                this.pending_service_action = None;
+                                                                this.activity_table.update(cx, |t, cx| t.clear_selection(cx));
+                                                            }
                                                             cx.notify();
                                                         })),
                                                 )

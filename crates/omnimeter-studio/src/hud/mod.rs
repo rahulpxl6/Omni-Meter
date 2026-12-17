@@ -56,9 +56,12 @@ pub struct RaycastHud {
     svcs: Vec<ServiceEntry>,
     inspect: Option<PaletteInspect>,
     pending_kill: Option<PendingKill>,
+    pending_service_action: Option<(String, ServiceAction)>,
     pending_focus: bool,
     kill_busy: bool,
+    svc_ctrl_busy: bool,
     elevated_action_active: bool,
+    quitting: bool,
     icon_cache: Rc<RefCell<AppIconCache>>,
     status_msg: Option<String>,
     status_is_err: bool,
@@ -99,9 +102,12 @@ impl RaycastHud {
             svcs: Vec::new(),
             inspect: None,
             pending_kill: None,
+            pending_service_action: None,
             pending_focus: false,
             kill_busy: false,
+            svc_ctrl_busy: false,
             elevated_action_active: false,
+            quitting: false,
             icon_cache: Rc::new(RefCell::new(AppIconCache::default())),
             status_msg: None,
             status_is_err: false,
@@ -178,29 +184,45 @@ impl RaycastHud {
     }
 
     pub fn update_snapshot(&mut self, snap: BusSnapshot, cx: &mut Context<Self>) {
-        let modified = std::fs::metadata(config::config_path())
-            .and_then(|m| m.modified())
-            .ok();
-        let sys_dark = omnimeter_core::sys::apps_are_dark();
-        let sys_changed = sys_dark != self.last_system_dark;
-        self.last_system_dark = sys_dark;
-        if modified != self.cfg_mtime {
-            let next = config::load();
-            if self.cfg.theme != next.theme
-                || self.cfg.custom_theme != next.custom_theme
-                || (next.theme == ThemePreset::System && sys_changed)
-            {
-                theme_engine::apply_theme(next.theme, next.custom_theme, None, cx);
-                self.pending_theme_window_sync = true;
-            }
-            self.cfg = next;
-            self.cfg_mtime = modified;
-        } else if self.cfg.theme == ThemePreset::System && sys_changed {
-            theme_engine::apply_theme(self.cfg.theme, self.cfg.custom_theme, None, cx);
-            self.pending_theme_window_sync = true;
-        }
         self.snap = snap;
         let _ = self.icon_cache.borrow_mut().drain_loaded();
+        let prev_mtime = self.cfg_mtime;
+        let prev_dark = self.last_system_dark;
+        let cur_theme = self.cfg.theme;
+        let cur_custom = self.cfg.custom_theme;
+        cx.spawn(async move |this, cx| {
+            let (modified, sys_dark, loaded_cfg) = cx
+                .background_spawn(async move {
+                    let modified = std::fs::metadata(config::config_path())
+                        .and_then(|m| m.modified())
+                        .ok();
+                    let sys_dark = omnimeter_core::sys::apps_are_dark();
+                    let loaded_cfg = (modified != prev_mtime).then(config::load);
+                    (modified, sys_dark, loaded_cfg)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let sys_changed = sys_dark != prev_dark;
+                this.last_system_dark = sys_dark;
+                if let Some(next) = loaded_cfg {
+                    if cur_theme != next.theme
+                        || cur_custom != next.custom_theme
+                        || (next.theme == ThemePreset::System && sys_changed)
+                    {
+                        theme_engine::apply_theme(next.theme, next.custom_theme, None, cx);
+                        this.pending_theme_window_sync = true;
+                    }
+                    this.cfg = next;
+                    this.cfg_mtime = modified;
+                    cx.notify();
+                } else if this.cfg.theme == ThemePreset::System && sys_changed {
+                    theme_engine::apply_theme(this.cfg.theme, this.cfg.custom_theme, None, cx);
+                    this.pending_theme_window_sync = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         self.refresh_lists_async(false, cx);
         cx.notify();
     }
@@ -210,8 +232,9 @@ impl RaycastHud {
             return;
         }
         self.pending_kill = None;
+        self.pending_service_action = None;
         self.closing = true;
-        if !self.cfg.animations {
+        if !self.cfg.effective_animations() {
             window.remove_window();
             return;
         }
@@ -221,7 +244,7 @@ impl RaycastHud {
 
     fn kick_anim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = if self.closing { 0.0 } else { 1.0 };
-        if !self.cfg.animations {
+        if !self.cfg.effective_animations() {
             self.anim_t = target;
             return;
         }
@@ -292,10 +315,54 @@ impl RaycastHud {
         .detach();
     }
 
+    fn open_studio_async(
+        &mut self,
+        cmd: ControlCommand,
+        fallback_args: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        cx.spawn(async move |view, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    if control::send_command(&cmd).is_ok_and(|r| r.ok) {
+                        Ok(())
+                    } else {
+                        let exe = std::env::current_exe()
+                            .map_err(|e| format!("Could not open Studio: {e}"))?;
+                        std::process::Command::new(exe)
+                            .args(&fallback_args)
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|e| format!("Could not open Studio: {e}"))
+                    }
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    cx.update(|cx| cx.quit());
+                }
+                Err(msg) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.quitting = false;
+                        this.status_msg = Some(msg);
+                        this.status_is_err = true;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     fn execute(&mut self, act: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(&act, PaletteAction::KillAllByName(_)) {
             self.pending_kill = None;
         }
+        self.pending_service_action = None;
         match act {
             PaletteAction::Error(m) => {
                 self.status_msg = Some(m);
@@ -351,70 +418,55 @@ impl RaycastHud {
                 self.status_is_err = false;
             }
             PaletteAction::Navigate(page) => {
-                if !control::send_command(&control::open_studio_cmd(page, false))
-                    .is_ok_and(|r| r.ok)
-                {
-                    let launch = std::env::current_exe().and_then(|exe| {
-                        std::process::Command::new(exe)
-                            .args(["--page", page.as_str()])
-                            .spawn()
-                    });
-                    if let Err(e) = launch {
-                        self.status_msg = Some(format!("Could not open Studio: {e}"));
-                        self.status_is_err = true;
-                        cx.notify();
-                        return;
-                    }
-                }
-                self.start_close(window, cx);
+                self.open_studio_async(
+                    control::open_studio_cmd(page, false),
+                    vec!["--page".into(), page.as_str().into()],
+                    cx,
+                );
                 return;
             }
             PaletteAction::NavigateSection(page, section) => {
-                let cmd = control::open_studio_target_cmd(page, false, None, Some(section));
-                if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
-                    let launch = std::env::current_exe().and_then(|exe| {
-                        std::process::Command::new(exe)
-                            .args(["--page", page.as_str(), "--section", section])
-                            .spawn()
-                    });
-                    if let Err(e) = launch {
-                        self.status_msg = Some(format!("Could not open Studio: {e}"));
-                        self.status_is_err = true;
-                        cx.notify();
-                        return;
-                    }
-                }
-                self.start_close(window, cx);
+                self.open_studio_async(
+                    control::open_studio_target_cmd(page, false, None, Some(section)),
+                    vec![
+                        "--page".into(),
+                        page.as_str().into(),
+                        "--section".into(),
+                        section.into(),
+                    ],
+                    cx,
+                );
                 return;
             }
             PaletteAction::PinPeak => {
-                let cmd = control::open_studio_target_cmd(
-                    StudioPage::Overview,
-                    false,
-                    None,
-                    Some("pin_peak"),
+                self.open_studio_async(
+                    control::open_studio_target_cmd(
+                        StudioPage::Overview,
+                        false,
+                        None,
+                        Some("pin_peak"),
+                    ),
+                    vec![
+                        "--page".into(),
+                        "overview".into(),
+                        "--section".into(),
+                        "pin_peak".into(),
+                    ],
+                    cx,
                 );
-                if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe)
-                            .args(["--page", "overview", "--section", "pin_peak"])
-                            .spawn();
-                    }
-                }
-                self.start_close(window, cx);
                 return;
             }
             PaletteAction::StartTour => {
-                let cmd =
-                    control::open_studio_target_cmd(StudioPage::Guide, false, None, Some("tour"));
-                if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe)
-                            .args(["--page", "guide", "--section", "tour"])
-                            .spawn();
-                    }
-                }
-                self.start_close(window, cx);
+                self.open_studio_async(
+                    control::open_studio_target_cmd(StudioPage::Guide, false, None, Some("tour")),
+                    vec![
+                        "--page".into(),
+                        "guide".into(),
+                        "--section".into(),
+                        "tour".into(),
+                    ],
+                    cx,
+                );
                 return;
             }
             PaletteAction::ExportHistoryCsv => {
@@ -637,9 +689,6 @@ impl RaycastHud {
                 let (w, h) = cfg.palette_dimensions(false);
                 self.last_palette_dims = (w.round() as u32, h.round() as u32);
                 window.resize(gpui_kit::size(px(w), px(h)));
-                let _ = control::send_command(&ControlCommand::ReloadConfig {
-                    history_changed: false,
-                });
                 self.status_msg = Some(format!(
                     "Command Palette size: {} ({:.0}×{:.0})",
                     cfg.palette_size.label(),
@@ -647,6 +696,10 @@ impl RaycastHud {
                     h
                 ));
                 self.status_is_err = false;
+                self.reload_agent_async(
+                    "Palette size saved. The agent will sync when available.",
+                    cx,
+                );
             }
             PaletteAction::ToggleStacked => {
                 let mut cfg = omnimeter_core::config::load();
@@ -717,16 +770,31 @@ impl RaycastHud {
                 );
             }
             PaletteAction::QuitAll => {
-                if let PaletteAction::Error(error) =
-                    command_feedback(control::send_command(&ControlCommand::QuitAll))
-                {
-                    self.status_msg = Some(error);
-                    self.status_is_err = true;
-                    cx.notify();
+                if self.quitting {
                     return;
                 }
-                window.remove_window();
-                cx.quit();
+                self.quitting = true;
+                self.status_msg = Some("Stopping OmniMeter...".into());
+                self.status_is_err = false;
+                cx.notify();
+                cx.spawn(async move |view, cx| {
+                    let fb = cx
+                        .background_spawn(async {
+                            command_feedback(control::send_command(&ControlCommand::QuitAll))
+                        })
+                        .await;
+                    let _ = view.update(cx, |this, cx| {
+                        if let PaletteAction::Error(error) = fb {
+                            this.quitting = false;
+                            this.status_msg = Some(error);
+                            this.status_is_err = true;
+                            cx.notify();
+                        } else {
+                            cx.quit();
+                        }
+                    });
+                })
+                .detach();
                 return;
             }
             PaletteAction::FindTaskToEnd => {
@@ -751,6 +819,7 @@ impl RaycastHud {
             PaletteAction::InspectProcess(p) => {
                 self.inspect = Some(PaletteInspect::Process(p));
                 self.pending_kill = None;
+                self.pending_service_action = None;
                 self.status_is_err = false;
                 window.focus(&self.focus_handle, cx);
             }
@@ -760,6 +829,7 @@ impl RaycastHud {
                     binary_path: None,
                 });
                 self.pending_kill = None;
+                self.pending_service_action = None;
                 self.status_is_err = false;
                 window.focus(&self.focus_handle, cx);
                 let svc_name = s.name.clone();
@@ -834,14 +904,17 @@ impl RaycastHud {
             PaletteInspectCmd::Back => {
                 self.inspect = None;
                 self.pending_kill = None;
+                self.pending_service_action = None;
                 self.cmd_state.update(cx, |s, cx| s.focus(window, cx));
             }
             PaletteInspectCmd::KillProcess { pid, tree } => {
                 self.pending_kill = Some(PendingKill::Process { pid, tree });
+                self.pending_service_action = None;
                 self.status_is_err = false;
             }
             PaletteInspectCmd::KillAllByName(name) => {
                 self.pending_kill = Some(PendingKill::AllByName(name));
+                self.pending_service_action = None;
                 self.status_is_err = false;
             }
             PaletteInspectCmd::CancelKill => {
@@ -859,19 +932,33 @@ impl RaycastHud {
                 self.status_is_err = false;
             }
             PaletteInspectCmd::FilterInActivity(pid) => {
-                let cmd =
-                    control::open_studio_target_cmd(StudioPage::Activity, false, Some(pid), None);
-                if !control::send_command(&cmd).is_ok_and(|r| r.ok) {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe)
-                            .args(["--page", "activity", "--pid", &pid.to_string()])
-                            .spawn();
-                    }
-                }
-                self.start_close(window, cx);
+                self.open_studio_async(
+                    control::open_studio_target_cmd(StudioPage::Activity, false, Some(pid), None),
+                    vec![
+                        "--page".into(),
+                        "activity".into(),
+                        "--pid".into(),
+                        pid.to_string(),
+                    ],
+                    cx,
+                );
                 return;
             }
+            PaletteInspectCmd::RequestServiceAction { name, action } => {
+                self.pending_service_action = Some((name, action));
+                self.status_is_err = false;
+            }
+            PaletteInspectCmd::CancelServiceAction => {
+                self.pending_service_action = None;
+            }
             PaletteInspectCmd::ControlService { name, action } => {
+                if self.svc_ctrl_busy {
+                    return;
+                }
+                self.svc_ctrl_busy = true;
+                self.pending_service_action = None;
+                self.status_is_err = false;
+                self.status_msg = Some(format!("Updating service {name}..."));
                 let expect = name.clone();
                 cx.spawn(async move |view, cx| {
                     let (res, svcs, bin) = cx
@@ -883,6 +970,7 @@ impl RaycastHud {
                         })
                         .await;
                     let _ = view.update(cx, |this, cx| {
+                        this.svc_ctrl_busy = false;
                         this.svcs = svcs;
                         match res {
                             Ok(msg) => {
@@ -976,8 +1064,11 @@ impl Render for RaycastHud {
                     }
                     return;
                 }
-                if this.pending_kill.is_some() && ev.keystroke.key == "escape" {
+                if (this.pending_kill.is_some() || this.pending_service_action.is_some())
+                    && ev.keystroke.key == "escape"
+                {
                     this.pending_kill = None;
+                    this.pending_service_action = None;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -985,6 +1076,8 @@ impl Render for RaycastHud {
                 if this.inspect.is_some() && ev.keystroke.key == "backspace" {
                     if this.pending_kill.is_some() {
                         this.pending_kill = None;
+                    } else if this.pending_service_action.is_some() {
+                        this.pending_service_action = None;
                     } else {
                         this.inspect = None;
                         this.cmd_state.update(cx, |s, cx| s.focus(window, cx));
@@ -1032,8 +1125,9 @@ impl Render for RaycastHud {
                 this.start_close(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseHud, window, cx| {
-                if this.pending_kill.is_some() {
+                if this.pending_kill.is_some() || this.pending_service_action.is_some() {
                     this.pending_kill = None;
+                    this.pending_service_action = None;
                     cx.notify();
                 } else if this.inspect.is_some() {
                     this.inspect = None;
@@ -1053,6 +1147,8 @@ impl Render for RaycastHud {
                     svcs: &self.svcs,
                     inspect: self.inspect.as_ref(),
                     pending_kill: self.pending_kill.as_ref(),
+                    pending_service_action: self.pending_service_action.as_ref(),
+                    svc_ctrl_busy: self.svc_ctrl_busy,
                     icon_cache: &self.icon_cache,
                     status_msg: self.status_msg.as_deref(),
                     status_is_err: self.status_is_err,
@@ -1067,6 +1163,7 @@ impl Render for RaycastHud {
                 move |cx| {
                     view_query.update(cx, |this, cx| {
                         this.pending_kill = None;
+                        this.pending_service_action = None;
                         cx.notify();
                     });
                 },

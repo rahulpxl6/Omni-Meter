@@ -23,7 +23,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 
 const GUID_DEVINTERFACE_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PowerReading {
     pub has_battery: bool,
     pub ac_online: bool,
@@ -44,6 +44,32 @@ pub struct PowerReading {
     pub temp_c: f32,
     pub device_name: String,
     pub chemistry: String,
+}
+
+impl Default for PowerReading {
+    fn default() -> Self {
+        Self {
+            has_battery: false,
+            ac_online: false,
+            charging: false,
+            discharging: false,
+            percent: 0.0,
+            life_secs: None,
+            design_mwh: 0,
+            full_mwh: 0,
+            remaining_mwh: 0,
+            remaining_valid: false,
+            health_pct: 0.0,
+            wear_pct: 0.0,
+            cycle_count: 0,
+            voltage_v: f32::NAN,
+            watts: f32::NAN,
+            watts_valid: false,
+            temp_c: f32::NAN,
+            device_name: String::new(),
+            chemistry: String::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -185,7 +211,7 @@ impl PowerSampler {
 
         if tag_ok && tag != 0 {
             self.cache.accept_tag(tag);
-            if need_static || self.cache.design_mwh == 0 {
+            if need_static {
                 let bqi = BATTERY_QUERY_INFORMATION {
                     BatteryTag: tag,
                     InformationLevel: BatteryInformation,

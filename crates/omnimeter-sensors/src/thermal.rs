@@ -12,7 +12,7 @@ use windows::Win32::System::Performance::{
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
 };
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ThermalReading {
     pub cpu_temp_c: f32,
     pub cpu_power_w: f32,
@@ -24,6 +24,23 @@ pub struct ThermalReading {
     pub cpu_power_source: u32,
     pub cpu_temp_diag: u32,
     pub cpu_throttle_flags: u32,
+}
+
+impl Default for ThermalReading {
+    fn default() -> Self {
+        Self {
+            cpu_temp_c: f32::NAN,
+            cpu_power_w: f32::NAN,
+            cpu_core_power_w: f32::NAN,
+            soc_temp_c: f32::NAN,
+            board_temp_c: f32::NAN,
+            nvme_max_temp_c: f32::NAN,
+            cpu_temp_source: 0,
+            cpu_power_source: 0,
+            cpu_temp_diag: 0,
+            cpu_throttle_flags: 0,
+        }
+    }
 }
 
 pub struct ThermalSampler {
@@ -197,7 +214,7 @@ pub(crate) fn combine_reading(
     } else if let Some(t) = direct.temp_c {
         (t, direct.temp_source, 0)
     } else {
-        (0.0, 0, direct.diag_code)
+        (f32::NAN, 0, direct.diag_code)
     };
 
     let (cpu_power_w, cpu_power_source) = if let Some(w) = rapl.package_watts {
@@ -207,17 +224,18 @@ pub(crate) fn combine_reading(
     } else if let Some(w) = direct.power_w {
         (w, direct.power_source)
     } else {
-        (0.0, 0)
+        (f32::NAN, 0)
     };
 
-    let cpu_core_power_w = rapl.cores_watts.unwrap_or(0.0);
-    let soc_temp_c = adl.soc_temp_c.unwrap_or(0.0);
-    let board_temp_c = acpi_tz.unwrap_or(0.0);
+    let cpu_core_power_w = rapl.cores_watts.unwrap_or(f32::NAN);
+    let soc_temp_c = adl.soc_temp_c.unwrap_or(f32::NAN);
+    let board_temp_c = acpi_tz.unwrap_or(f32::NAN);
     let nvme_max_temp_c = disks
         .iter()
         .map(|d| d.temp_c)
-        .filter(|&t| (1.0..=130.0).contains(&t))
-        .fold(0.0_f32, f32::max);
+        .filter(|t| t.is_finite() && (1.0..=130.0).contains(t))
+        .fold(None::<f32>, |acc, t| Some(acc.map_or(t, |m| m.max(t))))
+        .unwrap_or(f32::NAN);
 
     let mut cpu_throttle_flags = 0u32;
     if direct.thermal_throttle || cpu_temp_c >= 95.0 {
@@ -262,16 +280,18 @@ mod tests {
             &[],
         );
         assert_eq!(isolated.board_temp_c, 61.5);
-        assert_eq!(isolated.cpu_temp_c, 0.0);
+        assert!(isolated.cpu_temp_c.is_nan());
         assert_eq!(isolated.cpu_temp_source, 0);
-        assert_eq!(isolated.cpu_power_w, 0.0);
+        assert!(isolated.cpu_power_w.is_nan());
         assert_eq!(isolated.cpu_power_source, 0);
         assert_eq!(isolated.cpu_temp_diag, DIAG_DRIVER_MISSING);
+        assert!(isolated.soc_temp_c.is_nan());
+        assert!(isolated.nvme_max_temp_c.is_nan());
 
         let mut sampler = ThermalSampler::new();
         let reading = sampler.sample(&AdlAuxSensors::default(), &[]);
         if reading.cpu_temp_source == 0 {
-            assert_eq!(reading.cpu_temp_c, 0.0);
+            assert!(reading.cpu_temp_c.is_nan());
         }
     }
 

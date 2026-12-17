@@ -3,11 +3,10 @@ use crate::brand::tabular_nums;
 use crate::hud::{build_palette_panel, CloseHud, PaletteInspect, PalettePanelData, TogglePalette};
 use crate::ui::{accent_icon, sidebar_rail_layout, studio_sidebar_width};
 use crate::{
-    config_file_mtime, hairline_panel, page_spacing, pages, shader_fx, shutdown_all_processes,
-    smooth_scroll, theme_engine, ActivityTabMode, ActivityTable, FocusSearch, HistScale,
-    HistoryMetric, OmniStudio, OpenGuide, QuitStudio, SocketFilter, SwitchTab1, SwitchTab2,
-    SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9,
-    STUDIO_CONTENT_MAX, STUDIO_NAVIGATION,
+    config_file_mtime, hairline_panel, page_spacing, pages, shader_fx, smooth_scroll, theme_engine,
+    ActivityTabMode, ActivityTable, FocusSearch, HistScale, HistoryMetric, OmniStudio, OpenGuide,
+    QuitStudio, SocketFilter, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5,
+    SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9, STUDIO_CONTENT_MAX, STUDIO_NAVIGATION,
 };
 use chrono::Local;
 use gpui_kit::assets::IconName;
@@ -60,17 +59,28 @@ impl OmniStudio {
         // Enforce unified shutdown when Studio window closes unless Keep Background is enabled.
         let view_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let keep_bg = view_close
+            let (keep_bg, should_shutdown, already_quitting) = view_close
                 .update(cx, |this, _| {
-                    this.capture_window_bounds(window);
-                    this.persist_studio_ui_prefs();
-                    this.cfg.keep_background_on_close
+                    let prev_quitting = this.quitting;
+                    if !prev_quitting {
+                        this.capture_window_bounds(window);
+                        this.persist_studio_ui_prefs();
+                        if !this.cfg.keep_background_on_close {
+                            this.quitting = true;
+                        }
+                    }
+                    (
+                        this.cfg.keep_background_on_close,
+                        !prev_quitting && !this.cfg.keep_background_on_close,
+                        prev_quitting,
+                    )
                 })
-                .unwrap_or(false);
-            if !keep_bg {
-                shutdown_all_processes();
+                .unwrap_or((true, false, false));
+            if should_shutdown {
+                crate::begin_shutdown_and_quit(cx);
+                return false;
             }
-            true
+            keep_bg || !already_quitting
         });
         cx.observe_window_activation(window, |this, window, cx| {
             if this.palette_open && !window.is_window_active() && !this.service_busy {
@@ -116,6 +126,8 @@ impl OmniStudio {
         let init_unit = cfg.unit;
         let init_decimals = cfg.decimals;
         let init_decimal_gb = cfg.limits.decimal_gb;
+        let init_col_mask = cfg.studio_activity_col_mask;
+        let init_col_widths = cfg.studio_activity_col_widths.clone();
         let initial_activity_mode = if cfg.studio_basic_mode {
             ActivityTabMode::ByApp
         } else {
@@ -126,6 +138,8 @@ impl OmniStudio {
             del.unit = init_unit;
             del.decimals = init_decimals;
             del.decimal_gb = init_decimal_gb;
+            del.col_widths = init_col_widths.into_iter().collect();
+            del.set_col_mask(init_col_mask);
             del.set_mode(initial_activity_mode);
             TableState::new(del, window, cx)
                 .col_selectable(false)
@@ -246,13 +260,36 @@ impl OmniStudio {
             |this, inp, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let q = inp.read(cx).value().to_string();
-                    this.activity_table.update(cx, |t, cx| {
+                    let still_visible = this.activity_table.update(cx, |t, cx| {
                         if t.delegate_mut().set_filter(q) {
                             t.refresh(cx);
                         } else {
                             cx.notify();
                         }
+                        t.delegate()
+                            .selection_row(
+                                this.selected_pid,
+                                this.selected_app_group.as_deref(),
+                                this.selected_service.as_deref(),
+                            )
+                            .is_some()
                     });
+                    if !still_visible
+                        && (this.selected_pid.is_some()
+                            || this.selected_app_group.is_some()
+                            || this.selected_service.is_some())
+                    {
+                        this.selected_pid = None;
+                        this.selected_proc_snapshot = None;
+                        this.selected_proc_exited = false;
+                        this.selected_app_group = None;
+                        this.selected_service = None;
+                        this.pending_kill = None;
+                        this.pending_service_action = None;
+                        this.activity_table
+                            .update(cx, |t, cx| t.clear_selection(cx));
+                    }
+                    cx.notify();
                 }
             },
         );
@@ -267,7 +304,10 @@ impl OmniStudio {
             &ping_input,
             window,
             |this, inp, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+                if matches!(ev, InputEvent::Change) && this.ping_error.is_some() {
+                    this.ping_error = None;
+                    cx.notify();
+                } else if matches!(ev, InputEvent::PressEnter { .. }) {
                     let target = inp.read(cx).value().to_string();
                     this.apply_ping_target(&target, window, cx);
                 }
@@ -490,9 +530,18 @@ impl OmniStudio {
                 }
                 TableEvent::ColumnWidthsChanged(widths) => {
                     let widths_f32: Vec<f32> = widths.iter().map(|w| w.as_f32()).collect();
-                    tbl.update(cx, |t, _| {
-                        t.delegate_mut().save_column_widths(&widths_f32);
+                    let persisted = tbl.update(cx, |t, _| {
+                        let d = t.delegate_mut();
+                        d.save_column_widths(&widths_f32);
+                        d.col_widths
+                            .iter()
+                            .map(|(k, &v)| (k.clone(), v.round()))
+                            .collect()
                     });
+                    if this.cfg.studio_activity_col_widths != persisted {
+                        this.cfg.studio_activity_col_widths = persisted;
+                        this.persist_studio_ui_prefs();
+                    }
                 }
                 TableEvent::ClearSelection => {
                     this.selected_pid = None;
@@ -687,6 +736,7 @@ impl OmniStudio {
         let initial_collapsed = cfg.studio_sidebar_collapsed || is_narrow_init;
 
         let scroll = smooth_scroll::SmoothScroll::new();
+        let st_init_logical_day = cfg.wellbeing.logical_day_of(Local::now());
         let mut studio = Self {
             page: initial_page,
             saved_cfg: cfg.clone(),
@@ -714,6 +764,7 @@ impl OmniStudio {
             pending_svc_check: true,
             bounds_dirty_at: None,
             pending_root_focus: false,
+            pending_clear_activity_search: false,
             capture_palette_origin: false,
             palette_origin: None,
             pending_palette_focus: false,
@@ -760,8 +811,11 @@ impl OmniStudio {
             hist_bar_hit: Rc::new(RefCell::new(None)),
             hist_bar_keys: RefCell::new(Vec::new()),
             hist_focus_bar: None,
+            hist_app_focus_bar: None,
             hist_last_minute_key: Local::now().timestamp() / 60,
             hist_last_date: Local::now().date_naive(),
+            st_last_logical_date: st_init_logical_day,
+            diag_focus_ix: None,
             hist_pending_refresh_at: None,
             hist_rows: Vec::new(),
             history_icons_checked: None,
@@ -787,9 +841,10 @@ impl OmniStudio {
             srum_busy: false,
             db_stats: tsdb::DbStats::default(),
             hist_category_filter: None,
+            hist_custom_category_filter: None,
             captured_period_bytes: 0,
             st_scale: HistScale::Day,
-            st_anchor: Local::now().date_naive(),
+            st_anchor: st_init_logical_day,
             st_pinned_hour: None,
             st_hour_loading: false,
             st_hour_apps: Vec::new(),
@@ -842,7 +897,7 @@ impl OmniStudio {
             auto_backup_status: None,
             auto_export_status: None,
             maintenance_meta_checked: None,
-            adapters: omnimeter_sensors::network::list_adapters(),
+            adapters: Vec::new(),
             show_all_adapters: false,
             sockets: Vec::new(),
             pid_names: HashMap::new(),
@@ -957,8 +1012,12 @@ impl OmniStudio {
             confirm_clear_history: false,
             confirm_clear_context_history: false,
             confirm_reset_defaults: false,
+            confirm_clear_alerts: false,
+            confirm_reset_db_dir: false,
+            confirm_clear_srum: false,
+            quitting: false,
             battery_env: Default::default(),
-            host_chassis: omnimeter_sensors::specs::detect_smbios_chassis(),
+            host_chassis: (omnimeter_ipc::shm::ChassisKind::Unknown, String::new()),
             icon_cache,
             scroll,
             page_scroll: HashMap::new(),
@@ -983,8 +1042,9 @@ impl OmniStudio {
             restore_merge_hours: true,
             restore_replace_existing: false,
             restore_modal_pass,
+            restore_modal_focus: cx.focus_handle(),
             settings_show_advanced: false,
-            activity_col_mask: crate::ACT_COL_ALL,
+            activity_col_mask: init_col_mask,
             hist_zoom_offset: 1.0,
             hist_cmp_from_a_input,
             hist_cmp_to_a_input,
@@ -1054,11 +1114,33 @@ impl OmniStudio {
         studio.pending_filter_pid = initial_req.filter_pid;
         studio.pending_navigation = None;
         studio.poll_bus(cx);
-        if !studio.is_desktop_ac_pc() {
-            studio.scan_battery_env_async(cx);
+        cx.spawn(async move |this, cx| {
+            let (adapters, chassis) = cx
+                .background_spawn(async {
+                    (
+                        omnimeter_sensors::network::list_adapters(),
+                        omnimeter_sensors::specs::detect_smbios_chassis(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.adapters = adapters;
+                if this.host_chassis.1.is_empty() {
+                    this.host_chassis = chassis;
+                }
+                if !this.is_desktop_ac_pc() {
+                    this.scan_battery_env_async(false, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        if matches!(initial_page, StudioPage::History | StudioPage::Hardware) {
+            studio.reload_history_async(cx);
         }
-        studio.reload_history_async(cx);
-        studio.reload_screentime_async(cx);
+        if initial_page == StudioPage::ScreenTime {
+            studio.reload_screentime_async(cx);
+        }
         studio.refresh_service_status_async(cx);
         if studio.cfg.auto_update && !config::is_isolated_instance() {
             studio.check_version_status_async(true, cx);
@@ -1108,13 +1190,13 @@ impl OmniStudio {
                         }
                     }
                     this.tick_toast_auto_dismiss(cx);
-                    this.sync_config_from_disk(cx);
-                    this.sync_system_theme(cx);
                     if !this.is_ui_visible() {
                         this.live_points_dirty = true;
                         this.pending_svc_check = true;
                         return;
                     }
+                    this.sync_config_from_disk(cx);
+                    this.sync_system_theme(cx);
                     this.poll_bus(cx);
                     if matches!(this.page, StudioPage::History | StudioPage::ScreenTime)
                         && (!this.hist_apps.is_empty() || !this.st_apps.is_empty())
@@ -1249,6 +1331,11 @@ impl Render for OmniStudio {
         } else if self.pending_palette_focus {
             self.pending_palette_focus = false;
             self.palette_cmd.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if self.pending_clear_activity_search {
+            self.pending_clear_activity_search = false;
+            self.activity_search
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
         if self.pending_root_focus {
             self.pending_root_focus = false;
@@ -1461,7 +1548,7 @@ impl Render for OmniStudio {
         if self.toast_reveal == 0.0 {
             self.visible_toast = None;
         }
-        if toast_moving || panel_progress < 1.0 {
+        if (toast_moving || panel_progress < 1.0) && ui_visible {
             let view = cx.entity().clone();
             window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
         }
@@ -1600,25 +1687,67 @@ impl Render for OmniStudio {
                     }
                     return;
                 }
-                if this.palette_open && this.pending_kill.is_some() && ev.keystroke.key == "escape" {
+                if this.palette_open
+                    && (this.pending_kill.is_some() || this.pending_service_action.is_some())
+                    && ev.keystroke.key == "escape"
+                {
                     this.pending_kill = None;
+                    this.pending_service_action = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.restore_modal.is_some()
+                    && ev.keystroke.key == "backspace"
+                    && !this.restore_modal_pass.focus_handle(cx).is_focused(window)
+                {
+                    this.restore_modal = None;
+                    this.pending_root_focus = true;
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 if this.palette_open && this.palette_inspect.is_some() && ev.keystroke.key == "backspace" {
-                    if this.restore_modal.is_some() {
-                    this.restore_modal = None;
-                    this.pending_root_focus = true;
-                    cx.notify();
-                } else if this.pending_kill.is_some() {
+                    if this.pending_kill.is_some() {
                         this.pending_kill = None;
+                    } else if this.pending_service_action.is_some() {
+                        this.pending_service_action = None;
                     } else {
                         this.palette_inspect = None;
                         this.pending_palette_focus = true;
                     }
                     cx.notify();
                     return;
+                }
+                if let Some((_, needs_pass, _)) = &this.restore_modal {
+                    if ev.keystroke.key == "tab" && !ev.keystroke.modifiers.control {
+                        let in_pass = this.restore_modal_pass.focus_handle(cx).is_focused(window);
+                        let in_dialog = this.restore_modal_focus.contains_focused(window, cx);
+                        if *needs_pass && !in_dialog {
+                            window.focus(&this.restore_modal_pass.focus_handle(cx), cx);
+                            cx.stop_propagation();
+                            return;
+                        } else if !in_dialog && !in_pass {
+                            window.focus(&this.restore_modal_focus, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
+                if let Some((_, needs_pass, _)) = &this.restore_modal {
+                    if ev.keystroke.key == "tab" && !ev.keystroke.modifiers.control {
+                        let in_pass = this.restore_modal_pass.focus_handle(cx).is_focused(window);
+                        let in_dialog = this.restore_modal_focus.contains_focused(window, cx);
+                        if *needs_pass && !in_dialog {
+                            window.focus(&this.restore_modal_pass.focus_handle(cx), cx);
+                            cx.stop_propagation();
+                            return;
+                        } else if !in_dialog && !in_pass {
+                            window.focus(&this.restore_modal_focus, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                 }
                 if this.tour_open
                     && !this.palette_open
@@ -1683,9 +1812,17 @@ impl Render for OmniStudio {
                 this.capture_window_bounds(window);
                 this.persist_studio_ui_prefs();
                 if !this.cfg.keep_background_on_close {
-                    shutdown_all_processes();
+                    if this.quitting {
+                        return;
+                    }
+                    this.quitting = true;
+                    this.status_is_err = false;
+                    this.status_toast = Some("Stopping OmniMeter...".into());
+                    cx.notify();
+                    crate::begin_shutdown_and_quit(cx);
+                } else {
+                    cx.quit();
                 }
-                cx.quit();
             }))
             .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
                 this.toggle_palette(cx);
@@ -1777,8 +1914,9 @@ impl Render for OmniStudio {
                     this.restore_modal = None;
                     this.pending_root_focus = true;
                     cx.notify();
-                } else if this.pending_kill.is_some() {
+                } else if this.pending_kill.is_some() || this.pending_service_action.is_some() {
                     this.pending_kill = None;
+                    this.pending_service_action = None;
                     cx.notify();
                 } else if this.palette_open {
                     if this.palette_inspect.is_some() {
@@ -1790,10 +1928,19 @@ impl Render for OmniStudio {
                     }
                 } else if this.tour_open {
                     this.finish_tour(false, cx);
-                } else if this.confirm_clear_history || this.confirm_clear_context_history || this.confirm_reset_defaults {
+                } else if this.confirm_clear_history
+                    || this.confirm_clear_context_history
+                    || this.confirm_reset_defaults
+                    || this.confirm_clear_alerts
+                    || this.confirm_reset_db_dir
+                    || this.confirm_clear_srum
+                {
                     this.confirm_clear_history = false;
                     this.confirm_clear_context_history = false;
                     this.confirm_reset_defaults = false;
+                    this.confirm_clear_alerts = false;
+                    this.confirm_reset_db_dir = false;
+                    this.confirm_clear_srum = false;
                     cx.notify();
                 } else if this.page == StudioPage::Activity
                     && (this.selected_pid.is_some()
@@ -1811,23 +1958,77 @@ impl Render for OmniStudio {
                     this.pending_service_action = None;
                     this.activity_table.update(cx, |t, cx| t.clear_selection(cx));
                     cx.notify();
-                } else if this.page == StudioPage::Diagnostics && this.selected_socket.is_some() {
-                    this.selected_socket = None;
+                } else if this.page == StudioPage::Diagnostics
+                    && (this.diag_focus_ix.is_some() || this.selected_socket.is_some())
+                {
+                    if this.diag_focus_ix.is_some() {
+                        this.diag_focus_ix = None;
+                    } else {
+                        this.selected_socket = None;
+                    }
                     cx.notify();
                 } else if this.page == StudioPage::Overview
-                    && (this.pinned_spike.is_some() || this.live_scrub_range.is_some())
+                    && (this.live_focus_ix.is_some()
+                        || this.pinned_spike.is_some()
+                        || this.live_scrub_range.is_some())
                 {
+                    this.live_focus_ix = None;
+                    this.live_crosshair_ix = None;
                     this.pinned_spike = None;
                     this.live_scrub_range = None;
                     cx.notify();
-                } else if this.page == StudioPage::History && this.hist_pinned_hour.is_some() {
-                    this.hist_pinned_hour = None;
-                    this.hist_hour_apps.clear();
+                } else if this.page == StudioPage::History
+                    && (this.hist_app_focus_bar.is_some()
+                        || this.hist_focus_bar.is_some()
+                        || this.hist_pinned_hour.is_some()
+                        || this.hist_selected_app.is_some()
+                        || this.hist_category_filter.is_some()
+                        || this.hist_custom_category_filter.is_some())
+                {
+                    if this.hist_app_focus_bar.is_some() {
+                        this.hist_app_focus_bar = None;
+                    } else if this.hist_focus_bar.is_some() {
+                        this.hist_focus_bar = None;
+                    } else if this.hist_pinned_hour.is_some() {
+                        this.hist_pinned_hour = None;
+                        this.hist_hour_apps.clear();
+                    } else {
+                        this.hist_selected_app = None;
+                        this.hist_app_series.clear();
+                        this.hist_category_filter = None;
+                        this.hist_custom_category_filter = None;
+                    }
                     cx.notify();
-                } else if this.page == StudioPage::ScreenTime && this.st_pinned_hour.is_some() {
-                    this.st_pinned_hour = None;
-                    this.st_hour_apps.clear();
-                    this.st_hour_contexts.clear();
+                } else if this.page == StudioPage::ScreenTime
+                    && (this.st_focus_bar.is_some()
+                        || this.st_pinned_hour.is_some()
+                        || this.st_selected_app.is_some()
+                        || this.st_selected_context.is_some()
+                        || this.st_ctx_app_filter.is_some()
+                        || this.st_category_filter.is_some()
+                        || this.st_custom_category_filter.is_some())
+                {
+                    if this.st_focus_bar.is_some() {
+                        this.st_focus_bar = None;
+                    } else if this.st_pinned_hour.is_some() {
+                        this.st_pinned_hour = None;
+                        this.st_hour_apps.clear();
+                        this.st_hour_contexts.clear();
+                    } else {
+                        this.st_selected_app = None;
+                        this.st_selected_context = None;
+                        this.st_ctx_app_filter = None;
+                        this.st_category_filter = None;
+                        this.st_custom_category_filter = None;
+                        this.st_app_series.clear();
+                    }
+                    cx.notify();
+                } else if this.page == StudioPage::Settings
+                    && !this.settings_search_input.read(cx).value().is_empty()
+                {
+                    this.settings_search_input
+                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    window.focus(&this.root_focus, cx);
                     cx.notify();
                 } else if this.page == StudioPage::Activity && !this.activity_search.read(cx).value().is_empty() {
                     this.activity_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -2810,6 +3011,8 @@ impl Render for OmniStudio {
                                         svcs: &self.svc_snapshot,
                                         inspect: self.palette_inspect.as_ref(),
                                         pending_kill: self.pending_kill.as_ref(),
+                                        pending_service_action: self.pending_service_action.as_ref(),
+                                        svc_ctrl_busy: self.svc_ctrl_busy,
                                         icon_cache: &self.icon_cache,
                                         status_msg: self.status_toast.as_deref(),
                                         status_is_err: self.status_is_err,
@@ -2937,7 +3140,7 @@ impl Render for OmniStudio {
 
 impl OmniStudio {
     fn render_restore_modal(&self, vw: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some((path, needs_pass)) = &self.restore_modal else {
+        let Some((path, needs_pass, is_encrypted)) = &self.restore_modal else {
             return div().into_any_element();
         };
         let file_label = path
@@ -2946,7 +3149,7 @@ impl OmniStudio {
             .unwrap_or("backup")
             .to_string();
         let needs_pass = *needs_pass;
-        let is_encrypted = tsdb::is_encrypted_backup_file(path);
+        let is_encrypted = *is_encrypted;
         let modal_w = (vw - 32.0).clamp(320.0, 480.0);
         let strategy = if self.restore_replace_existing {
             2u8
@@ -2968,6 +3171,7 @@ impl OmniStudio {
             .child(
                 hairline_panel(cx)
                     .id("restore-modal-dialog")
+                    .track_focus(&self.restore_modal_focus)
                     .w(px(modal_w))
                     .p_5()
                     .gap_4()

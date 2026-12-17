@@ -2,7 +2,6 @@
 //! UWP unwrapping, and browser/app context extractor for OmniMeter Screen Time & Digital Wellbeing.
 
 use omnimeter_core::{config, sys};
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use windows::core::{Interface, PWSTR};
@@ -305,7 +304,16 @@ fn match_known_site(title: &str) -> Option<&'static str> {
         (&["gitlab"], "GitLab"),
         (&["bitbucket"], "Bitbucket"),
         (&["chatgpt", "chatgpt.com", "openai"], "ChatGPT"),
-        (&["claude.ai", " - claude", "claude"], "Claude"),
+        (
+            &[
+                "claude.ai",
+                " - claude",
+                "claude —",
+                "| claude",
+                "claude code",
+            ],
+            "Claude",
+        ),
         (&["gemini", "gemini.google.com"], "Gemini"),
         (&["perplexity"], "Perplexity"),
         (&["deepseek"], "DeepSeek"),
@@ -522,8 +530,6 @@ pub fn extract_window_context_with_opts(
                 return truncate_clean(trimmed, 32);
             }
         }
-        let parts: Vec<&str> = title.split(['-', '—']).filter(|_| false).collect();
-        let _ = parts;
         let segs: Vec<&str> = if title.contains(" - ") {
             title
                 .split(" - ")
@@ -589,15 +595,24 @@ pub fn user_idle_secs() -> u32 {
 }
 
 fn ensure_com_init() {
-    thread_local! {
-        static COM_INIT: Cell<bool> = const { Cell::new(false) };
-    }
-    COM_INIT.with(|init| {
-        if !init.get() {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
             }
-            init.set(true);
+        }
+    }
+    thread_local! {
+        static COM_INIT: std::cell::RefCell<Option<ComGuard>> = const { std::cell::RefCell::new(None) };
+    }
+    COM_INIT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            *slot = Some(ComGuard(hr.is_ok()));
         }
     });
 }
@@ -1277,6 +1292,14 @@ mod tests {
                 "Secret Docs - Google Chrome (Incognito)"
             ),
             ""
+        );
+        assert_eq!(
+            extract_window_context(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Google Chrome",
+                "Claude Monet - Wikipedia - Google Chrome"
+            ),
+            "Wikipedia"
         );
         // Domain-only mode keeps known site/domain tokens while omitting arbitrary article titles.
         assert_eq!(

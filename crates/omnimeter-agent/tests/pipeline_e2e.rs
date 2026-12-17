@@ -171,6 +171,7 @@ fn end_to_end_etw_to_sqlite_pipeline_and_restart_continuity() {
     counters.apply(RawEvent::Present {
         pid: brave_pid,
         timestamp_us: frame_ts_us,
+        swapchain: 0,
     });
 
     let base_mono = omnimeter_ipc::monotonic_ms();
@@ -265,6 +266,7 @@ fn end_to_end_etw_to_sqlite_pipeline_and_restart_continuity() {
             counters.apply(RawEvent::Present {
                 pid: brave_pid,
                 timestamp_us: frame_ts_us,
+                swapchain: 0,
             });
         }
 

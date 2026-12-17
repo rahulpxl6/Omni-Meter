@@ -257,8 +257,13 @@ impl OmniStudio {
                                         } else {
                                             format!("{day_lbl} · No screen time")
                                         };
+                                        let ring = cx.theme().ring;
                                         div()
                                             .id(("st-app-day", di))
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(move |s| s.border_1().border_color(ring))
+                                            .aria_label(tip.clone())
                                             .flex_1()
                                             .h_full()
                                             .flex()

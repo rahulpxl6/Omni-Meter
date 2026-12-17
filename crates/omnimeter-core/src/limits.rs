@@ -360,31 +360,48 @@ impl Notified {
     }
 
     pub fn due_for_network(&mut self, network_key: &str, list: &[Usage]) -> Vec<(Usage, u32)> {
-        let mut out = Vec::new();
-        let current: Vec<String> = list.iter().map(|u| key(network_key, u)).collect();
-        let prune_cutoff = list
+        let scoped: Vec<(bool, Usage)> = list
             .iter()
-            .map(|u| u.start)
+            .map(|&u| (!network_key.trim().is_empty(), u))
+            .collect();
+        self.due_for_scoped(network_key, &scoped)
+    }
+
+    /// Evaluates quota notification thresholds while keeping global periods (`scoped = false`)
+    /// independent of the active network interface/SSID so global alerts never re-fire on switches.
+    pub fn due_for_scoped(
+        &mut self,
+        network_key: &str,
+        items: &[(bool, Usage)],
+    ) -> Vec<(Usage, u32)> {
+        let mut out = Vec::new();
+        let current: Vec<String> = items
+            .iter()
+            .map(|&(scoped, ref u)| key(if scoped { network_key } else { "" }, u))
+            .collect();
+        let prune_cutoff = items
+            .iter()
+            .map(|(_, u)| u.start)
             .max()
             .unwrap_or_else(|| chrono::Local::now().date_naive())
             - Duration::days(45);
         let before = self.levels.len();
         self.levels.retain(|k, _| {
-            if key_belongs_to_scope(k, network_key) {
+            if key_belongs_to_scope(k, network_key) || key_belongs_to_scope(k, "") {
                 current.contains(k)
             } else {
                 key_start_date(k).is_some_and(|d| d >= prune_cutoff)
             }
         });
         let mut changed = self.levels.len() != before;
-        for u in list {
-            let k = key(network_key, u);
+        for (idx, &(_scoped, u)) in items.iter().enumerate() {
+            let k = &current[idx];
             let lvl = level(u.fraction());
-            let seen = self.levels.get(&k).copied().unwrap_or(0);
+            let seen = self.levels.get(k).copied().unwrap_or(0);
             if lvl > seen {
-                self.levels.insert(k, lvl);
+                self.levels.insert(k.clone(), lvl);
                 changed = true;
-                out.push((*u, lvl));
+                out.push((u, lvl));
             }
         }
         if changed {
@@ -511,5 +528,24 @@ mod tests {
         let escalated = notified.due_for_network("wifi:Pixel5G", &hotspot_full);
         assert_eq!(escalated.len(), 1);
         assert_eq!(escalated[0].1, 100);
+
+        // Global usages (`scoped = false`) must not re-fire when switching networks.
+        let mut scoped_notified = Notified::default();
+        let global_week = Usage {
+            period: Period::Week,
+            used: 850_000_000,
+            limit: 1_000_000_000,
+            resets: d + Duration::days(3),
+            start: d,
+        };
+        assert_eq!(
+            scoped_notified
+                .due_for_scoped("wifi:NetA", &[(false, global_week)])
+                .len(),
+            1
+        );
+        assert!(scoped_notified
+            .due_for_scoped("wifi:NetB", &[(false, global_week)])
+            .is_empty());
     }
 }

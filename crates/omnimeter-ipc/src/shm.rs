@@ -53,6 +53,10 @@ pub const VALID_NVME_TEMP: u32 = 1 << 17;
 pub const VALID_GPU_HOTSPOT: u32 = 1 << 18;
 pub const VALID_GPU_POWER: u32 = 1 << 19;
 pub const VALID_DNS_PING: u32 = 1 << 20;
+pub const VALID_SOC_TEMP: u32 = 1 << 21;
+pub const VALID_BATTERY_TEMP: u32 = 1 << 22;
+/// Set when one or more kernel ETW events were lost during this sampling interval.
+pub const FLAG_ETW_INCOMPLETE: u32 = 1 << 23;
 pub const NET_FLAG_METERED_OS: u32 = 1 << 0;
 pub const NET_FLAG_METERED_RULE: u32 = 1 << 1;
 pub const NET_FLAG_WIFI: u32 = 1 << 2;
@@ -391,9 +395,17 @@ impl TelemetrySample {
         if observed <= 0 {
             "Unavailable".into()
         } else {
+            let ref_ms = if self.monotonic_ms > 0 {
+                let delta = crate::monotonic_ms()
+                    .saturating_sub(self.monotonic_ms)
+                    .min(i64::MAX as u64) as i64;
+                self.timestamp_ms.saturating_add(delta)
+            } else {
+                chrono::Utc::now().timestamp_millis().max(self.timestamp_ms)
+            };
             format!(
                 "{:.1}s ago",
-                (self.timestamp_ms - observed).max(0) as f64 / 1000.0
+                ref_ms.saturating_sub(observed).max(0) as f64 / 1000.0
             )
         }
     }
@@ -966,7 +978,7 @@ pub struct LiveApp {
     pub est_battery_mw: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LiveGpu {
     pub name: String,
     pub util_3d_pct: f32,
@@ -982,6 +994,27 @@ pub struct LiveGpu {
     pub vram_used_bytes: u64,
     pub vram_total_bytes: u64,
     pub shared_used_bytes: u64,
+}
+
+impl Default for LiveGpu {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            util_3d_pct: -1.0,
+            util_copy_pct: -1.0,
+            util_encode_pct: -1.0,
+            util_decode_pct: -1.0,
+            temp_c: f32::NAN,
+            hotspot_c: f32::NAN,
+            power_w: f32::NAN,
+            fan_rpm: 0,
+            core_mhz: 0,
+            mem_mhz: 0,
+            vram_used_bytes: u64::MAX,
+            vram_total_bytes: 0,
+            shared_used_bytes: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1012,12 +1045,12 @@ impl Default for LiveDisk {
             model: String::new(),
             mount: String::new(),
             bus_type: String::new(),
-            read_bps: 0.0,
-            write_bps: 0.0,
-            active_pct: 0.0,
-            latency_ms: 0.0,
-            temp_c: 0.0,
-            wear_pct: 0.0,
+            read_bps: f32::NAN,
+            write_bps: f32::NAN,
+            active_pct: f32::NAN,
+            latency_ms: f32::NAN,
+            temp_c: f32::NAN,
+            wear_pct: f32::NAN,
             free_bytes: 0,
             total_bytes: 0,
             physical_index: u32::MAX,
@@ -1650,9 +1683,9 @@ unsafe impl Sync for BusReader {}
 
 impl BusReader {
     pub fn is_shutting_down(&self) -> bool {
-        let bus = unsafe { &*self.map.ptr() };
+        let bus = self.map.ptr();
         fence(Ordering::Acquire);
-        unsafe { std::ptr::read_volatile(&bus.shutting_down) != 0 }
+        unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*bus).shutting_down)) != 0 }
     }
     pub fn open() -> Option<Self> {
         Self::open_named(&mapping_name())
@@ -1662,18 +1695,23 @@ impl BusReader {
         let size = std::mem::size_of::<LiveBusLayout>();
         let map = unsafe { Mapping::open_read(name, size)? };
         unsafe {
-            let bus = &*map.ptr();
-            for _ in 0..16 {
-                let s1 = bus.seq.load(Ordering::Acquire);
+            let bus = map.ptr();
+            let seq = &*std::ptr::addr_of!((*bus).seq);
+            for _ in 0..32 {
+                let s1 = seq.load(Ordering::Acquire);
                 if s1 % 2 == 1 {
                     std::thread::yield_now();
                     continue;
                 }
                 fence(Ordering::Acquire);
-                let magic = std::ptr::read_volatile(&bus.magic);
-                let version = std::ptr::read_volatile(&bus.version);
+                let magic = std::ptr::read_volatile(std::ptr::addr_of!((*bus).magic));
+                let version = std::ptr::read_volatile(std::ptr::addr_of!((*bus).version));
                 fence(Ordering::Acquire);
-                if bus.seq.load(Ordering::Acquire) == s1 {
+                if seq.load(Ordering::Acquire) == s1 {
+                    if magic == 0 && version == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
                     if magic != BUS_MAGIC || version != BUS_VERSION {
                         return None;
                     }
@@ -2302,5 +2340,21 @@ mod tests {
         // Live Laptop whose battery is temporarily removed (`ChassisKind::Laptop`, !has_battery) stays non-desktop.
         snap_custom_desktop.specs.chassis_kind = ChassisKind::Laptop;
         assert!(!snap_custom_desktop.is_desktop_ac_with(ChassisKind::Laptop));
+    }
+
+    #[test]
+    fn sensor_age_tracks_monotonic_progression_despite_wall_clock() {
+        let now_mono = crate::monotonic_ms();
+        let sample = TelemetrySample {
+            timestamp_ms: 1_700_000_000_000,
+            monotonic_ms: now_mono.saturating_sub(2_400),
+            ..Default::default()
+        };
+        let age = sample.sensor_age(1_700_000_000_000);
+        assert!(
+            age.starts_with("2.") && age.ends_with("s ago"),
+            "unexpected monotonic sensor age: {age}"
+        );
+        assert_eq!(sample.sensor_age(0), "Unavailable");
     }
 }

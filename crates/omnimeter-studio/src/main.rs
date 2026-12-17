@@ -106,6 +106,17 @@ pub(crate) fn shutdown_all_processes() {
     let _ = control::send_command(&ControlCommand::QuitAll);
 }
 
+pub(crate) fn begin_shutdown_and_quit(cx: &mut gpui_kit::App) {
+    cx.spawn(async move |cx| {
+        cx.background_spawn(async {
+            shutdown_all_processes();
+        })
+        .await;
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 #[derive(Clone)]
 pub(crate) struct NavReturn {
     pub(crate) from_page: StudioPage,
@@ -118,6 +129,7 @@ pub(crate) struct NavReturn {
     pub(crate) hist_apps_tab: usize,
     pub(crate) hist_app_sort: usize,
     pub(crate) hist_category_filter: Option<config::AppCategory>,
+    pub(crate) hist_custom_category_filter: Option<String>,
     pub(crate) hist_selected_app: Option<(String, String)>,
     pub(crate) hist_apps_scroll_y: Pixels,
     pub(crate) st_scale: HistScale,
@@ -126,6 +138,7 @@ pub(crate) struct NavReturn {
     pub(crate) st_state_filter: usize,
     pub(crate) st_apps_tab: usize,
     pub(crate) st_category_filter: Option<config::AppCategory>,
+    pub(crate) st_custom_category_filter: Option<String>,
     pub(crate) st_selected_app: Option<(String, String)>,
     pub(crate) st_apps_scroll_y: Pixels,
     pub(crate) activity_mode: ActivityTabMode,
@@ -154,7 +167,7 @@ pub(crate) struct OsdBenchSummary {
     pub(crate) p1_low_fps: f32,
     pub(crate) p01_low_fps: f32,
     pub(crate) total_stutters: u32,
-    pub(crate) frametimes_ms: Vec<f32>,
+    pub(crate) peak_frametime_ms: f32,
     pub(crate) samples: Vec<OsdBenchSample>,
 }
 
@@ -189,6 +202,7 @@ pub(crate) struct OmniStudio {
     pub(crate) capture_palette_origin: bool,
     pub(crate) palette_origin: Option<(StudioPage, FocusHandle)>,
     pub(crate) pending_root_focus: bool,
+    pub(crate) pending_clear_activity_search: bool,
     pub(crate) pending_navigation: Option<StudioPage>,
     pub(crate) pending_filter_pid: Option<u32>,
     pub(crate) pending_pin_peak: bool,
@@ -250,8 +264,11 @@ pub(crate) struct OmniStudio {
     pub(crate) hist_bar_hit: Rc<RefCell<Option<charts::BandHitTest>>>,
     pub(crate) hist_bar_keys: RefCell<Vec<String>>,
     pub(crate) hist_focus_bar: Option<usize>,
+    pub(crate) hist_app_focus_bar: Option<usize>,
     pub(crate) hist_last_minute_key: i64,
     pub(crate) hist_last_date: NaiveDate,
+    pub(crate) st_last_logical_date: NaiveDate,
+    pub(crate) diag_focus_ix: Option<usize>,
     pub(crate) hist_pending_refresh_at: Option<Instant>,
     pub(crate) hist_rows: Vec<PeriodRow>,
     pub(crate) history_icons_checked: Option<Instant>,
@@ -277,6 +294,7 @@ pub(crate) struct OmniStudio {
     pub(crate) srum_busy: bool,
     pub(crate) db_stats: tsdb::DbStats,
     pub(crate) hist_category_filter: Option<config::AppCategory>,
+    pub(crate) hist_custom_category_filter: Option<String>,
     pub(crate) captured_period_bytes: u64,
     pub(crate) st_scale: HistScale,
     pub(crate) st_anchor: NaiveDate,
@@ -342,10 +360,11 @@ pub(crate) struct OmniStudio {
     pub(crate) update_download_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) update_download_pct: f32,
     pub(crate) update_downloaded_outcome: Option<omnimeter_core::updater::InstallerDownloadOutcome>,
-    pub(crate) restore_modal: Option<(std::path::PathBuf, bool)>,
+    pub(crate) restore_modal: Option<(std::path::PathBuf, bool, bool)>,
     pub(crate) restore_merge_hours: bool,
     pub(crate) restore_replace_existing: bool,
     pub(crate) restore_modal_pass: Entity<InputState>,
+    pub(crate) restore_modal_focus: FocusHandle,
     pub(crate) settings_show_advanced: bool,
     pub(crate) activity_col_mask: u16,
     pub(crate) hist_zoom_offset: f32,
@@ -462,6 +481,10 @@ pub(crate) struct OmniStudio {
     pub(crate) confirm_clear_history: bool,
     pub(crate) confirm_clear_context_history: bool,
     pub(crate) confirm_reset_defaults: bool,
+    pub(crate) confirm_clear_alerts: bool,
+    pub(crate) confirm_reset_db_dir: bool,
+    pub(crate) confirm_clear_srum: bool,
+    pub(crate) quitting: bool,
     pub(crate) battery_env: omnimeter_sensors::battery_advisor::BatteryEnvProbe,
     pub(crate) host_chassis: (omnimeter_ipc::shm::ChassisKind, String),
     pub(crate) icon_cache: Rc<RefCell<AppIconCache>>,

@@ -66,6 +66,8 @@ pub struct AppTraffic {
     pub truncated_apps: u32,
     pub truncated_flows: u32,
     pub truncated_adapters: u32,
+    pub etw_incomplete: bool,
+    pub etw_events_lost_delta: u64,
 }
 
 pub struct AppTracker {
@@ -74,10 +76,11 @@ pub struct AppTracker {
     snap: ServiceSnapshot,
     generation: Option<u64>,
     prev: HashMap<(u32, u64, u64), PrevFlow>,
-    prev_presents: HashMap<(u32, u64, u64), (u32, Instant)>,
+    prev_presents: HashMap<(u32, u64, u64), (u32, u32, Instant)>,
     prev_adapters: HashMap<u64, ByteCounters>,
     prev_sample_ms: Option<u64>,
     prev_updated_ms: Option<i64>,
+    prev_events_lost: u64,
     live_scope: Option<(Connection, Vec<u64>, bool)>,
     last_live: Vec<LiveApp>,
     last_wan_rates: Option<[f32; 2]>,
@@ -113,6 +116,7 @@ impl AppTracker {
             prev_adapters: HashMap::new(),
             prev_sample_ms: None,
             prev_updated_ms: None,
+            prev_events_lost: 0,
             live_scope: None,
             last_live: Vec::new(),
             last_wan_rates: None,
@@ -137,6 +141,19 @@ impl AppTracker {
     pub fn replace_reader(&mut self, reader: ServiceReader) {
         self.reader = Some(reader);
         self.stale_since = None;
+    }
+
+    /// Clears rate/delta baselines after system sleep/wake so resume ticks never emit stale rates.
+    pub fn reset_baselines(&mut self) {
+        self.prev.clear();
+        self.prev_presents.clear();
+        self.prev_adapters.clear();
+        self.prev_sample_ms = None;
+        self.prev_updated_ms = None;
+        self.prev_events_lost = self.snap.events_lost;
+        self.last_wan_rates = None;
+        self.last_live.clear();
+        self.last_fps_by_pid.clear();
     }
 
     pub fn tick_with_vpn(
@@ -229,10 +246,17 @@ impl AppTracker {
             self.prev.clear();
             self.prev_presents.clear();
             self.prev_adapters.clear();
+            self.prev_events_lost = self.snap.events_lost;
         }
         self.generation = Some(self.snap.generation);
         let previous_mono = self.prev_sample_ms.replace(mono_ms);
         let previous_ms = self.prev_updated_ms.replace(updated_ms);
+        let etw_events_lost_delta = if previous_mono.is_some() {
+            self.snap.events_lost.saturating_sub(self.prev_events_lost)
+        } else {
+            0
+        };
+        self.prev_events_lost = self.snap.events_lost;
         let same_adapter_selection = self
             .live_scope
             .as_ref()
@@ -292,23 +316,23 @@ impl AppTracker {
         let mut presents_by_pid: HashMap<u32, (u32, u32, u32, u32, u32)> = HashMap::new();
         for f in &self.snap.flows {
             let id = (f.pid, f.created, f.luid);
-            let prev_p = self.prev_presents.insert(id, (f.present_count, now));
+            let prev_p = self
+                .prev_presents
+                .insert(id, (f.present_count, f.present_stutters, now));
             if counting && f.pid > 4 {
-                if let Some((pp, _)) = prev_p {
+                if let Some((pp, ps, _)) = prev_p {
                     let dp = f.present_count.saturating_sub(pp);
+                    let d_stut = f.present_stutters.saturating_sub(ps);
                     if dp > 0 {
                         let pe = presents_by_pid.entry(f.pid).or_insert((0, 0, 0, 0, 0));
-                        pe.0 = pe.0.saturating_add(dp);
-                        if f.present_last_us > 0 {
+                        // Track the primary/busiest active swapchain per PID so secondary overlay/tooltip swapchains never double FPS.
+                        if dp >= pe.0 {
+                            pe.0 = dp;
                             pe.1 = f.present_last_us;
-                        }
-                        if f.present_p99_us > pe.2 {
                             pe.2 = f.present_p99_us;
-                        }
-                        if f.present_p999_us > pe.3 {
                             pe.3 = f.present_p999_us;
                         }
-                        pe.4 = pe.4.saturating_add(f.present_stutters);
+                        pe.4 = pe.4.saturating_add(d_stut);
                     }
                 }
             }
@@ -390,7 +414,7 @@ impl AppTracker {
         self.prev
             .retain(|_, v| v.seen.elapsed() < Duration::from_secs(600));
         self.prev_presents
-            .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(600));
+            .retain(|_, (_, _, seen)| seen.elapsed() < Duration::from_secs(600));
 
         let mut fps_by_pid: HashMap<u32, FpsMetrics> =
             HashMap::with_capacity(presents_by_pid.len());
@@ -457,6 +481,8 @@ impl AppTracker {
             truncated_apps,
             truncated_flows: self.snap.truncated_flows,
             truncated_adapters: self.snap.truncated_adapters,
+            etw_incomplete: etw_events_lost_delta > 0,
+            etw_events_lost_delta,
         }
     }
 }
@@ -845,6 +871,32 @@ mod tests {
     }
 
     #[test]
+    fn etw_incomplete_tracks_interval_drops_and_reset_baselines_clears_deltas() {
+        let mut tracker = AppTracker::new();
+        tracker.snap.generation = 7;
+        tracker.snap.updated_ms = 20_000;
+        tracker.snap.monotonic_ms = 20_000;
+        tracker.snap.events_lost = 5;
+        let first = tracker.consume_snapshot(&Connection::Auto, &[1], false);
+        assert!(!first.etw_incomplete);
+        assert_eq!(first.etw_events_lost_delta, 0);
+
+        tracker.snap.updated_ms = 21_000;
+        tracker.snap.monotonic_ms = 21_000;
+        tracker.snap.events_lost = 9;
+        let second = tracker.consume_snapshot(&Connection::Auto, &[1], false);
+        assert!(second.etw_incomplete);
+        assert_eq!(second.etw_events_lost_delta, 4);
+
+        tracker.reset_baselines();
+        tracker.snap.updated_ms = 22_000;
+        tracker.snap.monotonic_ms = 22_000;
+        let after_reset = tracker.consume_snapshot(&Connection::Auto, &[1], false);
+        assert!(!after_reset.etw_incomplete);
+        assert!(after_reset.live.is_empty());
+    }
+
+    #[test]
     fn connection_all_deduplicates_vpn_tunnel_carrier_and_keeps_inner_app() {
         let make_flow = |pid, luid, rx, path| {
             let mut image = [0u16; 260];
@@ -936,7 +988,15 @@ mod tests {
         assert!((m.frametime_p99_ms - 20.0).abs() < 0.01);
         assert!((m.fps_1pct_low - 50.0).abs() < 0.1);
         assert!((m.fps_01pct_low - 25.0).abs() < 0.1);
-        assert_eq!(m.stutters, 1);
+        assert_eq!(m.stutters, 0);
+
+        tracker.snap.updated_ms = 12_000;
+        tracker.snap.monotonic_ms = 12_000;
+        tracker.snap.flows[0].present_count = 220;
+        tracker.snap.flows[0].present_stutters = 2;
+        let out2 = tracker.consume_snapshot(&scope, &[1], false);
+        let m2 = out2.fps_by_pid.get(&555).expect("fps metrics tick 2");
+        assert_eq!(m2.stutters, 1);
     }
 
     #[test]

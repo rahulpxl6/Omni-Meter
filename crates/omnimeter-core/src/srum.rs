@@ -43,7 +43,8 @@ fn split_csv_row(line: &str) -> Vec<String> {
 
 fn normalize_srum_date(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.len() >= 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-' {
+    if t.len() >= 10 && t.is_char_boundary(10) && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-'
+    {
         let prefix = &t[..10];
         if chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok() {
             return Some(prefix.to_string());
@@ -191,5 +192,7 @@ mod tests {
         assert_eq!(rows[0].rx_bytes, 3_145_728);
         assert_eq!(rows[0].tx_bytes, 393_216);
         assert_eq!(rows[0].energy_mwh, 630);
+        // Non-ASCII multi-byte character crossing byte index 10 must never panic.
+        assert_eq!(normalize_srum_date("2026-01-é"), None);
     }
 }

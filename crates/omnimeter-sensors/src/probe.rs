@@ -5,15 +5,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{GetLastError, ERROR_INVALID_HANDLE, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
-    Icmp6CreateFile, Icmp6ParseReplies, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile,
-    IcmpSendEcho, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
+    Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
+    ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
 };
 use windows::Win32::NetworkManagement::WiFi::{
     wlan_intf_opcode_channel_number, wlan_intf_opcode_current_connection, wlan_intf_opcode_rssi,
-    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanGetNetworkBssList, WlanOpenHandle,
+    WlanQueryInterface, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6, SOCKADDR_IN6_0,
@@ -162,6 +162,8 @@ pub fn spawn_probe_with_policy(
                     last_target.clone_from(&host);
                     cached_ip = host.parse::<IpAddr>().ok();
                     resolved_at = cached_ip.map(|_| Instant::now());
+                    last_dns_rtt_ms = None;
+                    last_dns_rtt_at = None;
                     consecutive_miss = 0;
                     if let Ok(mut st) = dns_out.lock() {
                         *st = (host.clone(), cached_ip, resolved_at, false, None);
@@ -223,13 +225,14 @@ pub fn spawn_probe_with_policy(
                 if icmp6.is_none() {
                     icmp6 = unsafe { Icmp6CreateFile().ok() };
                 }
-                let ping = cached_ip.and_then(|addr| ping_with_handles(addr, 900, icmp4, icmp6));
+                let ping =
+                    cached_ip.and_then(|addr| ping_with_handles(addr, 900, &mut icmp4, &mut icmp6));
                 let gw_ip = (!gw_str.is_empty())
                     .then(|| gw_str.parse::<IpAddr>().ok())
                     .flatten();
                 let gw_ping = gw_ip
                     .filter(|ip| Some(*ip) != cached_ip)
-                    .and_then(|ip| ping_with_handles(ip, 500, icmp4, icmp6))
+                    .and_then(|ip| ping_with_handles(ip, 500, &mut icmp4, &mut icmp6))
                     .or_else(|| {
                         if gw_ip.is_some() && gw_ip == cached_ip {
                             ping
@@ -317,16 +320,38 @@ pub fn spawn_probe_with_policy(
 fn ping_with_handles(
     addr: IpAddr,
     timeout_ms: u32,
-    h4: Option<HANDLE>,
-    h6: Option<HANDLE>,
+    h4: &mut Option<HANDLE>,
+    h6: &mut Option<HANDLE>,
 ) -> Option<f32> {
     match addr {
-        IpAddr::V4(v4) => h4
-            .and_then(|h| icmp_ping_handle(h, v4, timeout_ms, None))
-            .or_else(|| icmp_ping(v4, timeout_ms)),
-        IpAddr::V6(v6) => h6
-            .and_then(|h| icmp6_ping_handle(h, v6, timeout_ms))
-            .or_else(|| icmp6_ping(v6, timeout_ms)),
+        IpAddr::V4(v4) => {
+            if let Some(h) = *h4 {
+                match icmp_ping_handle_checked(h, v4, timeout_ms, None) {
+                    Ok(rtt) => return rtt,
+                    Err(()) => {
+                        unsafe {
+                            let _ = IcmpCloseHandle(h);
+                        }
+                        *h4 = None;
+                    }
+                }
+            }
+            icmp_ping(v4, timeout_ms)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(h) = *h6 {
+                match icmp6_ping_handle_checked(h, v6, timeout_ms) {
+                    Ok(rtt) => return rtt,
+                    Err(()) => {
+                        unsafe {
+                            let _ = IcmpCloseHandle(h);
+                        }
+                        *h6 = None;
+                    }
+                }
+            }
+            icmp6_ping(v6, timeout_ms)
+        }
     }
 }
 
@@ -404,18 +429,42 @@ fn icmp_ping_hop(
     }
 }
 
-fn icmp_ping_handle(
+fn icmp_ping_handle_checked(
     h: HANDLE,
     addr: Ipv4Addr,
     timeout_ms: u32,
     opt: Option<&IP_OPTION_INFORMATION>,
-) -> Option<f32> {
-    icmp_ping_hop(h, addr, timeout_ms, opt)
-        .filter(|(_, _, reached)| *reached)
-        .map(|(_, rtt, _)| rtt)
+) -> Result<Option<f32>, ()> {
+    unsafe {
+        let data = [0x4Fu8; 32];
+        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMP_ECHO_REPLY>() + data.len() + 32];
+        let dest = u32::from_ne_bytes(addr.octets());
+        let count = IcmpSendEcho(
+            h,
+            dest,
+            data.as_ptr() as *const _,
+            data.len() as u16,
+            opt.map(|o| o as *const IP_OPTION_INFORMATION),
+            reply_buf.as_mut_ptr() as *mut _,
+            reply_buf.len() as u32,
+            timeout_ms,
+        );
+        if count == 0 {
+            if GetLastError() == ERROR_INVALID_HANDLE {
+                return Err(());
+            }
+            return Ok(None);
+        }
+        let reply = &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
+        Ok((reply.Status == 0).then_some(reply.RoundTripTime as f32))
+    }
 }
 
-fn icmp6_ping_handle(h: HANDLE, addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
+fn icmp6_ping_handle_checked(
+    h: HANDLE,
+    addr: Ipv6Addr,
+    timeout_ms: u32,
+) -> Result<Option<f32>, ()> {
     unsafe {
         let data = [0x4Fu8; 32];
         let mut reply_buf =
@@ -455,15 +504,13 @@ fn icmp6_ping_handle(h: HANDLE, addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> 
             timeout_ms,
         );
         if count == 0 {
-            return None;
+            if GetLastError() == ERROR_INVALID_HANDLE {
+                return Err(());
+            }
+            return Ok(None);
         }
-        let parsed = Icmp6ParseReplies(reply_buf.as_mut_ptr() as *mut _, reply_buf.len() as u32);
-        if parsed > 0 {
-            let reply = &*(reply_buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
-            (reply.Status == 0).then_some(reply.RoundTripTime as f32)
-        } else {
-            None
-        }
+        let reply = &*(reply_buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
+        Ok((reply.Status == 0).then_some(reply.RoundTripTime as f32))
     }
 }
 
@@ -555,14 +602,8 @@ pub fn icmp6_ping(addr: Ipv6Addr, timeout_ms: u32) -> Option<f32> {
             timeout_ms,
         );
         let ok = if count > 0 {
-            let parsed =
-                Icmp6ParseReplies(reply_buf.as_mut_ptr() as *mut _, reply_buf.len() as u32);
-            if parsed > 0 {
-                let reply = &*(reply_buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
-                (reply.Status == 0).then_some(reply.RoundTripTime as f32)
-            } else {
-                None
-            }
+            let reply = &*(reply_buf.as_ptr() as *const ICMPV6_ECHO_REPLY_LH);
+            (reply.Status == 0).then_some(reply.RoundTripTime as f32)
         } else {
             None
         };
@@ -631,7 +672,37 @@ pub fn query_wifi_detailed() -> Option<WifiDetails> {
                         _ => "WLAN",
                     }
                     .to_string();
+                    let bssid = conn.wlanAssociationAttributes.dot11Bssid;
+                    let ssid_copy = conn.wlanAssociationAttributes.dot11Ssid;
+                    let bss_type = conn.wlanAssociationAttributes.dot11BssType;
                     WlanFreeMemory(data);
+
+                    let mut band_from_freq = 0u8;
+                    let mut bss_ptr: *mut WLAN_BSS_LIST = std::ptr::null_mut();
+                    if WlanGetNetworkBssList(
+                        client,
+                        &info.InterfaceGuid,
+                        Some(&ssid_copy),
+                        bss_type,
+                        conn.wlanSecurityAttributes.bSecurityEnabled.as_bool(),
+                        None,
+                        &mut bss_ptr,
+                    ) == 0
+                        && !bss_ptr.is_null()
+                    {
+                        let n = (*bss_ptr).dwNumberOfItems as usize;
+                        let entries =
+                            std::slice::from_raw_parts((*bss_ptr).wlanBssEntries.as_ptr(), n);
+                        if let Some(entry) = entries.iter().find(|e| e.dot11Bssid == bssid) {
+                            band_from_freq = match entry.ulChCenterFrequency {
+                                2_400_000..=2_500_000 => 2,
+                                5_000_000..=5_900_000 => 5,
+                                5_925_000..=7_125_000 => 6,
+                                _ => 0,
+                            };
+                        }
+                        WlanFreeMemory(bss_ptr.cast());
+                    }
 
                     let mut rssi_sz = 0u32;
                     let mut rssi_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -658,7 +729,7 @@ pub fn query_wifi_detailed() -> Option<WifiDetails> {
                     let mut ch_sz = 0u32;
                     let mut ch_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
                     let mut channel = 0u16;
-                    let mut band_ghz = 0u8;
+                    let mut band_ghz = band_from_freq;
                     if WlanQueryInterface(
                         client,
                         &info.InterfaceGuid,
@@ -673,13 +744,15 @@ pub fn query_wifi_detailed() -> Option<WifiDetails> {
                         if ch_sz as usize >= std::mem::size_of::<u32>() {
                             let ch = *(ch_ptr as *const u32);
                             channel = ch.min(u16::MAX as u32) as u16;
-                            band_ghz = match ch {
-                                1..=14 => 2,
-                                32..=177 => 5,
-                                178.. => 6,
-                                0 => 0,
-                                _ => 5,
-                            };
+                            if band_ghz == 0 {
+                                band_ghz = match ch {
+                                    1..=14 => 2,
+                                    32..=177 => 5,
+                                    178.. => 6,
+                                    0 => 0,
+                                    _ => 5,
+                                };
+                            }
                         }
                         WlanFreeMemory(ch_ptr);
                     }

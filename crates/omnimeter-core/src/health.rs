@@ -295,7 +295,11 @@ fn check_storage(snap: &BusSnapshot, out: &mut Vec<BottleneckFinding>) {
                 recommendation: "Back up important data from this drive immediately and check OEM SSD diagnostics.".into(),
             });
         }
-        if disk.latency_ms.is_finite() && disk.latency_ms >= 35.0 && disk.active_pct >= 60.0 {
+        if disk.latency_ms.is_finite()
+            && disk.active_pct.is_finite()
+            && disk.latency_ms >= 35.0
+            && disk.active_pct >= 60.0
+        {
             out.push(BottleneckFinding {
                 subsystem: "Storage I/O",
                 severity: HealthSeverity::Warning,

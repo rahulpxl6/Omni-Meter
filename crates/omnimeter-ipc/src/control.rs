@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
@@ -25,7 +25,8 @@ use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 const MAX_CONTROL_FRAME_BYTES: usize = 32 * 1024;
 
 pub fn pipe_name() -> String {
-    format!(r"\\.\pipe\OmniMeter.Control.v1{}", instance_suffix())
+    let sid = crate::current_session_id().unwrap_or(0);
+    format!(r"\\.\pipe\OmniMeter.Control.v1.s{sid}{}", instance_suffix())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -345,17 +346,24 @@ fn spawn_named_server(
             let sec = current_user_pipe_sddl();
             let sa_ptr = sec.as_ref().map(|s| &s.attrs as *const _);
             let mut pipe = INVALID_HANDLE_VALUE;
+            let mut first_instance = true;
+            let mut first_denied_retries = 0u32;
             loop {
                 if pipe == INVALID_HANDLE_VALUE {
+                    let access = if first_instance {
+                        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE
+                    } else {
+                        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+                    };
                     pipe = unsafe {
                         CreateNamedPipeW(
                             &name,
-                            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                            access,
                             PIPE_TYPE_BYTE
                                 | PIPE_READMODE_BYTE
                                 | PIPE_WAIT
                                 | PIPE_REJECT_REMOTE_CLIENTS,
-                            8,
+                            9,
                             4096,
                             4096,
                             1500,
@@ -363,9 +371,18 @@ fn spawn_named_server(
                         )
                     };
                     if pipe == INVALID_HANDLE_VALUE {
+                        if first_instance && unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                            first_denied_retries += 1;
+                            if first_denied_retries >= 10 {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         continue;
                     }
+                    first_instance = false;
                 }
                 let connected = unsafe {
                     let _ = ResetEvent(event);

@@ -2,6 +2,23 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.6.0] — Deep Codebase Audit Hardening, Studio Async Polish & Accessibility (`2026-12-17`)
+
+- Installer: `OmniMeter-Setup-2.6.0.exe` (`18,190,767 bytes`, SHA-256 `F49BFF3F4A2FE7B889BB5DF7F98E983D3A0AB208E9C6F3D16BE2C0DC4818DE33`)
+- Portable ZIP: `OmniMeter-2.6.0-portable-x64.zip` (`24,462,144 bytes`, SHA-256 `F0C950EDFC8109BC65109C9F7EBD68F9788EB4CCE934DF1F510F179461973779`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
+- **IPC, Service & Kernel Telemetry Accuracy (`omnimeter-ipc`, `omnimeter-service`, `omnimeter-agent`):**
+  - Anchored `TelemetrySample::sensor_age` to monotonic clock deltas (`monotonic_ms`) so NTP wall-clock shifts no longer skew sensor age displays.
+  - Added `FLAG_ETW_INCOMPLETE` (`valid_mask`) + interval drop delta tracking (`AppTracker::reset_baselines`, `prev_events_lost`) so kernel ETW ring drops are surfaced explicitly per interval in Apps & Processes and System & Health.
+  - Expanded named pipe control listener headroom (`9` max instances across `8` concurrent workers) and added full `QUERY_SERVICE_CONFIGW` + `SERVICE_DESCRIPTIONW` transactional config snapshot & restore on `OmniMeterTelemetry` upgrade failures (`scm.rs`).
+- **Sensor Purity & Hardware Compatibility (`omnimeter-sensors`):**
+  - Standardized unavailable/stale `ThermalReading`, `PowerReading`, `LiveGpu`, and `LiveDisk` floats (`soc_temp_c`, `board_temp_c`, `nvme_max_temp_c`, `voltage_v`, `gpu.temp_c`, `gpu.hotspot_c`, `gpu.power_w`, `disk.active_pct`, `disk.latency_ms`, `disk.wear_pct`) to `NaN` with `.is_finite()` comparisons instead of `0.0`.
+  - Distinguished `PawnIoDeviceState::ModulesLoadedNoReading` (`DIAG_NONE`) from missing PawnIO driver modules, picked the lowest populated DIMM clock on mixed SMBIOS Type 17 configurations, guarded display pixel sorting with `saturating_mul`, and verified SCManager post-timeout state on elevated service actions.
+- **Studio Responsiveness, Memory & Accessibility (`omnimeter-studio`):**
+  - Shaved cold startup down to **`641 ms`** (`23.43 MB` agent private RAM / `0.16%` idle CPU) by moving adapter/SMBIOS discovery and Visual Guide PNG decoding off the UI thread, moving HUD config polling & Settings folder creation to background workers, gating offscreen frame scheduling on `is_ui_visible()`, and honoring `effective_animations()` (Reduce Motion / Eco) everywhere.
+  - Persisted `Apps & Processes` column visibility masks and custom column widths in `Config`, trimmed off-page transient buffers on navigation, preserved last-cached hardware readings when the agent is stopped behind an explicit stale banner, added Bedtime `-1h` steppers & traffic quota caps, enabled per-IP rDNS pending states with partial LRU eviction, fixed `open_activity_sorted` search resets, modal `Tab` trapping + `Escape` cleanup, and ARIA/keyboard focus support on tour dots, Screen Time bars, and Battery Health charts.
+
+---
+
 ## [v2.5.0] — Live Tray Meters, Day-1 SRUM Onboarding, Portable x64 & Drill-Down Polish (`2026-12-17`)
 
 - Installer: `OmniMeter-Setup-2.5.0.exe` (`17,964,632 bytes`, SHA-256 `85428D716C68A01BAF092862B55C66078F1D9ACF47C12B776E8A4D56A104A9AA`)

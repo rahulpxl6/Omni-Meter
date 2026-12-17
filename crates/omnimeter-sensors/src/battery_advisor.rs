@@ -246,6 +246,8 @@ pub fn analyze_battery_health(
     } else if ac_online
         && (58.0..=83.0).contains(&soc)
         && !charging
+        && (sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER) != 0
+        && sample.battery_watts.is_finite()
         && sample.battery_watts.abs() < 0.6
     {
         ChargeCapStatus::SuspectedCap80
@@ -754,7 +756,9 @@ mod tests {
     #[test]
     fn recognizes_80_pct_capped_healthy_ac_pack() {
         let sample = TelemetrySample {
-            valid_mask: VALID_BATTERY | VALID_BATTERY_HEALTH,
+            valid_mask: VALID_BATTERY
+                | VALID_BATTERY_HEALTH
+                | omnimeter_ipc::shm::VALID_BATTERY_POWER,
             battery_pct: 80.0,
             battery_ac_online: 1,
             battery_charging: 0,
@@ -776,6 +780,13 @@ mod tests {
         assert_eq!(report.cap_status, ChargeCapStatus::SuspectedCap80);
         assert!(report.score >= 95);
         assert!(report.findings.iter().any(|f| f.id == "cap-80-active"));
+
+        let no_power = TelemetrySample {
+            valid_mask: VALID_BATTERY | VALID_BATTERY_HEALTH,
+            ..sample
+        };
+        let report_no_pwr = analyze_battery_health(&no_power, &specs, &env);
+        assert_ne!(report_no_pwr.cap_status, ChargeCapStatus::SuspectedCap80);
     }
 
     #[test]

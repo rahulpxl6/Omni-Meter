@@ -132,6 +132,7 @@ impl OmniStudio {
             self.pending_theme_window_sync = true;
         }
         if ping_changed {
+            self.ping_error = None;
             self.pending_ping_sync = true;
         }
         if repo_changed {
@@ -140,12 +141,7 @@ impl OmniStudio {
         cx.notify();
     }
 
-    pub(crate) fn scan_battery_env(&mut self) {
-        self.battery_env =
-            omnimeter_sensors::battery_advisor::probe_battery_environment(&self.snap.specs);
-    }
-
-    pub(crate) fn scan_battery_env_async(&self, cx: &mut Context<Self>) {
+    pub(crate) fn scan_battery_env_async(&self, show_toast: bool, cx: &mut Context<Self>) {
         let specs = self.snap.specs.clone();
         cx.spawn(async move |this, cx| {
             let env = cx
@@ -155,6 +151,10 @@ impl OmniStudio {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.battery_env = env;
+                if show_toast {
+                    this.status_toast = Some("Battery health & OEM power state scanned".into());
+                    this.status_is_err = false;
+                }
                 cx.notify();
             });
         })
@@ -205,7 +205,7 @@ impl OmniStudio {
             self.rebuild_live_points();
         }
         if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history {
-            self.reload_history();
+            self.reload_history_async(cx);
         }
         if previous.theme != self.cfg.theme || previous.custom_theme != self.cfg.custom_theme {
             self.designer_preview_dark = self.cfg.theme.is_dark_with(
@@ -1175,6 +1175,7 @@ impl OmniStudio {
         self.selected_pid = None;
         self.selected_service = None;
         self.selected_app_group = None;
+        self.pending_clear_activity_search = true;
         let procs = self.proc_snapshot.clone();
         let groups = self.app_groups.clone();
         let svcs = self.svc_snapshot.clone();
@@ -1182,6 +1183,7 @@ impl OmniStudio {
             t.clear_selection(cx);
             let d = t.delegate_mut();
             d.set_mode(ActivityTabMode::AllProcesses);
+            d.set_filter(String::new());
             d.set_sort(sort_col, ColumnSort::Descending);
             d.set_data(procs, groups, svcs);
             t.refresh(cx);
@@ -1194,7 +1196,7 @@ impl OmniStudio {
         self.live_paused = !self.live_paused;
         if !self.live_paused {
             if self.live_window_secs > 60 {
-                self.maybe_reload_recent_minutes(false);
+                self.maybe_reload_recent_minutes_async(false, cx);
             }
             self.rebuild_live_points();
             self.live_points_dirty = false;
@@ -1338,6 +1340,7 @@ impl OmniStudio {
     ) {
         self.history_trend_loading = true;
         self.hist_selected_app = Some((app_key.clone(), app_name));
+        self.hist_app_focus_bar = None;
         self.hist_app_series.clear();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1379,40 +1382,58 @@ impl OmniStudio {
             cx.notify();
             return;
         };
-        let mut csv = String::from("Hour,App,Key,Download Bytes,Upload Bytes,Total Bytes,WAN Download Bytes,WAN Upload Bytes,Disk Read Bytes,Disk Write Bytes\n");
+        if self.export_busy {
+            return;
+        }
+        self.export_busy = true;
+        self.export_progress_label = Some("Exporting hourly CSV…".into());
+        let rows = self.hist_hour_apps.clone();
         let hr_lbl = format::clock_hour_range(hr, self.cfg.use_24h_clock());
-        for a in &self.hist_hour_apps {
-            use std::fmt::Write as _;
-            let _ = writeln!(
-                csv,
-                "{},{},{},{},{},{},{},{},{},{}",
-                tsdb::csv_cell(&hr_lbl),
-                tsdb::csv_cell(&a.name),
-                tsdb::csv_cell(&a.key),
-                a.rx,
-                a.tx,
-                a.rx.saturating_add(a.tx),
-                a.wan_rx,
-                a.wan_tx,
-                a.disk_read,
-                a.disk_write,
-            );
-        }
-        match config::write_atomic(&out, &csv) {
-            Ok(()) => {
-                self.status_is_err = false;
-                self.status_toast = Some(format!(
-                    "Exported {} hour rows to {}",
-                    self.hist_hour_apps.len(),
-                    out.display()
-                ));
-            }
-            Err(e) => {
-                self.status_is_err = true;
-                self.status_toast = Some(format!("Hourly CSV export failed: {e}"));
-            }
-        }
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let row_count = rows.len();
+                    let mut csv = String::from("Hour,App,Key,Download Bytes,Upload Bytes,Total Bytes,WAN Download Bytes,WAN Upload Bytes,Disk Read Bytes,Disk Write Bytes\n");
+                    for a in &rows {
+                        use std::fmt::Write as _;
+                        let _ = writeln!(
+                            csv,
+                            "{},{},{},{},{},{},{},{},{},{}",
+                            tsdb::csv_cell(&hr_lbl),
+                            tsdb::csv_cell(&a.name),
+                            tsdb::csv_cell(&a.key),
+                            a.rx,
+                            a.tx,
+                            a.rx.saturating_add(a.tx),
+                            a.wan_rx,
+                            a.wan_tx,
+                            a.disk_read,
+                            a.disk_write,
+                        );
+                    }
+                    config::write_atomic(&out, &csv).map(|()| (row_count, out))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.export_busy = false;
+                this.export_progress_label = None;
+                match res {
+                    Ok((row_count, out)) => {
+                        this.set_toast_folder(
+                            format!("Exported {row_count} hour rows to {}", out.display()),
+                            out,
+                        );
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Hourly CSV export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn export_history_json(
@@ -1422,66 +1443,98 @@ impl OmniStudio {
         total_tx: u64,
         cx: &mut Context<Self>,
     ) {
+        if self.export_busy {
+            return;
+        }
+        self.export_busy = true;
+        self.export_progress_label = Some("Exporting usage JSON…".into());
         let pinned_hr = if self.hist_scale == HistScale::Day {
             self.hist_pinned_hour
         } else {
             None
         };
-        let payload = serde_json::json!({
-            "scale": match self.hist_scale {
-                HistScale::Day => "day",
-                HistScale::Month => "month",
-                HistScale::Year => "year",
-                HistScale::All => "all",
-            },
-            "anchor": self.hist_anchor.format("%Y-%m-%d").to_string(),
-            "pinned_hour": pinned_hr,
-            "quota_unit": if self.cfg.limits.decimal_gb { "GB" } else { "GiB" },
-            "total_rx_bytes": total_rx,
-            "total_tx_bytes": total_tx,
-            "buckets": self.hist_rows.iter().map(|r| serde_json::json!({
-                "key": r.key,
-                "rx_bytes": r.rx,
-                "tx_bytes": r.tx,
-                "wan_rx_bytes": r.wan_rx,
-                "wan_tx_bytes": r.wan_tx,
-            })).collect::<Vec<_>>(),
-            "top_apps": self.hist_apps.iter().map(|a| serde_json::json!({
-                "name": a.name,
-                "key": a.key,
-                "rx_bytes": a.rx,
-                "tx_bytes": a.tx,
-                "wan_rx_bytes": a.wan_rx,
-                "wan_tx_bytes": a.wan_tx,
-                "disk_read_bytes": a.disk_read,
-                "disk_write_bytes": a.disk_write,
-            })).collect::<Vec<_>>(),
-            "hour_apps": pinned_hr.map(|_| self.hist_hour_apps.iter().map(|a| serde_json::json!({
-                "name": a.name,
-                "key": a.key,
-                "rx_bytes": a.rx,
-                "tx_bytes": a.tx,
-                "wan_rx_bytes": a.wan_rx,
-                "wan_tx_bytes": a.wan_tx,
-                "disk_read_bytes": a.disk_read,
-                "disk_write_bytes": a.disk_write,
-            })).collect::<Vec<_>>()),
-        });
-        match serde_json::to_string_pretty(&payload)
-            .map_err(std::io::Error::other)
-            .and_then(|s| config::write_atomic(&out, &s))
-        {
-            Ok(()) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(out.to_string_lossy().to_string()));
-                self.status_is_err = false;
-                self.status_toast = Some(format!("Exported JSON & copied path: {}", out.display()));
-            }
-            Err(e) => {
-                self.status_is_err = true;
-                self.status_toast = Some(format!("JSON export failed: {e}"));
-            }
-        }
+        let scale_name = match self.hist_scale {
+            HistScale::Day => "day",
+            HistScale::Month => "month",
+            HistScale::Year => "year",
+            HistScale::All => "all",
+        };
+        let anchor_str = self.hist_anchor.format("%Y-%m-%d").to_string();
+        let quota_unit = if self.cfg.limits.decimal_gb {
+            "GB"
+        } else {
+            "GiB"
+        };
+        let hist_rows = self.hist_rows.clone();
+        let hist_apps = self.hist_apps.clone();
+        let hour_apps = pinned_hr.map(|_| self.hist_hour_apps.clone());
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let payload = serde_json::json!({
+                        "scale": scale_name,
+                        "anchor": anchor_str,
+                        "pinned_hour": pinned_hr,
+                        "quota_unit": quota_unit,
+                        "total_rx_bytes": total_rx,
+                        "total_tx_bytes": total_tx,
+                        "buckets": hist_rows.iter().map(|r| serde_json::json!({
+                            "key": r.key,
+                            "rx_bytes": r.rx,
+                            "tx_bytes": r.tx,
+                            "wan_rx_bytes": r.wan_rx,
+                            "wan_tx_bytes": r.wan_tx,
+                        })).collect::<Vec<_>>(),
+                        "top_apps": hist_apps.iter().map(|a| serde_json::json!({
+                            "name": a.name,
+                            "key": a.key,
+                            "rx_bytes": a.rx,
+                            "tx_bytes": a.tx,
+                            "wan_rx_bytes": a.wan_rx,
+                            "wan_tx_bytes": a.wan_tx,
+                            "disk_read_bytes": a.disk_read,
+                            "disk_write_bytes": a.disk_write,
+                        })).collect::<Vec<_>>(),
+                        "hour_apps": hour_apps.as_ref().map(|apps| apps.iter().map(|a| serde_json::json!({
+                            "name": a.name,
+                            "key": a.key,
+                            "rx_bytes": a.rx,
+                            "tx_bytes": a.tx,
+                            "wan_rx_bytes": a.wan_rx,
+                            "wan_tx_bytes": a.wan_tx,
+                            "disk_read_bytes": a.disk_read,
+                            "disk_write_bytes": a.disk_write,
+                        })).collect::<Vec<_>>()),
+                    });
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(std::io::Error::other)
+                        .and_then(|s| config::write_atomic(&out, &s))
+                        .map(|()| out)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.export_busy = false;
+                this.export_progress_label = None;
+                match res {
+                    Ok(out) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            out.to_string_lossy().to_string(),
+                        ));
+                        this.set_toast_folder(
+                            format!("Exported JSON & copied path: {}", out.display()),
+                            out,
+                        );
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("JSON export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn export_scoped_csv_async(
@@ -1900,8 +1953,6 @@ impl OmniStudio {
     pub(crate) fn export_diagnostics_json(&mut self, cx: &mut Context<Self>) {
         let ping_target = self.cfg.ping_target.clone();
         let pid_names = self.pid_names.clone();
-        let cached_adapters = self.adapters.clone();
-        let cached_sockets = self.sockets.clone();
         let db_stats = self.db_stats.clone();
         let latest = self.snap.latest().unwrap_or_default();
         let bus_fresh = self.snap.is_fresh();
@@ -1948,16 +1999,8 @@ impl OmniStudio {
             let res = cx
                 .background_spawn(async move {
                     let out = config::data_dir().join("omnimeter-diagnostics-bundle.json");
-                    let adapters = if cached_adapters.is_empty() {
-                        network::list_adapters()
-                    } else {
-                        cached_adapters
-                    };
-                    let sockets = if cached_sockets.is_empty() {
-                        sockets::list_all_sockets()
-                    } else {
-                        cached_sockets
-                    };
+                    let adapters = network::list_adapters();
+                    let sockets = sockets::list_all_sockets();
                     let payload = serde_json::json!({
                         "schema": "omnimeter-redacted-support-bundle-v1",
                         "exported_at": Local::now().to_rfc3339(),
@@ -2079,7 +2122,10 @@ impl OmniStudio {
                 this.rdns_pending.remove(&ip_key);
                 this.rdns_busy = !this.rdns_pending.is_empty();
                 if this.rdns_cache.len() >= 512 && !this.rdns_cache.contains_key(&ip_key) {
-                    this.rdns_cache.clear();
+                    let evict: Vec<String> = this.rdns_cache.keys().take(128).cloned().collect();
+                    for k in evict {
+                        this.rdns_cache.remove(&k);
+                    }
                 }
                 this.rdns_cache
                     .insert(ip_key, resolved.unwrap_or_else(|| "No PTR record".into()));
@@ -2234,6 +2280,8 @@ impl OmniStudio {
     pub(crate) fn persist_studio_ui_prefs(&mut self) {
         if self.saved_cfg.studio_bounds == self.cfg.studio_bounds
             && self.saved_cfg.studio_sidebar_collapsed == self.cfg.studio_sidebar_collapsed
+            && self.saved_cfg.studio_activity_col_mask == self.cfg.studio_activity_col_mask
+            && self.saved_cfg.studio_activity_col_widths == self.cfg.studio_activity_col_widths
             && self.saved_cfg.tour_completed == self.cfg.tour_completed
         {
             return;
@@ -2322,6 +2370,7 @@ impl OmniStudio {
             hist_apps_tab: self.hist_apps_tab,
             hist_app_sort: self.hist_app_sort,
             hist_category_filter: self.hist_category_filter,
+            hist_custom_category_filter: self.hist_custom_category_filter.clone(),
             hist_selected_app: self.hist_selected_app.clone(),
             hist_apps_scroll_y: self.hist_apps_scroll.handle.offset().y,
             st_scale: self.st_scale,
@@ -2330,6 +2379,7 @@ impl OmniStudio {
             st_state_filter: self.st_state_filter,
             st_apps_tab: self.st_apps_tab,
             st_category_filter: self.st_category_filter,
+            st_custom_category_filter: self.st_custom_category_filter.clone(),
             st_selected_app: self.st_selected_app.clone(),
             st_apps_scroll_y: self.st_apps_scroll.handle.offset().y,
             activity_mode: self.activity_mode,
@@ -2351,7 +2401,9 @@ impl OmniStudio {
         self.hist_apps_tab = ret.hist_apps_tab;
         self.hist_app_sort = ret.hist_app_sort;
         self.hist_category_filter = ret.hist_category_filter;
+        self.hist_custom_category_filter = ret.hist_custom_category_filter;
         self.hist_selected_app = ret.hist_selected_app;
+        self.hist_app_focus_bar = None;
         self.hist_apps_scroll.restore_y(ret.hist_apps_scroll_y);
         self.st_scale = ret.st_scale;
         self.st_anchor = ret.st_anchor;
@@ -2359,6 +2411,7 @@ impl OmniStudio {
         self.st_state_filter = ret.st_state_filter;
         self.st_apps_tab = ret.st_apps_tab;
         self.st_category_filter = ret.st_category_filter;
+        self.st_custom_category_filter = ret.st_custom_category_filter;
         self.st_selected_app = ret.st_selected_app;
         self.st_apps_scroll.restore_y(ret.st_apps_scroll_y);
         self.activity_mode = ret.activity_mode;
@@ -2434,23 +2487,46 @@ impl OmniStudio {
 
     pub(crate) fn navigate_to_page(&mut self, page: StudioPage, cx: &mut Context<Self>) {
         if page != self.page {
+            let previous = self.page;
             self.page_scroll
-                .insert(self.page as u8, self.scroll.handle.offset().y);
+                .insert(previous as u8, self.scroll.handle.offset().y);
             let offset = self
                 .page_scroll
                 .get(&(page as u8))
                 .copied()
                 .unwrap_or(px(0.));
             self.scroll.restore_y(offset);
+            // Trim large off-page transient buffers when switching away without an active drilldown.
+            if previous == StudioPage::History && self.hist_selected_app.is_none() {
+                self.hist_hour_apps.clear();
+                self.hist_app_series.clear();
+            }
+            if previous == StudioPage::ScreenTime
+                && self.st_selected_app.is_none()
+                && self.st_selected_context.is_none()
+            {
+                self.st_hour_apps.clear();
+                self.st_hour_contexts.clear();
+                self.st_app_series.clear();
+            }
+            if previous == StudioPage::Overview && self.points.capacity() > 600 {
+                self.points.shrink_to(360);
+            }
         }
         self.page = page;
         self.confirm_clear_history = false;
         self.confirm_clear_context_history = false;
         self.confirm_reset_defaults = false;
+        self.confirm_clear_alerts = false;
+        self.confirm_reset_db_dir = false;
+        self.confirm_clear_srum = false;
         self.pending_kill = None;
+        self.pending_service_action = None;
+        self.diag_focus_ix = None;
+        self.hist_app_focus_bar = None;
         if page == StudioPage::Overview && self.live_points_dirty {
             if self.live_window_secs > 60 {
-                self.maybe_reload_recent_minutes(false);
+                self.maybe_reload_recent_minutes_async(false, cx);
             }
             self.rebuild_live_points();
             self.live_points_dirty = false;
@@ -2517,10 +2593,12 @@ impl OmniStudio {
     }
 
     pub(crate) fn refresh_on_wake(&mut self, cx: &mut Context<Self>) {
+        self.sync_config_from_disk(cx);
+        self.sync_system_theme(cx);
         self.poll_bus(cx);
         if self.page == StudioPage::Overview && self.live_points_dirty {
             if self.live_window_secs > 60 {
-                self.maybe_reload_recent_minutes(false);
+                self.maybe_reload_recent_minutes_async(false, cx);
             }
             self.rebuild_live_points();
             self.live_points_dirty = false;
@@ -2941,14 +3019,17 @@ impl OmniStudio {
         cx: &mut Context<Self>,
     ) {
         let needs_pass = tsdb::is_passphrase_backup_file(&path);
+        let is_encrypted = tsdb::is_encrypted_backup_file(&path);
         let existing = self.backup_pass_input.read(cx).value().trim().to_string();
         self.restore_modal_pass
             .update(cx, |st, cx| st.set_value(existing, window, cx));
         self.restore_merge_hours = true;
         self.restore_replace_existing = false;
-        self.restore_modal = Some((path, needs_pass));
+        self.restore_modal = Some((path, needs_pass, is_encrypted));
         if needs_pass {
             window.focus(&self.restore_modal_pass.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.restore_modal_focus, cx);
         }
         cx.notify();
     }
@@ -2957,7 +3038,7 @@ impl OmniStudio {
         if self.maintenance_busy {
             return;
         }
-        let Some((path, needs_pass)) = self.restore_modal.clone() else {
+        let Some((path, needs_pass, _)) = self.restore_modal.clone() else {
             return;
         };
         let pass_raw = self.restore_modal_pass.read(cx).value().trim().to_string();
@@ -3073,7 +3154,7 @@ impl OmniStudio {
                 .osd_bench_started
                 .take()
                 .map_or(0.0, |t| t.elapsed().as_secs_f32());
-            let samples = self.osd_bench_samples.clone();
+            let samples = std::mem::take(&mut self.osd_bench_samples);
             if samples.is_empty() {
                 self.status_is_err = true;
                 self.status_toast = Some(
@@ -3093,10 +3174,11 @@ impl OmniStudio {
                     .map(|s| s.fps_01pct_low)
                     .fold(f32::INFINITY, f32::min);
                 let total_stutters = samples.iter().map(|s| s.stutters).sum();
-                let frametimes_ms: Vec<f32> = samples
+                let peak_frametime_ms = samples
                     .iter()
-                    .filter_map(|s| (s.frametime_ms > 0.0).then_some(s.frametime_ms))
-                    .collect();
+                    .map(|s| s.frametime_ms)
+                    .filter(|&ft| ft > 0.0)
+                    .fold(0.0_f32, f32::max);
                 let summary = crate::OsdBenchSummary {
                     started_at: Local::now().to_rfc3339(),
                     duration_secs: elapsed.max(n),
@@ -3113,7 +3195,7 @@ impl OmniStudio {
                         0.0
                     },
                     total_stutters,
-                    frametimes_ms,
+                    peak_frametime_ms,
                     samples,
                 };
                 self.status_is_err = false;
@@ -3128,54 +3210,85 @@ impl OmniStudio {
     }
 
     pub(crate) fn export_osd_benchmark(&mut self, csv: bool, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
         let Some(summary) = self.osd_bench_last.clone() else {
             return;
         };
+        self.export_busy = true;
+        self.export_progress_label = Some("Exporting OSD benchmark…".into());
         let ext = if csv { "csv" } else { "json" };
         let path = config::data_dir().join(format!(
             "omnimeter-osd-benchmark-{}.{ext}",
             Local::now().format("%Y%m%d-%H%M%S")
         ));
-        let content = if csv {
-            let mut out =
-                String::from("TimestampMs,FPS,FrametimeMs,Low1PctFPS,Low01PctFPS,Stutters\n");
-            for s in &summary.samples {
-                out.push_str(&format!(
-                    "{},{:.2},{:.2},{:.2},{:.2},{}\n",
-                    s.ts_ms, s.fps, s.frametime_ms, s.fps_1pct_low, s.fps_01pct_low, s.stutters
-                ));
-            }
-            Ok(out)
-        } else {
-            serde_json::to_string_pretty(&serde_json::json!({
-                "started_at": summary.started_at,
-                "duration_secs": summary.duration_secs,
-                "sample_count": summary.sample_count,
-                "avg_fps": summary.avg_fps,
-                "p1_low_fps": summary.p1_low_fps,
-                "p01_low_fps": summary.p01_low_fps,
-                "total_stutters": summary.total_stutters,
-                "samples": summary.samples.iter().map(|s| serde_json::json!({
-                    "ts_ms": s.ts_ms,
-                    "fps": s.fps,
-                    "frametime_ms": s.frametime_ms,
-                    "fps_1pct_low": s.fps_1pct_low,
-                    "fps_01pct_low": s.fps_01pct_low,
-                    "stutters": s.stutters,
-                })).collect::<Vec<_>>(),
-            }))
-            .map_err(|e| e.to_string())
-        };
-        match content.and_then(|s| config::write_atomic(&path, &s).map_err(|e| e.to_string())) {
-            Ok(()) => {
-                self.set_toast_folder(format!("Exported benchmark to {}", path.display()), path)
-            }
-            Err(e) => {
-                self.status_is_err = true;
-                self.status_toast = Some(format!("Benchmark export failed: {e}"));
-            }
-        }
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let content = if csv {
+                        let mut out = String::from(
+                            "TimestampMs,FPS,FrametimeMs,Low1PctFPS,Low01PctFPS,Stutters\n",
+                        );
+                        for s in &summary.samples {
+                            use std::fmt::Write as _;
+                            let _ = writeln!(
+                                out,
+                                "{},{:.2},{:.2},{:.2},{:.2},{}",
+                                s.ts_ms,
+                                s.fps,
+                                s.frametime_ms,
+                                s.fps_1pct_low,
+                                s.fps_01pct_low,
+                                s.stutters
+                            );
+                        }
+                        Ok(out)
+                    } else {
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "started_at": summary.started_at,
+                            "duration_secs": summary.duration_secs,
+                            "sample_count": summary.sample_count,
+                            "avg_fps": summary.avg_fps,
+                            "p1_low_fps": summary.p1_low_fps,
+                            "p01_low_fps": summary.p01_low_fps,
+                            "total_stutters": summary.total_stutters,
+                            "samples": summary.samples.iter().map(|s| serde_json::json!({
+                                "ts_ms": s.ts_ms,
+                                "fps": s.fps,
+                                "frametime_ms": s.frametime_ms,
+                                "fps_1pct_low": s.fps_1pct_low,
+                                "fps_01pct_low": s.fps_01pct_low,
+                                "stutters": s.stutters,
+                            })).collect::<Vec<_>>(),
+                        }))
+                        .map_err(|e| e.to_string())
+                    };
+                    content
+                        .and_then(|s| config::write_atomic(&path, &s).map_err(|e| e.to_string()))
+                        .map(|()| path)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.export_busy = false;
+                this.export_progress_label = None;
+                match res {
+                    Ok(path) => {
+                        this.set_toast_folder(
+                            format!("Exported benchmark to {}", path.display()),
+                            path,
+                        );
+                    }
+                    Err(e) => {
+                        this.status_is_err = true;
+                        this.status_toast = Some(format!("Benchmark export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn apply_custom_compare_dates(

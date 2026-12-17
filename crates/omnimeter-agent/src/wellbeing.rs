@@ -403,7 +403,10 @@ impl Agent {
                 AppActivityState::VisibleSplit
             } else if w.has_active_audio {
                 AppActivityState::BgAudio
-            } else if cpu_pct >= 8.0 || net_bps >= 65_536.0 || disk_bps >= 4_194_304.0 {
+            } else if !w.is_foreground
+                && is_human_active
+                && (cpu_pct >= 8.0 || net_bps >= 65_536.0 || disk_bps >= 4_194_304.0)
+            {
                 AppActivityState::BgWorking
             } else if w.is_minimized {
                 AppActivityState::Minimized
@@ -447,13 +450,14 @@ impl Agent {
             });
 
             if state != AppActivityState::Foreground && dt > 0 {
-                let credit = state == AppActivityState::BgWorking
-                    || (state == AppActivityState::BgAudio
-                        && (is_human_active || self.cfg.wellbeing.count_media_while_idle))
+                let credit = (state == AppActivityState::BgAudio
+                    && (is_human_active || self.cfg.wellbeing.count_media_while_idle))
                     || (is_human_active
                         && matches!(
                             state,
-                            AppActivityState::VisibleSplit | AppActivityState::Minimized
+                            AppActivityState::BgWorking
+                                | AppActivityState::VisibleSplit
+                                | AppActivityState::Minimized
                         ));
                 if credit {
                     let entry = self
@@ -698,8 +702,10 @@ impl Agent {
                 self.wellbeing.current_app_key.clear();
                 self.wellbeing.current_app_name.clear();
                 self.wellbeing.current_session_secs = 0;
+                self.wellbeing.current_context.clear();
+            } else if !fg.is_shell_idle {
+                self.wellbeing.current_context.clear();
             }
-            self.wellbeing.current_context.clear();
             self.update_desktop_states(desktop, live_apps, user_present, dt);
             if !is_self_excluded {
                 self.wellbeing.pending_focus.idle_secs =
