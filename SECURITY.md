@@ -17,11 +17,11 @@ OmniMeter is engineered to run **100% locally** on Windows 11 / Windows 10 (1809
 Every release artifact published on [GitHub Releases](https://github.com/rahulpxl6/Omni-Meter/releases) and [`omni-meter.vercel.app/changelog`](https://omni-meter.vercel.app/changelog) includes **SHA-256 checksums** and `.sha256` sidecars. Verify before running:
 
 ```powershell
-Get-FileHash .\OmniMeter-Setup-2.8.0.exe -Algorithm SHA256
-Get-FileHash .\OmniMeter-2.8.0-portable-x64.zip -Algorithm SHA256
+Get-FileHash .\OmniMeter-Setup-2.8.1.exe -Algorithm SHA256
+Get-FileHash .\OmniMeter-2.8.1-portable-x64.zip -Algorithm SHA256
 ```
 
-Compare the output hash against the exact checksum published on the release page (`828981838353624BBBA6E13E7DD376B2D73FD51B88F8722670BB6D33C49A551C` for the `v2.8.0` installer, `71A38A067DF6ABFD947F7B8EF4313B3F16B2164A2B4B0D5F55EF5A880D25BA7E` for `v2.8.0` portable x64).
+Compare the output hash against the exact checksum published on the release page (`09A904D6DACC49D9BF428838D39180C1CF188ADAABD6727E2DA312280534A8EF` for the `v2.8.1` installer, `62CA88C22A6637F4C492044404C010E860D5AB7976CC6E6BF333154EA0C643BB` for `v2.8.1` portable x64).
 
 ## Supported Versions
 

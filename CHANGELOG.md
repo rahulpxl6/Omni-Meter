@@ -4,7 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.8.1] — Multi-GPU / Virtual Display Sensor Resilience, LHM GPU/Board Fallback & Dual-Module AMD PawnIO (`2026-12-18`)
 
-- Release Assets: `OmniMeter-Setup-2.8.1.exe` and `OmniMeter-2.8.1-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- Installer: `OmniMeter-Setup-2.8.1.exe` (`18,626,239 bytes`, SHA-256 `09A904D6DACC49D9BF428838D39180C1CF188ADAABD6727E2DA312280534A8EF`)
+- Portable ZIP: `OmniMeter-2.8.1-portable-x64.zip` (`24,185,566 bytes`, SHA-256 `62CA88C22A6637F4C492044404C010E860D5AB7976CC6E6BF333154EA0C643BB`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **AMD ADL Virtual Display Resilience (`omnimeter-sensors`):**
   - Fixed `AdlApi::query` (`match_adl_adapters`) dropping physical AMD APU/GPU telemetry whenever a Windows Virtual Display Driver (IddCx / Parsec / Sunshine / DeskBox) registers a second DXGI adapter sharing the same GPU name (`AMD Radeon(TM) Graphics`). Restores CPU package temperature, SoC temperature, ASIC power, and GPU VRAM/core clocks across all matching DXGI LUIDs.
 - **Expanded LibreHardwareMonitor / OpenHardwareMonitor WMI Coverage (`omnimeter-sensors`, `omnimeter-agent`):**

@@ -1,7 +1,9 @@
 # OmniMeter Roadmap
 
-## Shipped Milestones (`v2.2.0` – `v2.8.0`)
+## Shipped Milestones (`v2.2.0` – `v2.8.1`)
 
+- **`v2.8.1` — Virtual Display / Multi-GPU Sensor Resilience, LHM GPU/Board Fallback & Dual-Module AMD PawnIO (`2026-12-18`):**
+  - Preserved AMD ADL2 CPU package temperature, SoC temp, ASIC power, and GPU clocks when Virtual Display Drivers duplicate DXGI adapter LUIDs; broadened LHM/OHM WMI fallback to cover motherboard/chipset temps, `CCD1`/`Core Max` CPU fallbacks, and Intel/NVIDIA/AMD GPU metrics; and separated AMD PawnIO SMN (`RyzenSMU.bin`) and MSR (`AMDFamily17.bin`) handles across expanded trusted `Program Files` paths.
 - **`v2.8.0` — Direct In-Taskbar Free-Space Pill Dragging (`2026-12-18`):**
   - Enabled default press-and-drag horizontal repositioning for docked unified and separate micro-pill groups across collision-free empty taskbar intervals (`TaskbarInfo::free_slots`), skipping centered taskbar icons and tray bounds cleanly while preserving live telemetry counters, plus an optional **Lock taskbar pill position** toggle in Pill Studio and the tray menu.
 - **`v2.7.1` — MSVC Windows SDK Manifest & Resource Embedding Hotfix (`2026-12-18`):**
