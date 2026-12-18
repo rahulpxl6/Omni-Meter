@@ -1,6 +1,6 @@
-# OmniMeter `v2.7.0` Public Launch Kit
+# OmniMeter `v2.7.1` Public Launch Kit
 
-Pre-verified release copy and fact sheet for **`r/Windows11`**, **`r/rust`**, and **`r/opensource`** based directly on [`docs/BENCHMARKS.md`](BENCHMARKS.md), [`docs/ACCURACY.md`](ACCURACY.md), and the live `v2.7.0` release.
+Pre-verified release copy and fact sheet for **`r/Windows11`**, **`r/rust`**, and **`r/opensource`** based directly on [`docs/BENCHMARKS.md`](BENCHMARKS.md), [`docs/ACCURACY.md`](ACCURACY.md), and the live `v2.7.1` release.
 
 ---
 
@@ -8,30 +8,30 @@ Pre-verified release copy and fact sheet for **`r/Windows11`**, **`r/rust`**, an
 
 - **Live Website & Pill Sandbox:** [`https://omni-meter.vercel.app`](https://omni-meter.vercel.app)
 - **GitHub Repository:** [`https://github.com/rahulpxl6/Omni-Meter`](https://github.com/rahulpxl6/Omni-Meter)
-- **Download `v2.7.0` (Installer `.exe` & Zero-Install Portable `.zip`):** [`https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.7.0`](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.7.0)
-- **Verified Checksums (`v2.7.0`):**
-  - `OmniMeter-Setup-2.7.0.exe` (`18,532,176 bytes`, SHA-256: `9F9B98D7A1956D24C4DEBC40492A7F7BD6CC306B483DC2705990587A7F9EDC96`)
-  - `OmniMeter-2.7.0-portable-x64.zip` (`24,030,822 bytes`, SHA-256: `80162CD05943AC7B2090A86663549D3326A4C26BEE5A35563748153CE7B65FE2`)
+- **Download `v2.7.1` (Installer `.exe` & Zero-Install Portable `.zip`):** [`https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.7.1`](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.7.1)
+- **Verified Checksums (`v2.7.1`):**
+  - `OmniMeter-Setup-2.7.1.exe` (`18,617,651 bytes`, SHA-256: `BF10750C05B0229A76968C338EAF9F1291391929F862CCBABC75D65C05DB34BB`)
+  - `OmniMeter-2.7.1-portable-x64.zip` (`24,154,617 bytes`, SHA-256: `8920D675DA36D57A682788F6D8E3FAA524A984580DB15723A2137E224570CF93`)
 
 ---
 
 ## 1. Draft for `r/Windows11`
 
 **Title:**
-> I built an open-source native Windows 11 taskbar speed/hardware pill, hookless Gaming OSD & PC Screen Time app in Rust (`v2.7.0`, portable x64, ~23.8 MB private RAM)
+> I built an open-source native Windows 11 taskbar speed/hardware pill, hookless Gaming OSD & PC Screen Time app in Rust (`v2.7.1`, portable x64, ~23.8 MB private RAM)
 
 **Body:**
 > I wanted a clean, native alternative to running separate taskbar speed widgets, hardware monitors, network trackers, and phone-style screen time tools on Windows 11 — without Electron or Chromium eating 400 MB in the background.
 >
-> **OmniMeter (`v2.7.0`, MIT)** splits a lightweight always-on collector + Direct2D taskbar pill (`omnimeter.exe`) from a DX11-accelerated GPUI desktop app (`omnimeter-studio.exe`) and an optional `LocalService` (`omnimeter-service.exe`) for kernel ETW per-app internet attribution.
+> **OmniMeter (`v2.7.1`, MIT)** splits a lightweight always-on collector + Direct2D taskbar pill (`omnimeter.exe`) from a DX11-accelerated GPUI desktop app (`omnimeter-studio.exe`) and an optional `LocalService` (`omnimeter-service.exe`) for kernel ETW per-app internet attribution.
 >
-> **What’s inside (`v2.7.0`):**
+> **What’s inside (`v2.7.1`):**
 > - **Taskbar & Tray Integration:** Direct2D pill docks cleanly beside your Windows 11 clock (UI Automation taskbar space probe so pinned icons aren't covered), auto-matches taskbar Light/Dark polarity, offers a rich **Hover Flyout**, **Separate floating micro-pills**, or **live CPU / Network bars directly inside the tray icon**.
 > - **Kernel ETW WAN vs. LAN Split:** Separates internet usage per app from localhost/SMB/CGNAT transfers and tracks historical usage + per-app breakdowns in local 21-table indexed SQLite WAL (`telemetry.db`), plus optional pre-install **Windows SRUM (`powercfg /srumutil`) onboarding**.
 > - **PC-Aware Screen Time & Instant History:** Distinguishes *Focused*, *Visible Split*, *Background Work*, and *Minimized* windows simultaneously, with optional local **Sites & Workspaces**, **Global Privacy Pause**, InPrivate/Incognito suppression, Pomodoro Focus timer, and instant cached/indexed historical view switching (`10 ms` max UI message ping across 165 tracked apps).
 > - **Hookless Click-Through Gaming OSD v2 (`Ctrl+Alt+O`):** Shows `Present/s`, rolling `1%` / `0.1%` Low FPS, frame-time sparkline, and CPU/GPU bottleneck tags using `WS_EX_TRANSPARENT` + ETW DXGI `Present` events (zero game DLL injection).
 > - **Desktop AC & Laptop BMS Aware:** Automatically adapts to towers (no dead battery panels!) vs. laptops (charge wear %, design vs full Wh, cycles, OEM 80% cap checks).
-> - **Local-first & Portable:** Ships with both an Inno Setup installer (`17.67 MB`) and a zero-install `OmniMeter-2.7.0-portable-x64.zip` (`22.92 MB`, supports `portable.mode` for sibling folder data), plus AES-256-GCM / DPAPI encrypted `.ombak` backups.
+> - **Local-first & Portable:** Ships with both an Inno Setup installer (`17.76 MB`) and a zero-install `OmniMeter-2.7.1-portable-x64.zip` (`23.04 MB`, supports `portable.mode` for sibling folder data), plus AES-256-GCM / DPAPI encrypted `.ombak` backups.
 >
 > **Measured on Windows 11 (`Ryzen 5 5600H`, 12s isolated release run):**
 > - Background agent (`omnimeter.exe --background`): **23.79 MB private RAM** (`56.26 MB` working set), **0.193% CPU** across 12 threads
@@ -47,7 +47,7 @@ Pre-verified release copy and fact sheet for **`r/Windows11`**, **`r/rust`**, an
 ## 2. Draft for `r/rust`
 
 **Title:**
-> Show `r/rust`: OmniMeter `v2.7.0` — Native Windows telemetry, Direct2D taskbar pills, kernel ETW & DX11 GPUI desktop workbench (7-crate MIT workspace)
+> Show `r/rust`: OmniMeter `v2.7.1` — Native Windows telemetry, Direct2D taskbar pills, kernel ETW & DX11 GPUI desktop workbench (7-crate MIT workspace)
 
 **Body:**
 > **OmniMeter** is a 7-crate Rust workspace targeting Windows 10/11 x64 (`omnimeter-ipc`, `omnimeter-core`, `omnimeter-sensors`, `omnimeter-storage`, `omnimeter-service`, `omnimeter-agent`, `omnimeter-studio`) designed to keep the background footprint lean (~**23.8 MB private / 0.19% CPU** on a 12-thread Ryzen laptop) while offering a 534 ms cold-start **GPUI** workbench (`omnimeter-studio.exe`).

@@ -4,7 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.7.1] — Fix GitHub CI MSVC Common-Controls v6 Manifest & Resource Embedding (`2026-12-18`)
 
-- Release Assets: `OmniMeter-Setup-2.7.1.exe` and `OmniMeter-2.7.1-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- Installer: `OmniMeter-Setup-2.7.1.exe` (`18,617,651 bytes`, SHA-256 `BF10750C05B0229A76968C338EAF9F1291391929F862CCBABC75D65C05DB34BB`)
+- Portable ZIP: `OmniMeter-2.7.1-portable-x64.zip` (`24,154,617 bytes`, SHA-256 `8920D675DA36D57A682788F6D8E3FAA524A984580DB15723A2137E224570CF93`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **Windows Release Packaging & MSVC Build Fix (`omnimeter-agent`, `omnimeter-studio`, `omnimeter-service`, `.github/workflows`):**
   - Fixed `build.rs` across all three executables (`omnimeter.exe`, `omnimeter-studio.exe`, `omnimeter-service.exe`) so `x86_64-pc-windows-msvc` CI builds locate the Windows SDK `rc.exe` reliably (fixing the `--version` probe bug and scanning `Windows Kits\10\bin\*\x64\rc.exe`), pass `/MANIFEST:NO` to avoid MSVC default manifest collisions, embed the stamped **Common-Controls v6** (`6.0.0.0`) + PerMonitorV2 application manifest + `app.ico` + `VERSIONINFO`, and fail fast instead of silently shipping unmanifested binaries.
   - Resolves startup `Entry Point Not Found` errors (`LoadIconMetric` in `omnimeter.exe` and `TaskDialogIndirect` in `omnimeter-studio.exe`) on GitHub-built installer and portable releases.

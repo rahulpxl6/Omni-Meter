@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 
 PackageIdentifier: RahulPatel.OmniMeter
-PackageVersion: 2.7.0
+PackageVersion: 2.7.1
 Platform:
 - Windows.Desktop
 MinimumOSVersion: 10.0.17763.0
@@ -10,8 +10,8 @@ Scope: user
 UpgradeBehavior: install
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.7.0/OmniMeter-Setup-2.7.0.exe
-  InstallerSha256: 9F9B98D7A1956D24C4DEBC40492A7F7BD6CC306B483DC2705990587A7F9EDC96
+  InstallerUrl: https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.7.1/OmniMeter-Setup-2.7.1.exe
+  InstallerSha256: BF10750C05B0229A76968C338EAF9F1291391929F862CCBABC75D65C05DB34BB
   ProductCode: '{B9F31A7E-8C24-4B5D-9E11-4A7C2D5F08A3}_is1'
 ManifestType: installer
 ManifestVersion: 1.9.0

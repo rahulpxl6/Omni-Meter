@@ -1,7 +1,9 @@
 # OmniMeter Roadmap
 
-## Shipped Milestones (`v2.2.0` – `v2.7.0`)
+## Shipped Milestones (`v2.2.0` – `v2.7.1`)
 
+- **`v2.7.1` — MSVC Windows SDK Manifest & Resource Embedding Hotfix (`2026-12-18`):**
+  - Fixed `build.rs` across `omnimeter-agent`, `omnimeter-studio`, and `omnimeter-service` so MSVC CI builds locate Windows SDK `rc.exe` cleanly, embed the stamped **Common-Controls v6** (`6.0.0.0`) + `PerMonitorV2` application manifest, `app.ico`, and `VERSIONINFO` (`LoadIconMetric` / `TaskDialogIndirect` startup crash fix), and enforce automated manifest checks in `ci.yml` and `installer/build.ps1`.
 - **`v2.7.0` — Instant Usage History Navigation, Non-Blocking Studio UI & Indexed Storage (`2026-12-18`):**
   - **Zero-Freeze History & Screen Time Switching (`534 ms` Cold Studio):** Removed all synchronous Win32 `GetFileVersionInfoW` PE metadata reads and NT device-path lookups from GPUI render paths, added a 4,096-entry bounded FIFO `PeNameCache` + chunked off-thread `warm_unseen_app_names_async` pre-warming, cached `HistoryViewCache` aggregates per revision, paginated large historical app/context tables (`50` initial rows + `+100` / `All`), and throttled system theme polling.
   - **Indexed SQLite Queries & Poll Stability:** Added `idx_minute_samples_day`, bounded `try_days_of_month` minute scans to the active month, replaced correlated `months_of_year` / `years_summary` subqueries with single grouped joins, moved heavy `tsdb::db_stats` scans out of the 2s history poll loop, and isolated test/sandbox writer diagnostics from live logs.
