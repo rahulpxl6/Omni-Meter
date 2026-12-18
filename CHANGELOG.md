@@ -2,6 +2,18 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.8.2] — Active GPU Tie-Break, Stable AC Power KPI & Clean Ping Loss Baseline (`2026-12-18`)
+
+- Release Assets: `OmniMeter-Setup-2.8.2.exe` and `OmniMeter-2.8.2-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- **Active GPU VRAM Selection Tie-Break (`omnimeter-sensors`):**
+  - Updated `select_gpu` to break total-VRAM and active-load ties using active `vram_used_bytes` and lowest adapter index so primary display GPUs (`402 MB`) are never displaced by Virtual Display Driver LUID clones (`~10 MB`).
+- **Stable `PACKAGE POWER (AC)` Card (`omnimeter-studio`):**
+  - Widened `is_ac_battery_idle` trickle tolerance from `< 0.05 W` to `< 0.8 W` on AC (`battery_charging == 0`), stopping minor EC trickle fluctuations (`-0.2 W` / `-0.3 W`) from flipping the 4th Hardware KPI card back and forth with `BATTERY POWER`.
+- **Clean Ping Loss Warmup & Sleep Reset (`omnimeter-sensors`, `omnimeter-core`):**
+  - Added `record_ping_attempt` so unsent DNS-pending ticks, `<4` probe warmup windows, and stale pre-sleep samples (`>30s` gap) do not trigger false `80%` startup packet-loss advisories, and guarded `check_network` against formatting `NaN` jitter values.
+
+---
+
 ## [v2.8.1] — Multi-GPU / Virtual Display Sensor Resilience, LHM GPU/Board Fallback & Dual-Module AMD PawnIO (`2026-12-18`)
 
 - Installer: `OmniMeter-Setup-2.8.1.exe` (`18,626,239 bytes`, SHA-256 `09A904D6DACC49D9BF428838D39180C1CF188ADAABD6727E2DA312280534A8EF`)

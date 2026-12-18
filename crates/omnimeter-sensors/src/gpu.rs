@@ -978,7 +978,16 @@ impl GpuSampler {
     }
 }
 
-/// Picks the preferred or most active discrete GPU instead of blindly taking iGPU `#0`.
+fn valid_used_vram(gpu: &LiveGpu) -> u64 {
+    if gpu.vram_used_bytes == u64::MAX {
+        0
+    } else {
+        gpu.vram_used_bytes
+    }
+}
+
+/// Picks the preferred or most active discrete GPU instead of blindly taking iGPU `#0`
+/// or a Virtual Display Driver LUID clone with tied total VRAM.
 pub fn select_gpu<'a>(gpus: &'a [LiveGpu], preferred_name: &str) -> Option<(usize, &'a LiveGpu)> {
     if gpus.is_empty() {
         return None;
@@ -988,7 +997,13 @@ pub fn select_gpu<'a>(gpus: &'a [LiveGpu], preferred_name: &str) -> Option<(usiz
         if let Some(found) = gpus
             .iter()
             .enumerate()
-            .find(|(_, g)| g.name.eq_ignore_ascii_case(pref))
+            .filter(|(_, g)| g.name.eq_ignore_ascii_case(pref))
+            .max_by(|(ia, ga), (ib, gb)| {
+                ga.util_3d_pct
+                    .total_cmp(&gb.util_3d_pct)
+                    .then_with(|| valid_used_vram(ga).cmp(&valid_used_vram(gb)))
+                    .then_with(|| ib.cmp(ia))
+            })
         {
             return Some(found);
         }
@@ -996,14 +1011,22 @@ pub fn select_gpu<'a>(gpus: &'a [LiveGpu], preferred_name: &str) -> Option<(usiz
     if let Some(active) = gpus
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.util_3d_pct.total_cmp(&b.util_3d_pct))
         .filter(|(_, g)| g.util_3d_pct >= 2.0)
+        .max_by(|(ia, ga), (ib, gb)| {
+            ga.util_3d_pct
+                .total_cmp(&gb.util_3d_pct)
+                .then_with(|| valid_used_vram(ga).cmp(&valid_used_vram(gb)))
+                .then_with(|| ib.cmp(ia))
+        })
     {
         return Some(active);
     }
-    gpus.iter()
-        .enumerate()
-        .max_by_key(|(_, g)| g.vram_total_bytes)
+    gpus.iter().enumerate().max_by(|(ia, ga), (ib, gb)| {
+        ga.vram_total_bytes
+            .cmp(&gb.vram_total_bytes)
+            .then_with(|| valid_used_vram(ga).cmp(&valid_used_vram(gb)))
+            .then_with(|| ib.cmp(ia))
+    })
 }
 
 fn read_windows_gpu_sensors(luid: windows::Win32::Foundation::LUID, gpu: &mut LiveGpu) {
@@ -1068,6 +1091,29 @@ fn select_gpu_prefers_named_or_active_discrete_gpu() {
     let gpus = [igpu, dgpu];
     assert_eq!(select_gpu(&gpus, "").map(|(i, _)| i), Some(1));
     assert_eq!(select_gpu(&gpus, "Intel UHD").map(|(i, _)| i), Some(0));
+
+    // Virtual Display Driver duplicate DXGI LUID: prefer higher active VRAM usage & lowest index.
+    let vdd_clones = [
+        LiveGpu {
+            name: "AMD Radeon(TM) Graphics".into(),
+            util_3d_pct: 1.0,
+            vram_used_bytes: 402 * 1024 * 1024,
+            vram_total_bytes: 512 * 1024 * 1024,
+            ..Default::default()
+        },
+        LiveGpu {
+            name: "AMD Radeon(TM) Graphics".into(),
+            util_3d_pct: 1.0,
+            vram_used_bytes: 10 * 1024 * 1024,
+            vram_total_bytes: 512 * 1024 * 1024,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(select_gpu(&vdd_clones, "").map(|(i, _)| i), Some(0));
+    assert_eq!(
+        select_gpu(&vdd_clones, "AMD Radeon(TM) Graphics").map(|(i, _)| i),
+        Some(0)
+    );
 }
 
 #[cfg(test)]

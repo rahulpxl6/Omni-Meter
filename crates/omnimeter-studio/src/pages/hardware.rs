@@ -219,11 +219,7 @@ impl OmniStudio {
                 cx,
             )
         };
-        let ac_bat_idle = has_bat
-            && latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER != 0
-            && latest.battery_ac_online != 0
-            && latest.battery_charging == 0
-            && latest.battery_watts.abs() < 0.05;
+        let ac_bat_idle = is_ac_battery_idle(has_bat, &latest);
         let (eff_label, eff_title, eff_sub) = if desktop_ac {
             if latest.cpu_power_w > 0.0 {
                 (
@@ -2658,10 +2654,38 @@ fn group_disk_thermals(disks: &[omnimeter_ipc::shm::LiveDisk]) -> Vec<GroupedDis
         .collect()
 }
 
+fn is_ac_battery_idle(has_bat: bool, sample: &omnimeter_ipc::shm::TelemetrySample) -> bool {
+    has_bat
+        && (sample.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER) != 0
+        && sample.battery_ac_online != 0
+        && sample.battery_charging == 0
+        && sample.battery_watts.is_finite()
+        && sample.battery_watts.abs() < 0.8
+}
+
 #[cfg(test)]
 mod tests {
-    use super::group_disk_thermals;
-    use omnimeter_ipc::shm::LiveDisk;
+    use super::{group_disk_thermals, is_ac_battery_idle};
+    use omnimeter_ipc::shm::{LiveDisk, TelemetrySample, VALID_BATTERY_POWER};
+
+    #[test]
+    fn ac_battery_idle_absorbs_small_ec_trickle_jitter() {
+        let mut s = TelemetrySample {
+            valid_mask: VALID_BATTERY_POWER,
+            battery_ac_online: 1,
+            battery_charging: 0,
+            battery_watts: -0.3,
+            ..Default::default()
+        };
+        assert!(is_ac_battery_idle(true, &s));
+        s.battery_watts = -12.0;
+        s.battery_ac_online = 0;
+        assert!(!is_ac_battery_idle(true, &s));
+        s.battery_ac_online = 1;
+        s.battery_charging = 1;
+        s.battery_watts = 0.2;
+        assert!(!is_ac_battery_idle(true, &s));
+    }
 
     #[test]
     fn deduplicates_partitions_sharing_a_physical_ssd() {

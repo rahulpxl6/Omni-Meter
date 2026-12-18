@@ -381,14 +381,21 @@ fn check_battery(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlene
 fn check_network(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<BottleneckFinding>) {
     let _ = snap;
     if (s.valid_mask & VALID_PING) != 0 && s.packet_loss_pct >= 5.0 {
+        let rtt_str = if s.ping_ms.is_finite() {
+            format!("Target RTT {:.0} ms", s.ping_ms)
+        } else {
+            "Target RTT unavailable".into()
+        };
+        let jitter_str = if s.jitter_ms.is_finite() {
+            format!("jitter {:.0} ms", s.jitter_ms)
+        } else {
+            "jitter —".into()
+        };
         out.push(BottleneckFinding {
             subsystem: "Network",
             severity: HealthSeverity::Warning,
             headline: format!("Packet loss detected ({:.1}%)", s.packet_loss_pct),
-            evidence: format!(
-                "Target RTT {:.0} ms · jitter {:.0} ms.",
-                s.ping_ms, s.jitter_ms
-            ),
+            evidence: format!("{rtt_str} · {jitter_str}."),
             recommendation: "Inspect Wi-Fi signal strength or gateway hops in Network & Ping."
                 .into(),
         });

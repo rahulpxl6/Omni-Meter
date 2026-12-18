@@ -65,6 +65,28 @@ pub fn reply_jitter(attempts: &[f32]) -> Option<f32> {
     (count > 0).then(|| sum / count as f32)
 }
 
+/// Updates the rolling ping RTT queue without counting unsent DNS-pending ticks or small <4 probe warmup windows.
+pub(crate) fn record_ping_attempt(
+    rtts: &mut VecDeque<f32>,
+    ping: Option<f32>,
+    sent: bool,
+) -> (f32, f32) {
+    if sent {
+        rtts.push_back(ping.unwrap_or(f32::NAN));
+        if rtts.len() > 20 {
+            rtts.pop_front();
+        }
+    }
+    let jitter = reply_jitter(rtts.make_contiguous()).unwrap_or(f32::NAN);
+    let loss_pct = if rtts.len() >= 4 {
+        let losses = rtts.iter().filter(|rtt| !rtt.is_finite()).count();
+        losses as f32 * 100.0 / rtts.len() as f32
+    } else {
+        0.0
+    };
+    (jitter, loss_pct)
+}
+
 pub fn spawn_probe(target: Arc<Mutex<String>>) -> Arc<Mutex<ProbeStatus>> {
     spawn_probe_with_gateway(target, Arc::new(Mutex::new(String::new())))
 }
@@ -141,10 +163,18 @@ pub fn spawn_probe_with_policy(
             let mut last_dns_rtt_ms: Option<f32> = None;
             let mut consecutive_miss = 0u32;
             let mut wifi_miss_streak = 0u32;
+            let mut prev_cycle_at: Option<Instant> = None;
             let mut icmp4 = unsafe { IcmpCreateFile().ok() };
             let mut icmp6 = unsafe { Icmp6CreateFile().ok() };
             loop {
                 let cycle_start = Instant::now();
+                if prev_cycle_at.is_some_and(|t| {
+                    cycle_start.saturating_duration_since(t) >= Duration::from_secs(30)
+                }) {
+                    rtts.clear();
+                    consecutive_miss = 0;
+                }
+                prev_cycle_at = Some(cycle_start);
                 tick += 1;
                 let host = target
                     .lock()
@@ -225,6 +255,7 @@ pub fn spawn_probe_with_policy(
                 if icmp6.is_none() {
                     icmp6 = unsafe { Icmp6CreateFile().ok() };
                 }
+                let sent = cached_ip.is_some();
                 let ping =
                     cached_ip.and_then(|addr| ping_with_handles(addr, 900, &mut icmp4, &mut icmp6));
                 let gw_ip = (!gw_str.is_empty())
@@ -240,18 +271,14 @@ pub fn spawn_probe_with_policy(
                             None
                         }
                     });
-                if ping.is_some() {
-                    consecutive_miss = 0;
-                } else {
-                    consecutive_miss = consecutive_miss.saturating_add(1);
+                if sent {
+                    if ping.is_some() {
+                        consecutive_miss = 0;
+                    } else {
+                        consecutive_miss = consecutive_miss.saturating_add(1);
+                    }
                 }
-                rtts.push_back(ping.unwrap_or(f32::NAN));
-                if rtts.len() > 20 {
-                    rtts.pop_front();
-                }
-                let jitter = reply_jitter(rtts.make_contiguous()).unwrap_or(f32::NAN);
-                let losses = rtts.iter().filter(|rtt| !rtt.is_finite()).count();
-                let loss_pct = losses as f32 * 100.0 / rtts.len() as f32;
+                let (jitter, loss_pct) = record_ping_attempt(&mut rtts, ping, sent);
                 let (ping_secs, wifi_every) = if metered {
                     (6u64, 5u64)
                 } else {
@@ -793,5 +820,24 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
         assert_eq!(resolve_host("::1"), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn record_ping_attempt_skips_unsent_and_warmup_loss_spikes() {
+        let mut q = VecDeque::new();
+        // Unsent DNS-pending ticks must never inflate packet loss.
+        for _ in 0..5 {
+            let (_, loss) = record_ping_attempt(&mut q, None, false);
+            assert_eq!(loss, 0.0);
+        }
+        assert!(q.is_empty());
+
+        // Single timeout in <4 probes keeps loss at 0.0 until a 4-sample window exists.
+        assert_eq!(record_ping_attempt(&mut q, None, true).1, 0.0);
+        assert_eq!(record_ping_attempt(&mut q, Some(18.0), true).1, 0.0);
+        assert_eq!(record_ping_attempt(&mut q, Some(20.0), true).1, 0.0);
+        let (jitter, loss) = record_ping_attempt(&mut q, Some(21.0), true);
+        assert!((loss - 25.0).abs() < 0.01);
+        assert!(jitter.is_finite());
     }
 }
