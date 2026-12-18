@@ -181,6 +181,7 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             loss_pct REAL NOT NULL DEFAULT 0,
             detail TEXT NOT NULL DEFAULT '');
          CREATE INDEX IF NOT EXISTS idx_outage_events_ts ON outage_events(start_ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_minute_samples_day ON minute_samples(day);
          CREATE TABLE IF NOT EXISTS battery_sleep_sessions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             sleep_ts INTEGER NOT NULL,

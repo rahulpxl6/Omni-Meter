@@ -36,6 +36,9 @@ mod rules;
 
 use analytics::*;
 
+pub(crate) const ST_LIST_PAGE_SIZE: usize = 50;
+pub(crate) const ST_LIST_PAGE_STEP: usize = 100;
+
 impl OmniStudio {
     pub(crate) fn render_screen_period_bar(
         &self,
@@ -142,6 +145,8 @@ impl OmniStudio {
                                             HistScale::All => this.st_anchor,
                                         };
                                         this.st_selected_app = None;
+                                        this.st_app_limit = ST_LIST_PAGE_SIZE;
+                                        this.st_context_limit = ST_LIST_PAGE_SIZE;
                                         this.scroll.reset();
                                         this.st_pinned_hour = None;
                                         this.st_hour_loading = false;
@@ -199,6 +204,8 @@ impl OmniStudio {
                                         };
                                         this.st_anchor = cand.min(now);
                                         this.st_selected_app = None;
+                                        this.st_app_limit = ST_LIST_PAGE_SIZE;
+                                        this.st_context_limit = ST_LIST_PAGE_SIZE;
                                         this.scroll.reset();
                                         this.st_pinned_hour = None;
                                         this.st_hour_loading = false;
@@ -225,6 +232,8 @@ impl OmniStudio {
                                 this.st_scale = HistScale::Day;
                                 this.st_anchor = this.cfg.wellbeing.logical_day_of(Local::now());
                                 this.st_selected_app = None;
+                                this.st_app_limit = ST_LIST_PAGE_SIZE;
+                                this.st_context_limit = ST_LIST_PAGE_SIZE;
                                 this.scroll.reset();
                                 this.st_pinned_hour = None;
                                 this.st_hour_loading = false;
@@ -267,6 +276,8 @@ impl OmniStudio {
                             if let Some(&(s, _)) = scales.get(*ix) {
                                 this.st_scale = s;
                                 this.st_selected_app = None;
+                                this.st_app_limit = ST_LIST_PAGE_SIZE;
+                                this.st_context_limit = ST_LIST_PAGE_SIZE;
                                 this.scroll.reset();
                                 this.st_pinned_hour = None;
                                 this.st_hour_loading = false;
@@ -1531,6 +1542,7 @@ impl OmniStudio {
                                     ["All apps", "Focused", "Background", "Minimized", "Visible split"],
                                     cx.listener(|this, ix: &usize, _, cx| {
                                         this.st_state_filter = (*ix).min(4);
+                                        this.st_app_limit = ST_LIST_PAGE_SIZE;
                                         this.st_apps_scroll.reset();
                                         cx.notify();
                                     }),
@@ -1570,10 +1582,12 @@ impl OmniStudio {
                         )
                     })
                     .when(!state_apps.is_empty(), |p| {
+                        let _ = self.icon_cache.borrow_mut().drain_loaded();
                         let count = state_apps.len();
-                        let list_col = v_flex()
+                        let visible_count = count.min(self.st_app_limit);
+                        let mut list_col = v_flex()
                             .w_full()
-                            .children(state_apps.iter().enumerate().map(|(i, &(a, metric_secs))| {
+                            .children(state_apps[..visible_count].iter().enumerate().map(|(i, &(a, metric_secs))| {
                                 let share_pct = (metric_secs as f32 / period_state_secs as f32 * 100.0).clamp(0.0, 100.0);
                                 let row_engaged = a
                                     .active_secs
@@ -1597,7 +1611,7 @@ impl OmniStudio {
                                     let mut cache = self.icon_cache.borrow_mut();
                                     studio_app_icon(&mut cache, &a.key, &a.file, 22.0, cx)
                                 };
-                                let display_name = config::friendly_app_name(&a.key, &a.name);
+                                let display_name = config::friendly_app_name_nonblocking(&a.key, &a.name);
                                 let app_key_drill = a.key.clone();
                                 let app_name_drill = display_name.clone();
                                 let app_filter = a
@@ -1778,16 +1792,64 @@ impl OmniStudio {
                                     Some(i),
                                     Some(app_icon.into_any_element()),
                                     is_selected,
-                                    i + 1 < count,
+                                    i + 1 < visible_count,
                                     hover_bg,
                                     hairline,
                                     row_body,
                                     cx,
                                 )
                             }));
+                        if count > visible_count {
+                            let rem = count - visible_count;
+                            let step = ST_LIST_PAGE_STEP.min(rem);
+                            list_col = list_col.child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .px_2p5()
+                                    .pt_2p5()
+                                    .pb_1()
+                                    .border_t_1()
+                                    .border_color(hairline.opacity(0.55))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("Showing {visible_count} of {count} apps")),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new("st-apps-more")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(format!("Show {step} more"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.st_app_limit =
+                                                            this.st_app_limit.saturating_add(ST_LIST_PAGE_STEP);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("st-apps-all")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(format!("Show all ({count})"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.st_app_limit = usize::MAX;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            );
+                        }
 
                         p.child(
-                            self.archive_list("screen-app-list", list_col, true, count > 6, cx),
+                            self.archive_list("screen-app-list", list_col, true, visible_count > 6, cx),
                         )
                     })
             })

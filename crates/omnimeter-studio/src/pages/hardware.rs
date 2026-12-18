@@ -2456,7 +2456,7 @@ impl OmniStudio {
                         .child(
                             v_flex().children(rows.into_iter().enumerate().map(|(i, a)| {
                                 let name = a.key.rsplit(['\\', '/']).next().unwrap_or(&a.key);
-                                let friendly = config::friendly_app_name(&a.key, name);
+                                let friendly = config::friendly_app_name_nonblocking(&a.key, name);
                                 let share = (a.est_battery_mw / max_mw * 100.0).clamp(4.0, 100.0);
                                 v_flex()
                                     .py_1()

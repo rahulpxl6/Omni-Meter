@@ -147,7 +147,7 @@ export function WebCommandPalette() {
         group: "Navigation",
         label: "Open Release History & Changelog",
         hint: "/changelog",
-        keywords: "changelog version notes 2.6.0 2.5.0 2.4.2 2.4.1 2.4.0 2.3.0 2.2.0 2.0.5 2.0.4 portable",
+        keywords: "changelog version notes 2.7.0 2.6.0 2.5.0 2.4.2 2.4.1 2.4.0 2.3.0 2.2.0 2.0.5 2.0.4 portable",
         icon: <History className="h-4 w-4 text-[#f87171]" />,
         run: () => {
           setOpen(false);

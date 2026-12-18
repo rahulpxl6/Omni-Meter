@@ -2,6 +2,20 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.7.0] — Instant Usage History Navigation, Non-Blocking Studio UI & Indexed Storage (`2026-12-18`)
+
+- Release Assets: `OmniMeter-Setup-2.7.0.exe` and `OmniMeter-2.7.0-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- **Non-Blocking Studio UI & Instant Usage History Navigation (`omnimeter-core`, `omnimeter-studio`):**
+  - Eliminated the first-switch UI freeze when opening Usage History, Screen Time, or Hardware by removing synchronous Win32 `GetFileVersionInfoW` PE metadata reads and NT device-path lookups from GPUI render paths.
+  - Added a bounded 4,096-entry FIFO `PeNameCache`, non-blocking render lookups (`try_cached_pe_friendly_app_name`, `friendly_app_name_nonblocking`, `app_history_identity_nonblocking`), and off-thread batch pre-warming (`warm_pe_friendly_app_names`, `warm_unseen_app_names_async`) inside async database loaders.
+  - Cached merged Usage History app and category aggregates via `HistoryViewCache`, pre-resolved app history identities off the hot render path, moved loaded-icon drain checks to once per render (`set_running_paths` change detection), and added bounded 50-row list pagination (`+100` / `All`) across Usage History and Screen Time Apps/Contexts lists.
+  - Throttled `ThemePreset::System` registry polling, removed a duplicate `restore_modal` Tab keydown handler in `shell.rs`, and moved `tsdb::db_stats` out of the 2-second live poll loop into Settings maintenance refresh (`refresh_maintenance_meta_async`) and diagnostics exports.
+- **Indexed Historical Queries & Log Isolation (`omnimeter-storage`):**
+  - Added the `idx_minute_samples_day` SQLite index, bounded `try_days_of_month` minute/sample scans to the active month range, and replaced correlated subqueries in `months_of_year` and `years_summary` with single grouped joins.
+  - Reused the existing read-only SQLite connection for today's focus-delta lookup (`today_app_focus_map_from_conn`) and isolated storage writer diagnostics so automated tests never pollute `%LOCALAPPDATA%\OmniMeter\omnimeter.log`.
+
+---
+
 ## [v2.6.0] — Deep Codebase Audit Hardening, Studio Async Polish & Accessibility (`2026-12-17`)
 
 - Installer: `OmniMeter-Setup-2.6.0.exe` (`18,478,060 bytes`, SHA-256 `7939ABA975132DBA17B709FDBD22D44AF8C5EAAB3FFA9B1BD9608534AF2491E8`)

@@ -16,8 +16,9 @@ pub use pill::{
 };
 pub use theme::{CustomTheme, Heat, ThemePreset};
 pub use wellbeing::{
-    app_history_identity, canonical_context_name, friendly_app_name, is_self_app_exe,
-    is_system_overlay_exe, AppCategory, FocusSessionKind, ProductivityTier, WellbeingConfig,
+    app_history_identity, app_history_identity_nonblocking, canonical_context_name,
+    friendly_app_name, friendly_app_name_nonblocking, is_self_app_exe, is_system_overlay_exe,
+    AppCategory, FocusSessionKind, ProductivityTier, WellbeingConfig,
 };
 
 use crate::format::{Decimals, UnitMode};

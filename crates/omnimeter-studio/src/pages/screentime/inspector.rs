@@ -54,7 +54,7 @@ impl OmniStudio {
                 .filter(|(_, s, _, _)| *s > 0)
                 .max_by_key(|(_, s, _, _)| *s)
                 .map(|(d, s, _, _)| (*d, *s));
-            let sel_display = config::friendly_app_name(&sel_key, &sel_name);
+            let sel_display = config::friendly_app_name_nonblocking(&sel_key, &sel_name);
             let auto_cat = AppCategory::classify(&sel_key, &sel_display);
             let current_cat = self.cfg.wellbeing.category_for(&sel_key, &sel_display);
             let custom_label = self

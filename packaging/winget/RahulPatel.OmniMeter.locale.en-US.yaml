@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
 PackageIdentifier: RahulPatel.OmniMeter
-PackageVersion: 2.6.0
+PackageVersion: 2.7.0
 PackageLocale: en-US
 Publisher: Rahul Patel
 PublisherUrl: https://omni-meter.vercel.app
@@ -26,6 +26,6 @@ Tags:
 - gpui
 - windows-11
 - windows-10
-ReleaseNotesUrl: https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.6.0
+ReleaseNotesUrl: https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.7.0
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0

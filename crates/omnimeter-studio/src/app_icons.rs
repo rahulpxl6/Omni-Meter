@@ -114,11 +114,9 @@ impl AppIconCache {
         loaded
     }
 
-    pub fn set_running_paths(&mut self, paths: impl IntoIterator<Item = String>) {
-        self.running_paths.clear();
-        self.entries
-            .retain(|k, v| v.is_some() || k.contains('\\') || k.contains('/'));
-        self.order.retain(|k| self.entries.contains_key(k));
+    pub fn set_running_paths(&mut self, paths: impl IntoIterator<Item = String>) -> bool {
+        let mut next: HashMap<String, Option<String>> =
+            HashMap::with_capacity(self.running_paths.len().max(16));
         for path in paths {
             if !Path::new(&path).is_absolute() {
                 continue;
@@ -126,8 +124,7 @@ impl AppIconCache {
             let Some(name) = Path::new(&path).file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            self.running_paths
-                .entry(name.to_ascii_lowercase())
+            next.entry(name.to_ascii_lowercase())
                 .and_modify(|saved| {
                     if saved
                         .as_ref()
@@ -138,10 +135,15 @@ impl AppIconCache {
                 })
                 .or_insert(Some(path));
         }
+        let changed = self.running_paths != next;
+        self.running_paths = next;
+        self.entries
+            .retain(|k, v| v.is_some() || k.contains('\\') || k.contains('/'));
+        self.order.retain(|k| self.entries.contains_key(k));
+        changed
     }
 
     pub fn icon_for(&mut self, key: &str, file: &str) -> Option<Arc<RenderImage>> {
-        let _ = self.drain_loaded();
         let raw_lookup = [file, key]
             .into_iter()
             .find(|s| !s.is_empty())

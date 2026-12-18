@@ -205,7 +205,21 @@ impl OmniStudio {
             self.rebuild_live_points();
         }
         if previous.exclude_lan_from_app_history != self.cfg.exclude_lan_from_app_history {
+            self.hist_view_epoch = self.hist_view_epoch.wrapping_add(1);
             self.reload_history_async(cx);
+        }
+        if previous.wellbeing != self.cfg.wellbeing {
+            self.hist_view_epoch = self.hist_view_epoch.wrapping_add(1);
+            let rule_keys: Vec<String> = self
+                .cfg
+                .wellbeing
+                .category_overrides
+                .keys()
+                .chain(self.cfg.wellbeing.custom_app_categories.keys())
+                .chain(self.cfg.wellbeing.app_limits.keys())
+                .cloned()
+                .collect();
+            self.warm_unseen_app_names_async(rule_keys, cx);
         }
         if previous.theme != self.cfg.theme || previous.custom_theme != self.cfg.custom_theme {
             self.designer_preview_dark = self.cfg.theme.is_dark_with(
@@ -554,10 +568,11 @@ impl OmniStudio {
     pub(crate) fn refresh_maintenance_meta_async(&mut self, cx: &mut Context<Self>) {
         self.maintenance_meta_checked = Some(Instant::now());
         cx.spawn(async move |this, cx| {
-            let (bak, exp) = cx
+            let (bak, exp, stats) = cx
                 .background_spawn(async {
-                    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-                        return (None, None);
+                    let db_path = config::db_path();
+                    let Ok(db) = tsdb::open_readonly(&db_path) else {
+                        return (None, None, None);
                     };
                     let parse = |prefix: &str| -> Option<(i64, String, String)> {
                         let ts = tsdb::get_meta(&db, &format!("{prefix}_last_ms"))
@@ -569,12 +584,16 @@ impl OmniStudio {
                             tsdb::get_meta(&db, &format!("{prefix}_last_err")).unwrap_or_default();
                         (ts > 0 || !path.is_empty() || !err.is_empty()).then_some((ts, path, err))
                     };
-                    (parse("auto_backup"), parse("auto_export"))
+                    let stats = tsdb::db_stats(&db, &db_path);
+                    (parse("auto_backup"), parse("auto_export"), Some(stats))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.auto_backup_status = bak;
                 this.auto_export_status = exp;
+                if let Some(stats) = stats {
+                    this.db_stats = stats;
+                }
                 cx.notify();
             });
         })
@@ -1221,6 +1240,8 @@ impl OmniStudio {
         self.hist_pinned_hour = None;
         self.hist_hour_loading = false;
         self.hist_hour_apps.clear();
+        self.hist_view_epoch = self.hist_view_epoch.wrapping_add(1);
+        self.hist_app_limit = crate::pages::history::HIST_APP_PAGE_SIZE;
         self.hist_selected_app = None;
         self.hist_app_series.clear();
         self.hist_apps_scroll.reset();
@@ -1239,6 +1260,8 @@ impl OmniStudio {
         self.st_hour_apps.clear();
         self.st_hour_contexts.clear();
         self.st_selected_app = None;
+        self.st_app_limit = crate::pages::screentime::ST_LIST_PAGE_SIZE;
+        self.st_context_limit = crate::pages::screentime::ST_LIST_PAGE_SIZE;
         self.st_app_series.clear();
         self.st_apps_scroll.reset();
         self.reload_screentime_async(cx);
@@ -1263,11 +1286,14 @@ impl OmniStudio {
                         self.hist_pinned_hour = None;
                         self.hist_hour_loading = false;
                         self.hist_hour_apps.clear();
+                        self.hist_view_epoch = self.hist_view_epoch.wrapping_add(1);
                     } else {
                         self.hist_pinned_hour = Some(hr);
                         self.hist_hour_apps.clear();
+                        self.hist_view_epoch = self.hist_view_epoch.wrapping_add(1);
                         self.load_hour_apps_async(self.hist_anchor, hr, cx);
                     }
+                    self.hist_app_limit = crate::pages::history::HIST_APP_PAGE_SIZE;
                     self.hist_apps_scroll.reset();
                     cx.notify();
                 }
@@ -1284,6 +1310,8 @@ impl OmniStudio {
                     self.hist_pinned_hour = None;
                     self.hist_hour_loading = false;
                     self.hist_hour_apps.clear();
+                    self.hist_view_epoch = self.hist_view_epoch.wrapping_add(1);
+                    self.hist_app_limit = crate::pages::history::HIST_APP_PAGE_SIZE;
                     self.hist_apps_scroll.reset();
                     self.reload_history_async(cx);
                     cx.notify();
@@ -1297,6 +1325,8 @@ impl OmniStudio {
                         self.hist_pinned_hour = None;
                         self.hist_hour_loading = false;
                         self.hist_hour_apps.clear();
+                        self.hist_view_epoch = self.hist_view_epoch.wrapping_add(1);
+                        self.hist_app_limit = crate::pages::history::HIST_APP_PAGE_SIZE;
                         self.hist_apps_scroll.reset();
                         self.reload_history_async(cx);
                         cx.notify();
@@ -1316,7 +1346,12 @@ impl OmniStudio {
         let exclude_lan = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
             let apps = cx
-                .background_spawn(async move { query_hour_apps(day, hour, exclude_lan) })
+                .background_spawn(async move {
+                    let apps = query_hour_apps(day, hour, exclude_lan);
+                    let keys: Vec<String> = apps.iter().map(|a| a.key.clone()).collect();
+                    omnimeter_core::sys::warm_pe_friendly_app_names(&keys);
+                    apps
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.hist_scale == HistScale::Day
@@ -1325,6 +1360,7 @@ impl OmniStudio {
                 {
                     this.hist_hour_apps = apps;
                     this.hist_hour_loading = false;
+                    this.hist_view_epoch = this.hist_view_epoch.wrapping_add(1);
                     cx.notify();
                 }
             });
@@ -1347,6 +1383,7 @@ impl OmniStudio {
             let requested_key = app_key.clone();
             let series = cx
                 .background_spawn(async move {
+                    omnimeter_core::sys::warm_pe_friendly_app_names([&app_key]);
                     tsdb::open_readonly(&config::db_path())
                         .map(|db| tsdb::app_history_series(&db, &app_key, 30))
                         .unwrap_or_default()
@@ -1998,6 +2035,11 @@ impl OmniStudio {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
+                    let db_path = config::db_path();
+                    let db_stats = tsdb::open_readonly(&db_path)
+                        .ok()
+                        .map(|db| tsdb::db_stats(&db, &db_path))
+                        .unwrap_or(db_stats);
                     let out = config::data_dir().join("omnimeter-diagnostics-bundle.json");
                     let adapters = network::list_adapters();
                     let sockets = sockets::list_all_sockets();
@@ -2543,17 +2585,36 @@ impl OmniStudio {
             self.reload_history_async(cx);
             self.refresh_quota_usage(cx);
         } else if page == StudioPage::ScreenTime {
+            let rule_keys: Vec<String> = self
+                .cfg
+                .wellbeing
+                .category_overrides
+                .keys()
+                .chain(self.cfg.wellbeing.custom_app_categories.keys())
+                .chain(self.cfg.wellbeing.app_limits.keys())
+                .cloned()
+                .collect();
+            self.warm_unseen_app_names_async(rule_keys, cx);
             self.reload_screentime_async(cx);
         } else if page == StudioPage::Diagnostics {
             self.refresh_diagnostics(cx);
         } else if page == StudioPage::Hardware {
+            let live_keys: Vec<String> = self.snap.apps.iter().map(|a| a.key.clone()).collect();
+            self.warm_unseen_app_names_async(live_keys, cx);
             self.reload_history_async(cx);
+        } else if page == StudioPage::Settings {
+            if self
+                .maintenance_meta_checked
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+            {
+                self.refresh_maintenance_meta_async(cx);
+            }
+            if self.settings_section == pages::SettingsSection::Quotas {
+                self.refresh_quota_usage(cx);
+            }
         } else if page == StudioPage::Activity {
             self.refresh_activity_snapshot(cx);
-        } else if matches!(page, StudioPage::Overview | StudioPage::Designer)
-            || (page == StudioPage::Settings
-                && self.settings_section == pages::SettingsSection::Quotas)
-        {
+        } else if matches!(page, StudioPage::Overview | StudioPage::Designer) {
             self.refresh_quota_usage(cx);
         }
     }

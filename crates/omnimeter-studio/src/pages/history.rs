@@ -77,24 +77,36 @@ struct HistBarPoint {
     extra: String,
 }
 
+pub(crate) const HIST_APP_PAGE_SIZE: usize = 50;
+pub(crate) const HIST_APP_PAGE_STEP: usize = 100;
+
+pub(crate) struct HistoryViewCache {
+    pub(crate) epoch: u64,
+    pub(crate) showing_hour: bool,
+    pub(crate) exclude_lan: bool,
+    pub(crate) merged: Vec<HistoryAppEntry>,
+    pub(crate) cats: Vec<HistoryCategoryRow>,
+}
+
 #[derive(Clone, Debug)]
-struct HistoryAppEntry {
-    row: tsdb::AppHistoryRow,
-    display_name: String,
-    category: AppCategory,
-    custom_category: Option<String>,
-    today_focus_secs: u64,
+pub(crate) struct HistoryAppEntry {
+    pub(crate) row: tsdb::AppHistoryRow,
+    pub(crate) display_name: String,
+    pub(crate) identity: (String, String),
+    pub(crate) category: AppCategory,
+    pub(crate) custom_category: Option<String>,
+    pub(crate) today_focus_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct HistoryCategoryRow {
-    label: String,
-    built_in: Option<AppCategory>,
-    rx: u64,
-    tx: u64,
-    disk_read: u64,
-    disk_write: u64,
-    app_count: usize,
+pub(crate) struct HistoryCategoryRow {
+    pub(crate) label: String,
+    pub(crate) built_in: Option<AppCategory>,
+    pub(crate) rx: u64,
+    pub(crate) tx: u64,
+    pub(crate) disk_read: u64,
+    pub(crate) disk_write: u64,
+    pub(crate) app_count: usize,
 }
 
 impl HistoryCategoryRow {
@@ -124,8 +136,8 @@ fn merge_history_apps(
     let mut seen_focus_keys: HashSet<String> = HashSet::with_capacity(rows.len());
 
     for a in rows {
-        let display_name = config::friendly_app_name(&a.key, &a.name);
-        let identity = config::app_history_identity(&a.key, &a.file, &a.name);
+        let display_name = config::friendly_app_name_nonblocking(&a.key, &a.name);
+        let identity = config::app_history_identity_nonblocking(&a.key, &a.file, &a.name);
         let focus_norm = crate::app_icons::dos_device_path(&a.key)
             .unwrap_or_else(|| a.key.clone())
             .to_ascii_lowercase();
@@ -158,10 +170,11 @@ fn merge_history_apps(
             let custom_category = wellbeing
                 .custom_category_for_app(&a.key)
                 .map(str::to_string);
-            by_identity.insert(identity, idx);
+            by_identity.insert(identity.clone(), idx);
             merged.push(HistoryAppEntry {
                 row: a.clone(),
                 display_name,
+                identity,
                 category,
                 custom_category,
                 today_focus_secs: focus_secs,
@@ -430,6 +443,7 @@ impl OmniStudio {
                                     .disabled(!can_step_prev)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.hist_selected_app = None;
+                                        this.hist_app_limit = HIST_APP_PAGE_SIZE;
                                         this.hist_zoom_slice = 0;
                                         this.scroll.reset();
                                         this.hist_pinned_hour = None;
@@ -459,6 +473,7 @@ impl OmniStudio {
                                     .disabled(!can_step_next)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.hist_selected_app = None;
+                                        this.hist_app_limit = HIST_APP_PAGE_SIZE;
                                         this.hist_zoom_slice = 0;
                                         this.scroll.reset();
                                         this.hist_pinned_hour = None;
@@ -499,6 +514,7 @@ impl OmniStudio {
                         this.hist_scale = s;
                         this.hist_zoom_slice = 0;
                         this.hist_selected_app = None;
+                        this.hist_app_limit = HIST_APP_PAGE_SIZE;
                         this.scroll.reset();
                         this.hist_pinned_hour = None;
                         this.hist_hour_loading = false;
@@ -1655,15 +1671,36 @@ impl OmniStudio {
             );
 
         let is_dark = cx.theme().background.l < 0.5;
+        let _ = self.icon_cache.borrow_mut().drain_loaded();
         let showing_hour = self.hist_scale == HistScale::Day && self.hist_pinned_hour.is_some();
-        let raw_apps: &[tsdb::AppHistoryRow] = if showing_hour {
-            &self.hist_hour_apps
-        } else {
-            &self.hist_apps
+        let exclude_lan = self.cfg.exclude_lan_from_app_history;
+        let cache_miss = {
+            let cache = self.hist_view_cache.borrow();
+            cache.as_ref().is_none_or(|c| {
+                c.epoch != self.hist_view_epoch
+                    || c.showing_hour != showing_hour
+                    || c.exclude_lan != exclude_lan
+            })
         };
-        let merged_entries =
-            merge_history_apps(raw_apps, &self.cfg.wellbeing, &self.today_app_focus);
-        let mut cat_rows = aggregate_history_categories(&merged_entries);
+        if cache_miss {
+            let raw_apps: &[tsdb::AppHistoryRow] = if showing_hour {
+                &self.hist_hour_apps
+            } else {
+                &self.hist_apps
+            };
+            let merged = merge_history_apps(raw_apps, &self.cfg.wellbeing, &self.today_app_focus);
+            let cats = aggregate_history_categories(&merged);
+            *self.hist_view_cache.borrow_mut() = Some(HistoryViewCache {
+                epoch: self.hist_view_epoch,
+                showing_hour,
+                exclude_lan,
+                merged,
+                cats,
+            });
+        }
+        let hist_cache = self.hist_view_cache.borrow();
+        let merged_entries = &hist_cache.as_ref().unwrap().merged;
+        let mut cat_rows = hist_cache.as_ref().unwrap().cats.clone();
         let sort_labels = ["Total network", "Download", "Upload", "Process I/O"];
         let sort = self.hist_app_sort.min(sort_labels.len() - 1);
         let active_cat_label: Option<String> = self
@@ -1806,6 +1843,7 @@ impl OmniStudio {
                                         .tooltip("Apps with disk activity only (0 B network) — click to switch to Process I/O tab")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.hist_app_sort = 3;
+                                            this.hist_app_limit = HIST_APP_PAGE_SIZE;
                                             this.hist_apps_scroll.reset();
                                             cx.notify();
                                         })),
@@ -1830,6 +1868,7 @@ impl OmniStudio {
                         sort_labels,
                         cx.listener(|this, ix: &usize, _, cx| {
                             this.hist_app_sort = (*ix).min(3);
+                            this.hist_app_limit = HIST_APP_PAGE_SIZE;
                             this.hist_apps_scroll.reset();
                             cx.notify();
                         }),
@@ -1881,6 +1920,7 @@ impl OmniStudio {
                                     .label(format!("View {disk_only_count} Process I/O apps"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.hist_app_sort = 3;
+                                        this.hist_app_limit = HIST_APP_PAGE_SIZE;
                                         this.hist_apps_scroll.reset();
                                         cx.notify();
                                     })),
@@ -1895,6 +1935,7 @@ impl OmniStudio {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                         this.hist_category_filter = None;
                                         this.hist_custom_category_filter = None;
+                                        this.hist_app_limit = HIST_APP_PAGE_SIZE;
                                         this.hist_apps_scroll.reset();
                                         cx.notify();
                                     })),
@@ -1925,6 +1966,7 @@ impl OmniStudio {
             })
             .when(tab_ix == 0 && !filtered_entries.is_empty(), |panel| {
                 let count = filtered_entries.len();
+                let visible_count = count.min(self.hist_app_limit);
                 let period_total = if sort == 0 { apps_period_bytes } else { filtered_entries.iter().map(|e| sort_value(e)).sum() }.max(1) as f32;
                 let max_entry_total = filtered_entries
                     .iter()
@@ -1932,13 +1974,17 @@ impl OmniStudio {
                     .max()
                     .unwrap_or(1)
                     .max(1);
-                let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(count);
-                for entry in &filtered_entries {
+                let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(visible_count);
+                for entry in &filtered_entries[..visible_count] {
                     *name_counts.entry(entry.display_name.to_ascii_lowercase()).or_insert(0) += 1;
                 }
-                let list_col = v_flex()
+                let selected_identity = self
+                    .hist_selected_app
+                    .as_ref()
+                    .map(|(k, name)| config::app_history_identity_nonblocking(k, "", name));
+                let mut list_col = v_flex()
                     .w_full()
-                    .children(filtered_entries.iter().enumerate().map(|(i, entry)| {
+                    .children(filtered_entries[..visible_count].iter().enumerate().map(|(i, entry)| {
                         let a = &entry.row;
                         let tot = a.total();
                         let disk_tot = a.disk_read.saturating_add(a.disk_write);
@@ -1968,10 +2014,8 @@ impl OmniStudio {
                             })
                             .flatten();
                         let today_focus = if includes_today && !showing_hour { entry.today_focus_secs } else { 0 };
-                        let identity = config::app_history_identity(&a.key, &a.file, &a.name);
-                        let is_selected = self.hist_selected_app.as_ref().is_some_and(|(k, name)| {
-                            config::app_history_identity(k, "", name) == identity
-                        });
+                        let row_identity = entry.identity.clone();
+                        let is_selected = selected_identity.as_ref().is_some_and(|sel| sel == &row_identity);
                         let hover_bg = cx.theme().secondary_hover;
                         let row_tip = format!(
                             "{} · {} (↓ {} · ↑ {}){} · 30-day trend available",
@@ -2032,7 +2076,7 @@ impl OmniStudio {
                                                 b.label(if is_selected { "Close trend" } else { "View trend" })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         if this.hist_selected_app.as_ref().is_some_and(|(k, name)| {
-                                                            config::app_history_identity(k, "", name) == identity
+                                                            config::app_history_identity_nonblocking(k, "", name) == row_identity
                                                         }) {
                                                             this.hist_selected_app = None;
                                                             this.hist_app_series.clear();
@@ -2116,7 +2160,7 @@ impl OmniStudio {
                             Some(i),
                             Some(app_icon.into_any_element()),
                             is_selected,
-                            i + 1 < count,
+                            i + 1 < visible_count,
                             hover_bg,
                             hairline,
                             row_body,
@@ -2124,9 +2168,57 @@ impl OmniStudio {
                         )
                         .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx))
                     }));
+                if count > visible_count {
+                    let rem = count - visible_count;
+                    let step = HIST_APP_PAGE_STEP.min(rem);
+                    list_col = list_col.child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .px_2p5()
+                            .pt_2p5()
+                            .pb_1()
+                            .border_t_1()
+                            .border_color(hairline.opacity(0.55))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Showing {visible_count} of {count} apps")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("hist-apps-more")
+                                            .xsmall()
+                                            .outline()
+                                            .label(format!("Show {step} more"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.hist_app_limit =
+                                                    this.hist_app_limit.saturating_add(HIST_APP_PAGE_STEP);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("hist-apps-all")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(format!("Show all ({count})"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.hist_app_limit = usize::MAX;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
 
                 panel.child(
-                    self.archive_list("history-app-list", list_col, false, count > 6, cx),
+                    self.archive_list("history-app-list", list_col, false, visible_count > 6, cx),
                 )
             })
             .when(tab_ix == 1 && cat_rows.is_empty(), |panel| {
@@ -2277,6 +2369,7 @@ impl OmniStudio {
                                 }
                             }
                             this.hist_apps_tab = 0;
+                            this.hist_app_limit = HIST_APP_PAGE_SIZE;
                             this.hist_apps_scroll.reset();
                             cx.notify();
                         }))
@@ -2303,6 +2396,7 @@ impl OmniStudio {
                                     }
                                 }
                                 this.hist_apps_tab = 0;
+                                this.hist_app_limit = HIST_APP_PAGE_SIZE;
                                 this.hist_apps_scroll.reset();
                                 cx.stop_propagation();
                                 cx.notify();
@@ -2345,7 +2439,7 @@ impl OmniStudio {
                     .filter(|(_, rx, tx)| rx + tx > 0)
                     .max_by_key(|(_, rx, tx)| rx + tx)
                     .map(|(d, rx, tx)| (*d, rx + tx));
-                let sel_display = config::friendly_app_name(&sel_key, &sel_name);
+                let sel_display = config::friendly_app_name_nonblocking(&sel_key, &sel_name);
                 let sel_cat = self.cfg.wellbeing.category_for(&sel_key, &sel_display);
                 let sel_cat_col = category_color(sel_cat, is_dark);
                 let sel_icon = {

@@ -1477,4 +1477,74 @@ mod tests {
         assert!(json.contains("\"max_temp_c\": null"));
         assert!(json.contains("\"gpu_peak\": null"));
     }
+
+    #[test]
+    fn bounded_month_and_year_queries_isolate_months_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("bounded_queries.db");
+        let mut c = open_writer(&db_p).unwrap();
+
+        let nov = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let nov_ts = Local
+            .from_local_datetime(&nov.and_hms_opt(23, 30, 0).unwrap())
+            .unwrap()
+            .timestamp();
+        write_minute(
+            &mut c,
+            &MinuteRecord {
+                ts: nov_ts,
+                day: "2026-11-30".into(),
+                rx: 4_000,
+                tx: 500,
+                sample_count: 1,
+                ping_avg_ms: 14.0,
+                ping_sample_count: 2,
+                ping_samples: vec![14.0],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dec = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let dec_ts = Local
+            .from_local_datetime(&dec.and_hms_opt(10, 0, 0).unwrap())
+            .unwrap()
+            .timestamp();
+        write_minute(
+            &mut c,
+            &MinuteRecord {
+                ts: dec_ts,
+                day: "2026-12-01".into(),
+                rx: 9_000,
+                tx: 1_200,
+                sample_count: 1,
+                ping_avg_ms: 28.0,
+                ping_sample_count: 4,
+                ping_samples: vec![28.0],
+                dns_avg_ms: 19.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dec_rows = try_days_of_month(&c, 2026, 12).unwrap();
+        assert_eq!(dec_rows.len(), 1);
+        assert_eq!(dec_rows[0].key, "2026-12-01");
+        assert_eq!(dec_rows[0].rx, 9_000);
+        assert_eq!(dec_rows[0].coverage_minutes, 1);
+        assert!((dec_rows[0].ping_avg_ms - 28.0).abs() < 0.01);
+
+        let months = months_of_year(&c, 2026);
+        assert_eq!(months.len(), 2);
+        assert_eq!(months[0].key, "2026-11");
+        assert_eq!(months[0].coverage_minutes, 1);
+        assert_eq!(months[1].key, "2026-12");
+        assert_eq!(months[1].coverage_minutes, 1);
+
+        let years = years_summary(&c);
+        assert_eq!(years.len(), 1);
+        assert_eq!(years[0].key, "2026");
+        assert_eq!(years[0].rx, 13_000);
+        assert_eq!(years[0].coverage_minutes, 2);
+    }
 }

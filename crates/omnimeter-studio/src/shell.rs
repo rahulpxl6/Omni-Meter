@@ -823,6 +823,12 @@ impl OmniStudio {
             hist_db_today: (String::new(), 0, 0),
             hist_refreshed_at: Instant::now() - Duration::from_secs(60),
             hist_apps: Vec::new(),
+            hist_view_epoch: 0,
+            hist_view_cache: RefCell::new(None),
+            hist_app_limit: pages::history::HIST_APP_PAGE_SIZE,
+            st_app_limit: pages::screentime::ST_LIST_PAGE_SIZE,
+            st_context_limit: pages::screentime::ST_LIST_PAGE_SIZE,
+            pe_warm_seen: HashSet::new(),
             hist_apps_tab: 0,
             hist_app_sort: 0,
             history_trend_loading: false,
@@ -1196,7 +1202,9 @@ impl OmniStudio {
                         return;
                     }
                     this.sync_config_from_disk(cx);
-                    this.sync_system_theme(cx);
+                    if this.cfg.theme == config::ThemePreset::System || ticks.is_multiple_of(4) {
+                        this.sync_system_theme(cx);
+                    }
                     this.poll_bus(cx);
                     if matches!(this.page, StudioPage::History | StudioPage::ScreenTime)
                         && (!this.hist_apps.is_empty() || !this.st_apps.is_empty())
@@ -1718,21 +1726,6 @@ impl Render for OmniStudio {
                     }
                     cx.notify();
                     return;
-                }
-                if let Some((_, needs_pass, _)) = &this.restore_modal {
-                    if ev.keystroke.key == "tab" && !ev.keystroke.modifiers.control {
-                        let in_pass = this.restore_modal_pass.focus_handle(cx).is_focused(window);
-                        let in_dialog = this.restore_modal_focus.contains_focused(window, cx);
-                        if *needs_pass && !in_dialog {
-                            window.focus(&this.restore_modal_pass.focus_handle(cx), cx);
-                            cx.stop_propagation();
-                            return;
-                        } else if !in_dialog && !in_pass {
-                            window.focus(&this.restore_modal_focus, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
                 }
                 if let Some((_, needs_pass, _)) = &this.restore_modal {
                     if ev.keystroke.key == "tab" && !ev.keystroke.modifiers.control {

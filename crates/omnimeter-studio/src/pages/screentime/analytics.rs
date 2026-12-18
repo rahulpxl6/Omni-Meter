@@ -518,7 +518,7 @@ pub(crate) fn group_contexts_by_app<'a>(
         let entry = map.entry(gkey.clone()).or_insert_with(|| ContextAppGroup {
             group_key: gkey,
             app_key: c.app_key.clone(),
-            app_name: config::friendly_app_name(&c.app_key, &c.app_name),
+            app_name: config::friendly_app_name_nonblocking(&c.app_key, &c.app_name),
             app_file: c.app_file.clone(),
             app_cat: AppCategory::classify(&c.app_key, &c.app_name),
             total_secs: 0,

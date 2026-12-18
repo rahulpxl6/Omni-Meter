@@ -16,6 +16,30 @@ pub fn month_bounds(year: i32, month: u32) -> (String, String) {
     (start, end)
 }
 
+fn month_epoch_bounds(year: i32, month: u32) -> (i64, i64) {
+    let Some(start_date) = NaiveDate::from_ymd_opt(year, month, 1) else {
+        return (0, i64::MAX);
+    };
+    let (ny, nm) = if month >= 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_date = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or(start_date);
+    let pad = 86_400i64;
+    let start_ts = start_date
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+        .map(|dt| dt.timestamp().saturating_sub(pad))
+        .unwrap_or(0);
+    let end_ts = next_date
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| Local.from_local_datetime(&dt).latest())
+        .map(|dt| dt.timestamp().saturating_add(pad))
+        .unwrap_or(i64::MAX);
+    (start_ts, end_ts)
+}
+
 pub fn try_day_totals(c: &Connection, day: &str) -> rusqlite::Result<(u64, u64)> {
     match c.query_row("SELECT rx, tx FROM day WHERE day=?1", params![day], |r| {
         Ok((
@@ -120,11 +144,17 @@ pub fn try_days_of_month(
     month: u32,
 ) -> rusqlite::Result<Vec<PeriodRow>> {
     let (a, b) = month_bounds(year, month);
+    let (ts_start, ts_end) = month_epoch_bounds(year, month);
     let mut st = c.prepare(
         "SELECT d.day, d.rx, d.tx, d.wan_rx, d.wan_tx, d.peak_rx, d.peak_tx, d.cpu_peak, d.gpu_peak, d.max_temp_c,
                 COALESCE(ms.mins, 0), COALESCE(nq.ping_avg, 0.0), COALESCE(nq.loss_max, 0.0), COALESCE(nq.dns_avg, 0.0), COALESCE(nq.has_ping, 0)
          FROM day d
-         LEFT JOIN (SELECT day, COUNT(*) AS mins FROM minute_samples GROUP BY day) ms ON ms.day = d.day
+         LEFT JOIN (
+             SELECT day, COUNT(*) AS mins
+             FROM minute_samples
+             WHERE day >= ?1 AND day <= ?2
+             GROUP BY day
+         ) ms ON ms.day = d.day
          LEFT JOIN (
              SELECT COALESCE(q.day, date(m.ts,'unixepoch','localtime')) AS day,
                     AVG(CASE WHEN m.ping_samples > 0 THEN m.ping_avg_ms END) AS ping_avg,
@@ -132,11 +162,12 @@ pub fn try_days_of_month(
                     AVG(CASE WHEN m.dns_avg_ms > 0 THEN m.dns_avg_ms END) AS dns_avg,
                     MAX(CASE WHEN m.ping_samples > 0 THEN 1 ELSE 0 END) AS has_ping
              FROM minute m LEFT JOIN minute_samples q USING(ts)
+             WHERE m.ts >= ?3 AND m.ts < ?4
              GROUP BY 1
          ) nq ON nq.day = d.day
          WHERE d.day >= ?1 AND d.day <= ?2 ORDER BY d.day",
     )?;
-    let rows = st.query_map(params![a, b], |r| {
+    let rows = st.query_map(params![a, b, ts_start, ts_end], |r| {
         let gpu_peak: f32 = r.get(8)?;
         let max_temp_c: f32 = r.get(9)?;
         Ok(PeriodRow {
@@ -171,9 +202,16 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
     let b = format!("{year:04}-12-31");
     let Ok(mut st) = c.prepare(
         "SELECT substr(d.day,1,7) m, SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), MAX(d.peak_rx), MAX(d.peak_tx), MAX(d.cpu_peak), MAX(d.gpu_peak), MAX(d.max_temp_c),
-                COALESCE((SELECT COUNT(*) FROM minute_samples ms WHERE substr(ms.day,1,7) = substr(d.day,1,7)), 0),
+                COALESCE(MAX(ms.mins), 0),
                 COUNT(DISTINCT d.day)
-         FROM day d WHERE d.day >= ?1 AND d.day <= ?2 GROUP BY m ORDER BY m",
+         FROM day d
+         LEFT JOIN (
+             SELECT substr(day,1,7) m, COUNT(*) AS mins
+             FROM minute_samples
+             WHERE day >= ?1 AND day <= ?2
+             GROUP BY 1
+         ) ms ON ms.m = substr(d.day,1,7)
+         WHERE d.day >= ?1 AND d.day <= ?2 GROUP BY 1 ORDER BY 1",
     ) else {
         return Vec::new();
     };
@@ -206,9 +244,15 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
 pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
     let Ok(mut st) = c.prepare(
         "SELECT substr(d.day,1,4) y, SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), MAX(d.peak_rx), MAX(d.peak_tx), MAX(d.cpu_peak), MAX(d.gpu_peak), MAX(d.max_temp_c),
-                COALESCE((SELECT COUNT(*) FROM minute_samples ms WHERE substr(ms.day,1,4) = substr(d.day,1,4)), 0),
+                COALESCE(MAX(ms.mins), 0),
                 COUNT(DISTINCT d.day)
-         FROM day d GROUP BY y ORDER BY y",
+         FROM day d
+         LEFT JOIN (
+             SELECT substr(day,1,4) y, COUNT(*) AS mins
+             FROM minute_samples
+             GROUP BY 1
+         ) ms ON ms.y = substr(d.day,1,4)
+         GROUP BY 1 ORDER BY 1",
     ) else {
         return Vec::new();
     };

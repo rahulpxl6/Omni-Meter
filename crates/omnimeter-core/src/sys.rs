@@ -678,40 +678,143 @@ fn read_pe_version_string(path: &std::path::Path) -> Option<String> {
 }
 
 /// Resolves and caches an executable's friendly display name using UWP package metadata and PE version resources.
-pub fn pe_friendly_app_name(raw_path: &str) -> Option<String> {
-    if raw_path.trim().is_empty() {
+fn resolve_pe_friendly_app_name(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || !trimmed.contains(['\\', '/']) {
         return None;
     }
-    let key = canonical_app_key(raw_path);
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
-    > = std::sync::OnceLock::new();
-    let cache =
-        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(64)));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
+    let resolved_str = dos_device_path(trimmed)
+        .unwrap_or_else(|| trimmed.strip_prefix(r"\??\").unwrap_or(trimmed).to_string());
+    let path = std::path::Path::new(&resolved_str);
+    uwp_package_display_name(&resolved_str).or_else(|| {
+        (path.is_absolute() && path.is_file())
+            .then(|| read_pe_version_string(path))
+            .flatten()
+    })
+}
+
+const PE_NAME_CACHE_CAP: usize = 4096;
+
+#[derive(Default)]
+struct PeNameCache {
+    map: std::collections::HashMap<String, Option<String>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl PeNameCache {
+    fn insert(&mut self, key: String, val: Option<String>) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = val;
+            return;
+        }
+        while self.map.len() >= PE_NAME_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                self.map.clear();
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
+
+fn pe_name_cache() -> &'static std::sync::Mutex<PeNameCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PeNameCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(PeNameCache {
+            map: std::collections::HashMap::with_capacity(128),
+            order: std::collections::VecDeque::with_capacity(128),
+        })
+    })
+}
+
+/// Non-blocking cache lookup for [`pe_friendly_app_name`].
+///
+/// Returns `Some(cached)` when the executable metadata has already been probed
+/// (or when the key has no filesystem path / is UWP-resolvable in-memory), or
+/// `None` when disk/PE inspection has not been performed yet.
+pub fn try_cached_pe_friendly_app_name(raw_path: &str) -> Option<Option<String>> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || !trimmed.contains(['\\', '/']) {
+        return Some(None);
+    }
+    let key = canonical_app_key(trimmed);
+    if let Ok(guard) = pe_name_cache().lock() {
+        if let Some(hit) = guard.map.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    if let Some(uwp) = uwp_package_display_name(trimmed) {
+        return Some(Some(uwp));
+    }
+    None
+}
+
+/// Pre-resolves and caches PE `FileDescription`/`ProductName` strings for a batch
+/// of executable paths (designed for background threads).
+///
+/// Returns the number of newly cached entries that resolved to a `Some(name)` label.
+pub fn warm_pe_friendly_app_names<I, S>(paths: I) -> usize
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut unseen: Vec<(String, String)> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    {
+        let guard = pe_name_cache().lock().ok();
+        for raw in paths {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() || !trimmed.contains(['\\', '/']) {
+                continue;
+            }
+            let key = canonical_app_key(trimmed);
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            if guard.as_ref().is_some_and(|g| g.map.contains_key(&key)) {
+                continue;
+            }
+            unseen.push((key, trimmed.to_string()));
+        }
+    }
+    if unseen.is_empty() {
+        return 0;
+    }
+    let mut resolved = Vec::with_capacity(unseen.len());
+    let mut discovered_names = 0usize;
+    for (key, raw) in unseen {
+        let val = resolve_pe_friendly_app_name(&raw);
+        if val.is_some() {
+            discovered_names += 1;
+        }
+        resolved.push((key, val));
+    }
+    if let Ok(mut guard) = pe_name_cache().lock() {
+        for (key, val) in resolved {
+            guard.insert(key, val);
+        }
+    }
+    discovered_names
+}
+
+pub fn pe_friendly_app_name(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || !trimmed.contains(['\\', '/']) {
+        return None;
+    }
+    let key = canonical_app_key(trimmed);
+    if let Ok(guard) = pe_name_cache().lock() {
+        if let Some(hit) = guard.map.get(&key) {
             return hit.clone();
         }
     }
 
-    let resolved_str = dos_device_path(raw_path.trim()).unwrap_or_else(|| {
-        raw_path
-            .trim()
-            .strip_prefix(r"\??\")
-            .unwrap_or(raw_path.trim())
-            .to_string()
-    });
-    let path = std::path::Path::new(&resolved_str);
-    let discovered = uwp_package_display_name(&resolved_str).or_else(|| {
-        (path.is_absolute() && path.is_file())
-            .then(|| read_pe_version_string(path))
-            .flatten()
-    });
+    let discovered = resolve_pe_friendly_app_name(trimmed);
 
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 1024 {
-            guard.clear();
-        }
+    if let Ok(mut guard) = pe_name_cache().lock() {
         guard.insert(key, discovered.clone());
     }
     discovered
@@ -862,5 +965,22 @@ mod tests {
             "total rotated log footprint must stay tightly bounded: {total_bytes}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonblocking_pe_name_lookup_and_warm_respect_cache() {
+        assert_eq!(try_cached_pe_friendly_app_name("svchost.exe"), Some(None));
+        let uwp = try_cached_pe_friendly_app_name(
+            r"C:\Program Files\WindowsApps\Microsoft.ScreenSketch_11.2409_x64__8wekyb3d8bbwe\SnippingTool\SnippingTool.exe",
+        );
+        assert_eq!(uwp, Some(Some("Screen Sketch".to_string())));
+
+        let fake = format!(
+            r"C:\NonExistentOmniMeterTest_{}\fake_tool.exe",
+            std::process::id()
+        );
+        assert_eq!(try_cached_pe_friendly_app_name(&fake), None);
+        assert_eq!(warm_pe_friendly_app_names([&fake, "bare.exe"]), 0);
+        assert_eq!(try_cached_pe_friendly_app_name(&fake), Some(None));
     }
 }

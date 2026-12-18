@@ -305,7 +305,7 @@ impl OmniStudio {
         let mut active_rows: Vec<ActiveRuleRow> = Vec::new();
         for (key, &cat) in &self.cfg.wellbeing.category_overrides {
             active_rows.push(ActiveRuleRow::AppCategory {
-                label: config::friendly_app_name(key, key),
+                label: config::friendly_app_name_nonblocking(key, key),
                 key: key.clone(),
                 cat,
             });
@@ -318,7 +318,7 @@ impl OmniStudio {
         }
         for (key, cat_label) in &self.cfg.wellbeing.custom_app_categories {
             active_rows.push(ActiveRuleRow::CustomAppCategory {
-                label: config::friendly_app_name(key, key),
+                label: config::friendly_app_name_nonblocking(key, key),
                 key: key.clone(),
                 cat_label: cat_label.clone(),
             });
@@ -332,7 +332,7 @@ impl OmniStudio {
         for (key, rule) in &self.cfg.wellbeing.app_limits {
             if rule.daily_mins > 0 {
                 active_rows.push(ActiveRuleRow::AppBudget {
-                    label: config::friendly_app_name(key, key),
+                    label: config::friendly_app_name_nonblocking(key, key),
                     key: key.clone(),
                     rule: rule.clone(),
                 });

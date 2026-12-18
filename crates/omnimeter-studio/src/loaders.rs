@@ -24,8 +24,10 @@ impl OmniStudio {
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
-                this.icon_cache.borrow_mut().set_running_paths(paths);
-                cx.notify();
+                let changed = this.icon_cache.borrow_mut().set_running_paths(paths);
+                if changed {
+                    cx.notify();
+                }
                 if std::mem::take(&mut this.proc_refresh_pending) {
                     this.refresh_activity_snapshot(cx);
                 }
@@ -57,7 +59,7 @@ impl OmniStudio {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         let exclude_lan_hist = self.cfg.exclude_lan_from_app_history;
         cx.spawn(async move |this, cx| {
-            let (monitor, procs, services, groups, today_maps) = cx
+            let (monitor, procs, services, groups, today_maps, warm_paths) = cx
                 .background_spawn(async move {
                     let mut procs = monitor.sample(&apps);
                     procs.sort_by(|a, b| {
@@ -68,16 +70,23 @@ impl OmniStudio {
                     });
                     let groups = build_app_groups(&procs);
                     let services = include_services.then(processes::list_services);
+                    let warm_paths: Vec<String> = procs
+                        .iter()
+                        .map(|p| p.path.clone())
+                        .chain(apps.iter().map(|a| a.key.clone()))
+                        .collect();
                     let today_maps = refresh_today.then(|| {
                         (
                             load_today_app_map(exclude_lan_hist),
                             load_today_app_focus_map(),
                         )
                     });
-                    (monitor, procs, services, groups, today_maps)
+                    (monitor, procs, services, groups, today_maps, warm_paths)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let (monitor, procs, services, groups, today_maps, warm_paths) =
+                    (monitor, procs, services, groups, today_maps, warm_paths);
                 this.proc_mon = Some(monitor);
                 if let Some(rows) = services {
                     this.svc_snapshot = rows;
@@ -86,6 +95,7 @@ impl OmniStudio {
                     this.today_app_bytes = map;
                     this.today_app_focus = focus_map;
                     this.today_apps_checked = Some(Instant::now());
+                    this.hist_view_epoch = this.hist_view_epoch.wrapping_add(1);
                 }
                 this.app_groups = groups.clone();
                 let mut live_pids = HashSet::with_capacity(procs.len());
@@ -188,6 +198,7 @@ impl OmniStudio {
                     }
                 });
                 cx.notify();
+                this.warm_unseen_app_names_async(warm_paths, cx);
                 if std::mem::take(&mut this.proc_refresh_pending) {
                     this.refresh_activity_snapshot(cx);
                 }
@@ -329,7 +340,7 @@ impl OmniStudio {
                     let app_series = selected_app_key
                         .as_deref()
                         .map(|key| tsdb::app_history_series(&db, key, 30));
-                    let focus_map = load_today_app_focus_map();
+                    let focus_map = today_app_focus_map_from_conn(&db);
                     let yesterday_key = tsdb::day_key(today - chrono::Duration::days(1));
                     let yest_db = tsdb::try_day_totals(&db, &yesterday_key).unwrap_or((0, 0));
                     let wk_start = omnimeter_core::limits::week_start(today);
@@ -351,7 +362,6 @@ impl OmniStudio {
                     let net_breakdown =
                         tsdb::network_breakdown_for_range(&db, &net_from, &today_key_s, 16);
                     let recent_outages = tsdb::recent_outages(&db, 16);
-                    let db_stats = tsdb::db_stats(&db, &config::db_path());
                     Ok::<_, String>((
                         day_total,
                         rows,
@@ -365,7 +375,6 @@ impl OmniStudio {
                         srum_rows,
                         srum_totals,
                         battery_history,
-                        db_stats,
                         battery_sleep_sessions,
                         net_breakdown,
                         recent_outages,
@@ -416,12 +425,19 @@ impl OmniStudio {
                 this.srum_rows = res.9;
                 this.srum_totals = res.10;
                 this.battery_history = res.11;
-                this.db_stats = res.12;
-                this.battery_sleep_sessions = res.13;
-                this.net_breakdown = res.14;
-                this.recent_outages = res.15;
+                this.battery_sleep_sessions = res.12;
+                this.net_breakdown = res.13;
+                this.recent_outages = res.14;
+                this.hist_view_epoch = this.hist_view_epoch.wrapping_add(1);
                 this.hist_refreshed_at = Instant::now();
                 cx.notify();
+                let mut warm_paths: Vec<String> =
+                    this.hist_apps.iter().map(|a| a.key.clone()).collect();
+                warm_paths.extend(this.hist_hour_apps.iter().map(|a| a.key.clone()));
+                if let Some((ref k, _)) = this.hist_selected_app {
+                    warm_paths.push(k.clone());
+                }
+                this.warm_unseen_app_names_async(warm_paths, cx);
             });
         })
         .detach();
@@ -517,10 +533,9 @@ impl OmniStudio {
                 .background_spawn(async move {
                     tsdb::open_readonly(&config::db_path())
                         .map(|db| {
-                            (
-                                tsdb::focus_apps_for_hour(&db, first_ts, last_ts),
-                                tsdb::focus_contexts_for_hour(&db, first_ts, last_ts),
-                            )
+                            let apps = tsdb::focus_apps_for_hour(&db, first_ts, last_ts);
+                            let ctxs = tsdb::focus_contexts_for_hour(&db, first_ts, last_ts);
+                            (apps, ctxs)
                         })
                         .unwrap_or_default()
                 })
@@ -530,10 +545,16 @@ impl OmniStudio {
                     && this.st_anchor == day
                     && this.st_pinned_hour == Some(hour)
                 {
+                    let warm_paths: Vec<String> = apps
+                        .iter()
+                        .map(|a| a.key.clone())
+                        .chain(ctxs.iter().map(|c| c.app_key.clone()))
+                        .collect();
                     this.st_hour_apps = apps;
                     this.st_hour_contexts = ctxs;
                     this.st_hour_loading = false;
                     cx.notify();
+                    this.warm_unseen_app_names_async(warm_paths, cx);
                 }
             });
         })
@@ -554,6 +575,7 @@ impl OmniStudio {
             let requested_key = app_key.clone();
             let series = cx
                 .background_spawn(async move {
+                    omnimeter_core::sys::warm_pe_friendly_app_names([&app_key]);
                     tsdb::open_readonly(&config::db_path())
                         .map(|db| tsdb::focus_app_history_series(&db, &app_key, 30))
                         .unwrap_or_default()
@@ -1028,6 +1050,20 @@ impl OmniStudio {
                 }
                 this.st_refreshed_at = Instant::now();
                 cx.notify();
+                let mut warm_paths: Vec<String> = this
+                    .st_apps
+                    .iter()
+                    .map(|a| a.key.clone())
+                    .chain(this.st_contexts.iter().map(|c| c.app_key.clone()))
+                    .chain(this.st_today_apps.iter().map(|a| a.key.clone()))
+                    .chain(this.st_today_contexts.iter().map(|c| c.app_key.clone()))
+                    .chain(this.st_hour_apps.iter().map(|a| a.key.clone()))
+                    .chain(this.st_hour_contexts.iter().map(|c| c.app_key.clone()))
+                    .collect();
+                if let Some((ref k, _)) = this.st_selected_app {
+                    warm_paths.push(k.clone());
+                }
+                this.warm_unseen_app_names_async(warm_paths, cx);
             });
         })
         .detach();
@@ -1252,6 +1288,15 @@ impl OmniStudio {
             reader.read_if_changed(self.cursor, &mut self.snap)
         };
         if let Ok(true) = read_res {
+            if !self.snap.apps.is_empty()
+                && matches!(
+                    self.page,
+                    StudioPage::Hardware | StudioPage::History | StudioPage::ScreenTime
+                )
+            {
+                let live_keys: Vec<String> = self.snap.apps.iter().map(|a| a.key.clone()).collect();
+                self.warm_unseen_app_names_async(live_keys, cx);
+            }
             if !had_specs && !self.snap.specs.cpu_brand.is_empty() && !self.is_desktop_ac_pc() {
                 self.scan_battery_env_async(false, cx);
             }
@@ -1301,6 +1346,50 @@ impl OmniStudio {
 
             cx.notify();
         }
+    }
+    pub(crate) fn warm_unseen_app_names_async<I>(&mut self, paths: I, cx: &mut Context<Self>)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut todo: Vec<String> = Vec::new();
+        for p in paths {
+            let trimmed = p.trim();
+            if trimmed.is_empty() || !trimmed.contains(['\\', '/']) {
+                continue;
+            }
+            let norm = omnimeter_core::sys::canonical_app_key(trimmed);
+            if !self.pe_warm_seen.insert(norm) {
+                continue;
+            }
+            if omnimeter_core::sys::try_cached_pe_friendly_app_name(trimmed).is_none() {
+                todo.push(trimmed.to_string());
+            }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for chunk in todo.chunks(32) {
+                let batch = chunk.to_vec();
+                let discovered = cx
+                    .background_spawn(async move {
+                        omnimeter_core::sys::warm_pe_friendly_app_names(&batch)
+                    })
+                    .await;
+                if discovered > 0 {
+                    let ok = this
+                        .update(cx, |this, cx| {
+                            this.hist_view_epoch = this.hist_view_epoch.wrapping_add(1);
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 }
 
@@ -1387,13 +1476,10 @@ pub(crate) fn load_today_app_map(exclude_lan: bool) -> HashMap<String, (u64, u64
     map
 }
 
-pub(crate) fn load_today_app_focus_map() -> HashMap<String, u64> {
+pub(crate) fn today_app_focus_map_from_conn(db: &tsdb::Connection) -> HashMap<String, u64> {
     let mut map: HashMap<String, u64> = HashMap::new();
-    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
-        return map;
-    };
     let k = tsdb::day_key(Local::now().date_naive());
-    for (raw_key, secs) in tsdb::today_app_focus_map(&db, &k) {
+    for (raw_key, secs) in tsdb::today_app_focus_map(db, &k) {
         if secs == 0 {
             continue;
         }
@@ -1403,4 +1489,11 @@ pub(crate) fn load_today_app_focus_map() -> HashMap<String, u64> {
             .or_insert(secs);
     }
     map
+}
+
+pub(crate) fn load_today_app_focus_map() -> HashMap<String, u64> {
+    let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
+        return HashMap::new();
+    };
+    today_app_focus_map_from_conn(&db)
 }

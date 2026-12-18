@@ -843,10 +843,13 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
                     }
                 }
                 std::fs::rename(&path, &quarantine).map_err(io_error)?;
-                omnimeter_core::sys::log(&format!(
-                    "History record needs recovery {}: {error}",
-                    quarantine.display()
-                ));
+                log_writer_diagnostic(
+                    &quarantine,
+                    &format!(
+                        "History record needs recovery {}: {error}",
+                        quarantine.display()
+                    ),
+                );
                 damaged += 1;
                 continue;
             }
@@ -897,6 +900,7 @@ pub(crate) fn drain_buckets(conn: &mut Connection, directory: &Path) -> rusqlite
 
 pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
     use std::sync::atomic::{AtomicU32, Ordering};
+    let log_scope = path.clone();
     let (tx, rx) = mpsc::sync_channel::<WriteMsg>(16);
     let status = std::sync::Arc::new(AtomicU32::new(0));
     let health = status.clone();
@@ -1125,7 +1129,7 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
                             },
                             Ordering::Release,
                         );
-                        omnimeter_core::sys::log(&format!("History pending: {err}"));
+                        log_writer_diagnostic(&path, &format!("History pending: {err}"));
                         conn = None;
                     }
                 }
@@ -1138,10 +1142,23 @@ pub fn spawn_writer(path: PathBuf) -> HistoryWriter {
             }
         });
     if let Err(err) = spawn_res {
-        omnimeter_core::sys::log(&format!("Failed to spawn omnimeter-tsdb thread: {err}"));
+        log_writer_diagnostic(
+            &log_scope,
+            &format!("Failed to spawn omnimeter-tsdb thread: {err}"),
+        );
         status.store(2, Ordering::Release);
     }
     HistoryWriter { sender: tx, status }
+}
+
+fn log_writer_diagnostic(scope_path: &Path, msg: &str) {
+    let isolated_temp = scope_path.starts_with(std::env::temp_dir())
+        && std::env::var_os("OMNIMETER_DATA_DIR").is_none();
+    if cfg!(test) || isolated_temp {
+        let _ = msg;
+    } else {
+        omnimeter_core::sys::log(msg);
+    }
 }
 
 pub fn insert_alert_event(c: &Connection, ev: &AlertEventRow) -> rusqlite::Result<()> {

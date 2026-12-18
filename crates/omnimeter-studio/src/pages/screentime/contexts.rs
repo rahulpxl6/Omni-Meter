@@ -52,7 +52,7 @@ impl OmniStudio {
             .as_deref()
             .map(|lbl| custom_category_color(lbl, is_dark))
             .unwrap_or_else(|| category_color(cat, is_dark));
-        let host_name = config::friendly_app_name(&c.app_key, &c.app_name);
+        let host_name = config::friendly_app_name_nonblocking(&c.app_key, &c.app_name);
         let app_key_lower = c.app_key.to_ascii_lowercase();
         let can_filter_host = show_host_app
             && !c.app_key.trim().is_empty()
@@ -815,7 +815,8 @@ impl OmniStudio {
                     }));
                 } else {
                     let count = filtered_contexts.len();
-                    list_col = list_col.children(filtered_contexts.iter().copied().enumerate().map(|(i, c)| {
+                    let visible_count = count.min(self.st_context_limit);
+                    list_col = list_col.children(filtered_contexts[..visible_count].iter().copied().enumerate().map(|(i, c)| {
                         self.render_st_context_row(
                             i,
                             Some(i),
@@ -824,12 +825,59 @@ impl OmniStudio {
                             true,
                             filtered_total,
                             filtered_total,
-                            i + 1 < count,
+                            i + 1 < visible_count,
                             hairline,
                             is_dark,
                             cx,
                         )
                     }));
+                    if count > visible_count {
+                        let rem = count - visible_count;
+                        let step = super::ST_LIST_PAGE_STEP.min(rem);
+                        list_col = list_col.child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .px_2p5()
+                                .pt_2p5()
+                                .pb_1()
+                                .border_t_1()
+                                .border_color(hairline.opacity(0.55))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("Showing {visible_count} of {count} contexts")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("st-ctx-more")
+                                                .xsmall()
+                                                .outline()
+                                                .label(format!("Show {step} more"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.st_context_limit = this.st_context_limit.saturating_add(super::ST_LIST_PAGE_STEP);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("st-ctx-all")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(format!("Show all ({count})"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.st_context_limit = usize::MAX;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
                 }
 
                 p.child(

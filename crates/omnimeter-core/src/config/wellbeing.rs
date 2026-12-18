@@ -855,7 +855,12 @@ pub fn is_system_overlay_exe(app_key: &str) -> bool {
 }
 
 /// Maps raw executable paths, PE version metadata, UWP packages, and legacy DB names to clean display names.
-pub fn app_history_identity(key: &str, file: &str, name: &str) -> (String, String) {
+fn app_history_identity_impl(
+    key: &str,
+    file: &str,
+    name: &str,
+    allow_sync_pe_io: bool,
+) -> (String, String) {
     let source = if !key.is_empty() {
         key
     } else if !file.is_empty() {
@@ -868,10 +873,34 @@ pub fn app_history_identity(key: &str, file: &str, name: &str) -> (String, Strin
         .next()
         .unwrap_or(source)
         .to_ascii_lowercase();
-    (friendly_app_name(key, name).to_ascii_lowercase(), exe)
+    (
+        friendly_app_name_impl(key, name, allow_sync_pe_io).to_ascii_lowercase(),
+        exe,
+    )
+}
+
+pub fn app_history_identity(key: &str, file: &str, name: &str) -> (String, String) {
+    app_history_identity_impl(key, file, name, true)
+}
+
+/// Non-blocking identity helper for GPUI render frames (never performs synchronous PE file I/O).
+pub fn app_history_identity_nonblocking(key: &str, file: &str, name: &str) -> (String, String) {
+    app_history_identity_impl(key, file, name, false)
 }
 
 pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
+    friendly_app_name_impl(app_key, fallback_name, true)
+}
+
+/// Non-blocking friendly app name resolver for UI render paths.
+///
+/// Uses the curated table, pre-warmed PE metadata cache, and UWP package names
+/// without touching the filesystem or calling `GetFileVersionInfoW` on cache miss.
+pub fn friendly_app_name_nonblocking(app_key: &str, fallback_name: &str) -> String {
+    friendly_app_name_impl(app_key, fallback_name, false)
+}
+
+fn friendly_app_name_impl(app_key: &str, fallback_name: &str, allow_sync_pe_io: bool) -> String {
     let base = app_key.rsplit(['\\', '/']).next().unwrap_or(app_key).trim();
     let base_low = base.to_ascii_lowercase();
     let path_low = app_key.to_ascii_lowercase();
@@ -1024,7 +1053,12 @@ pub fn friendly_app_name(app_key: &str, fallback_name: &str) -> String {
     if let Some(name) = mapped {
         return name.to_string();
     }
-    if let Some(pe_name) = crate::sys::pe_friendly_app_name(app_key) {
+    let pe_name = if allow_sync_pe_io {
+        crate::sys::pe_friendly_app_name(app_key)
+    } else {
+        crate::sys::try_cached_pe_friendly_app_name(app_key).flatten()
+    };
+    if let Some(pe_name) = pe_name {
         return pe_name;
     }
     let fb = fallback_name.trim();

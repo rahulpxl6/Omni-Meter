@@ -1,6 +1,6 @@
 ﻿# OmniMeter Real Host Benchmarks & Accuracy Verification
 
-> Measured locally on Windows hardware using isolated release binaries (`OMNIMETER_DATA_DIR` sandbox) on **2026-12-17 21:44 UTC**. Nothing in this report is estimated or synthetic.
+> Measured locally on Windows hardware using isolated release binaries (`OMNIMETER_DATA_DIR` sandbox) on **2026-12-18 04:34 UTC**. Nothing in this report is estimated or synthetic.
 
 ---
 
@@ -8,12 +8,13 @@
 
 | Property | Measured Value |
 | :--- | :--- |
-| **OmniMeter Version** | `v2.6.0` (Release LTO binaries in `target\release-installer\release`) |
+| **OmniMeter Version** | `v2.7.0` (Release LTO binaries in `target\release-installer\release`) |
 | **Operating System** | Microsoft Windows 11 Home Single Language (10.0.26300, 64-bit) |
 | **CPU / Logical Threads** | AMD Ryzen 5 5600H with Radeon Graphics (12 logical threads) |
 | **Installed Physical RAM** | 15.4 GB (15773 MB) |
-| **Release Binary Sizes** | `omnimeter.exe` 7.99 MB · `omnimeter-studio.exe` 48.37 MB · `omnimeter-service.exe` 0.6 MB |
-| **Installer / Packages (`v2.6.0`)** | Setup `.exe`: `17.62 MB` (`18,478,060` bytes · `7939ABA975132DBA17B709FDBD22D44AF8C5EAAB3FFA9B1BD9608534AF2491E8`)<br>Portable `.zip`: `22.87 MB` (`23,979,107` bytes · `C7EEEDB1C5D44EFB820CB2237C98758FC3C447E03DA351FF484BC6BBC397C411`) |
+| **Release Binary Sizes** | `omnimeter.exe` 7.99 MB · `omnimeter-studio.exe` 48.63 MB · `omnimeter-service.exe` 0.6 MB |
+| **Installer Artifact** | `17.40 MB` (`18,240,791` bytes) · `5626C7891002072E9A1BA3649C37B61B61673D0171A14F8E0E50A10715F722DF` |
+| **Portable ZIP Artifact** | `23.42 MB` (`24,553,304` bytes) · `C936979E4A396E0A89DACA7A948AD4EAB55FC922A7D72D74C8FEEB7051D8B9F4` |
 
 ---
 
@@ -23,8 +24,8 @@ Measured across a **12-second** steady-state background run of `omnimeter.exe --
 
 | Process & Scenario | Working Set RAM | Private Memory | CPU Overhead | Window Readiness |
 | :--- | :--- | :--- | :--- | :--- |
-| **`omnimeter.exe --background`** *(Balanced steady-state)* | **58.54 MB** | **23.43 MB** *(peak 25.95 MB)* | **0.16%** *(across 12 threads)* | Immediate tray + Direct2D pill loop |
-| **`omnimeter-studio.exe`** *(Cold GPUI DX11 window launch + 2s settle)* | **79.66 MB** | **52.75 MB** | Interactive foreground only (0% when closed) | **641 ms** |
+| **`omnimeter.exe --background`** *(Balanced steady-state)* | **56.26 MB** | **23.79 MB** *(peak 26.74 MB)* | **0.193%** *(across 12 threads)* | Immediate tray + Direct2D pill loop |
+| **`omnimeter-studio.exe`** *(Cold GPUI DX11 window launch + 2s settle)* | **68.73 MB** | **52.64 MB** | Interactive foreground only (0% when closed) | **534 ms** |
 
 *(Script: [`scripts/benchmark.ps1`](../scripts/benchmark.ps1). Measurements in decimal MB = `1024^2` PowerShell `1MB` / MiB.)*
 
@@ -34,52 +35,24 @@ Measured across a **12-second** steady-state background run of `omnimeter.exe --
 
 Executed `cargo test --locked -p omnimeter-sensors -- --ignored` directly against this Windows host hardware (exit code: **0**):
 
-   Doc-tests omnimeter_sensors
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-```
-
----
-
-## 4. Factual Capability & Architecture Comparison
-
-The table below compares **documented public architecture, distribution, and features** across established Windows monitoring tools:
-
-| Dimension | **OmniMeter `v2.6.0`** | **TrafficMonitor** *(zhongyang219)* | **GlassWire** *(Windows)* | **Windows Task Manager** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Stack & UI** | Native **Rust** · Direct2D overlays + DX11 **GPUI** Studio (`0` Electron/WebView) | Native **C++ / MFC / GDI+** | Hardware-accelerated desktop UI + background Windows service | Built-in OS WinUI / Win32 utility |
-| **Installer / Package Size** | `17.62 MB` Inno Setup `.exe` / `22.87 MB` portable `.zip` *(measured v2.6.0)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
-| **Background Agent Footprint** | **23.43 MB private** (`58.54 MB WS`), **0.16% CPU** *(12s host measurement)* | Minimal tray-only footprint | Persistent WFP service + client UI | Active only while open |
-| **Taskbar & Tray Integration** | **Direct2D Docked/Floating/Separate Pills**, 12 themes, hover flyout, live CPU/Net tray icon | Classic taskbar / floating skinable widget + hardware plugins | Mini graph viewer widget *(no taskbar slot probe)* | Taskbar tooltip icon when minimized |
-| **WAN vs. LAN Attribution** | **Kernel ETW (`TcpIp`)** per-app split (RFC1918 + CGNAT + custom CIDR) & Process I/O separated from Disk I/O | Interface byte totals + historical daily traffic stats | Deep **WFP** firewall connection log, host map & click-to-block | Live per-process rate only *(no WAN/LAN split or history)* |
-| **Gaming Overlay** | Hookless **`WS_EX_TRANSPARENT` OSD v2**: `Present/s`, `1%`/`0.1%` Low, frametime sparkline, bottleneck tag | None *(plugins show static temp/load)* | None | Xbox Game Bar widget *(separate overlay)* |
-| **PC Screen Time & Wellbeing** | **Multitasking states** (`Focused` / `Split` / `Bg Work` / `Minimized`), Sites & Workspaces, Focus timer, Privacy Pause | None | None | App history CPU/net summary (`App history` tab, Store apps focus) |
-| **Storage & Privacy** | **21-table SQLite WAL**, AES-256-GCM/DPAPI `.ombak`, zero cloud, SRUM baseline import | Plain config/log history, local | 24h graph limit on Free tier; unlimited history requires paid tier | Transient live session only |
-| **License & Price** | **MIT Open Source · Free** | **MIT Open Source · Free** | **Proprietary Freemium** *(Free basic / Paid tiers)* | **Bundled Windows component** |
-
-**Honest Tradeoffs:**
-- Choose **TrafficMonitor** if you strictly want the smallest `~2 MB` portable download for basic numeric tray stats and wide multi-language community skins.
-- Choose **GlassWire** if you need an interactive **Windows Filtering Platform (WFP)** host firewall with *Ask-to-Connect* popups and security threat alerts.
-- Choose **OmniMeter** if you want unified native **taskbar telemetry + per-app WAN attribution + hardware diagnostics + hookless 1% Low Gaming OSD + multitasking PC Screen Time** in one local-first MIT Rust toolkit (`23.43 MB` background private RAM, `641 ms` Studio cold launch).text
-Finished `test` profile [unoptimized + debuginfo] target(s) in 0.56s
-     Running unittests src\lib.rs (target\debug\build\omnimeter-sensors/dd485fee1ebe5e0f\out\omnimeter_sensors-dd485fee1ebe5e0f.exe)
+```text
+Finished `test` profile [unoptimized + debuginfo] target(s) in 0.28s
+     Running unittests src\lib.rs (target\debug\build\omnimeter-sensors/0f36446f1c5add6a\out\omnimeter_sensors-0f36446f1c5add6a.exe)
 
 running 3 tests
-vendor=1002 luid=0x00000000_0x0000c5a3 AMD Radeon(TM) Graphics Windows=52C selected=52C memory-clock=1600MHz
-CPU driver reading: Some(57.0)
+vendor=1002 luid=0x00000000_0x0000c5a3 AMD Radeon(TM) Graphics Windows=51C selected=51C memory-clock=1600MHz
+CPU driver reading: Some(55.0)
 test gpu::compare_windows_and_selected_gpu_sensors ... ok
-Live Windows Energy Meter reading: CpuPowerReading { package_watts: Some(11.512892), cores_watts: Some(3.244909) }
+Live Windows Energy Meter reading: CpuPowerReading { package_watts: Some(8.674513), cores_watts: Some(1.8639553) }
 test cpu_power::tests::live_windows_energy_meter_sample_if_supported ... ok
-rx: 3788818 bytes, Windows bounds 3783310..=3797154
-tx: 159517 bytes, Windows bounds 159517..=160183
-rx: 3619632 bytes, Windows bounds 3614050..=3625140
-tx: 143700 bytes, Windows bounds 143700..=143700
-rx: 4732282 bytes, Windows bounds 4732282..=4732282
-tx: 164958 bytes, Windows bounds 164958..=164958
-rx: 4360138 bytes, Windows bounds 4354630..=4360138
-tx: 175432 bytes, Windows bounds 175432..=175432
+rx: 4123588 bytes, Windows bounds 4123588..=4123588
+tx: 225412 bytes, Windows bounds 225412..=225486
+rx: 4185052 bytes, Windows bounds 4185052..=4185052
+tx: 96718 bytes, Windows bounds 96718..=96718
+rx: 3323614 bytes, Windows bounds 3323614..=3323614
+tx: 76886 bytes, Windows bounds 76886..=76886
+rx: 5049410 bytes, Windows bounds 5049410..=5049410
+tx: 118400 bytes, Windows bounds 118400..=118400
 test network::live_counter_tests::selected_adapter_bytes_match_windows_counter_bounds ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 4.01s
@@ -89,32 +62,21 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; fin
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-   Doc-tests omnimeter_sensors
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
 ---
 
-## 4. Factual Capability & Architecture Comparison
+## 4. Side-by-Side Comparison
 
-The table below compares **documented public architecture, distribution, and features** across established Windows monitoring tools:
-
-| Dimension | **OmniMeter `v2.6.0`** | **TrafficMonitor** *(zhongyang219)* | **GlassWire** *(Windows)* | **Windows Task Manager** |
+| Dimension | **OmniMeter `v2.7.0`** | **TrafficMonitor** *(zhongyang219)* | **GlassWire** *(Windows)* | **Windows Task Manager** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stack & UI** | Native **Rust** · Direct2D overlays + DX11 **GPUI** Studio (`0` Electron/WebView) | Native **C++ / MFC / GDI+** | Hardware-accelerated desktop UI + background Windows service | Built-in OS WinUI / Win32 utility |
-| **Installer / Package Size** | `17.62 MB` Inno Setup `.exe` / `22.87 MB` portable `.zip` *(measured v2.6.0)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
-| **Background Agent Footprint** | **23.43 MB private** (`58.54 MB WS`), **0.16% CPU** *(12s host measurement)* | Minimal tray-only footprint | Persistent WFP service + client UI | Active only while open |
-| **Taskbar & Tray Integration** | **Direct2D Docked/Floating/Separate Pills**, 12 themes, hover flyout, live CPU/Net tray icon | Classic taskbar / floating skinable widget + hardware plugins | Mini graph viewer widget *(no taskbar slot probe)* | Taskbar tooltip icon when minimized |
-| **WAN vs. LAN Attribution** | **Kernel ETW (`TcpIp`)** per-app split (RFC1918 + CGNAT + custom CIDR) & Process I/O separated from Disk I/O | Interface byte totals + historical daily traffic stats | Deep **WFP** firewall connection log, host map & click-to-block | Live per-process rate only *(no WAN/LAN split or history)* |
-| **Gaming Overlay** | Hookless **`WS_EX_TRANSPARENT` OSD v2**: `Present/s`, `1%`/`0.1%` Low, frametime sparkline, bottleneck tag | None *(plugins show static temp/load)* | None | Xbox Game Bar widget *(separate overlay)* |
-| **PC Screen Time & Wellbeing** | **Multitasking states** (`Focused` / `Split` / `Bg Work` / `Minimized`), Sites & Workspaces, Focus timer, Privacy Pause | None | None | App history CPU/net summary (`App history` tab, Store apps focus) |
-| **Storage & Privacy** | **21-table SQLite WAL**, AES-256-GCM/DPAPI `.ombak`, zero cloud, SRUM baseline import | Plain config/log history, local | 24h graph limit on Free tier; unlimited history requires paid tier | Transient live session only |
-| **License & Price** | **MIT Open Source · Free** | **MIT Open Source · Free** | **Proprietary Freemium** *(Free basic / Paid tiers)* | **Bundled Windows component** |
+| **Implementation Stack** | Native Rust · Direct2D taskbar + DX11 GPUI Studio | Native C++ · MFC / GDI+ | Native desktop + WFP driver/service | Native Windows OS component |
+| **Installer / Package Size** | `17.40 MB` Inno Setup `.exe` / `23.42 MB` portable `.zip` *(measured v2.7.0)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
+| **Primary Surface** | Adaptive **Direct2D Taskbar Pill** + **Hover Flyout** + **Live Tray Icon** + **Floating Pills** + **GPUI Workbench** | Compact taskbar / floating skin bar | Full security firewall timeline + mini graph | Multi-tab system window |
+| **Network Per-App Tracking** | **Kernel ETW WAN vs. LAN split** (`Service.v5.S<sid>`, CGNAT + CIDR rules) | Adapter-level interface totals | WFP packet monitor *(24h limit in Free tier)* | Live process rate column only |
+| **Hardware Telemetry** | Multi-provider CPU/GPU/RAM/SSD SMART/Battery + **SMBIOS Desktop/Laptop adaptation** | CPU, GPU, RAM, HDD temps *(plugin/OHM)* | No hardware / thermal telemetry | CPU, Memory, Disk, GPU engines *(no temps/wear)* |
+| **Gaming Overlay** | **Hookless Click-Through OSD v2** (`Present/s`, rolling `1%` & `0.1%` Low, frametime sparkline) | None | None | External *(Xbox Game Bar)* |
+| **Digital Wellbeing** | **Multitasking PC Screen Time** (`Focused`, `Split`, `Bg Work`) + **Global Privacy Pause** | None | None | Basic UWP app CPU time only |
+| **Data Ownership & Privacy** | **100% local SQLite WAL** · Day-1 OS SRUM import · AES-256-GCM / DPAPI `.ombak` · MIT Open Source | Local INI config · MIT Open Source | Proprietary freemium *(telemetry settings in app)* | Built into Windows OS |
 
-**Honest Tradeoffs:**
-- Choose **TrafficMonitor** if you strictly want the smallest `~2 MB` portable download for basic numeric tray stats and wide multi-language community skins.
-- Choose **GlassWire** if you need an interactive **Windows Filtering Platform (WFP)** host firewall with *Ask-to-Connect* popups and security threat alerts.
-- Choose **OmniMeter** if you want unified native **taskbar telemetry + per-app WAN attribution + hardware diagnostics + hookless 1% Low Gaming OSD + multitasking PC Screen Time** in one local-first MIT Rust toolkit (`23.43 MB` background private RAM, `641 ms` Studio cold launch).
+- Choose **OmniMeter** if you want unified native **taskbar telemetry + per-app WAN attribution + hardware diagnostics + hookless 1% Low Gaming OSD + multitasking PC Screen Time** in one local-first MIT Rust toolkit (`23.79 MB` background private RAM, `534 ms` Studio cold launch, `10 ms` UI switch latency across 165 tracked apps).
