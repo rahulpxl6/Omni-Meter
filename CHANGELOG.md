@@ -4,7 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.7.0] — Instant Usage History Navigation, Non-Blocking Studio UI & Indexed Storage (`2026-12-18`)
 
-- Release Assets: `OmniMeter-Setup-2.7.0.exe` and `OmniMeter-2.7.0-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- Installer: `OmniMeter-Setup-2.7.0.exe` (`18,532,176 bytes`, SHA-256 `9F9B98D7A1956D24C4DEBC40492A7F7BD6CC306B483DC2705990587A7F9EDC96`)
+- Portable ZIP: `OmniMeter-2.7.0-portable-x64.zip` (`24,030,822 bytes`, SHA-256 `80162CD05943AC7B2090A86663549D3326A4C26BEE5A35563748153CE7B65FE2`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **Non-Blocking Studio UI & Instant Usage History Navigation (`omnimeter-core`, `omnimeter-studio`):**
   - Eliminated the first-switch UI freeze when opening Usage History, Screen Time, or Hardware by removing synchronous Win32 `GetFileVersionInfoW` PE metadata reads and NT device-path lookups from GPUI render paths.
   - Added a bounded 4,096-entry FIFO `PeNameCache`, non-blocking render lookups (`try_cached_pe_friendly_app_name`, `friendly_app_name_nonblocking`, `app_history_identity_nonblocking`), and off-thread batch pre-warming (`warm_pe_friendly_app_names`, `warm_unseen_app_names_async`) inside async database loaders.
