@@ -210,7 +210,7 @@ pub fn cpu_power_metric(snap: &BusSnapshot, s: &TelemetrySample) -> Metric<f32> 
     };
     positive_f32(
         s.cpu_power_w,
-        (s.valid_mask & VALID_CPU_POWER) != 0 || (s.cpu_power_w.is_finite() && s.cpu_power_w > 0.0),
+        (s.valid_mask & VALID_CPU_POWER) != 0,
         src,
         s.thermal_timestamp_ms,
         snap.is_fresh(),
@@ -230,8 +230,8 @@ pub fn gpu_usage_metric(snap: &BusSnapshot, s: &TelemetrySample) -> Metric<f32> 
 pub fn gpu_temp_metric(snap: &BusSnapshot, s: &TelemetrySample) -> Metric<f32> {
     positive_f32(
         s.gpu_temp_c,
-        (s.valid_mask & VALID_GPU) != 0 || s.gpu_temp_c > 0.0,
-        SensorSource::Dxgi,
+        (s.valid_mask & VALID_GPU) != 0,
+        SensorSource::Unspecified,
         s.gpu_timestamp_ms,
         snap.is_fresh(),
     )
@@ -240,8 +240,8 @@ pub fn gpu_temp_metric(snap: &BusSnapshot, s: &TelemetrySample) -> Metric<f32> {
 pub fn gpu_power_metric(snap: &BusSnapshot, s: &TelemetrySample) -> Metric<f32> {
     positive_f32(
         s.gpu_power_w,
-        (s.valid_mask & VALID_GPU_POWER) != 0 || s.gpu_power_w > 0.0,
-        SensorSource::Dxgi,
+        (s.valid_mask & VALID_GPU_POWER) != 0,
+        SensorSource::Unspecified,
         s.gpu_timestamp_ms,
         snap.is_fresh(),
     )

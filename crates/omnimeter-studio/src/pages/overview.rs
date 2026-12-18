@@ -511,8 +511,14 @@ impl OmniStudio {
                 None
             }
         });
-        let peak_dn = view_data.iter().map(|d| d.down_mb).fold(0.0f64, f64::max);
-        let peak_up = view_data.iter().map(|d| d.up_mb).fold(0.0f64, f64::max);
+        let peak_dn = view_data
+            .iter()
+            .filter_map(|d| d.down_mb.is_finite().then_some(d.down_mb))
+            .fold(0.0f64, f64::max);
+        let peak_up = view_data
+            .iter()
+            .filter_map(|d| d.up_mb.is_finite().then_some(d.up_mb))
+            .fold(0.0f64, f64::max);
         let has_samples = view_data
             .iter()
             .any(|p| p.down_mb.is_finite() || p.up_mb.is_finite());
@@ -1082,16 +1088,20 @@ impl OmniStudio {
             .child(compute_chart.w_full());
 
         // Upgraded Logical Core Execution observatory with peak/average summary & crisp core cells
-        let (peak_idx, peak_val) = cores
+        let finite_cores: Vec<(usize, f32)> = cores
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, &v)| (i, v))
+            .filter_map(|(i, &v)| v.is_finite().then_some((i, v)))
+            .collect();
+        let (peak_idx, peak_val) = finite_cores
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap_or((0, 0.0));
-        let avg_core = if cores.is_empty() {
+        let avg_core = if finite_cores.is_empty() {
             0.0
         } else {
-            cores.iter().sum::<f32>() / cores.len() as f32
+            finite_cores.iter().map(|(_, v)| *v).sum::<f32>() / finite_cores.len() as f32
         };
         let core_section = v_flex()
             .flex_1()
@@ -1127,7 +1137,7 @@ impl OmniStudio {
                                     cx,
                                 ))
                             })
-                            .when(!cores.is_empty(), |r| {
+                            .when(!finite_cores.is_empty(), |r| {
                                 r.child(meta_chip(
                                     &format!("Peak C{peak_idx:02} · {peak_val:.0}%"),
                                     Some(usage_accent(peak_val, cx)),
@@ -1139,7 +1149,7 @@ impl OmniStudio {
                                     .text_xs()
                                     .font_features(tabular_nums())
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(if cores.is_empty() {
+                                    .child(if finite_cores.is_empty() {
                                         "Per-core readings unavailable".to_owned()
                                     } else {
                                         format!("Avg {avg_core:.0}% · {} threads", cores.len())
@@ -1316,15 +1326,23 @@ impl OmniStudio {
                     }))
                     .child(section_heading(None, "Storage & Power", cx))
                     .child(meta_chip(
-                        &format!(
-                            "I/O {}",
-                            format::speed_with_base(
-                                (latest.disk_read_bps + latest.disk_write_bps) as f64,
-                                self.cfg.unit,
-                                self.cfg.decimals,
-                                dec
+                        &if (latest.valid_mask & omnimeter_ipc::shm::VALID_DISK_IO) != 0
+                            && latest.disk_read_bps.is_finite()
+                            && latest.disk_write_bps.is_finite()
+                        {
+                            format!(
+                                "I/O {}",
+                                format::speed_with_base(
+                                    (latest.disk_read_bps.max(0.0) + latest.disk_write_bps.max(0.0))
+                                        as f64,
+                                    self.cfg.unit,
+                                    self.cfg.decimals,
+                                    dec
+                                )
                             )
-                        ),
+                        } else {
+                            "I/O —".into()
+                        },
                         None,
                         cx,
                     )),
@@ -1448,22 +1466,25 @@ impl OmniStudio {
                     } else {
                         cx.theme().red
                     };
-                    let pwr_state = if latest.battery_charging != 0 {
-                        format!(
-                            "{:.0}% · +{:.1}W Charging",
-                            latest.battery_pct,
-                            latest.battery_watts.abs()
-                        )
-                    } else if latest.battery_ac_online != 0 {
-                        format!("{:.0}% · AC Online", latest.battery_pct)
-                    } else if latest.battery_watts.abs() > 0.1 {
-                        format!(
-                            "{:.0}% · -{:.1}W",
-                            latest.battery_pct,
-                            latest.battery_watts.abs()
-                        )
+                    let bat_pct = latest.measured_battery_pct();
+                    let pct_txt = if bat_pct.is_finite() {
+                        format!("{bat_pct:.0}%")
                     } else {
-                        format!("{:.0}% · On Battery", latest.battery_pct)
+                        "—".into()
+                    };
+                    let has_bat_pwr = (latest.valid_mask & omnimeter_ipc::shm::VALID_BATTERY_POWER)
+                        != 0
+                        && latest.battery_watts.is_finite();
+                    let pwr_state = if latest.battery_charging != 0 && has_bat_pwr {
+                        format!("{pct_txt} · +{:.1}W Charging", latest.battery_watts.abs())
+                    } else if latest.battery_charging != 0 {
+                        format!("{pct_txt} · Charging")
+                    } else if latest.battery_ac_online != 0 {
+                        format!("{pct_txt} · AC Online")
+                    } else if has_bat_pwr && latest.battery_watts.abs() > 0.1 {
+                        format!("{pct_txt} · -{:.1}W", latest.battery_watts.abs())
+                    } else {
+                        format!("{pct_txt} · On Battery")
                     };
                     v.child(
                         v_flex()

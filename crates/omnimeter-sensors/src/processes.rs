@@ -32,6 +32,22 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn os_page_size() -> u64 {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let mut pi = PERFORMANCE_INFORMATION {
+            cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetPerformanceInfo(&mut pi, pi.cb) }.is_ok() && pi.PageSize > 0 {
+            pi.PageSize as u64
+        } else {
+            4096
+        }
+    })
+}
+
 const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 
 #[repr(C)]
@@ -343,7 +359,7 @@ impl ProcessMonitor {
                     path,
                     threads: entry.number_of_threads,
                     ram_bytes,
-                    private_bytes: (entry.private_page_count as u64).saturating_mul(4096),
+                    private_bytes: (entry.private_page_count as u64).saturating_mul(os_page_size()),
                     pagefile_bytes: entry.pagefile_usage as u64,
                     hard_faults_per_sec,
                     cpu_pct,

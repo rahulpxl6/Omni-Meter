@@ -59,8 +59,8 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
                temp_samples=temp_samples+excluded.temp_samples,
                ping_samples=ping_samples+excluded.ping_samples,
                valid_mask=valid_mask|excluded.valid_mask,
-               loss_pct=max(loss_pct,excluded.loss_pct),
-               dns_avg_ms=CASE WHEN excluded.dns_avg_ms > 0 THEN excluded.dns_avg_ms ELSE dns_avg_ms END",
+               loss_pct=CASE WHEN excluded.ping_samples > 0 THEN (loss_pct * ping_samples + excluded.loss_pct * excluded.ping_samples) / (ping_samples + excluded.ping_samples) ELSE loss_pct END,
+               dns_avg_ms=CASE WHEN excluded.dns_avg_ms > 0 AND dns_avg_ms > 0 THEN (dns_avg_ms + excluded.dns_avg_ms) * 0.5 WHEN excluded.dns_avg_ms > 0 THEN excluded.dns_avg_ms ELSE dns_avg_ms END",
         )?;
         st_m.execute(params![
             r.ts,
@@ -164,7 +164,7 @@ pub(crate) fn write_minute_rows(tx: &Connection, r: &MinuteRecord) -> rusqlite::
         let net_key = r.network_key.trim();
         if !net_key.is_empty() && (r.rx + r.tx > 0 || r.network_metered) {
             let metered_secs = if r.network_metered {
-                i64::from(r.sample_count.max(1))
+                i64::from(r.sample_count)
             } else {
                 0
             };
@@ -688,16 +688,18 @@ pub fn upsert_battery_day(c: &Connection, b: &BatterySample) -> rusqlite::Result
     }
     let discharge = finite_non_neg_f32(b.discharge_w) as f64;
     let health = finite_non_neg_f32(b.health_pct) as f64;
+    let discharge_n: i64 = if discharge > 0.0 { 1 } else { 0 };
     c.execute(
-        "INSERT INTO battery_day(day,min_health_pct,avg_health_pct,full_mwh,design_mwh,max_cycles,avg_discharge_w,samples)
-         VALUES(?1,?2,?2,?3,?4,?5,?6,1)
+        "INSERT INTO battery_day(day,min_health_pct,avg_health_pct,full_mwh,design_mwh,max_cycles,avg_discharge_w,samples,discharge_samples)
+         VALUES(?1,?2,?2,?3,?4,?5,?6,1,?7)
          ON CONFLICT(day) DO UPDATE SET
            min_health_pct = min(min_health_pct, excluded.min_health_pct),
            avg_health_pct = (avg_health_pct * samples + excluded.avg_health_pct) / (samples + 1),
            full_mwh = CASE WHEN excluded.full_mwh > 0 THEN excluded.full_mwh ELSE full_mwh END,
            design_mwh = CASE WHEN excluded.design_mwh > 0 THEN excluded.design_mwh ELSE design_mwh END,
            max_cycles = max(max_cycles, excluded.max_cycles),
-           avg_discharge_w = CASE WHEN excluded.avg_discharge_w > 0 THEN (avg_discharge_w * samples + excluded.avg_discharge_w) / (samples + 1) ELSE avg_discharge_w END,
+           avg_discharge_w = CASE WHEN excluded.avg_discharge_w > 0 THEN (avg_discharge_w * discharge_samples + excluded.avg_discharge_w) / (discharge_samples + 1) ELSE avg_discharge_w END,
+           discharge_samples = discharge_samples + excluded.discharge_samples,
            samples = samples + 1",
         params![
             b.day,
@@ -706,6 +708,7 @@ pub fn upsert_battery_day(c: &Connection, b: &BatterySample) -> rusqlite::Result
             b.design_mwh as i64,
             b.cycles as i64,
             discharge,
+            discharge_n,
         ],
     )?;
     Ok(())

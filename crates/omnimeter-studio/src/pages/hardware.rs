@@ -227,7 +227,7 @@ impl OmniStudio {
                     format!("{:.1} W", latest.cpu_power_w),
                     format!("{} · Up {uptime_fmt}", latest.cpu_temperature_label()),
                 )
-            } else if gpu0.power_w > 0.0 {
+            } else if fresh && gpu0.power_w.is_finite() && gpu0.power_w > 0.0 {
                 (
                     "GPU BOARD POWER",
                     format!("{:.1} W", gpu0.power_w),
@@ -583,7 +583,7 @@ impl OmniStudio {
             if has_bat && latest.battery_life_secs < 86_400 * 4 && latest.battery_life_secs > 0 {
                 let h = latest.battery_life_secs / 3600;
                 let m = (latest.battery_life_secs % 3600) / 60;
-                format!("{h}h {m}m left")
+                format!("~{h}h {m}m left")
             } else if has_bat && latest.battery_ac_online == 0 {
                 if let Some(w) = avg_bat_w.filter(|&w| w < -0.4 && latest.battery_remaining_mwh > 0)
                 {
@@ -680,7 +680,7 @@ impl OmniStudio {
             .when(!has_bat && desktop_ac, |col| {
                 let pkg_power = if latest.cpu_power_w > 0.0 {
                     format!("{:.1} W ({})", latest.cpu_power_w, latest.cpu_power_label())
-                } else if gpu0.power_w > 0.0 {
+                } else if fresh && gpu0.power_w.is_finite() && gpu0.power_w > 0.0 {
                     format!("{:.1} W ({})", gpu0.power_w, compact_hw(&gpu0.name))
                 } else {
                     "AC Mains".into()
@@ -918,9 +918,9 @@ impl OmniStudio {
 
         let fmt_cache = |kb: u32| -> String {
             if kb >= 1024 {
-                format!("{:.0} MB", kb as f32 / 1024.0)
+                format!("{:.0} MiB", kb as f32 / 1024.0)
             } else if kb > 0 {
-                format!("{kb} KB")
+                format!("{kb} KiB")
             } else {
                 "—".into()
             }
@@ -1035,10 +1035,14 @@ impl OmniStudio {
             format!("{} base", format::ghz(specs.cpu_base_mhz as f32))
         };
         let ram_str = format::ram_summary_with_unit(&compact_hw(&specs.ram_summary), dec);
-        let paging_str = format!(
-            "{:.0} pages/s · {:.1} hard faults/s",
-            self.snap.ram_pages_per_sec, self.snap.ram_page_reads_per_sec
-        );
+        let paging_str = if fresh {
+            format!(
+                "{:.0} pages/s · {:.1} hard faults/s",
+                self.snap.ram_pages_per_sec, self.snap.ram_page_reads_per_sec
+            )
+        } else {
+            "—".into()
+        };
 
         let cpu_specs = v_flex()
             .flex_1()
@@ -1607,13 +1611,22 @@ impl OmniStudio {
                                             .text_xs()
                                             .font_features(tabular_nums())
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{}x{} · {} · {}-bit",
-                                                disp.width_px,
-                                                disp.height_px,
-                                                disp.refresh_hz_label(),
-                                                disp.bpc.max(8)
-                                            )),
+                                            .child(if disp.bpc > 0 {
+                                                format!(
+                                                    "{}x{} · {} · {}-bit",
+                                                    disp.width_px,
+                                                    disp.height_px,
+                                                    disp.refresh_hz_label(),
+                                                    disp.bpc
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}x{} · {} · — bit",
+                                                    disp.width_px,
+                                                    disp.height_px,
+                                                    disp.refresh_hz_label()
+                                                )
+                                            }),
                                     )
                                     .child(meta_chip(disp.hdr_label(), Some(hdr_col), cx)),
                             )
@@ -2004,8 +2017,8 @@ impl OmniStudio {
             let m_disk = disk_io_active_metric(&self.snap, &latest);
             let m_nvme = nvme_temp_metric(&self.snap, &latest);
             let m_ping = ping_metric(&self.snap, &latest);
-            let bat_q = if desktop_ac || (latest.valid_mask & VALID_BATTERY) != 0 {
-                if fresh || desktop_ac {
+            let bat_q = if (latest.valid_mask & VALID_BATTERY) != 0 {
+                if fresh {
                     DataQuality::Measured
                 } else {
                     DataQuality::Stale

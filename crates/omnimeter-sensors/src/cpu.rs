@@ -221,7 +221,7 @@ impl CpuSampler {
                     sum_total += total;
                     per_core.push(pct);
                 } else {
-                    per_core.push(0.0);
+                    per_core.push(f32::NAN);
                 }
             }
         }
@@ -271,7 +271,7 @@ impl CpuSampler {
             per_core_mhz.push(if mhz.is_finite() && mhz > 0.0 {
                 mhz
             } else {
-                0.0
+                f32::NAN
             });
         }
 

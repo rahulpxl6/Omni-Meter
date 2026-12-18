@@ -297,12 +297,9 @@ pub(crate) fn compute_reading_from_maps(
     }
     .filter(|&w| (0.05..=1000.0).contains(&w));
 
-    let pkg_total = if pkg_count > 0 {
-        Some(pkg_w as f32)
-    } else {
-        cores_total
-    }
-    .filter(|&w| (0.05..=1000.0).contains(&w));
+    let pkg_total = (pkg_count > 0)
+        .then_some(pkg_w as f32)
+        .filter(|&w| (0.05..=1000.0).contains(&w));
 
     CpuPowerReading {
         package_watts: pkg_total,

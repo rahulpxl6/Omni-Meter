@@ -103,15 +103,22 @@ pub fn parse_srumutil_csv(csv_text: &str) -> Result<Vec<SrumAppDayRecord>, Strin
         .map(|h| h.to_ascii_lowercase().replace([' ', '_', '-'], ""))
         .collect();
 
-    let find_col = |candidates: &[&str]| -> Option<usize> {
+    let find_exact = |candidates: &[&str]| -> Option<usize> {
         headers
             .iter()
-            .position(|h| candidates.iter().any(|c| h == c || h.contains(c)))
+            .position(|h| candidates.iter().any(|c| h == c))
+    };
+    let find_col = |candidates: &[&str]| -> Option<usize> {
+        find_exact(candidates).or_else(|| {
+            headers
+                .iter()
+                .position(|h| candidates.iter().any(|c| h.contains(c)))
+        })
     };
 
     let app_col = find_col(&["appid", "appname", "application"])
         .ok_or_else(|| "Missing `AppId` column in SRUM CSV".to_string())?;
-    let ts_col = find_col(&["timestamp", "date", "time"]);
+    let ts_col = find_exact(&["timestamp", "date", "time", "datetime", "eventtime"]);
 
     let col_fg_rx = find_col(&[
         "foregroundbytesread",
@@ -127,9 +134,12 @@ pub fn parse_srumutil_csv(csv_text: &str) -> Result<Vec<SrumAppDayRecord>, Strin
         "totalenergyconsumption",
         "energyloss",
         "cpuenergyconsumption",
+        "energymwh",
     ]);
+    let energy_is_mj = col_energy
+        .and_then(|i| headers.get(i))
+        .is_some_and(|h| !h.contains("mwh"));
 
-    let today_fallback = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut by_key: BTreeMap<(String, String), SrumAppDayRecord> = BTreeMap::new();
 
     for line in lines {
@@ -140,17 +150,26 @@ pub fn parse_srumutil_csv(csv_text: &str) -> Result<Vec<SrumAppDayRecord>, Strin
         let Some((app_key, app_name)) = clean_srum_app_id(raw_app) else {
             continue;
         };
-        let date = ts_col
+        let Some(date) = ts_col
             .and_then(|i| cells.get(i))
             .and_then(|s| normalize_srum_date(s))
-            .unwrap_or_else(|| today_fallback.clone());
+        else {
+            // Skip rows without a valid timestamp rather than misattributing them to today.
+            continue;
+        };
 
         let rx_bytes = parse_u64_cell(col_fg_rx.and_then(|i| cells.get(i)))
             .saturating_add(parse_u64_cell(col_bg_rx.and_then(|i| cells.get(i))));
         let tx_bytes = parse_u64_cell(col_fg_tx.and_then(|i| cells.get(i)))
             .saturating_add(parse_u64_cell(col_bg_tx.and_then(|i| cells.get(i))));
         let screen_secs = parse_u64_cell(col_face.and_then(|i| cells.get(i)));
-        let energy_mwh = parse_u64_cell(col_energy.and_then(|i| cells.get(i)));
+        let raw_energy = parse_u64_cell(col_energy.and_then(|i| cells.get(i)));
+        // `powercfg /srumutil` reports energy in millijoules (1 mWh = 3,600 mJ).
+        let energy_mwh = if energy_is_mj {
+            (raw_energy as f64 / 3600.0).round() as u64
+        } else {
+            raw_energy
+        };
         if rx_bytes == 0 && tx_bytes == 0 && screen_secs == 0 && energy_mwh == 0 {
             continue;
         }
@@ -180,9 +199,11 @@ mod tests {
 
     #[test]
     fn parses_powercfg_srumutil_csv_and_aggregates_per_day_app() {
+        // TotalEnergyConsumption in powercfg /srumutil is in millijoules (1 mWh = 3,600 mJ).
         let csv = "\u{feff}AppId,UserId,TimeStamp,FaceTime,BytesReceived,BytesSent,TotalEnergyConsumption\n\
-\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\",S-1-5-21-1,2026-12-09 14:22:00,320,1048576,262144,410\n\
-\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\",S-1-5-21-1,2026-12-09 15:01:00,180,2097152,131072,220\n\
+\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\",S-1-5-21-1,2026-12-09 14:22:00,320,1048576,262144,1476000\n\
+\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\",S-1-5-21-1,2026-12-09 15:01:00,180,2097152,131072,792000\n\
+\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\",S-1-5-21-1,bad-date,99,1,1,3600\n\
 \"Unknown\",S-1-5-18,2026-12-09 16:00:00,0,0,0,50\n";
 
         let rows = parse_srumutil_csv(csv).unwrap();

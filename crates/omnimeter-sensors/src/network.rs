@@ -397,14 +397,25 @@ impl NetSampler {
         self.selection = Some(sel.clone());
         self.active = match sel {
             Connection::All => {
-                // Exclude Virtual & VpnTunnel adapters so encrypted tunnel traffic isn't double-counted with the underlying NIC.
-                self.adapters
+                // Exclude Virtual & VpnTunnel adapters so encrypted tunnel traffic isn't double-counted
+                // with the underlying physical NIC; on VMs with only virtual NICs, fall back to them.
+                let physical: Vec<u64> = self
+                    .adapters
                     .iter()
                     .filter(|a| {
                         a.up && !matches!(a.kind, AdapterKind::Virtual | AdapterKind::VpnTunnel)
                     })
                     .map(|a| a.luid)
-                    .collect()
+                    .collect();
+                if physical.is_empty() {
+                    self.adapters
+                        .iter()
+                        .filter(|a| a.up && a.kind == AdapterKind::Virtual)
+                        .map(|a| a.luid)
+                        .collect()
+                } else {
+                    physical
+                }
             }
             Connection::Adapter { id, .. } => self
                 .adapters

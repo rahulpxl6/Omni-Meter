@@ -1050,7 +1050,7 @@ impl OmniStudio {
                         if cur == 0 {
                             ("0.0%".into(), cx.theme().muted_foreground)
                         } else {
-                            ("+100%".into(), cx.theme().primary)
+                            ("New".into(), cx.theme().primary)
                         }
                     } else {
                         let pct = ((cur as f64 - prev as f64) / prev as f64) * 100.0;
@@ -1313,7 +1313,7 @@ impl OmniStudio {
                             )
                             .child(
                                 div().text_xs().font_features(tabular_nums()).text_color(cx.theme().muted_foreground).child(format!(
-                                    "Prior 7d Total: {} (↓ {} · ↑ {})",
+                                    "Previous week: {} (↓ {} · ↑ {})",
                                     format::bytes_with_unit(lw_tot, dec),
                                     format::bytes_with_unit(lw_rx, dec),
                                     format::bytes_with_unit(lw_tx, dec),

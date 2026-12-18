@@ -866,7 +866,9 @@ impl GpuSampler {
                     if n.fan_rpm > 0 {
                         existing.fan_rpm = n.fan_rpm;
                     }
-                    existing.core_mhz = n.core_mhz;
+                    if n.core_mhz > 0 {
+                        existing.core_mhz = n.core_mhz;
+                    }
                     if n.mem_mhz > 0 {
                         existing.mem_mhz = n.mem_mhz;
                     }
@@ -1395,7 +1397,7 @@ fn query_dxgi_vram(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> (
     } {
         non_local.CurrentUsage
     } else {
-        0
+        u64::MAX
     };
     (local_used, shared_used)
 }

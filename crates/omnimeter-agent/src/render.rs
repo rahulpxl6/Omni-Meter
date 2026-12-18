@@ -1301,16 +1301,13 @@ impl PillRenderer {
                     } else {
                         1_073_741_824.0
                     };
-                    let u = if s.ram_total_bytes > 0 {
-                        s.ram_used_bytes as f64 / g
+                    let ram_txt = if s.ram_total_bytes > 0 {
+                        let u = s.ram_used_bytes as f64 / g;
+                        format!("{u:.1}{}", if s.cfg.limits.decimal_gb { "G" } else { "Gi" })
                     } else {
-                        0.0
+                        "—".into()
                     };
-                    segs.push((
-                        "RAM",
-                        format!("{u:.1}{}", if s.cfg.limits.decimal_gb { "G" } else { "Gi" }),
-                        [122, 188, 255],
-                    ));
+                    segs.push(("RAM", ram_txt, [122, 188, 255]));
                 }
                 MetricChip::Net => {
                     let sp = format::speed_with_base(
@@ -1684,7 +1681,12 @@ impl PillRenderer {
             let up =
                 format::speed_short_with_base(s.top_up_bps, s.cfg.unit, s.cfg.limits.decimal_gb);
             let app_lbl = ellipsis(s.top_app_name, 14);
-            format!("{app_lbl} · ↓{dn} ↑{up} · {:.0}%", s.top_cpu_pct.max(0.0))
+            let cpu_part = if s.top_cpu_pct.is_finite() {
+                format!("{:.0}%", s.top_cpu_pct.max(0.0))
+            } else {
+                "—".into()
+            };
+            format!("{app_lbl} · ↓{dn} ↑{up} · {cpu_part}")
         } else {
             "Quiet · no active process burst".into()
         };
@@ -1734,11 +1736,17 @@ impl PillRenderer {
         } else {
             "Offline".into()
         };
-        let pwr_s = if s.has_battery && s.battery_pct.is_finite() {
-            if !s.ac_online && s.battery_watts.is_finite() && s.battery_watts < -0.5 {
-                format!("Bat {:.0}% ({:.1}W)", s.battery_pct, -s.battery_watts)
+        let pwr_s = if s.has_battery {
+            if s.battery_pct.is_finite() {
+                if !s.ac_online && s.battery_watts.is_finite() && s.battery_watts < -0.5 {
+                    format!("Bat {:.0}% ({:.1}W)", s.battery_pct, -s.battery_watts)
+                } else if s.ac_online {
+                    format!("Bat {:.0}% AC", s.battery_pct)
+                } else {
+                    format!("Bat {:.0}%", s.battery_pct)
+                }
             } else {
-                format!("Bat {:.0}% AC", s.battery_pct)
+                "Bat —".into()
             }
         } else {
             "AC Power".into()

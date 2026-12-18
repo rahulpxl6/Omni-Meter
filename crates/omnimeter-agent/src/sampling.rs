@@ -171,8 +171,10 @@ fn spawn_hw_worker(hw_policy: Arc<AtomicU8>) -> (Arc<Mutex<HwSnapshot>>, mpsc::S
                         if temp >= 95.0 {
                             therm.cpu_throttle_flags |= CPU_THROTTLE_THERMAL;
                         }
+                        let age_ms =
+                            (chrono::Utc::now().timestamp_millis() - observed).max(0) as u64;
                         pkg_ts = observed;
-                        pkg_at = Some(Instant::now());
+                        pkg_at = Instant::now().checked_sub(Duration::from_millis(age_ms));
                         pkg_src = src;
                         pkg_diag = 0;
                     }
@@ -189,8 +191,10 @@ fn spawn_hw_worker(hw_policy: Arc<AtomicU8>) -> (Arc<Mutex<HwSnapshot>>, mpsc::S
                         therm.cpu_power_w = watts;
                         pwr_src = src;
                         if pkg_src == 0 {
+                            let age_ms =
+                                (chrono::Utc::now().timestamp_millis() - observed).max(0) as u64;
                             pkg_ts = observed;
-                            pkg_at = Some(Instant::now());
+                            pkg_at = Instant::now().checked_sub(Duration::from_millis(age_ms));
                         }
                     }
                 }
@@ -479,6 +483,9 @@ impl Sampler {
                         hw.power.watts = f32::NAN;
                         hw.power.life_secs = None;
                         hw.power.temp_c = f32::NAN;
+                        hw.power.voltage_v = f32::NAN;
+                        hw.power.percent = f32::NAN;
+                        hw.power.health_pct = 0.0;
                     }
 
                     let wan_opt = traffic.wan_rates;
@@ -661,8 +668,8 @@ impl Sampler {
                         pill_dock_no_space: 0,
                         net_down_bps: net_r.down_bps as f32,
                         net_up_bps: net_r.up_bps as f32,
-                        wan_down_bps: wan_opt.map_or(0.0, |x| x[0]),
-                        wan_up_bps: wan_opt.map_or(0.0, |x| x[1]),
+                        wan_down_bps: wan_opt.map_or(f32::NAN, |x| x[0]),
+                        wan_up_bps: wan_opt.map_or(f32::NAN, |x| x[1]),
                         cpu_pct: cpu_r.total_pct,
                         cpu_mhz: cpu_r.current_mhz,
                         cpu_temp_c: if hw.thermal.cpu_temp_c.is_finite() && hw.thermal.cpu_temp_c > 0.0
@@ -740,8 +747,16 @@ impl Sampler {
                         } else {
                             f32::NAN
                         },
-                        jitter_ms: probe.jitter_ms,
-                        packet_loss_pct: probe.loss_pct,
+                        jitter_ms: if valid_mask & VALID_PING != 0 {
+                            probe.jitter_ms
+                        } else {
+                            f32::NAN
+                        },
+                        packet_loss_pct: if valid_mask & VALID_PING != 0 {
+                            probe.loss_pct
+                        } else {
+                            f32::NAN
+                        },
                         fps: fps_metrics.fps,
                         frametime_ms: fps_metrics.frametime_ms,
                         fps_1pct_low: fps_metrics.fps_1pct_low,

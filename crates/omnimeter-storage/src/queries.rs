@@ -202,8 +202,7 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
     let b = format!("{year:04}-12-31");
     let Ok(mut st) = c.prepare(
         "SELECT substr(d.day,1,7) m, SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), MAX(d.peak_rx), MAX(d.peak_tx), MAX(d.cpu_peak), MAX(d.gpu_peak), MAX(d.max_temp_c),
-                COALESCE(MAX(ms.mins), 0),
-                COUNT(DISTINCT d.day)
+                COALESCE(MAX(ms.mins), 0)
          FROM day d
          LEFT JOIN (
              SELECT substr(day,1,7) m, COUNT(*) AS mins
@@ -219,7 +218,6 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
         let gpu_peak: f32 = r.get(8)?;
         let max_temp_c: f32 = r.get(9)?;
         let mins = r.get::<_, i64>(10).unwrap_or(0).max(0) as u32;
-        let active_days = r.get::<_, i64>(11).unwrap_or(0).max(0) as u32;
         Ok(PeriodRow {
             key: r.get(0)?,
             rx: r.get::<_, i64>(1)?.max(0) as u64,
@@ -231,7 +229,7 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
             cpu_peak: r.get(7)?,
             gpu_peak,
             max_temp_c,
-            coverage_minutes: if mins > 0 { mins } else { active_days },
+            coverage_minutes: mins,
             measured_temp: max_temp_c > 0.0,
             measured_gpu: gpu_peak > 0.0,
             ..Default::default()
@@ -244,8 +242,7 @@ pub fn months_of_year(c: &Connection, year: i32) -> Vec<PeriodRow> {
 pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
     let Ok(mut st) = c.prepare(
         "SELECT substr(d.day,1,4) y, SUM(d.rx), SUM(d.tx), SUM(d.wan_rx), SUM(d.wan_tx), MAX(d.peak_rx), MAX(d.peak_tx), MAX(d.cpu_peak), MAX(d.gpu_peak), MAX(d.max_temp_c),
-                COALESCE(MAX(ms.mins), 0),
-                COUNT(DISTINCT d.day)
+                COALESCE(MAX(ms.mins), 0)
          FROM day d
          LEFT JOIN (
              SELECT substr(day,1,4) y, COUNT(*) AS mins
@@ -260,7 +257,6 @@ pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
         let gpu_peak: f32 = r.get(8)?;
         let max_temp_c: f32 = r.get(9)?;
         let mins = r.get::<_, i64>(10).unwrap_or(0).max(0) as u32;
-        let active_days = r.get::<_, i64>(11).unwrap_or(0).max(0) as u32;
         Ok(PeriodRow {
             key: r.get(0)?,
             rx: r.get::<_, i64>(1)?.max(0) as u64,
@@ -272,7 +268,7 @@ pub fn years_summary(c: &Connection) -> Vec<PeriodRow> {
             cpu_peak: r.get(7)?,
             gpu_peak,
             max_temp_c,
-            coverage_minutes: if mins > 0 { mins } else { active_days },
+            coverage_minutes: mins,
             measured_temp: max_temp_c > 0.0,
             measured_gpu: gpu_peak > 0.0,
             ..Default::default()
@@ -355,17 +351,23 @@ pub fn hours_of_day(c: &Connection, date: NaiveDate) -> Vec<PeriodRow> {
                 h.wan_tx += wan_tx;
                 h.peak_rx = h.peak_rx.max(prx);
                 h.peak_tx = h.peak_tx.max(ptx);
-                h.cpu_peak = h.cpu_peak.max(cpup);
-                h.gpu_peak = h.gpu_peak.max(gpup);
-                h.max_temp_c = h.max_temp_c.max(temp);
+                if cpup.is_finite() {
+                    h.cpu_peak = h.cpu_peak.max(cpup.max(0.0));
+                }
+                if gpup.is_finite() {
+                    h.gpu_peak = h.gpu_peak.max(gpup.max(0.0));
+                }
+                if temp.is_finite() {
+                    h.max_temp_c = h.max_temp_c.max(temp.max(0.0));
+                }
                 h.loss_pct = h
                     .loss_pct
                     .max(if loss.is_finite() { loss.max(0.0) } else { 0.0 });
                 h.coverage_minutes += 1;
-                if temp > 0.0 {
+                if temp.is_finite() && temp > 0.0 {
                     h.measured_temp = true;
                 }
-                if gpup > 0.0 {
+                if gpup.is_finite() && gpup > 0.0 {
                     h.measured_gpu = true;
                 }
                 if ping_n > 0 && ping_ms.is_finite() && ping_ms > 0.0 {

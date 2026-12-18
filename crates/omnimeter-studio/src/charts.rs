@@ -1402,8 +1402,18 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
         let (band_scale, _, _) = self.scales(bounds)?;
         let d = self.data.get(state.index)?;
         let height = bounds.size.height.as_f32() - chart_axis_gap();
-        let rx_v = (self.rx)(d).max(0.0);
-        let tx_v = (self.tx)(d).max(0.0);
+        let rx_raw = (self.rx)(d);
+        let tx_raw = (self.tx)(d);
+        let rx_v = if rx_raw.is_finite() {
+            rx_raw.max(0.0)
+        } else {
+            0.0
+        };
+        let tx_v = if tx_raw.is_finite() {
+            tx_raw.max(0.0)
+        } else {
+            0.0
+        };
         let total_v = rx_v + tx_v;
 
         let tip_cursor = constrained_tooltip_cursor(cursor, bounds.size, 185.0, 92.0, 8.0);
@@ -1449,7 +1459,7 @@ impl<T: 'static> Plot for StackedTrafficChart<T> {
 /// Formats byte Y-axis tick values without integer-truncation collisions (e.g. "0", "250M", "1.2G").
 /// Formats byte Y-axis tick values respecting binary (`1024`) vs decimal (`1000`) units.
 pub fn format_axis_bytes_with_unit(b: f64, decimal_gb: bool) -> SharedString {
-    if b <= 1.0 {
+    if !b.is_finite() || b <= 1.0 {
         return "0".into();
     }
     let base: f64 = if decimal_gb { 1000.0 } else { 1024.0 };

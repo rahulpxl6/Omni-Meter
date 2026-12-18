@@ -270,7 +270,7 @@ pub fn analyze_battery_health(
     ) {
         score = (score + 4.0).min(100.0);
     }
-    if sample.board_temp_c >= 55.0 || sample.battery_temp_c >= 36.0 {
+    if sample.battery_temp_c.is_finite() && sample.battery_temp_c >= 36.0 {
         score -= 7.0;
     }
     if let Some(rate) = wear_per_100 {
@@ -647,8 +647,11 @@ pub fn detect_oem_charge_limit(brand: OemBrand) -> Option<u8> {
                 "ChargingRate",
             );
             if care == Some(1) || smart == Some(1) {
-                let pct = rate.filter(|&r| (50..=95).contains(&r)).unwrap_or(80) as u8;
-                return Some(pct);
+                // Only confirm an exact OEM percentage when the registry explicitly stores one.
+                if let Some(pct) = rate.filter(|&r| (50..=95).contains(&r)) {
+                    return Some(pct as u8);
+                }
+                return None;
             }
             if care == Some(0) && smart == Some(0) {
                 return Some(100);
@@ -656,14 +659,6 @@ pub fn detect_oem_charge_limit(brand: OemBrand) -> Option<u8> {
             None
         }
         OemBrand::Lenovo => {
-            for sub in [
-                r"SOFTWARE\Lenovo\BatteryGauge",
-                r"SOFTWARE\Lenovo\ImController\PluginData\IdeaNotebookPlugin",
-            ] {
-                if read_reg_dword(HKEY_LOCAL_MACHINE, sub, "ConservationMode") == Some(1) {
-                    return Some(80);
-                }
-            }
             if let Some(stop) = read_reg_dword(
                 HKEY_CURRENT_USER,
                 r"Software\Lenovo\Vantage",

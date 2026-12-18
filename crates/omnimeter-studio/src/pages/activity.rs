@@ -172,7 +172,7 @@ impl OmniStudio {
         let ram_cell = self.kpi_cell(
             "PROCESS WORKING SET",
             format::bytes_with_unit(total_ram, self.cfg.limits.decimal_gb),
-            "Includes shared process memory".into(),
+            "Private working set (total when unavailable)".into(),
             cx.theme().green,
             IconName::MemoryStick,
             cx,

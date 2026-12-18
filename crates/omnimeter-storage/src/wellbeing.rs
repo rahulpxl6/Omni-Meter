@@ -392,9 +392,11 @@ pub fn today_app_focus_map(c: &Connection, day: &str) -> std::collections::HashM
             if secs == 0 {
                 continue;
             }
-            map.insert(key.to_ascii_lowercase(), secs);
-            if !file.is_empty() {
-                map.entry(file.to_ascii_lowercase()).or_insert(secs);
+            let key_lc = key.to_ascii_lowercase();
+            let file_lc = file.to_ascii_lowercase();
+            *map.entry(key_lc.clone()).or_insert(0) += secs;
+            if !file_lc.is_empty() && file_lc != key_lc {
+                *map.entry(file_lc).or_insert(0) += secs;
             }
         }
     }

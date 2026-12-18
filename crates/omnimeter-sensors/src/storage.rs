@@ -522,15 +522,14 @@ pub fn decode_ata_smart_attributes(raw: &[u8]) -> Option<NvmeSmartHealth> {
                     temp_c = Some(temp_c.map_or(c as f32, |prev| prev.max(c as f32)));
                 }
             }
-            0xE7 | 0xAD | 0xB1 | 0xE9 => {
+            0xE7 | 0xAD | 0xB1 => {
                 // Remaining SSD endurance / Media Wearout Indicator (`100` = new, `0` = worn).
-                if wear_pct.is_none() && (1..=100).contains(&current) {
+                if wear_pct.is_none() && current <= 100 {
                     wear_pct = Some(100.0 - current as f32);
                 }
             }
             0xF1 | 0xF6 => {
-                // Total LBAs Written (512B logical sectors) or 32 MiB units depending on vendor;
-                // SATA ATA ACS-4 Total LBAs Written (0xF1/0xF6) stores 512-byte sectors on most SATA SSDs.
+                // Total LBAs Written (512B logical sectors on standard SATA ATA ACS-4 SSDs).
                 let bytes = raw48.saturating_mul(512);
                 if bytes > 0 {
                     written_bytes = written_bytes.max(bytes);
@@ -542,7 +541,7 @@ pub fn decode_ata_smart_attributes(raw: &[u8]) -> Option<NvmeSmartHealth> {
         }
     }
     seen_any.then_some(NvmeSmartHealth {
-        wear_pct: wear_pct.unwrap_or(0.0),
+        wear_pct: wear_pct.unwrap_or(f32::NAN),
         written_bytes,
         media_errors,
         unsafe_shutdowns,

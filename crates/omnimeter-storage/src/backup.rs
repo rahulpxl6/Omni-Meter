@@ -666,7 +666,7 @@ fn restore_archive(
                 )?;
                 tx.execute(
                     "INSERT INTO focus_day(day,active_secs,visible_secs,bg_work_secs,idle_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
-                     SELECT ?1, COALESCE(SUM(active_secs),0), COALESCE(SUM(visible_secs),0), COALESCE(SUM(bg_work_secs),0), 0, COALESCE(SUM(battery_secs),0), 0, COALESCE(SUM(remote_secs),0), COALESCE(SUM(switches),0), COALESCE(MAX(active_secs),0)
+                     SELECT ?1, COALESCE(SUM(active_secs),0), COALESCE(SUM(visible_secs),0), COALESCE(SUM(bg_work_secs),0), 0, COALESCE(SUM(battery_secs),0), 0, COALESCE(SUM(remote_secs),0), COALESCE(SUM(switches),0), 0
                      FROM focus_hour WHERE ts >= ?2 AND ts < ?3 HAVING COUNT(*) > 0
                      ON CONFLICT(day) DO UPDATE SET
                        active_secs = focus_day.active_secs + excluded.active_secs,
@@ -679,7 +679,7 @@ fn restore_archive(
                 )?;
                 tx.execute(
                     "INSERT INTO app_focus_day(day,app,active_secs,visible_secs,bg_work_secs,minimized_secs,battery_secs,late_secs,remote_secs,switches,longest_streak_secs)
-                     SELECT ?1, app, SUM(active_secs), SUM(visible_secs), SUM(bg_work_secs), SUM(minimized_secs), 0, 0, SUM(remote_secs), 0, MAX(active_secs)
+                     SELECT ?1, app, SUM(active_secs), SUM(visible_secs), SUM(bg_work_secs), SUM(minimized_secs), 0, 0, SUM(remote_secs), 0, 0
                      FROM app_focus_hour WHERE ts >= ?2 AND ts < ?3
                      GROUP BY app
                      ON CONFLICT(day, app) DO UPDATE SET

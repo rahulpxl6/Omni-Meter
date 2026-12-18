@@ -630,31 +630,30 @@ pub(crate) fn render_osd_preview(
 ) -> AnyElement {
     let z = zoom.clamp(0.85, 1.4);
     let alpha = (f32::from(cfg.osd_opacity.clamp(25, 100)) / 100.0 * 0.92).clamp(0.23, 0.96);
-    let fps_val = if latest.fps.is_finite() && latest.fps > 0.0 {
-        latest.fps
-    } else {
-        118.0
-    };
+    let has_live_fps = latest.fps.is_finite() && latest.fps > 0.0;
+    let fps_val = if has_live_fps { latest.fps } else { 118.0 };
     let ft_val = if latest.frametime_ms.is_finite() && latest.frametime_ms > 0.0 {
         latest.frametime_ms
+    } else if has_live_fps {
+        1000.0 / fps_val
     } else {
         8.5
     };
     let low_val = if latest.fps_1pct_low.is_finite() && latest.fps_1pct_low > 0.0 {
         Some(latest.fps_1pct_low)
-    } else if !snap.is_fresh() || cfg.osd_show_frametime_graph {
+    } else if !has_live_fps {
         Some((fps_val * 0.82).max(1.0))
     } else {
         None
     };
     let low01_val = if latest.fps_01pct_low.is_finite() && latest.fps_01pct_low > 0.0 {
         Some(latest.fps_01pct_low)
-    } else if !snap.is_fresh() || cfg.osd_show_01pct_low {
+    } else if !has_live_fps && cfg.osd_show_01pct_low {
         Some((fps_val * 0.72).max(1.0))
     } else {
         None
     };
-    let stutter_count = if latest.fps > 0.0 || snap.is_fresh() {
+    let stutter_count = if has_live_fps || snap.is_fresh() {
         latest.fps_stutters
     } else {
         0
@@ -699,7 +698,11 @@ pub(crate) fn render_osd_preview(
             })
             .collect();
         if live.is_empty() {
-            vec![8.2, 8.5, 9.1, 8.3, 12.4, 8.4, 8.6, 8.2, 8.9, 8.3]
+            if has_live_fps {
+                Vec::new()
+            } else {
+                vec![8.2, 8.5, 9.1, 8.3, 12.4, 8.4, 8.6, 8.2, 8.9, 8.3]
+            }
         } else {
             live.into_iter().rev().collect()
         }
@@ -795,13 +798,10 @@ pub(crate) fn render_osd_preview(
                         "FOC",
                         format::countdown_secs(snap.screen.focus_remaining_secs),
                     )
+                } else if snap.is_fresh() {
+                    ("TIME", format::duration_compact(snap.screen.today_secs))
                 } else {
-                    let secs = if snap.is_fresh() {
-                        snap.screen.today_secs
-                    } else {
-                        3 * 3600 + 42 * 60
-                    };
-                    ("TIME", format::duration_compact(secs))
+                    ("TIME", "—".into())
                 };
                 items.push((tag, val, rgb_hsla([238, 240, 246], 1.0)));
             }

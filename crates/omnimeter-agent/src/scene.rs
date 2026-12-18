@@ -765,10 +765,30 @@ impl Agent {
             }
             if let Some(fly) = self.flyout.as_mut() {
                 let scale = monitor_scale_for_rect(anchor_rect).unwrap_or(1.0);
+                let finite_rate = |a: &crate::LiveApp| -> f64 {
+                    let d = if a.down_bps.is_finite() {
+                        a.down_bps.max(0.0) as f64
+                    } else {
+                        0.0
+                    };
+                    let u = if a.up_bps.is_finite() {
+                        a.up_bps.max(0.0) as f64
+                    } else {
+                        0.0
+                    };
+                    d + u
+                };
+                let finite_cpu = |a: &crate::LiveApp| -> f32 {
+                    if a.cpu_pct.is_finite() {
+                        a.cpu_pct.max(0.0)
+                    } else {
+                        -1.0
+                    }
+                };
                 let top_app = self.last_live_apps.iter().max_by(|a, b| {
-                    (a.down_bps + a.up_bps)
-                        .total_cmp(&(b.down_bps + b.up_bps))
-                        .then_with(|| a.cpu_pct.total_cmp(&b.cpu_pct))
+                    finite_rate(a)
+                        .total_cmp(&finite_rate(b))
+                        .then_with(|| finite_cpu(a).total_cmp(&finite_cpu(b)))
                 });
                 let top_name = top_app
                     .map(|a| friendly_app_name(&a.key, ""))

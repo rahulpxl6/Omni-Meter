@@ -58,6 +58,7 @@ impl OmniStudio {
                 .today_apps_checked
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         let exclude_lan_hist = self.cfg.exclude_lan_from_app_history;
+        let rollover_hr = self.cfg.wellbeing.day_rollover_hour;
         cx.spawn(async move |this, cx| {
             let (monitor, procs, services, groups, today_maps, warm_paths) = cx
                 .background_spawn(async move {
@@ -78,7 +79,7 @@ impl OmniStudio {
                     let today_maps = refresh_today.then(|| {
                         (
                             load_today_app_map(exclude_lan_hist),
-                            load_today_app_focus_map(),
+                            load_today_app_focus_map(rollover_hr),
                         )
                     });
                     (monitor, procs, services, groups, today_maps, warm_paths)
@@ -280,6 +281,7 @@ impl OmniStudio {
             .flatten();
         let selected_app_key = self.hist_selected_app.as_ref().map(|(k, _)| k.clone());
         let exclude_lan = self.cfg.exclude_lan_from_app_history;
+        let rollover_hr = self.cfg.wellbeing.day_rollover_hour;
         let selected_app_key_for_reply = selected_app_key.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -287,6 +289,7 @@ impl OmniStudio {
                     let today = Local::now().date_naive();
                     let today_key_s = tsdb::day_key(today);
                     let db = tsdb::open_readonly(&config::db_path()).map_err(|e| e.to_string())?;
+                    let _ = db.execute_batch("BEGIN");
                     let today_db =
                         tsdb::try_day_totals(&db, &today_key_s).map_err(|e| e.to_string())?;
                     let day_total = if scale == HistScale::Day {
@@ -340,7 +343,7 @@ impl OmniStudio {
                     let app_series = selected_app_key
                         .as_deref()
                         .map(|key| tsdb::app_history_series(&db, key, 30));
-                    let focus_map = today_app_focus_map_from_conn(&db);
+                    let focus_map = today_app_focus_map_from_conn(&db, rollover_hr);
                     let yesterday_key = tsdb::day_key(today - chrono::Duration::days(1));
                     let yest_db = tsdb::try_day_totals(&db, &yesterday_key).unwrap_or((0, 0));
                     let wk_start = omnimeter_core::limits::week_start(today);
@@ -362,6 +365,7 @@ impl OmniStudio {
                     let net_breakdown =
                         tsdb::network_breakdown_for_range(&db, &net_from, &today_key_s, 16);
                     let recent_outages = tsdb::recent_outages(&db, 16);
+                    let _ = db.execute_batch("COMMIT");
                     Ok::<_, String>((
                         day_total,
                         rows,
@@ -1476,9 +1480,15 @@ pub(crate) fn load_today_app_map(exclude_lan: bool) -> HashMap<String, (u64, u64
     map
 }
 
-pub(crate) fn today_app_focus_map_from_conn(db: &tsdb::Connection) -> HashMap<String, u64> {
+pub(crate) fn today_app_focus_map_from_conn(
+    db: &tsdb::Connection,
+    rollover_hr: u8,
+) -> HashMap<String, u64> {
     let mut map: HashMap<String, u64> = HashMap::new();
-    let k = tsdb::day_key(Local::now().date_naive());
+    let k = tsdb::day_key(config::WellbeingConfig::logical_date(
+        Local::now(),
+        rollover_hr,
+    ));
     for (raw_key, secs) in tsdb::today_app_focus_map(db, &k) {
         if secs == 0 {
             continue;
@@ -1491,9 +1501,9 @@ pub(crate) fn today_app_focus_map_from_conn(db: &tsdb::Connection) -> HashMap<St
     map
 }
 
-pub(crate) fn load_today_app_focus_map() -> HashMap<String, u64> {
+pub(crate) fn load_today_app_focus_map(rollover_hr: u8) -> HashMap<String, u64> {
     let Ok(db) = tsdb::open_readonly(&config::db_path()) else {
         return HashMap::new();
     };
-    today_app_focus_map_from_conn(&db)
+    today_app_focus_map_from_conn(&db, rollover_hr)
 }

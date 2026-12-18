@@ -325,14 +325,14 @@ impl AppTracker {
                     let d_stut = f.present_stutters.saturating_sub(ps);
                     if dp > 0 {
                         let pe = presents_by_pid.entry(f.pid).or_insert((0, 0, 0, 0, 0));
-                        // Track the primary/busiest active swapchain per PID so secondary overlay/tooltip swapchains never double FPS.
+                        // Track the primary/busiest active swapchain per PID so secondary overlay/tooltip swapchains never double FPS or stutters.
                         if dp >= pe.0 {
                             pe.0 = dp;
                             pe.1 = f.present_last_us;
                             pe.2 = f.present_p99_us;
                             pe.3 = f.present_p999_us;
+                            pe.4 = d_stut;
                         }
-                        pe.4 = pe.4.saturating_add(d_stut);
                     }
                 }
             }
@@ -499,9 +499,23 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
 
     for app in &mut traffic.live {
         if let Some(d) = by_pid.remove(&app.pid) {
+            let rd = if d.read_bps.is_finite() {
+                d.read_bps.max(0.0)
+            } else {
+                0.0
+            };
+            let wr = if d.write_bps.is_finite() {
+                d.write_bps.max(0.0)
+            } else {
+                0.0
+            };
             app.disk_read_bps = d.read_bps;
             app.disk_write_bps = d.write_bps;
-            app.disk_bps = d.read_bps + d.write_bps;
+            app.disk_bps = if d.read_bps.is_finite() || d.write_bps.is_finite() {
+                rd + wr
+            } else {
+                f32::NAN
+            };
             app.hard_faults_per_sec = d.hard_faults_per_sec;
             app.pagefile_bytes = d.pagefile_bytes;
             if d.cpu_pct.is_finite() {
@@ -538,7 +552,19 @@ pub fn merge_disk_io(traffic: &mut AppTraffic, io_deltas: &[ProcessIoDelta]) {
                 pagefile_bytes: d.pagefile_bytes,
                 hard_faults_per_sec: d.hard_faults_per_sec,
                 cpu_pct: d.cpu_pct,
-                disk_bps: d.read_bps + d.write_bps,
+                disk_bps: if d.read_bps.is_finite() || d.write_bps.is_finite() {
+                    (if d.read_bps.is_finite() {
+                        d.read_bps.max(0.0)
+                    } else {
+                        0.0
+                    }) + (if d.write_bps.is_finite() {
+                        d.write_bps.max(0.0)
+                    } else {
+                        0.0
+                    })
+                } else {
+                    f32::NAN
+                },
                 disk_read_bps: d.read_bps,
                 disk_write_bps: d.write_bps,
                 ..Default::default()

@@ -458,32 +458,45 @@ impl Agent {
                 self.last_outage_probe_attempt = probe.attempt;
                 if (sample.valid_mask & VALID_PING) == 0 && !self.cfg.ping_target.trim().is_empty()
                 {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if self.active_outage_miss_streak == 0 {
+                        self.active_outage_start = None;
+                    }
                     self.active_outage_miss_streak =
                         self.active_outage_miss_streak.saturating_add(1);
-                    if self.active_outage_miss_streak >= 3 && self.active_outage_start.is_none() {
-                        self.active_outage_start = Some(chrono::Utc::now().timestamp() - 6);
+                    if self.active_outage_miss_streak == 1 {
+                        self.active_outage_start = Some(now_ts);
                         self.active_outage_target = self.cfg.ping_target.clone();
                     }
                 } else {
-                    if let Some(start_ts) = self.active_outage_start.take() {
-                        let end_ts = chrono::Utc::now().timestamp().max(start_ts + 1);
-                        let target = if self.active_outage_target.is_empty() {
-                            self.cfg.ping_target.clone()
-                        } else {
-                            std::mem::take(&mut self.active_outage_target)
-                        };
-                        self.enqueue_write(WriteMsg::Outage(OutageEventRow {
-                            id: 0,
-                            start_ts,
-                            end_ts,
-                            target,
-                            kind: "Target Timeout".into(),
-                            loss_pct: probe.loss_pct.max(100.0),
-                            detail: format!(
-                                "{} missed probe replies before recovery",
-                                self.active_outage_miss_streak
-                            ),
-                        }));
+                    if self.active_outage_miss_streak >= 3 {
+                        if let Some(start_ts) = self.active_outage_start.take() {
+                            let end_ts = chrono::Utc::now().timestamp().max(start_ts + 1);
+                            let target = if self.active_outage_target.is_empty() {
+                                self.cfg.ping_target.clone()
+                            } else {
+                                std::mem::take(&mut self.active_outage_target)
+                            };
+                            self.enqueue_write(WriteMsg::Outage(OutageEventRow {
+                                id: 0,
+                                start_ts,
+                                end_ts,
+                                target,
+                                kind: "Target Timeout".into(),
+                                loss_pct: if probe.loss_pct.is_finite() {
+                                    probe.loss_pct.clamp(0.0, 100.0)
+                                } else {
+                                    100.0
+                                },
+                                detail: format!(
+                                    "{} missed probe replies before recovery",
+                                    self.active_outage_miss_streak
+                                ),
+                            }));
+                        }
+                    } else {
+                        self.active_outage_start = None;
+                        self.active_outage_target.clear();
                     }
                     self.active_outage_miss_streak = 0;
                 }
@@ -1249,7 +1262,7 @@ impl Agent {
         let now = chrono::DateTime::from_timestamp_millis(s.timestamp_ms)
             .map(|t| t.with_timezone(&Local))
             .unwrap_or_else(Local::now);
-        let minute = now.timestamp() / 60 * 60;
+        let minute = now.timestamp().div_euclid(60) * 60;
         let month_key = now.format("%Y-%m").to_string();
         if self.bucket.ts != minute {
             self.flush_battery();
@@ -1297,7 +1310,7 @@ impl Agent {
                 self.dns_sum += s.dns_rtt_ms;
                 self.dns_samples += 1;
             }
-            if s.packet_loss_pct.is_finite() {
+            if (s.valid_mask & VALID_PING) != 0 && s.packet_loss_pct.is_finite() {
                 self.loss_sum += s.packet_loss_pct;
                 self.loss_samples += 1;
             }

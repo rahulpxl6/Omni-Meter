@@ -364,7 +364,10 @@ impl TelemetrySample {
     }
 
     pub fn cpu_temperature_diagnostic(&self) -> &'static str {
-        if self.cpu_temp_c > 0.0 {
+        if (self.valid_mask & (VALID_CPU_TEMP | VALID_THERMAL)) != 0
+            && self.cpu_temp_c.is_finite()
+            && self.cpu_temp_c > 0.0
+        {
             return self.cpu_temperature_label();
         }
         match self.cpu_temp_diag {
@@ -446,6 +449,9 @@ mod thermal_label_tests {
         s.cpu_temp_c = 62.0;
         s.cpu_power_source = 1;
         assert_eq!(s.cpu_temperature_label(), "PawnIO Intel MSR");
+        // Without VALID_CPU_TEMP | VALID_THERMAL in valid_mask, diagnostic must still report unavailable.
+        assert!(s.cpu_temperature_diagnostic().contains(".bin"));
+        s.valid_mask |= VALID_CPU_TEMP;
         assert_eq!(s.cpu_temperature_diagnostic(), "PawnIO Intel MSR");
         assert_eq!(s.cpu_power_label(), "Windows Energy Meter");
 

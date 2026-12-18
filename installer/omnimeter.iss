@@ -2,7 +2,7 @@
 ; Keep AppId stable so new packages seamlessly upgrade existing installations.
 
 #ifndef AppVersion
-  #define AppVersion "2.8.2"
+  #define AppVersion "2.8.3"
 #endif
 
 #ifndef BinaryDir

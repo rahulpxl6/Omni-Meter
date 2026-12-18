@@ -115,7 +115,7 @@ pub fn units_with_base(mode: UnitMode, decimal_gb: bool) -> &'static [&'static s
 fn bytes_parts_with_base(n: u64, base: f64, units: [&'static str; 6]) -> (String, &'static str) {
     let mut v = n as f64;
     let mut i = 0;
-    while i < units.len() - 1 && v >= 999.95 {
+    while i < units.len() - 1 && v >= 999.5 {
         v /= base;
         i += 1;
     }
@@ -232,10 +232,11 @@ pub fn speed_short_with_base(bytes_per_sec: f64, mode: UnitMode, decimal_gb: boo
     format!("{value} {}", s.unit)
 }
 
-/// Windows ICMP reports round-trip time at whole-millisecond resolution.
+/// Formats a finite percentage rounded to whole percent without negative zero (`-0%`).
 pub fn percent(value: f32) -> String {
     if value.is_finite() {
-        format!("{value:.0}%")
+        let clamped = if value.abs() < 0.5 { 0.0 } else { value };
+        format!("{clamped:.0}%")
     } else {
         "—".into()
     }

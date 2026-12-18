@@ -2471,7 +2471,15 @@ impl OmniStudio {
                                 .justify_between()
                                 .items_center()
                                 .pt_1()
-                                .child(meta_chip("Gaming OSD v2 live preview", Some(cx.theme().chart_2), cx))
+                                .child(meta_chip(
+                                    if latest.fps.is_finite() && latest.fps > 0.0 {
+                                        "Gaming OSD v2 live preview"
+                                    } else {
+                                        "Gaming OSD v2 sample preview"
+                                    },
+                                    Some(cx.theme().chart_2),
+                                    cx,
+                                ))
                                 .child(render_osd_preview(&preview_cfg, &self.snap, &latest, 0.95)),
                         )
                     })

@@ -111,16 +111,21 @@ fn check_cpu(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<BottleneckFi
     if (s.valid_mask & VALID_CPU) == 0 || !s.cpu_pct.is_finite() {
         return;
     }
+    let clk_ev = if s.cpu_mhz.is_finite() && s.cpu_mhz > 0.0 {
+        format!(
+            "Effective package clock {:.2} GHz at {:.0}% load.",
+            s.cpu_mhz / 1000.0,
+            s.cpu_pct
+        )
+    } else {
+        format!("At {:.0}% CPU load.", s.cpu_pct)
+    };
     if let Some(thr) = s.cpu_throttle_summary() {
         out.push(BottleneckFinding {
             subsystem: "CPU Throttling",
             severity: HealthSeverity::Warning,
             headline: format!("Active CPU frequency/thermal limit ({thr})"),
-            evidence: format!(
-                "Effective package clock {:.2} GHz at {:.0}% load.",
-                s.cpu_mhz / 1000.0,
-                s.cpu_pct
-            ),
+            evidence: clk_ev,
             recommendation: "Check power plan limits, plugged-in AC adapter, or cooling headroom."
                 .into(),
         });
@@ -130,7 +135,7 @@ fn check_cpu(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<BottleneckFi
         .iter()
         .rev()
         .take(15)
-        .filter(|x| (x.valid_mask & VALID_CPU) != 0 && x.cpu_pct >= 88.0)
+        .filter(|x| (x.valid_mask & VALID_CPU) != 0 && x.cpu_pct.is_finite() && x.cpu_pct >= 88.0)
         .count();
     if sustained >= 12 {
         out.push(BottleneckFinding {
@@ -144,11 +149,16 @@ fn check_cpu(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<BottleneckFi
             recommendation: "Inspect top CPU consumers in Apps & Processes.".into(),
         });
     } else if s.cpu_pct >= 80.0 {
+        let elev_ev = if s.cpu_mhz.is_finite() && s.cpu_mhz > 0.0 {
+            format!("Package clock at {:.2} GHz.", s.cpu_mhz / 1000.0)
+        } else {
+            "Elevated CPU demand detected.".into()
+        };
         out.push(BottleneckFinding {
             subsystem: "CPU",
             severity: HealthSeverity::Advisory,
             headline: format!("Elevated CPU load ({:.0}%)", s.cpu_pct),
-            evidence: format!("Package clock at {:.2} GHz.", s.cpu_mhz / 1000.0),
+            evidence: elev_ev,
             recommendation: "Expected during heavy compiles or media exports.".into(),
         });
     }
@@ -159,21 +169,20 @@ fn check_memory(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlenec
         return;
     }
     let phys_pct = 100.0 * s.ram_used_bytes as f64 / s.ram_total_bytes as f64;
-    let commit_pct = if snap.ram_commit_limit_bytes > 0 {
-        100.0 * snap.ram_commit_bytes as f64 / snap.ram_commit_limit_bytes as f64
-    } else {
-        0.0
-    };
+    let commit_pct = (snap.ram_commit_limit_bytes > 0)
+        .then(|| 100.0 * snap.ram_commit_bytes as f64 / snap.ram_commit_limit_bytes as f64);
     let avail_str =
         crate::format::bytes_with_unit(s.ram_total_bytes.saturating_sub(s.ram_used_bytes), true);
 
-    if phys_pct >= 92.0 || commit_pct >= 90.0 {
+    if phys_pct >= 92.0 || commit_pct.is_some_and(|c| c >= 90.0) {
+        let headline = match commit_pct {
+            Some(c) => format!("Severe memory pressure ({phys_pct:.0}% RAM · {c:.0}% commit)"),
+            None => format!("Severe memory pressure ({phys_pct:.0}% RAM)"),
+        };
         out.push(BottleneckFinding {
             subsystem: "Memory",
             severity: HealthSeverity::Critical,
-            headline: format!(
-                "Severe memory pressure ({phys_pct:.0}% RAM · {commit_pct:.0}% commit)"
-            ),
+            headline,
             evidence: format!("Only {avail_str} physical free before pagefile thrashing occurs."),
             recommendation:
                 "Close heavy background tabs/containers or review Apps & Processes by RAM.".into(),
@@ -194,12 +203,16 @@ fn check_memory(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlenec
                 "Inspect Apps & Processes with high hard-fault activity or high commit usage."
                     .into(),
         });
-    } else if phys_pct >= 82.0 || commit_pct >= 78.0 {
+    } else if phys_pct >= 82.0 || commit_pct.is_some_and(|c| c >= 78.0) {
+        let ev = match commit_pct {
+            Some(c) => format!("{avail_str} free · {c:.1}% commit limit used."),
+            None => format!("{avail_str} free."),
+        };
         out.push(BottleneckFinding {
             subsystem: "Memory",
             severity: HealthSeverity::Warning,
             headline: format!("Elevated memory pressure ({phys_pct:.0}% RAM)"),
-            evidence: format!("{avail_str} free · {:.1}% commit limit used.", commit_pct),
+            evidence: ev,
             recommendation: "Monitor memory-heavy apps if responsiveness drops.".into(),
         });
     }
@@ -246,7 +259,10 @@ fn check_thermals(
         });
     }
 
-    if (s.valid_mask & VALID_BOARD_TEMP) != 0 && s.board_temp_c >= 85.0 {
+    if (s.valid_mask & VALID_BOARD_TEMP) != 0
+        && s.board_temp_c.is_finite()
+        && s.board_temp_c >= 85.0
+    {
         out.push(BottleneckFinding {
             subsystem: "ACPI Zone",
             severity: HealthSeverity::Warning,
@@ -256,7 +272,10 @@ fn check_thermals(
         });
     }
 
-    if (s.valid_mask & VALID_NVME_TEMP) != 0 && s.nvme_max_temp_c >= 70.0 {
+    if (s.valid_mask & VALID_NVME_TEMP) != 0
+        && s.nvme_max_temp_c.is_finite()
+        && s.nvme_max_temp_c >= 70.0
+    {
         out.push(BottleneckFinding {
             subsystem: "NVMe Thermal",
             severity: HealthSeverity::Warning,
@@ -321,7 +340,10 @@ fn check_battery(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlene
     if !snap.has_battery() || (s.valid_mask & VALID_BATTERY) == 0 {
         return;
     }
-    if (s.valid_mask & VALID_BATTERY_HEALTH) != 0 && s.battery_health_pct > 0.0 {
+    if (s.valid_mask & VALID_BATTERY_HEALTH) != 0
+        && s.battery_health_pct.is_finite()
+        && s.battery_health_pct > 0.0
+    {
         if s.battery_health_pct < 65.0 {
             out.push(BottleneckFinding {
                 subsystem: "Battery Wear",
@@ -357,15 +379,20 @@ fn check_battery(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlene
     }
     if s.battery_ac_online == 0
         && (s.valid_mask & VALID_BATTERY_POWER) != 0
+        && s.battery_watts.is_finite()
         && s.battery_watts <= -32.0
     {
+        let charge_s = if s.battery_pct.is_finite() {
+            format!("At {:.0}% charge", s.battery_pct)
+        } else {
+            "Charge unavailable".into()
+        };
         out.push(BottleneckFinding {
             subsystem: "Battery Drain",
             severity: HealthSeverity::Advisory,
             headline: format!("Heavy battery discharge ({:.1} W)", s.battery_watts.abs()),
             evidence: format!(
-                "At {:.0}% charge; estimated {} remaining.",
-                s.battery_pct,
+                "{charge_s}; estimated {} remaining.",
                 if s.battery_life_secs > 0 {
                     format!("{}m", s.battery_life_secs / 60)
                 } else {
@@ -380,7 +407,8 @@ fn check_battery(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlene
 
 fn check_network(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<BottleneckFinding>) {
     let _ = snap;
-    if (s.valid_mask & VALID_PING) != 0 && s.packet_loss_pct >= 5.0 {
+    if (s.valid_mask & VALID_PING) != 0 && s.packet_loss_pct.is_finite() && s.packet_loss_pct >= 5.0
+    {
         let rtt_str = if s.ping_ms.is_finite() {
             format!("Target RTT {:.0} ms", s.ping_ms)
         } else {
@@ -403,12 +431,17 @@ fn check_network(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<Bottlene
 }
 
 fn check_collectors(s: &TelemetrySample, snap: &BusSnapshot, out: &mut Vec<BottleneckFinding>) {
-    if snap.apps_state == AppsServiceState::Counting && snap.etw_events_lost > 250 {
+    if snap.apps_state == AppsServiceState::Counting
+        && (s.valid_mask & omnimeter_ipc::shm::FLAG_ETW_INCOMPLETE) != 0
+    {
         out.push(BottleneckFinding {
             subsystem: "Telemetry Integrity",
             severity: HealthSeverity::Advisory,
-            headline: format!("{} kernel ETW events dropped", snap.etw_events_lost),
-            evidence: "Extreme packet bursts exceeded kernel ETW ring buffer momentarily.".into(),
+            headline: format!(
+                "Kernel ETW burst dropped ({} lifetime)",
+                snap.etw_events_lost
+            ),
+            evidence: "Recent packet burst exceeded kernel ETW ring buffer momentarily.".into(),
             recommendation:
                 "Totals remain safe at adapter L2; per-app split may undercount bursts.".into(),
         });

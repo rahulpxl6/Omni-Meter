@@ -391,22 +391,22 @@ pub fn bottleneck_badge(
     vram_used_bytes: u64,
     vram_total_bytes: u64,
 ) -> Option<BottleneckKind> {
-    if !cpu_pct.is_finite() && !gpu_pct.is_finite() {
-        return None;
-    }
-    let vram_pct = if vram_total_bytes > 0 {
-        (vram_used_bytes as f64 / vram_total_bytes as f64) * 100.0
+    let cpu_ok = cpu_pct.is_finite() && cpu_pct >= 0.0;
+    let gpu_ok = gpu_pct.is_finite() && gpu_pct >= 0.0;
+    let vram_pct = if vram_total_bytes > 0 && vram_used_bytes != u64::MAX {
+        Some((vram_used_bytes as f64 / vram_total_bytes as f64) * 100.0)
     } else {
-        0.0
+        None
     };
-    if vram_pct >= 90.0 {
+    if vram_pct.is_some_and(|p| p >= 90.0) {
         return Some(BottleneckKind::VramHigh);
     }
-    let cpu = if cpu_pct.is_finite() { cpu_pct } else { 0.0 };
-    let gpu = if gpu_pct.is_finite() { gpu_pct } else { 0.0 };
-    if gpu >= 92.0 && cpu < 82.0 {
+    if !cpu_ok || !gpu_ok {
+        return None;
+    }
+    if gpu_pct >= 92.0 && cpu_pct < 82.0 {
         Some(BottleneckKind::GpuBound)
-    } else if cpu >= 85.0 && gpu < 85.0 {
+    } else if cpu_pct >= 85.0 && gpu_pct < 85.0 {
         Some(BottleneckKind::CpuBound)
     } else {
         Some(BottleneckKind::Balanced)

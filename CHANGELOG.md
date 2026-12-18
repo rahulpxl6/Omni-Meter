@@ -2,6 +2,26 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.8.3] — Full Data-Accuracy & Rollup Integrity Audit (`2026-12-18`)
+
+- Installer: `OmniMeter-Setup-2.8.3.exe` *(pending release build)*
+- Portable ZIP: `OmniMeter-2.8.3-portable-x64.zip` *(pending release build)*
+- **Zero-Masking, Validity Bitmasks & Sensor Honesty (`omnimeter-core`, `omnimeter-ipc`, `omnimeter-sensors`, `omnimeter-agent`):**
+  - Strictly gated `cpu_power_metric`, `gpu_temp_metric`, `gpu_power_metric`, and `cpu_temperature_diagnostic` on `valid_mask` (never inferring validity from `> 0.0` or substituting `SensorSource::Dxgi` for GPU temp/power).
+  - Removed hardcoded fallbacks across specs/sensors: `DisplayConfig` bpc returns `0` when unknown (shown as `— bit`), `active_power_plan` returns `"Unknown"` on failure, OEM charge limits only confirm explicit registry percentages (no hardcoded `80%`), missing ATA wear defaults to `NaN` (removed `0xE9`), `cpu_power.rs` no longer substitutes PP0 core power for missing package power, `cpu.rs` emits `NaN` for invalid per-core load/clock, `gpu.rs` preserves valid `core_mhz` and returns `u64::MAX` on DXGI shared-VRAM query failure, `network.rs` supports virtual adapters in `Connection::All` when no physical NIC is up, and `processes.rs` queries real OS page size via `GetPerformanceInfo`.
+  - Fixed `srum.rs` timestamp column matching (exact header match avoids `"FaceTime"`), mJ-to-mWh conversion, and unparseable-timestamp row skipping; fixed `format.rs` rollover at `>= 999.5` and `"-0%"` suppression; fixed `pill_layout.rs` CPU clamping, RAM `"G"`/`"Gi"` units, and `"—"` invalid state; fixed `health.rs` finite guards, commit-limit omission when `0`, and `FLAG_ETW_INCOMPLETE` collector checks.
+  - Fixed `telemetry.rs` outage tracking (`first_miss_ts`, `>= 3` miss gate, real `loss_pct`), `sampling.rs` LHM observation timestamp age (`pkg_at`), `hw.power_at` expiry clearing, `wan_opt` `NaN` propagation, `VALID_PING` gating for jitter/loss, `apps.rs` primary-swapchain stutter delta and finite disk I/O merge, `scene.rs` `NaN`-safe top-app ranking, and `render.rs` OSD/flyout `"—"` states.
+- **ETW Flow & Process Sweep Integrity (`omnimeter-service`):**
+  - Decoupled `sweep_checked` from `learn_names()` so `sweep_dead_procs()` is never starved; separated `Present` `flow_luid` (`swapchain | (1u64 << 63)`) from unresolved network `luid == 0`; retained `luid == 0` in `adapter_internet` even when non-zero adapters exist.
+- **SQLite Rollup & Coverage Fixes (`omnimeter-storage`):**
+  - Added `battery_day.discharge_samples` column and migration so `avg_discharge_w` averages only discharging samples instead of diluting with `0.0 W` AC samples.
+  - Fixed `minute` legacy migration fallback (`coverage_secs = 0` instead of `60`), `write_minute_rows` weighted `loss_pct` and `dns_avg_ms` merges, `metered_secs` using actual `sample_count`, `months_of_year`/`years_summary` never mixing `active_days` into `coverage_minutes`, `hours_of_day` finite non-negative guards, `backup.rs` setting `longest_streak_secs = 0` instead of `MAX(active_secs)`, and `wellbeing.rs` avoiding double-counting when `key == file`.
+- **Studio Display Honesty & `NaN` Safety (`omnimeter-studio`):**
+  - Labeled Gaming OSD preview as `"sample preview"` when no game is emitting live FPS, stopped fabricating `Focus` `3h 42m` when disconnected, and kept live frametime sparkline clean when live FPS exists without samples.
+  - Fixed `diagnostics.rs` unmeasured DNS/loss points (`f64::NAN` gaps instead of `0.0`), `charts.rs` `NaN` guards in `StackedTrafficChart` tooltip and `format_axis_bytes_with_unit`, `overview.rs` finite per-core/peak calculations and `VALID_DISK_IO`/`VALID_BATTERY_POWER` guards, `hardware.rs` `bpc == 0`, `MiB`/`KiB` cache units, `~` ETA prefix, `fresh` guards on paging/GPU power, and `bat_q` on desktop AC, `loaders.rs` `BEGIN`/`COMMIT` snapshot consistency and `logical_date` rollover in `today_app_focus_map`, `history.rs` `"Previous week"` and `"New"` delta phrasing, and `activity.rs` RAM KPI subtitle.
+
+---
+
 ## [v2.8.2] — Active GPU Tie-Break, Stable AC Power KPI & Clean Ping Loss Baseline (`2026-12-18`)
 
 - Installer: `OmniMeter-Setup-2.8.2.exe` (`18,630,453 bytes`, SHA-256 `0B06F8A338283D671FEEE2829B30BC5AB6EEDFE6D70E059C868E5E100F41A6B2`)

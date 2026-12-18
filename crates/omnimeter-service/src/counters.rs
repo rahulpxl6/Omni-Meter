@@ -462,6 +462,7 @@ pub struct Counters {
     adapters: Adapters,
     lan_policy: LanPolicy,
     names_checked: Option<Instant>,
+    sweep_checked: Option<Instant>,
     isolated: bool,
 }
 
@@ -486,6 +487,7 @@ impl Counters {
             },
             lan_policy: policy,
             names_checked: None,
+            sweep_checked: None,
             isolated: false,
         };
         c.adapters.refresh();
@@ -508,6 +510,7 @@ impl Counters {
                 refreshed: Some(Instant::now()),
             },
             names_checked: None,
+            sweep_checked: None,
             isolated: true,
         }
     }
@@ -615,11 +618,7 @@ impl Counters {
                     self.learn_names(pid);
                 }
                 let created = self.procs.get(&pid).map_or(0, |p| p.created);
-                let flow_luid = if swapchain == 0 {
-                    0
-                } else {
-                    swapchain | (1u64 << 63)
-                };
+                let flow_luid = swapchain | (1u64 << 63);
                 let f = self.flows.entry((pid, created, flow_luid)).or_default();
                 f.present_count = f.present_count.saturating_add(1);
                 if f.last_present_ts_us > 0 && timestamp_us > f.last_present_ts_us {
@@ -701,12 +700,12 @@ impl Counters {
     fn sweep_dead_procs(&mut self) {
         if self.isolated
             || self
-                .names_checked
+                .sweep_checked
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
         {
             return;
         }
-        self.names_checked = Some(Instant::now());
+        self.sweep_checked = Some(Instant::now());
         unsafe {
             let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
             let mut count = 0u32;
@@ -777,11 +776,11 @@ impl Counters {
             self.lan_policy.refresh_if_due();
         }
 
-        // Prune adapter buckets that are no longer active and have zero recorded internet traffic.
+        // Prune removed physical adapter buckets once empty; retain unknown-adapter bucket `0`
+        // so non-zero `luid == 0` flows stay reconciled with per-app internet totals.
         let active_luids: HashSet<u64> = self.adapters.by_addr.values().copied().collect();
-        self.adapter_internet.retain(|luid, c| {
-            active_luids.contains(luid) || (c.rx == 0 && c.tx == 0 && *luid == 0)
-        });
+        self.adapter_internet
+            .retain(|luid, _| active_luids.contains(luid) || *luid == 0);
 
         let mut adapter_list: Vec<(u64, ByteCounters)> = self
             .adapter_internet
@@ -1331,7 +1330,7 @@ mod tests {
             swapchain: 0,
             timestamp_us: ts - 16_000 + 42_000,
         });
-        let f = agg.flows.get(&(9001, 123, 0)).unwrap();
+        let f = agg.flows.get(&(9001, 123, 1u64 << 63)).unwrap();
         assert_eq!(f.present_count, 32);
         assert_eq!(f.present_stutters, 1);
         assert_eq!(f.present_p99_us, 42_000);
@@ -1380,7 +1379,7 @@ mod tests {
                 _ => 10_000,
             };
         }
-        let f = agg.flows.get(&(9002, 55, 0)).unwrap();
+        let f = agg.flows.get(&(9002, 55, 1u64 << 63)).unwrap();
         assert_eq!(f.present_p99_us, 10_000);
         assert_eq!(f.present_p999_us, 60_000);
     }

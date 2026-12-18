@@ -216,7 +216,7 @@ pub fn collect_displays() -> Vec<omnimeter_ipc::shm::LiveDisplay> {
                     color.bitsPerColorChannel.min(255) as u8,
                 )
             } else {
-                (false, false, 8)
+                (false, false, 0)
             };
 
         out.push(omnimeter_ipc::shm::LiveDisplay {
@@ -304,7 +304,7 @@ fn active_power_plan() -> String {
     unsafe {
         let mut guid_ptr: *mut GUID = std::ptr::null_mut();
         if PowerGetActiveScheme(None, &mut guid_ptr).0 != 0 || guid_ptr.is_null() {
-            return "Balanced".into();
+            return "Unknown".into();
         }
         let mut bytes: u32 = 0;
         let _ = PowerReadFriendlyName(None, Some(guid_ptr), None, None, None, &mut bytes);
@@ -328,7 +328,7 @@ fn active_power_plan() -> String {
         }
         let _ = LocalFree(HLOCAL(guid_ptr as *mut _));
         if name.is_empty() {
-            "Custom".into()
+            "Unknown".into()
         } else {
             name
         }

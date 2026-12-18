@@ -824,8 +824,8 @@ pub fn chip_display(
             ChipDisplay {
                 label: "CPU",
                 inline_label: "CPU",
-                value: if live.cpu_pct.is_finite() {
-                    format!("{:.0}%", live.cpu_pct)
+                value: if live.cpu_pct.is_finite() && live.cpu_pct >= 0.0 {
+                    format!("{:.0}%", live.cpu_pct.clamp(0.0, 100.0))
                 } else {
                     "—".into()
                 },
@@ -851,24 +851,29 @@ pub fn chip_display(
             } else {
                 live.ram_total_gb
             };
-            let pct = if total_val > 0.0 {
+            let valid_ram = used_val.is_finite() && total_val.is_finite() && total_val > 0.0;
+            let pct = if valid_ram {
                 (used_val / total_val) * 100.0
             } else {
-                0.0
+                f32::NAN
             };
-            let sev = heat::severity(
-                pct,
-                cfg.metric_thresholds.ram_warn_pct,
-                cfg.metric_thresholds.ram_hot_pct,
-            );
+            let sev = if pct.is_finite() {
+                heat::severity(
+                    pct,
+                    cfg.metric_thresholds.ram_warn_pct,
+                    cfg.metric_thresholds.ram_hot_pct,
+                )
+            } else {
+                heat::Severity::Normal
+            };
             let val_col = heat::severity_color(sev, pal.ink, dark);
             let bar_col = heat::severity_color(sev, pal.ram_accent, dark);
-            let unit_suffix = if cfg.limits.decimal_gb { "GB" } else { "GiB" };
+            let unit_suffix = if cfg.limits.decimal_gb { "G" } else { "Gi" };
             ChipDisplay {
                 label: "RAM",
                 inline_label: "RAM",
-                value: if used_val.is_finite() {
-                    format!("{used_val:.1}{}", &unit_suffix[..1])
+                value: if valid_ram {
+                    format!("{used_val:.1}{unit_suffix}")
                 } else {
                     "—".into()
                 },

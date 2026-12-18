@@ -161,7 +161,8 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
             design_mwh INTEGER NOT NULL DEFAULT 0,
             max_cycles INTEGER NOT NULL DEFAULT 0,
             avg_discharge_w REAL NOT NULL DEFAULT 0,
-            samples INTEGER NOT NULL DEFAULT 0);
+            samples INTEGER NOT NULL DEFAULT 0,
+            discharge_samples INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS network_day(
             day TEXT NOT NULL,
             network_key TEXT NOT NULL,
@@ -209,6 +210,7 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
         ("minute", "temp_samples"),
         ("minute", "ping_samples"),
         ("minute", "valid_mask"),
+        ("battery_day", "discharge_samples"),
         ("focus_day", "visible_secs"),
         ("focus_day", "bg_work_secs"),
         ("focus_day", "remote_secs"),
@@ -277,7 +279,7 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     {
         let _ = c.execute_batch(
             "UPDATE minute SET
-                coverage_secs = COALESCE((SELECT samples FROM minute_samples WHERE ts=minute.ts), 60),
+                coverage_secs = COALESCE((SELECT samples FROM minute_samples WHERE ts=minute.ts), 0),
                 temp_samples = CASE WHEN max_temp_c > 0 THEN COALESCE((SELECT samples FROM minute_samples WHERE ts=minute.ts), 1) ELSE 0 END,
                 ping_samples = CASE WHEN ping_avg_ms > 0 THEN 1 ELSE 0 END
              WHERE coverage_secs = 0;

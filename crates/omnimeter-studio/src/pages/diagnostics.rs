@@ -533,23 +533,30 @@ impl OmniStudio {
                     .filter_map(|m| {
                         let dt = chrono::DateTime::from_timestamp(m.ts, 0)?
                             .with_timezone(&chrono::Local);
-                        let loss = if m.loss_pct.is_finite() {
+                        let loss = if (m.ping_sample_count > 0 || m.loss_pct > 0.0)
+                            && m.loss_pct.is_finite()
+                        {
                             f64::from(m.loss_pct).clamp(0.0, 100.0)
                         } else {
-                            0.0
+                            f64::NAN
                         };
                         let dns = if m.dns_avg_ms.is_finite() && m.dns_avg_ms > 0.0 {
                             f64::from(m.dns_avg_ms)
                         } else {
-                            0.0
+                            f64::NAN
                         };
-                        if loss > 0.0 {
+                        if loss.is_finite() && loss > 0.0 {
                             any_loss = true;
                         }
-                        if dns > 0.0 {
+                        if dns.is_finite() && dns > 0.0 {
                             any_dns = true;
                         }
-                        max_val = max_val.max(loss).max(dns);
+                        if loss.is_finite() {
+                            max_val = max_val.max(loss);
+                        }
+                        if dns.is_finite() {
+                            max_val = max_val.max(dns);
+                        }
                         Some(LossDnsPt {
                             label: format::clock_hm(dt, use_24h),
                             loss_pct: loss,
@@ -561,10 +568,15 @@ impl OmniStudio {
                     return page;
                 }
                 let y_hi = (max_val * 1.2).max(20.0);
-                let avg_loss =
-                    pts.iter().map(|p| p.loss_pct).sum::<f64>() / pts.len() as f64;
+                let loss_samples: Vec<f64> =
+                    pts.iter().map(|p| p.loss_pct).filter(|v| v.is_finite()).collect();
+                let avg_loss = if loss_samples.is_empty() {
+                    0.0
+                } else {
+                    loss_samples.iter().sum::<f64>() / loss_samples.len() as f64
+                };
                 let dns_samples: Vec<f64> =
-                    pts.iter().map(|p| p.dns_ms).filter(|v| *v > 0.0).collect();
+                    pts.iter().map(|p| p.dns_ms).filter(|v| v.is_finite() && *v > 0.0).collect();
                 let dns_summary = if dns_samples.is_empty() {
                     "DNS unmeasured".to_string()
                 } else {
@@ -578,10 +590,17 @@ impl OmniStudio {
                 let pt_count = pts.len();
                 let focus_ix = self.diag_focus_ix.filter(|&i| i < pt_count);
                 let readout = if let Some(pt) = focus_ix.and_then(|i| pts.get(i)) {
-                    format!(
-                        "Focused {} · Loss {:.1}% · DNS {:.1} ms",
-                        pt.label, pt.loss_pct, pt.dns_ms
-                    )
+                    let loss_txt = if pt.loss_pct.is_finite() {
+                        format!("{:.1}%", pt.loss_pct)
+                    } else {
+                        "—".into()
+                    };
+                    let dns_txt = if pt.dns_ms.is_finite() {
+                        format!("{:.1} ms", pt.dns_ms)
+                    } else {
+                        "—".into()
+                    };
+                    format!("Focused {} · Loss {loss_txt} · DNS {dns_txt}", pt.label)
                 } else {
                     "Tab to focus chart · ←/→ inspect minute · Esc clear".to_string()
                 };
@@ -686,11 +705,17 @@ impl OmniStudio {
                                     .y_tick_format(|v| format!("{v:.0}"))
                                     .tooltip_value(
                                         |p: &LossDnsPt, _, _| -> gpui_kit::SharedString {
-                                            format!(
-                                                "Loss {:.1}% · DNS {:.1} ms",
-                                                p.loss_pct, p.dns_ms
-                                            )
-                                            .into()
+                                            let loss_txt = if p.loss_pct.is_finite() {
+                                                format!("{:.1}%", p.loss_pct)
+                                            } else {
+                                                "—".into()
+                                            };
+                                            let dns_txt = if p.dns_ms.is_finite() {
+                                                format!("{:.1} ms", p.dns_ms)
+                                            } else {
+                                                "—".into()
+                                            };
+                                            format!("Loss {loss_txt} · DNS {dns_txt}").into()
                                         },
                                     ),
                                 ),
