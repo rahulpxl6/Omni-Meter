@@ -274,6 +274,24 @@ pub(crate) unsafe extern "system" fn main_proc(
                                 a.cfg.floating_pos = Some((r.left, r.top));
                             }
                             a.persist_settings(&original);
+                        } else if let Some((tb_hwnd, total_width, final_left)) =
+                            widget::take_dock_drop()
+                        {
+                            let tb_opt = a.taskbars.lock().ok().and_then(|snap| {
+                                snap.iter()
+                                    .find(|tb| tb.hwnd.0 as isize == tb_hwnd)
+                                    .cloned()
+                            });
+                            if let Some(tb) = tb_opt {
+                                let (new_placement, new_offset) =
+                                    tb.placement_and_offset_for_x(total_width, final_left);
+                                if (a.cfg.placement, a.cfg.offset) != (new_placement, new_offset) {
+                                    let original = a.cfg.clone();
+                                    a.cfg.placement = new_placement;
+                                    a.cfg.offset = new_offset;
+                                    a.persist_settings(&original);
+                                }
+                            }
                         }
                     }
                 }),
@@ -681,6 +699,12 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
                 "Show on all taskbars",
                 Some(cfg.multi_monitor == MultiMonitorMode::AllTaskbars),
             );
+            add_to(
+                pill_menu,
+                48,
+                "Lock taskbar position",
+                Some(cfg.taskbar_lock_position),
+            );
         }
         add_to(menu, 3, "Desktop Performance Overlay", Some(cfg.show_osd));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -790,10 +814,16 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
                 dirty_cfg = true;
             }
             30 => {
+                if cfg.placement != Placement::TaskbarRight {
+                    cfg.offset = 0;
+                }
                 cfg.placement = Placement::TaskbarRight;
                 dirty_cfg = true;
             }
             31 => {
+                if cfg.placement != Placement::TaskbarLeft {
+                    cfg.offset = 0;
+                }
                 cfg.placement = Placement::TaskbarLeft;
                 dirty_cfg = true;
             }
@@ -838,6 +868,10 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
                 } else {
                     MultiMonitorMode::AllTaskbars
                 };
+                dirty_cfg = true;
+            }
+            48 => {
+                cfg.taskbar_lock_position = !cfg.taskbar_lock_position;
                 dirty_cfg = true;
             }
             16 => {

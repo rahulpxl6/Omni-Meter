@@ -1086,7 +1086,7 @@ impl OmniStudio {
                                 } else {
                                     cx.theme().green
                                 },
-                                "In Docked mode, OmniMeter measures free Windows taskbar space beside the tray clock. If your taskbar is crowded, it switches cleanly to Floating mode so icons never overlap. Drag a floating pill anywhere to reposition.",
+                                "In Docked mode, OmniMeter probes free Windows taskbar space and lets you press, hold, and drag the pill horizontally across empty intervals without covering icons (auto-switching to Floating if crowded). Drag a floating pill anywhere.",
                                 true,
                                 hairline,
                                 Button::new("guide-act-pill")
@@ -1923,7 +1923,7 @@ impl OmniStudio {
             ("Tray / Pill Left Click", "Opens or focuses OmniMeter Studio directly."),
             ("Pill Double-Click", "Jumps to the matching page for the clicked chip (Live, Hardware, Network, Screen Time)."),
             ("Pill Right-Click", "Opens quick context menu: toggle Floating/Docked, presets, or open Studio."),
-            ("Floating Pill Drag", "Drag a floating pill anywhere on screen (snaps cleanly per display)."),
+            ("Taskbar & Floating Drag", "Press and drag a docked pill horizontally across empty taskbar space, or drag a floating pill anywhere on screen."),
             ("Hour Bar / Calendar Click", "Click any day tile or hour bar in History / Screen Time to inspect apps active then."),
             ("Table Double-Click", "On Apps & Processes, filters into an app group's PIDs or opens Process Inspector."),
         ];

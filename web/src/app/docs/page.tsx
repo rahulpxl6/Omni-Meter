@@ -37,7 +37,7 @@ const PERMISSION_GUIDE = [
     title: "Taskbar Pill Docking vs. Floating Capsule",
     status: "Multi-DPI Direct2D",
     points: [
-      "Docked mode measures available empty space beside your Windows 11 system tray clock so task icons never overlap.",
+      "Docked mode measures available empty space across your Windows 11 taskbar and lets you press, hold, and drag the pill left or right across empty gaps without covering icons.",
       "If your taskbar is full, OmniMeter safely switches to Floating mode — drag the capsule anywhere across monitors and snap cleanly.",
     ],
   },

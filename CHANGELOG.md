@@ -2,6 +2,17 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.8.0] — Direct In-Taskbar Free-Space Pill Dragging (`2026-12-18`)
+
+- Release Assets: `OmniMeter-Setup-2.8.0.exe` and `OmniMeter-2.8.0-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- **In-Taskbar Horizontal Free-Space Drag (`omnimeter-agent`, `omnimeter-core`, `omnimeter-studio`):**
+  - Enabled direct **press-and-drag horizontal repositioning** for docked taskbar pills by default (no modifier keys or drag handles; normal single-click, double-click, and hover flyout remain untouched).
+  - Dragging slides unified pills or contiguous Separate Micro-Pill groups horizontally inside valid empty taskbar intervals (`TaskbarInfo::free_slots` + `nearest_free_x`), locking vertical position to the taskbar band and cleanly hopping across centered taskbar app icons without overlapping any icons or the system tray.
+  - Persists edge-anchored `(Placement::TaskbarLeft | TaskbarRight, offset)` automatically into `config.json` with live telemetry continuity (zero counter or sampler baseline resets) and widens Pill Studio offset controls (`-400..=2400 px` + quick `Reset`).
+  - Added optional **Lock taskbar pill position** (`Config::taskbar_lock_position`, default `false`) in Pill Studio and the right-click taskbar/tray menu.
+
+---
+
 ## [v2.7.1] — Fix GitHub CI MSVC Common-Controls v6 Manifest & Resource Embedding (`2026-12-18`)
 
 - Installer: `OmniMeter-Setup-2.7.1.exe` (`18,617,651 bytes`, SHA-256 `BF10750C05B0229A76968C338EAF9F1291391929F862CCBABC75D65C05DB34BB`)

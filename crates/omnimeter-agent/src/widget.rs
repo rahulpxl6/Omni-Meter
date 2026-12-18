@@ -1,9 +1,10 @@
 //! Multi-monitor taskbar widget windows & floating click-through OSD overlay.
 
+use super::taskbar::nearest_free_x;
 use super::{MAIN_HWND, WM_APP_WIDGET};
 use omnimeter_core::config::MetricChip;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -30,9 +31,39 @@ pub const EV_DPI_CHANGED: usize = 8;
 const CLASS: PCWSTR = w!("OmniMeter.TaskbarBar");
 const CLICK_TIMER: usize = 1;
 static WAIT_DOUBLE_CLICK: AtomicBool = AtomicBool::new(true);
+static DOCK_LOCKED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_wait_double_click(wait: bool) {
     WAIT_DOUBLE_CLICK.store(wait, Ordering::Release);
+}
+
+pub fn set_dock_locked(locked: bool) {
+    DOCK_LOCKED.store(locked, Ordering::Release);
+}
+
+#[derive(Clone)]
+pub struct DockDragMeta {
+    pub tb_hwnd: isize,
+    pub group_left: i32,
+    pub total_width: i32,
+    pub tb_top: i32,
+    pub ranges: Vec<(i32, i32)>,
+    pub siblings: Vec<(isize, i32, i32, i32)>,
+}
+
+struct DockDragState {
+    tb_hwnd: isize,
+    tb_top: i32,
+    total_width: i32,
+    start_cursor_x: i32,
+    start_group_left: i32,
+    cur_group_left: i32,
+    ranges: Vec<(i32, i32)>,
+    siblings: Vec<(isize, i32, i32, i32)>,
+}
+
+pub fn take_dock_drop() -> Option<(isize, i32, i32)> {
+    LAST_DOCK_DROP.take()
 }
 
 thread_local! {
@@ -41,6 +72,61 @@ thread_local! {
     static DRAGGING: Cell<bool> = const { Cell::new(false) };
     static DRAGGING_HWND: Cell<isize> = const { Cell::new(0) };
     static PRESSED: Cell<Option<(isize, POINT)>> = const { Cell::new(None) };
+    static DOCK_META: RefCell<HashMap<isize, DockDragMeta>> = RefCell::new(HashMap::new());
+    static DOCK_DRAG: RefCell<Option<DockDragState>> = const { RefCell::new(None) };
+    static LAST_DOCK_DROP: Cell<Option<(isize, i32, i32)>> = const { Cell::new(None) };
+}
+
+fn move_dock_group(st: &mut DockDragState, cursor_x: i32) {
+    let desired = st.start_group_left + (cursor_x - st.start_cursor_x);
+    let Some(next_left) = nearest_free_x(&st.ranges, desired) else {
+        return;
+    };
+    if next_left == st.cur_group_left {
+        return;
+    }
+    st.cur_group_left = next_left;
+    let parent = HWND(st.tb_hwnd as *mut _);
+    for &(sib_hwnd, rel_x, w, h) in &st.siblings {
+        let mut pt = [POINT {
+            x: next_left + rel_x,
+            y: st.tb_top,
+        }];
+        unsafe {
+            MapWindowPoints(None, parent, &mut pt);
+            let _ = SetWindowPos(
+                HWND(sib_hwnd as *mut _),
+                None,
+                pt[0].x,
+                pt[0].y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
+fn finish_dock_drag(hwnd: HWND, key: isize, release_cap: bool) {
+    let active = DOCK_DRAG.with(|d| d.borrow_mut().take());
+    if let Some(st) = active {
+        DRAGGING.set(false);
+        if DRAGGING_HWND.get() == key {
+            DRAGGING_HWND.set(0);
+        }
+        unsafe {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(arrow);
+            }
+            if release_cap {
+                let _ = ReleaseCapture();
+            }
+        }
+        if st.cur_group_left != st.start_group_left {
+            LAST_DOCK_DROP.set(Some((st.tb_hwnd, st.total_width, st.cur_group_left)));
+            post(hwnd, EV_MOVED);
+        }
+    }
 }
 
 fn post(hwnd: HWND, ev: usize) {
@@ -61,6 +147,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let key = hwnd.0 as isize;
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if DRAGGING.get() && DOCK_DRAG.with(|d| d.borrow().is_some()) {
+                if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                    SetCursor(cur);
+                    return LRESULT(1);
+                }
+            }
+        }
         WM_MOUSEMOVE => {
             if let Some((owner, start)) = PRESSED.get() {
                 if owner == key && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 {
@@ -95,9 +189,56 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         return LRESULT(0);
                     }
+                } else if owner == key && !DOCK_LOCKED.load(Ordering::Acquire) {
+                    let mut cursor = POINT::default();
+                    let min_dx = GetSystemMetrics(SM_CXDRAG).max(2) as u32;
+                    if GetCursorPos(&mut cursor).is_ok() && cursor.x.abs_diff(start.x) >= min_dx {
+                        if let Some(meta) = DOCK_META.with(|m| m.borrow().get(&key).cloned()) {
+                            let has_room = meta.ranges.len() > 1
+                                || meta.ranges.first().is_some_and(|&(lo, hi)| hi > lo);
+                            if has_room {
+                                PRESSED.set(None);
+                                DRAGGING.set(true);
+                                DRAGGING_HWND.set(key);
+                                cancel_click(hwnd);
+                                if TRACKING.with(|s| s.borrow_mut().remove(&key)) {
+                                    post(hwnd, EV_HOVER_OFF);
+                                }
+                                if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                                    SetCursor(cur);
+                                }
+                                let mut state = DockDragState {
+                                    tb_hwnd: meta.tb_hwnd,
+                                    tb_top: meta.tb_top,
+                                    total_width: meta.total_width,
+                                    start_cursor_x: start.x,
+                                    start_group_left: meta.group_left,
+                                    cur_group_left: meta.group_left,
+                                    ranges: meta.ranges,
+                                    siblings: meta.siblings,
+                                };
+                                move_dock_group(&mut state, cursor.x);
+                                DOCK_DRAG.with(|d| *d.borrow_mut() = Some(state));
+                                return LRESULT(0);
+                            }
+                        }
+                    }
                 }
             }
-            if DRAGGING.get() || PRESSED.get().is_some() {
+            if DRAGGING.get() {
+                if DOCK_DRAG.with(|d| d.borrow().is_some()) {
+                    let mut cursor = POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        DOCK_DRAG.with(|d| {
+                            if let Some(ref mut st) = *d.borrow_mut() {
+                                move_dock_group(st, cursor.x);
+                            }
+                        });
+                    }
+                }
+                return LRESULT(0);
+            }
+            if PRESSED.get().is_some() {
                 return LRESULT(0);
             }
             let need_track = TRACKING.with(|s| s.borrow_mut().insert(key));
@@ -127,6 +268,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            if DOCK_DRAG.with(|d| d.borrow().is_some()) && DRAGGING_HWND.get() == key {
+                finish_dock_drag(hwnd, key, true);
+                return LRESULT(0);
+            }
             if PRESSED.get().is_some_and(|(owner, _)| owner == key) {
                 PRESSED.set(None);
                 let _ = ReleaseCapture();
@@ -178,6 +323,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
+            if DOCK_DRAG.with(|d| d.borrow().is_some()) && DRAGGING_HWND.get() == key {
+                finish_dock_drag(hwnd, key, false);
+            }
             if PRESSED.get().is_some_and(|(owner, _)| owner == key) {
                 PRESSED.set(None);
             }
@@ -188,6 +336,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if PRESSED.get().is_some_and(|(owner, _)| owner == key) {
                 PRESSED.set(None);
             }
+            if DRAGGING_HWND.get() == key {
+                DOCK_DRAG.with(|d| {
+                    *d.borrow_mut() = None;
+                });
+                DRAGGING.set(false);
+                DRAGGING_HWND.set(0);
+            }
+            DOCK_META.with(|m| {
+                m.borrow_mut().remove(&key);
+            });
             TRACKING.with(|s| {
                 s.borrow_mut().remove(&key);
             });
@@ -303,8 +461,28 @@ impl Widget {
         }
     }
 
+    pub fn set_dock_drag_meta(&self, meta: DockDragMeta) {
+        let key = self.hwnd.0 as isize;
+        DOCK_META.with(|m| {
+            m.borrow_mut().insert(key, meta);
+        });
+    }
+
+    pub fn clear_dock_drag_meta(&self) {
+        let key = self.hwnd.0 as isize;
+        DOCK_META.with(|m| {
+            m.borrow_mut().remove(&key);
+        });
+    }
+
     pub fn is_dragging(&self) -> bool {
-        DRAGGING_HWND.get() == self.hwnd.0 as isize
+        let key = self.hwnd.0 as isize;
+        DRAGGING_HWND.get() == key
+            || DOCK_DRAG.with(|d| {
+                d.borrow()
+                    .as_ref()
+                    .is_some_and(|st| st.siblings.iter().any(|(h, ..)| *h == key))
+            })
     }
 
     pub fn alive(&self) -> bool {
@@ -325,7 +503,7 @@ impl Widget {
     }
 
     pub fn place_docked(&mut self, r: RECT) {
-        if self.rect == Some(r) {
+        if self.rect == Some(r) && self.screen_rect() == r {
             unsafe {
                 if GetWindow(self.parent, GW_CHILD).ok() != Some(self.hwnd) {
                     let _ = SetWindowPos(
@@ -598,5 +776,83 @@ mod tests {
             (1780, 1000)
         );
         assert_eq!(Widget::clamp_rect_to_work(-200, -50, 140, 32, work), (0, 0));
+    }
+
+    #[test]
+    fn docked_group_horizontal_drag_clamps_to_free_slots_and_locks_y() {
+        register_class();
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            let tb = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                1032,
+                1920,
+                48,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create dummy taskbar window");
+
+            let mut w1 =
+                Widget::create(false, false, false, Some(tb), Some(MetricChip::Net)).expect("w1");
+            let mut w2 =
+                Widget::create(false, false, false, Some(tb), Some(MetricChip::Cpu)).expect("w2");
+
+            w1.place_docked(RECT {
+                left: 1300,
+                top: 1032,
+                right: 1400,
+                bottom: 1080,
+            });
+            w2.place_docked(RECT {
+                left: 1406,
+                top: 1032,
+                right: 1486,
+                bottom: 1080,
+            });
+
+            let mut st = DockDragState {
+                tb_hwnd: tb.0 as isize,
+                tb_top: 1032,
+                total_width: 186,
+                start_cursor_x: 1350,
+                start_group_left: 1300,
+                cur_group_left: 1300,
+                ranges: vec![(20, 480), (1180, 1620)],
+                siblings: vec![
+                    (w1.hwnd.0 as isize, 0, 100, 48),
+                    (w2.hwnd.0 as isize, 106, 80, 48),
+                ],
+            };
+
+            // Drag +120px right inside right gap -> moves both siblings, locks Y=1032.
+            move_dock_group(&mut st, 1470);
+            assert_eq!(st.cur_group_left, 1420);
+            assert_eq!(w1.screen_rect().left, 1420);
+            assert_eq!(w1.screen_rect().top, 1032);
+            assert_eq!(w2.screen_rect().left, 1526);
+            assert_eq!(w2.screen_rect().top, 1032);
+
+            // Dragging onto the system tray right edge clamps cleanly at 1620.
+            move_dock_group(&mut st, 2200);
+            assert_eq!(st.cur_group_left, 1620);
+            assert_eq!(w1.screen_rect().left, 1620);
+
+            // Dragging across centered icons skips [481..1179] and snaps cleanly into left gap.
+            move_dock_group(&mut st, 350);
+            assert_eq!(st.cur_group_left, 300);
+            assert_eq!(w1.screen_rect().left, 300);
+            assert_eq!(w2.screen_rect().left, 406);
+
+            drop(w1);
+            drop(w2);
+            let _ = DestroyWindow(tb);
+        }
     }
 }

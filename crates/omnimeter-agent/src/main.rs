@@ -409,6 +409,10 @@ impl Agent {
         if agent.writer.send(WriteMsg::Flush(ready)).is_ok() {
             let _ = ack.recv_timeout(Duration::from_secs(5));
         }
+        widget::set_wait_double_click(
+            agent.cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble,
+        );
+        widget::set_dock_locked(agent.cfg.taskbar_lock_position);
         agent.register_shortcuts();
         agent.load_totals();
         agent.tray.set_visible(agent.cfg.show_tray_icon);
@@ -624,6 +628,7 @@ impl Agent {
         widget::set_wait_double_click(
             self.cfg.pill_click_action == PillClickAction::HudOnSingleStudioOnDouble,
         );
+        widget::set_dock_locked(self.cfg.taskbar_lock_position);
         if previous.show_tray_icon != self.cfg.show_tray_icon {
             self.tray.set_visible(self.cfg.show_tray_icon);
         }
@@ -642,7 +647,8 @@ impl Agent {
         if scope_changed {
             self.spark_down.clear();
         }
-        let surface_changed = previous.placement != self.cfg.placement
+        let surface_changed = (previous.placement == Placement::Floating)
+            != (self.cfg.placement == Placement::Floating)
             || previous.theme != self.cfg.theme
             || previous.custom_theme != self.cfg.custom_theme
             || previous.heat != self.cfg.heat;
@@ -1305,6 +1311,8 @@ mod tests {
             .separate_positions
             .insert("net".into(), (100, 200));
         pill_edit.placement = Placement::TaskbarRight;
+        pill_edit.offset = 140;
+        pill_edit.taskbar_lock_position = true;
         pill_edit.pill_grouping = PillGrouping::Separate;
         pill_edit.chips = vec![MetricChip::Net, MetricChip::Cpu, MetricChip::Gpu];
         pill_edit.animations = true;

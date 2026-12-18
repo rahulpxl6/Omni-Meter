@@ -53,13 +53,9 @@ impl TaskbarInfo {
         (self.rect.bottom - self.rect.top).max(24)
     }
 
-    pub fn slot(&self, placement: Placement, width: i32, offset_dip: i32) -> Option<RECT> {
-        let tb_w = self.rect.right - self.rect.left;
-        let tb_h = self.rect.bottom - self.rect.top;
-        if tb_h > tb_w * 2 {
-            // Vertical taskbars cannot host horizontal wide pills without clipping.
-            return None;
-        }
+    /// Returns the `(left, right)` screen-X pixel bounds inside the taskbar reserved for widgets
+    /// between the left edge padding and the system tray edge padding.
+    pub fn usable_horizontal_bounds(&self) -> (i32, i32) {
         let px = |dip: i32| (dip as f32 * self.scale()).round() as i32;
         let gap = px(10);
         let left = self.rect.left + gap;
@@ -69,17 +65,25 @@ impl TaskbarInfo {
             .unwrap_or(self.rect.right - px(if self.primary { 260 } else { 190 }))
             .min(self.rect.right)
             - gap;
+        (left, right)
+    }
+
+    /// Returns sorted `(min_left, max_left)` screen-X intervals where a horizontal widget of
+    /// `width` pixels fits in empty taskbar space without overlapping any taskbar icons or tray.
+    pub fn free_slots(&self, width: i32) -> Vec<(i32, i32)> {
+        let tb_w = self.rect.right - self.rect.left;
+        let tb_h = self.rect.bottom - self.rect.top;
+        if tb_h > tb_w * 2 {
+            // Vertical taskbars cannot host horizontal wide pills without clipping.
+            return Vec::new();
+        }
+        let px = |dip: i32| (dip as f32 * self.scale()).round() as i32;
+        let gap = px(10);
+        let (left, right) = self.usable_horizontal_bounds();
         let unready_geometry = self.buttons.is_empty() && (self.primary || self.tray.is_none());
         if width <= 0 || width > right - left || unready_geometry {
-            return None;
+            return Vec::new();
         }
-
-        let prefer_left = placement == Placement::TaskbarLeft;
-        let ideal = if prefer_left {
-            left + px(offset_dip)
-        } else {
-            right - width - px(offset_dip)
-        };
         let mut occupied: Vec<_> = self
             .buttons
             .iter()
@@ -88,24 +92,62 @@ impl TaskbarInfo {
             .collect();
         occupied.sort_unstable();
         let mut cursor = left;
-        let mut best = None;
+        let mut ranges = Vec::new();
         // The sentinel evaluates the final free interval before the system tray.
         for (start, end) in occupied.into_iter().chain(std::iter::once((right, right))) {
-            if start.min(right) - cursor >= width {
-                let x = ideal.clamp(cursor, start.min(right) - width);
-                if best.is_none_or(|prev: i32| x.abs_diff(ideal) < prev.abs_diff(ideal)) {
-                    best = Some(x);
-                }
+            let max_left = start.min(right) - width;
+            if max_left >= cursor {
+                ranges.push((cursor, max_left));
             }
             cursor = cursor.max(end);
         }
-        best.map(|x| RECT {
-            left: x,
-            right: x + width,
+        ranges
+    }
+
+    /// Converts an arbitrary dragged screen X (`left` edge of the pill/group) into the closest
+    /// edge-anchored `(Placement, offset_dip)` so re-evaluating `slot()` lands back on `x`.
+    pub fn placement_and_offset_for_x(&self, width: i32, x: i32) -> (Placement, i32) {
+        let (left, right) = self.usable_horizontal_bounds();
+        let scale = self.scale().max(0.5);
+        let dist_left = x - left;
+        let dist_right = (right - width) - x;
+        if dist_left <= dist_right {
+            let offset = (dist_left as f32 / scale).round() as i32;
+            (Placement::TaskbarLeft, offset.clamp(-4000, 4000))
+        } else {
+            let offset = (dist_right as f32 / scale).round() as i32;
+            (Placement::TaskbarRight, offset.clamp(-4000, 4000))
+        }
+    }
+
+    pub fn slot(&self, placement: Placement, width: i32, offset_dip: i32) -> Option<RECT> {
+        let ranges = self.free_slots(width);
+        if ranges.is_empty() {
+            return None;
+        }
+        let px = |dip: i32| (dip as f32 * self.scale()).round() as i32;
+        let (left, right) = self.usable_horizontal_bounds();
+        let ideal = if placement == Placement::TaskbarLeft {
+            left + px(offset_dip)
+        } else {
+            right - width - px(offset_dip)
+        };
+        let best = nearest_free_x(&ranges, ideal)?;
+        Some(RECT {
+            left: best,
+            right: best + width,
             top: self.rect.top,
             bottom: self.rect.bottom,
         })
     }
+}
+
+/// Clamps `desired_x` into the closest valid `[min_left, max_left]` interval in `ranges`.
+pub fn nearest_free_x(ranges: &[(i32, i32)], desired_x: i32) -> Option<i32> {
+    ranges
+        .iter()
+        .map(|&(lo, hi)| desired_x.clamp(lo, hi))
+        .min_by_key(|&x| x.abs_diff(desired_x))
 }
 
 fn rect_of(h: HWND) -> Option<RECT> {
@@ -732,6 +774,51 @@ mod tests {
         }
         tb.buttons.clear();
         assert!(tb.slot(Placement::TaskbarRight, 120, 0).is_none());
+    }
+
+    #[test]
+    fn centered_taskbar_free_slots_skip_icons_and_roundtrip_drag_position() {
+        let rect = |left, right| RECT {
+            left,
+            top: 1032,
+            right,
+            bottom: 1080,
+        };
+        // 1920px taskbar @ 150% DPI (144) with centered Start+apps block [760..1160] and tray [1680..1920].
+        // px(10) = 15, so usable bounds = [15 .. 1665], gaps around buttons = [15..745] and [1175..1665].
+        let tb = TaskbarInfo {
+            hwnd: HWND::default(),
+            primary: true,
+            rect: rect(0, 1920),
+            tray: Some(rect(1680, 1920)),
+            dpi: 144,
+            visible: true,
+            buttons: vec![rect(760, 1160)],
+            tray_left: Some(1680),
+        };
+        let pill_w = 240;
+        let ranges = tb.free_slots(pill_w);
+        assert_eq!(ranges, vec![(15, 505), (1175, 1425)]);
+
+        // Dragging inside the right gap stays inside [1175, 1425].
+        let right_x = nearest_free_x(&ranges, 1300).unwrap();
+        assert_eq!(right_x, 1300);
+        let (p_right, off_right) = tb.placement_and_offset_for_x(pill_w, right_x);
+        assert_eq!(p_right, Placement::TaskbarRight);
+        let roundtrip_right = tb.slot(p_right, pill_w, off_right).unwrap();
+        assert!((roundtrip_right.left - right_x).abs() <= 1);
+
+        // Dragging into the middle of centered icons snaps cleanly to the nearest gap edge.
+        assert_eq!(nearest_free_x(&ranges, 950).unwrap(), 1175);
+        assert_eq!(nearest_free_x(&ranges, 700).unwrap(), 505);
+
+        // Dragging into the left gap anchors to TaskbarLeft and round-trips cleanly.
+        let left_x = nearest_free_x(&ranges, 120).unwrap();
+        assert_eq!(left_x, 120);
+        let (p_left, off_left) = tb.placement_and_offset_for_x(pill_w, left_x);
+        assert_eq!(p_left, Placement::TaskbarLeft);
+        let roundtrip_left = tb.slot(p_left, pill_w, off_left).unwrap();
+        assert!((roundtrip_left.left - left_x).abs() <= 1);
     }
 
     #[test]

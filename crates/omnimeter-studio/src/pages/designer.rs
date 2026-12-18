@@ -1770,10 +1770,16 @@ impl OmniStudio {
                     .gap_1p5()
                     .flex_wrap()
                     .child(Button::new("des-pos-right").small().when(self.cfg.placement == Placement::TaskbarRight, |b| b.primary()).when(self.cfg.placement != Placement::TaskbarRight, |b| b.outline()).label("Right").on_click(cx.listener(|this, _, window, cx| {
+                        if this.cfg.placement != Placement::TaskbarRight {
+                            this.cfg.offset = 0;
+                        }
                         this.cfg.placement = Placement::TaskbarRight;
                         this.save_and_apply(window, cx);
                     })))
                     .child(Button::new("des-pos-left").small().when(self.cfg.placement == Placement::TaskbarLeft, |b| b.primary()).when(self.cfg.placement != Placement::TaskbarLeft, |b| b.outline()).label("Left").on_click(cx.listener(|this, _, window, cx| {
+                        if this.cfg.placement != Placement::TaskbarLeft {
+                            this.cfg.offset = 0;
+                        }
                         this.cfg.placement = Placement::TaskbarLeft;
                         this.save_and_apply(window, cx);
                     })))
@@ -1835,19 +1841,39 @@ impl OmniStudio {
             .when(!is_floating, |panel| panel.child(settings_row_for(
                 vw,
                 "Taskbar offset",
-                "Fine horizontal nudge inside Windows taskbar docking slot",
+                "Tap, hold, and drag your docked pill left/right in empty taskbar space, or fine-tune edge offset here",
                 h_flex()
                     .gap_1()
                     .items_center()
                     .child(Button::new("des-off-dec").outline().small().accessibility_label("Move taskbar pill offset left").label("−").on_click(cx.listener(|this, _, window, cx| {
-                        this.cfg.offset = (this.cfg.offset - 4).max(-40);
+                        this.cfg.offset = (this.cfg.offset - 8).max(-400);
                         this.save_and_apply(window, cx);
                     })))
                     .child(stepper_value_badge(format!("{} px", self.cfg.offset), cx))
                     .child(Button::new("des-off-inc").outline().small().accessibility_label("Move taskbar pill offset right").label("+").on_click(cx.listener(|this, _, window, cx| {
-                        this.cfg.offset = (this.cfg.offset + 4).min(160);
+                        this.cfg.offset = (this.cfg.offset + 8).min(2400);
                         this.save_and_apply(window, cx);
                     })))
+                    .when(self.cfg.offset != 0, |row| {
+                        row.child(Button::new("des-off-reset").outline().small().label("Reset").on_click(cx.listener(|this, _, window, cx| {
+                            this.cfg.offset = 0;
+                            this.save_and_apply(window, cx);
+                        })))
+                    })
+                    .into_any_element(),
+                Some(hairline.opacity(0.6)),
+                cx,
+            )))
+            .when(!is_floating, |panel| panel.child(settings_row_for(
+                vw,
+                "Lock taskbar pill position",
+                "Prevent accidental press-and-hold left/right dragging in empty taskbar space",
+                studio_switch("des-dock-lock", self.cfg.taskbar_lock_position, cx)
+                    .accessibility_label("Lock taskbar pill position")
+                    .on_click(cx.listener(|this, &v, window, cx| {
+                        this.cfg.taskbar_lock_position = v;
+                        this.save_and_apply(window, cx);
+                    }))
                     .into_any_element(),
                 Some(hairline.opacity(0.6)),
                 cx,

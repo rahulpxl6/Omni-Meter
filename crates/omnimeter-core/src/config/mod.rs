@@ -272,6 +272,7 @@ pub struct Config {
     pub show_temps_in_pill: bool,
     pub upload_first: bool,
     pub taskbar_auto_compact: bool,
+    pub taskbar_lock_position: bool,
     pub conditional_pill_chips: bool,
     pub pill_hover_expand: bool,
     pub auto_profile_switch: bool,
@@ -357,6 +358,7 @@ impl Default for Config {
             show_temps_in_pill: true,
             upload_first: true,
             taskbar_auto_compact: true,
+            taskbar_lock_position: false,
             conditional_pill_chips: false,
             pill_hover_expand: true,
             auto_profile_switch: false,
@@ -573,6 +575,7 @@ impl Config {
             osd_show_bottleneck: self.osd_show_bottleneck,
             osd_game_profiles: self.osd_game_profiles.clone(),
             taskbar_auto_compact: self.taskbar_auto_compact,
+            taskbar_lock_position: self.taskbar_lock_position,
             conditional_pill_chips: self.conditional_pill_chips,
             pill_hover_expand: self.pill_hover_expand,
             auto_profile_switch: self.auto_profile_switch,
@@ -616,6 +619,7 @@ impl Config {
         self.osd_show_bottleneck = p.osd_show_bottleneck;
         self.osd_game_profiles = p.osd_game_profiles;
         self.taskbar_auto_compact = p.taskbar_auto_compact;
+        self.taskbar_lock_position = p.taskbar_lock_position;
         self.conditional_pill_chips = p.conditional_pill_chips;
         self.pill_hover_expand = p.pill_hover_expand;
         self.auto_profile_switch = p.auto_profile_switch;
@@ -654,6 +658,8 @@ pub struct PillProfileExport {
     pub osd_show_bottleneck: bool,
     pub osd_game_profiles: BTreeMap<String, OsdGameProfile>,
     pub taskbar_auto_compact: bool,
+    #[serde(default)]
+    pub taskbar_lock_position: bool,
     pub conditional_pill_chips: bool,
     pub pill_hover_expand: bool,
     pub auto_profile_switch: bool,
@@ -690,6 +696,7 @@ impl Default for PillProfileExport {
             osd_show_bottleneck: d.osd_show_bottleneck,
             osd_game_profiles: d.osd_game_profiles,
             taskbar_auto_compact: d.taskbar_auto_compact,
+            taskbar_lock_position: d.taskbar_lock_position,
             conditional_pill_chips: d.conditional_pill_chips,
             pill_hover_expand: d.pill_hover_expand,
             auto_profile_switch: d.auto_profile_switch,
@@ -879,7 +886,7 @@ fn sanitize(mut c: Config) -> Config {
     } else {
         10.5
     };
-    c.offset = c.offset.clamp(-2000, 2000);
+    c.offset = c.offset.clamp(-4000, 4000);
     c.keep_minutes_days = c.keep_minutes_days.clamp(1, 3650);
     c.hourly_retention_days = c.hourly_retention_days.clamp(7, 3650);
     c.custom_lan_cidrs = c.custom_lan_cidrs.trim().to_string();

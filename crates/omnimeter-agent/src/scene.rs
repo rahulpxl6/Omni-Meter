@@ -1,5 +1,5 @@
 use crate::render::{HoverFlyoutScene, OsdScene, PillScene};
-use crate::widget::Widget;
+use crate::widget::{DockDragMeta, Widget};
 use crate::{Agent, TIMER_ANIM};
 use omnimeter_core::anim::RowState;
 use omnimeter_core::config::{
@@ -574,8 +574,20 @@ impl Agent {
                 };
                 if fit_count < dims.len() {
                     for w in &mut slice_w[fit_count..] {
+                        w.clear_dock_drag_meta();
                         w.set_visible(false);
                     }
+                }
+                let tb_h = tb.height();
+                let group_total_w = dims[..fit_count].iter().map(|(w, _, _)| *w).sum::<i32>()
+                    + gap_px * fit_count.saturating_sub(1) as i32;
+                let ranges = tb.free_slots(group_total_w);
+                let mut siblings = Vec::with_capacity(fit_count);
+                let mut rel_x = 0i32;
+                for (w, (pw, _, _)) in slice_w[..fit_count].iter().zip(dims.iter().take(fit_count))
+                {
+                    siblings.push((w.hwnd.0 as isize, rel_x, *pw, tb_h));
+                    rel_x += *pw + gap_px;
                 }
                 let mut x = base.left;
                 for (w, (pw, ph, chip)) in slice_w[..fit_count]
@@ -612,9 +624,20 @@ impl Agent {
                     );
                     if let Ok(dc) = renderer.draw(&scene, pw, ph) {
                         let _ = w.present(dc, pw, ph);
-                        w.place_docked(slot);
+                        if !w.is_dragging() {
+                            w.set_dock_drag_meta(DockDragMeta {
+                                tb_hwnd: tb.hwnd.0 as isize,
+                                group_left: base.left,
+                                total_width: group_total_w,
+                                tb_top: tb.rect.top,
+                                ranges: ranges.clone(),
+                                siblings: siblings.clone(),
+                            });
+                            w.place_docked(slot);
+                        }
                         w.set_visible(true);
                     } else {
+                        w.clear_dock_drag_meta();
                         w.set_visible(false);
                     }
                 }
@@ -634,6 +657,7 @@ impl Agent {
             }
             for (w, tb) in self.widgets.iter_mut().zip(&target_tbs) {
                 if !tb.visible {
+                    w.clear_dock_drag_meta();
                     w.set_visible(false);
                     continue;
                 }
@@ -698,13 +722,27 @@ impl Agent {
                     );
                     if let Ok(dc) = renderer.draw(&scene, pw, ph) {
                         let _ = w.present(dc, pw, ph);
-                        w.place_docked(slot);
+                        if !w.is_dragging() {
+                            let ranges = tb.free_slots(pw);
+                            let tb_h = tb.height();
+                            w.set_dock_drag_meta(DockDragMeta {
+                                tb_hwnd: tb.hwnd.0 as isize,
+                                group_left: slot.left,
+                                total_width: pw,
+                                tb_top: tb.rect.top,
+                                ranges,
+                                siblings: vec![(w.hwnd.0 as isize, 0, pw, tb_h)],
+                            });
+                            w.place_docked(slot);
+                        }
                         w.set_visible(true);
                     } else {
+                        w.clear_dock_drag_meta();
                         w.set_visible(false);
                     }
                 } else {
                     dock_no_space |= tb.primary && !tb.buttons.is_empty() || !tb.primary;
+                    w.clear_dock_drag_meta();
                     w.set_visible(false);
                 }
             }
