@@ -2,6 +2,18 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.8.1] — Multi-GPU / Virtual Display Sensor Resilience, LHM GPU/Board Fallback & Dual-Module AMD PawnIO (`2026-12-18`)
+
+- Release Assets: `OmniMeter-Setup-2.8.1.exe` and `OmniMeter-2.8.1-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- **AMD ADL Virtual Display Resilience (`omnimeter-sensors`):**
+  - Fixed `AdlApi::query` (`match_adl_adapters`) dropping physical AMD APU/GPU telemetry whenever a Windows Virtual Display Driver (IddCx / Parsec / Sunshine / DeskBox) registers a second DXGI adapter sharing the same GPU name (`AMD Radeon(TM) Graphics`). Restores CPU package temperature, SoC temperature, ASIC power, and GPU VRAM/core clocks across all matching DXGI LUIDs.
+- **Expanded LibreHardwareMonitor / OpenHardwareMonitor WMI Coverage (`omnimeter-sensors`, `omnimeter-agent`):**
+  - Priority-ranked CPU package/die temperature discovery (`CPU Package` / `Core (Tctl/Tdie)` -> `CCD1 (Tdie)` / `CPU Die (average)` / `Core Max` fallbacks), motherboard/chipset/VRM fallback (`board_temp_c`) when Windows ACPI thermal zones are absent, and `LhmGpuReading` fallbacks for missing Intel Iris Xe / UHD / Arc, NVIDIA, and AMD GPU temperatures, clocks, power, and fan RPMs without waking sleeping hybrid dGPUs.
+- **Dual-Module AMD PawnIO & Trusted Discovery (`omnimeter-sensors`):**
+  - Decoupled verified `smn_handle` (`RyzenSMU.bin` / `AMDFamily17.bin`) from `msr_handle` (`AMDFamily17.bin` / `AMDFamily15.bin` / `AMDFamily10.bin`) so having both `.bin` files installed on AMD no longer masks SMN temperature reads, and expanded trusted `Program Files` PawnIO/HWiNFO/LHM/FanControl lookup paths.
+
+---
+
 ## [v2.8.0] — Direct In-Taskbar Free-Space Pill Dragging (`2026-12-18`)
 
 - Installer: `OmniMeter-Setup-2.8.0.exe` (`18,606,704 bytes`, SHA-256 `828981838353624BBBA6E13E7DD376B2D73FD51B88F8722670BB6D33C49A551C`)

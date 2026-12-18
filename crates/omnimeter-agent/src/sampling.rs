@@ -11,7 +11,7 @@ use omnimeter_sensors::{
     gpu::{self, GpuSampler},
     memory,
     network::{self, NetReading, NetSampler},
-    package_temperature::CpuPackageReader,
+    package_temperature::{CpuPackageReader, LhmGpuReading, LhmGpuVendor},
     power::PowerSampler,
     probe,
     processes::ProcessIoSampler,
@@ -123,9 +123,11 @@ fn spawn_hw_worker(hw_policy: Arc<AtomicU8>) -> (Arc<Mutex<HwSnapshot>>, mpsc::S
                 let throttled = (bits & 0x10) != 0;
                 let prefer_low_power = mode == OperatingMode::Eco
                     || (mode == OperatingMode::Balanced && (on_dc || user_idle || throttled));
-                let gpus = gpu.sample_with_policy(prefer_low_power);
+                let mut gpus = gpu.sample_with_policy(prefer_low_power);
                 let gpu_at = Instant::now();
                 let gpu_ts = chrono::Utc::now().timestamp_millis();
+                let lhm_gpus = package_reader.latest_gpu_sensors();
+                merge_lhm_gpu_fallbacks(&mut gpus, &lhm_gpus, prefer_low_power);
                 let disks = disk.sample();
                 let disk_at = Some(Instant::now());
                 let disk_ts = chrono::Utc::now().timestamp_millis();
@@ -166,10 +168,18 @@ fn spawn_hw_worker(hw_policy: Arc<AtomicU8>) -> (Arc<Mutex<HwSnapshot>>, mpsc::S
                 if pkg_src == 0 {
                     if let Some((temp, observed, src)) = package_reader.latest_with_source() {
                         therm.cpu_temp_c = temp;
+                        if temp >= 95.0 {
+                            therm.cpu_throttle_flags |= CPU_THROTTLE_THERMAL;
+                        }
                         pkg_ts = observed;
                         pkg_at = Some(Instant::now());
                         pkg_src = src;
                         pkg_diag = 0;
+                    }
+                }
+                if !therm.board_temp_c.is_finite() {
+                    if let Some(board_c) = package_reader.latest_board_temp_c() {
+                        therm.board_temp_c = board_c;
                     }
                 }
                 let mut pwr_src = therm.cpu_power_source;
@@ -893,5 +903,146 @@ impl Sampler {
             self.resync_adapters = false;
             self.reset_baselines = false;
         }
+    }
+}
+
+fn lhm_vendor_for_gpu_name(name: &str) -> Option<LhmGpuVendor> {
+    let low = name.to_ascii_lowercase();
+    if low.contains("intel") || low.contains("uhd") || low.contains("iris") || low.contains("arc") {
+        Some(LhmGpuVendor::Intel)
+    } else if low.contains("nvidia")
+        || low.contains("geforce")
+        || low.contains("quadro")
+        || low.contains("rtx")
+        || low.contains("gtx")
+    {
+        Some(LhmGpuVendor::Nvidia)
+    } else if low.contains("amd") || low.contains("radeon") {
+        Some(LhmGpuVendor::Amd)
+    } else {
+        None
+    }
+}
+
+/// Fills missing native GPU fields (for example Intel Arc/iGPU clocks & temps or driverless hosts)
+/// using cached LibreHardwareMonitor/OpenHardwareMonitor WMI metrics without waking sleeping dGPUs.
+fn merge_lhm_gpu_fallbacks(
+    gpus: &mut [LiveGpu],
+    lhm_gpus: &[LhmGpuReading],
+    prefer_low_power: bool,
+) {
+    if lhm_gpus.is_empty() || gpus.is_empty() {
+        return;
+    }
+    let multi_gpu = gpus.len() > 1;
+    let mut used = vec![false; lhm_gpus.len()];
+    for g in gpus.iter_mut() {
+        if prefer_low_power && multi_gpu && g.vram_used_bytes == u64::MAX && g.util_3d_pct <= 0.25 {
+            continue;
+        }
+        let target_vendor = lhm_vendor_for_gpu_name(&g.name);
+        let found_idx = if let Some(v) = target_vendor {
+            lhm_gpus
+                .iter()
+                .enumerate()
+                .find(|(idx, l)| !used[*idx] && l.vendor == Some(v))
+                .map(|(idx, _)| idx)
+                .or_else(|| {
+                    lhm_gpus
+                        .iter()
+                        .enumerate()
+                        .find(|(_, l)| l.vendor == Some(v))
+                        .map(|(idx, _)| idx)
+                })
+        } else {
+            None
+        };
+        let Some(idx) = found_idx else {
+            continue;
+        };
+        used[idx] = true;
+        let l = &lhm_gpus[idx];
+        if !g.temp_c.is_finite() || g.temp_c <= 0.0 {
+            if let Some(t) = l.temp_c {
+                g.temp_c = t;
+            }
+        }
+        if !g.hotspot_c.is_finite() || g.hotspot_c <= 0.0 {
+            if let Some(hs) = l.hotspot_c {
+                g.hotspot_c = hs;
+            }
+        }
+        if !g.power_w.is_finite() {
+            if let Some(pw) = l.power_w {
+                g.power_w = pw;
+            }
+        }
+        if g.core_mhz == 0 && l.core_mhz > 0 {
+            g.core_mhz = l.core_mhz;
+        }
+        if g.mem_mhz == 0 && l.mem_mhz > 0 {
+            g.mem_mhz = l.mem_mhz;
+        }
+        if g.fan_rpm == 0 && l.fan_rpm > 0 {
+            g.fan_rpm = l.fan_rpm;
+        }
+        if g.util_3d_pct < 0.0 {
+            if let Some(u) = l.util_3d_pct {
+                g.util_3d_pct = u;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lhm_gpu_merge_tests {
+    use super::*;
+
+    #[test]
+    fn fills_missing_intel_gpu_metrics_without_overwriting_native_values_or_waking_dgpu() {
+        let mut gpus = vec![
+            LiveGpu {
+                name: "Intel(R) Iris(R) Xe Graphics".into(),
+                util_3d_pct: 14.0,
+                temp_c: f32::NAN,
+                power_w: f32::NAN,
+                vram_used_bytes: 512 * 1024 * 1024,
+                ..Default::default()
+            },
+            LiveGpu {
+                name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
+                util_3d_pct: -1.0,
+                temp_c: f32::NAN,
+                vram_used_bytes: u64::MAX,
+                ..Default::default()
+            },
+        ];
+        let lhm = vec![
+            LhmGpuReading {
+                vendor: Some(LhmGpuVendor::Intel),
+                temp_c: Some(54.0),
+                hotspot_c: None,
+                power_w: Some(11.4),
+                core_mhz: 1150,
+                mem_mhz: 0,
+                fan_rpm: 0,
+                util_3d_pct: Some(25.0),
+            },
+            LhmGpuReading {
+                vendor: Some(LhmGpuVendor::Nvidia),
+                temp_c: Some(46.0),
+                ..Default::default()
+            },
+        ];
+
+        merge_lhm_gpu_fallbacks(&mut gpus, &lhm, true);
+
+        // Native 14.0% PDH load preserved; missing Intel temp/watts/core clock filled cleanly.
+        assert_eq!(gpus[0].util_3d_pct, 14.0);
+        assert_eq!(gpus[0].temp_c, 54.0);
+        assert_eq!(gpus[0].power_w, 11.4);
+        assert_eq!(gpus[0].core_mhz, 1150);
+        // Sleeping hybrid dGPU (prefer_low_power + unknown VRAM + idle) stays sleeping.
+        assert!(gpus[1].temp_c.is_nan());
     }
 }

@@ -278,16 +278,21 @@ fn candidate_pawnio_dirs() -> Vec<PathBuf> {
             dirs.push(parent.to_path_buf());
             dirs.push(parent.join("pawnio"));
             dirs.push(parent.join("modules"));
+            dirs.push(parent.join("modules").join("PawnIO"));
         }
     }
     for env_key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(pf) = std::env::var_os(env_key) {
             let root = PathBuf::from(pf);
             dirs.push(root.join("PawnIO"));
+            dirs.push(root.join("PawnIO").join("modules"));
             dirs.push(root.join("FanControl"));
             dirs.push(root.join("FanControl").join("Plugins"));
+            dirs.push(root.join("FanControl").join("PawnIO"));
             dirs.push(root.join("LibreHardwareMonitor"));
             dirs.push(root.join("LibreHardwareMonitor").join("Modules"));
+            dirs.push(root.join("LibreHardwareMonitor").join("PawnIO"));
+            dirs.push(root.join("HWiNFO64"));
         }
     }
     dirs
@@ -306,6 +311,7 @@ type PawnIoCloseFn = unsafe extern "C" fn(HANDLE) -> HRESULT;
 struct PawnIoHandle {
     lib: HMODULE,
     handle: HANDLE,
+    smn_handle: Option<HANDLE>,
     execute: PawnIoExecuteFn,
     close: PawnIoCloseFn,
     vendor: CpuVendor,
@@ -322,6 +328,11 @@ unsafe impl Send for PawnIoHandle {}
 impl Drop for PawnIoHandle {
     fn drop(&mut self) {
         unsafe {
+            if let Some(smn) = self.smn_handle {
+                if !smn.is_invalid() && smn != self.handle {
+                    let _ = (self.close)(smn);
+                }
+            }
             if !self.handle.is_invalid() {
                 let _ = (self.close)(self.handle);
             }
@@ -330,6 +341,65 @@ impl Drop for PawnIoHandle {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PawnIoApi {
+    open: PawnIoOpenFn,
+    load: PawnIoLoadFn,
+    exec: PawnIoExecuteFn,
+    close: PawnIoCloseFn,
+}
+
+fn load_verified_pawnio_module(
+    dirs: &[PathBuf],
+    candidates: &[&str],
+    api: PawnIoApi,
+    probe_fn: PCSTR,
+    probe_arg: u64,
+) -> Result<Option<HANDLE>, PawnIoDeviceState> {
+    for name in candidates {
+        let Some(path) = find_file_in_dirs(dirs, name) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let mut handle = INVALID_HANDLE_VALUE;
+        let open_hr = unsafe { (api.open)(&mut handle) };
+        if open_hr.is_err() || handle.is_invalid() {
+            return Err(PawnIoDeviceState::AccessDenied);
+        }
+        if unsafe { (api.load)(handle, bytes.as_ptr(), bytes.len()) }.is_err() {
+            unsafe {
+                let _ = (api.close)(handle);
+            }
+            continue;
+        }
+        let mut out = [0u64; 1];
+        let mut ret = 0usize;
+        let ok = unsafe {
+            (api.exec)(
+                handle,
+                probe_fn,
+                &probe_arg,
+                1,
+                out.as_mut_ptr(),
+                1,
+                &mut ret,
+            )
+        };
+        if ok.is_ok() && ret >= 1 {
+            return Ok(Some(handle));
+        }
+        unsafe {
+            let _ = (api.close)(handle);
+        }
+    }
+    Ok(None)
 }
 
 impl PawnIoHandle {
@@ -377,10 +447,86 @@ impl PawnIoHandle {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, PawnIoCloseFn>(p_close),
             )
         };
+        let api = PawnIoApi {
+            open: open_fn,
+            load: load_fn,
+            exec: exec_fn,
+            close: close_fn,
+        };
 
-        let module_candidates: &[&str] = match cpu.vendor {
-            CpuVendor::Intel => &["IntelMSR.bin"],
-            CpuVendor::Amd => &["AMDFamily17.bin", "RyzenSMU.bin"],
+        let (msr_handle, smn_handle, has_msr, has_smn) = match cpu.vendor {
+            CpuVendor::Intel => {
+                let msr = load_verified_pawnio_module(
+                    &dirs,
+                    &["IntelMSR.bin"],
+                    api,
+                    s!("ioctl_read_msr"),
+                    MSR_IA32_THERM_STATUS,
+                );
+                match msr {
+                    Ok(Some(h)) => (h, None, true, false),
+                    Ok(None) => {
+                        unsafe {
+                            let _ = FreeLibrary(lib);
+                        }
+                        return Err(PawnIoDeviceState::Accessible);
+                    }
+                    Err(st) => {
+                        unsafe {
+                            let _ = FreeLibrary(lib);
+                        }
+                        return Err(st);
+                    }
+                }
+            }
+            CpuVendor::Amd => {
+                // Separate RyzenSMU (SMN thermal) and AMDFamily17/15/10 (MSR RAPL) handles ensure
+                // having both .bin files installed never shadows SMN temperature with MSR-only code.
+                let smn = match load_verified_pawnio_module(
+                    &dirs,
+                    &["RyzenSMU.bin", "AMDFamily17.bin"],
+                    api,
+                    s!("ioctl_read_smn"),
+                    AMD_SMU_THM_TCON_CUR_TMP,
+                ) {
+                    Ok(h) => h,
+                    Err(st) => {
+                        unsafe {
+                            let _ = FreeLibrary(lib);
+                        }
+                        return Err(st);
+                    }
+                };
+                let msr = match load_verified_pawnio_module(
+                    &dirs,
+                    &["AMDFamily17.bin", "AMDFamily15.bin", "AMDFamily10.bin"],
+                    api,
+                    s!("ioctl_read_msr"),
+                    MSR_AMD_RAPL_PWR_UNIT,
+                ) {
+                    Ok(h) => h,
+                    Err(st) => {
+                        unsafe {
+                            if let Some(h) = smn {
+                                let _ = close_fn(h);
+                            }
+                            let _ = FreeLibrary(lib);
+                        }
+                        return Err(st);
+                    }
+                };
+                match (msr, smn) {
+                    (Some(mh), Some(sh)) => (mh, Some(sh), true, true),
+                    (None, Some(sh)) => (sh, Some(sh), false, true),
+                    (Some(mh), None) => (mh, None, true, false),
+                    (None, None) => {
+                        unsafe {
+                            let _ = FreeLibrary(lib);
+                        }
+                        return Err(PawnIoDeviceState::Accessible);
+                    }
+                }
+            }
             CpuVendor::Other => {
                 unsafe {
                     let _ = FreeLibrary(lib);
@@ -388,51 +534,18 @@ impl PawnIoHandle {
                 return Err(PawnIoDeviceState::Accessible);
             }
         };
-        let mut module_bytes = None;
-        for name in module_candidates {
-            if let Some(path) = find_file_in_dirs(&dirs, name) {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if !bytes.is_empty() {
-                        module_bytes = Some(bytes);
-                        break;
-                    }
-                }
-            }
-        }
-        let Some(bytes) = module_bytes else {
-            unsafe {
-                let _ = FreeLibrary(lib);
-            }
-            return Err(PawnIoDeviceState::Accessible);
-        };
-
-        let mut handle = INVALID_HANDLE_VALUE;
-        let open_hr = unsafe { open_fn(&mut handle) };
-        if open_hr.is_err() || handle.is_invalid() {
-            unsafe {
-                let _ = FreeLibrary(lib);
-            }
-            return Err(PawnIoDeviceState::AccessDenied);
-        }
-        let load_hr = unsafe { load_fn(handle, bytes.as_ptr(), bytes.len()) };
-        if load_hr.is_err() {
-            unsafe {
-                let _ = close_fn(handle);
-                let _ = FreeLibrary(lib);
-            }
-            return Err(PawnIoDeviceState::Accessible);
-        }
 
         let mut client = Self {
             lib,
-            handle,
+            handle: msr_handle,
+            smn_handle,
             execute: exec_fn,
             close: close_fn,
             vendor: cpu.vendor,
             amd_tctl_offset: amd_tctl_offset_c(cpu.family, &cpu.brand),
             intel_tjmax: None,
-            has_msr: matches!(cpu.vendor, CpuVendor::Intel | CpuVendor::Amd),
-            has_smn: cpu.vendor == CpuVendor::Amd,
+            has_msr,
+            has_smn,
             rapl_unit_j: None,
             prev_energy: None,
         };
@@ -441,10 +554,18 @@ impl PawnIoHandle {
     }
 
     fn exec1(&self, fn_name: PCSTR, arg: u64) -> Option<u64> {
+        self.exec1_on(self.handle, fn_name, arg)
+    }
+
+    fn exec1_smn(&self, arg: u64) -> Option<u64> {
+        let h = self.smn_handle.unwrap_or(self.handle);
+        self.exec1_on(h, s!("ioctl_read_smn"), arg)
+    }
+
+    fn exec1_on(&self, handle: HANDLE, fn_name: PCSTR, arg: u64) -> Option<u64> {
         let mut out = [0u64; 1];
         let mut ret = 0usize;
-        let hr =
-            unsafe { (self.execute)(self.handle, fn_name, &arg, 1, out.as_mut_ptr(), 1, &mut ret) };
+        let hr = unsafe { (self.execute)(handle, fn_name, &arg, 1, out.as_mut_ptr(), 1, &mut ret) };
         (hr.is_ok() && ret >= 1).then_some(out[0])
     }
 
@@ -518,7 +639,7 @@ impl PawnIoHandle {
             }
             CpuVendor::Amd => {
                 let temp = if self.has_smn {
-                    self.exec1(s!("ioctl_read_smn"), AMD_SMU_THM_TCON_CUR_TMP)
+                    self.exec1_smn(AMD_SMU_THM_TCON_CUR_TMP)
                         .and_then(|v| decode_amd_smn_tctl(v as u32, self.amd_tctl_offset))
                 } else {
                     None

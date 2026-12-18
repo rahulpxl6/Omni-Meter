@@ -368,53 +368,22 @@ impl AdlApi {
         adapters.retain(|a| a.present != 0 && (a.vendor == 1002 || a.vendor == 0x1002));
         adapters.sort_by_key(|a| (a.bus, a.device, a.function));
         adapters.dedup_by_key(|a| (a.bus, a.device, a.function));
-        let amd_dxgi_count = devices
+        let adl_entries: Vec<(i32, String)> = adapters
             .iter()
-            .filter(|(g, _)| {
-                let low = g.name.to_ascii_lowercase();
-                low.contains("amd") || low.contains("radeon")
-            })
-            .count();
-        let single_amd_fallback = adapters.len() == 1 && amd_dxgi_count == 1;
-        let matching: Vec<_> = adapters
-            .iter()
-            .filter_map(|a| {
+            .map(|a| {
                 let end = a.name.iter().position(|&b| b == 0).unwrap_or(a.name.len());
                 let name = String::from_utf8_lossy(
                     &a.name[..end].iter().map(|&b| b as u8).collect::<Vec<_>>(),
                 )
+                .trim()
                 .to_string();
-                let matches = devices
-                    .iter()
-                    .filter(|(g, _)| g.name.eq_ignore_ascii_case(&name))
-                    .count();
-                if matches == 1 {
-                    Some((a.index, name))
-                } else if single_amd_fallback {
-                    let dxgi_name = devices
-                        .iter()
-                        .find(|(g, _)| {
-                            let low = g.name.to_ascii_lowercase();
-                            low.contains("amd") || low.contains("radeon")
-                        })
-                        .map(|(g, _)| g.name.clone())?;
-                    Some((a.index, dxgi_name))
-                } else {
-                    None
-                }
+                (a.index, name)
             })
             .collect();
+        let matching = match_adl_adapters(&adl_entries, devices);
         let mut gpus = Vec::new();
         let mut processor_sources = Vec::new();
         for (index, name) in &matching {
-            if matching
-                .iter()
-                .filter(|(_, other)| name.eq_ignore_ascii_case(other))
-                .count()
-                != 1
-            {
-                continue;
-            }
             let (gpu, aux) = self.read_adapter(*index, name);
             if let Some(gpu) = gpu {
                 gpus.push(gpu);
@@ -422,6 +391,22 @@ impl AdlApi {
             if aux.cpu_temp_c.is_some() || aux.package_power_w.is_some() || aux.soc_temp_c.is_some()
             {
                 processor_sources.push(aux);
+            }
+        }
+        // Even if DXGI adapter matching is ambiguous, still read APU/CPU auxiliary telemetry
+        // from active unique physical AMD adapters once (e.g., virtual display clones).
+        if processor_sources.is_empty() {
+            for (index, name) in &adl_entries {
+                if matching.iter().any(|(idx, _)| idx == index) {
+                    continue;
+                }
+                let (_, aux) = self.read_adapter(*index, name);
+                if aux.cpu_temp_c.is_some()
+                    || aux.package_power_w.is_some()
+                    || aux.soc_temp_c.is_some()
+                {
+                    processor_sources.push(aux);
+                }
             }
         }
         let aux = processor_sources
@@ -520,6 +505,46 @@ impl AdlApi {
 
         (any.then_some(gpu), aux)
     }
+}
+
+fn match_adl_adapters(
+    adl_entries: &[(i32, String)],
+    devices: &[(LiveGpu, String)],
+) -> Vec<(i32, String)> {
+    let mut amd_dxgi_names: Vec<String> = devices
+        .iter()
+        .filter_map(|(g, _)| {
+            let trimmed = g.name.trim();
+            let low = trimmed.to_ascii_lowercase();
+            (low.contains("amd") || low.contains("radeon")).then(|| trimmed.to_string())
+        })
+        .collect();
+    amd_dxgi_names.sort_by_key(|n| n.to_ascii_lowercase());
+    amd_dxgi_names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let single_amd_fallback = adl_entries.len() == 1 && amd_dxgi_names.len() == 1;
+
+    adl_entries
+        .iter()
+        .filter_map(|(index, adl_name)| {
+            let adl_same_name_count = adl_entries
+                .iter()
+                .filter(|(_, other)| other.eq_ignore_ascii_case(adl_name))
+                .count();
+            if adl_same_name_count != 1 {
+                return None;
+            }
+            if let Some((dxgi_gpu, _)) = devices
+                .iter()
+                .find(|(g, _)| g.name.trim().eq_ignore_ascii_case(adl_name))
+            {
+                Some((*index, dxgi_gpu.name.clone()))
+            } else if single_amd_fallback {
+                Some((*index, amd_dxgi_names[0].clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl Drop for AdlApi {
@@ -901,9 +926,9 @@ impl GpuSampler {
             let (amd_gpu, aux) = adl.query(&gpus_with_luid);
             self.last_aux = aux;
             for a in amd_gpu {
-                if let Some((existing, _)) = gpus_with_luid
+                for (existing, _) in gpus_with_luid
                     .iter_mut()
-                    .find(|(g, _)| g.name.eq_ignore_ascii_case(&a.name))
+                    .filter(|(g, _)| g.name.trim().eq_ignore_ascii_case(a.name.trim()))
                 {
                     if a.temp_c.is_finite() && a.temp_c > 0.0 {
                         existing.temp_c = a.temp_c;
@@ -1135,6 +1160,46 @@ fn windows_adapter_metrics_keep_the_reported_units() {
     apply_windows_performance(&mut gpu, &data);
     assert_eq!((gpu.temp_c, gpu.mem_mhz, gpu.fan_rpm), (52.7, 1200, 1700));
     assert!(gpu.power_w.is_nan());
+}
+
+#[cfg(test)]
+#[test]
+fn adl_matching_handles_virtual_display_duplicate_dxgi_luids() {
+    let adl = vec![(0, "AMD Radeon(TM) Graphics".to_string())];
+    let dxgi = vec![
+        (
+            LiveGpu {
+                name: "AMD Radeon(TM) Graphics".into(),
+                ..Default::default()
+            },
+            "0x00000000_0x0000c268".into(),
+        ),
+        (
+            LiveGpu {
+                name: "AMD Radeon(TM) Graphics".into(),
+                ..Default::default()
+            },
+            "0x00000000_0x00013a30".into(),
+        ),
+    ];
+    assert_eq!(
+        match_adl_adapters(&adl, &dxgi),
+        vec![(0, "AMD Radeon(TM) Graphics".to_string())]
+    );
+
+    // Slight naming difference with duplicate virtual display DXGI LUIDs still falls back cleanly.
+    let adl_variant = vec![(2, "AMD Radeon Graphics".to_string())];
+    assert_eq!(
+        match_adl_adapters(&adl_variant, &dxgi),
+        vec![(2, "AMD Radeon(TM) Graphics".to_string())]
+    );
+
+    // Two distinct physical AMD GPUs with identical names stay unmatched to avoid cross-attribution.
+    let dual_identical_physical = vec![
+        (0, "AMD Radeon(TM) Graphics".to_string()),
+        (4, "AMD Radeon(TM) Graphics".to_string()),
+    ];
+    assert!(match_adl_adapters(&dual_identical_physical, &dxgi).is_empty());
 }
 
 #[cfg(test)]
