@@ -166,7 +166,7 @@ OmniMeter automatically reads **SMBIOS Type 3 System Enclosure** firmware tables
 
 | Capability | OmniMeter `v2.6.0` | TrafficMonitor | GlassWire | Task Manager |
 | :--- | :---: | :---: | :---: | :---: |
-| **Install / Package Size** | `17.35 MB` setup / `23.33 MB` ZIP | ~`1.4–2 MB` ZIP | ~`115–120 MB` setup | OS built-in |
+| **Install / Package Size** | `17.62 MB` setup / `22.87 MB` ZIP | ~`1.4–2 MB` ZIP | ~`115–120 MB` setup | OS built-in |
 | **Direct2D Taskbar Pill + Hover Flyout + Live Tray Icon** | Yes *(12 themes, Separate chips)* | Taskbar skin widget | Mini graph viewer | Tray tooltip only |
 | **Kernel ETW Per-App WAN vs. LAN Attribution** | **Yes** *(CGNAT/CIDR aware)* | Adapter totals | WFP packet log *(24h Free)* | Live total only |
 | **Hookless 1% / 0.1% Low Gaming OSD** | **Yes** *(zero DLL injection)* | No | No | Xbox Game Bar |
@@ -262,11 +262,11 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download either the **Inno Setup Installer** (**`OmniMeter-Setup-2.6.0.exe`**, `18,190,767 bytes`) or the zero-install **Portable ZIP** (**`OmniMeter-2.6.0-portable-x64.zip`**, `24,462,144 bytes`, with optional `portable.mode` marker for sibling `./OmniMeterData` storage) for `Windows 11 / 10 1809+ x64` from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.6.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.6.0) *(includes `.sha256` sidecars and CycloneDX SBOM `sbom-rust.cdx.json`)*.
+Download either the **Inno Setup Installer** (**`OmniMeter-Setup-2.6.0.exe`**, `18,478,060 bytes`) or the zero-install **Portable ZIP** (**`OmniMeter-2.6.0-portable-x64.zip`**, `23,979,107 bytes`, with optional `portable.mode` marker for sibling `./OmniMeterData` storage) for `Windows 11 / 10 1809+ x64` from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.6.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.6.0) *(includes `.sha256` sidecars and CycloneDX SBOM `sbom-rust.cdx.json`)*.
 
 ```text
-Installer SHA-256: F49BFF3F4A2FE7B889BB5DF7F98E983D3A0AB208E9C6F3D16BE2C0DC4818DE33
-Portable  SHA-256: F0C950EDFC8109BC65109C9F7EBD68F9788EB4CCE934DF1F510F179461973779
+Installer SHA-256: 7939ABA975132DBA17B709FDBD22D44AF8C5EAAB3FFA9B1BD9608534AF2491E8
+Portable  SHA-256: C7EEEDB1C5D44EFB820CB2237C98758FC3C447E03DA351FF484BC6BBC397C411
 ```
 
 - Installs (or runs portably) the background telemetry agent (`omnimeter.exe`, with optional live **CPU Load / Network Bars** notification-area tray meters), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).

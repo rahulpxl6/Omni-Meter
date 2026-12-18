@@ -4,8 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.6.0] — Deep Codebase Audit Hardening, Studio Async Polish & Accessibility (`2026-12-17`)
 
-- Installer: `OmniMeter-Setup-2.6.0.exe` (`18,190,767 bytes`, SHA-256 `F49BFF3F4A2FE7B889BB5DF7F98E983D3A0AB208E9C6F3D16BE2C0DC4818DE33`)
-- Portable ZIP: `OmniMeter-2.6.0-portable-x64.zip` (`24,462,144 bytes`, SHA-256 `F0C950EDFC8109BC65109C9F7EBD68F9788EB4CCE934DF1F510F179461973779`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
+- Installer: `OmniMeter-Setup-2.6.0.exe` (`18,478,060 bytes`, SHA-256 `7939ABA975132DBA17B709FDBD22D44AF8C5EAAB3FFA9B1BD9608534AF2491E8`)
+- Portable ZIP: `OmniMeter-2.6.0-portable-x64.zip` (`23,979,107 bytes`, SHA-256 `C7EEEDB1C5D44EFB820CB2237C98758FC3C447E03DA351FF484BC6BBC397C411`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **IPC, Service & Kernel Telemetry Accuracy (`omnimeter-ipc`, `omnimeter-service`, `omnimeter-agent`):**
   - Anchored `TelemetrySample::sensor_age` to monotonic clock deltas (`monotonic_ms`) so NTP wall-clock shifts no longer skew sensor age displays.
   - Added `FLAG_ETW_INCOMPLETE` (`valid_mask`) + interval drop delta tracking (`AppTracker::reset_baselines`, `prev_events_lost`) so kernel ETW ring drops are surfaced explicitly per interval in Apps & Processes and System & Health.

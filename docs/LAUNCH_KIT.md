@@ -10,8 +10,8 @@ Pre-verified release copy and fact sheet for **`r/Windows11`**, **`r/rust`**, an
 - **GitHub Repository:** [`https://github.com/rahulpxl6/Omni-Meter`](https://github.com/rahulpxl6/Omni-Meter)
 - **Download `v2.6.0` (Installer `.exe` & Zero-Install Portable `.zip`):** [`https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.6.0`](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.6.0)
 - **Verified Checksums (`v2.6.0`):**
-  - `OmniMeter-Setup-2.6.0.exe` (`18,190,767 bytes`, SHA-256: `F49BFF3F4A2FE7B889BB5DF7F98E983D3A0AB208E9C6F3D16BE2C0DC4818DE33`)
-  - `OmniMeter-2.6.0-portable-x64.zip` (`24,462,144 bytes`, SHA-256: `F0C950EDFC8109BC65109C9F7EBD68F9788EB4CCE934DF1F510F179461973779`)
+  - `OmniMeter-Setup-2.6.0.exe` (`18,478,060 bytes`, SHA-256: `7939ABA975132DBA17B709FDBD22D44AF8C5EAAB3FFA9B1BD9608534AF2491E8`)
+  - `OmniMeter-2.6.0-portable-x64.zip` (`23,979,107 bytes`, SHA-256: `C7EEEDB1C5D44EFB820CB2237C98758FC3C447E03DA351FF484BC6BBC397C411`)
 
 ---
 
@@ -31,7 +31,7 @@ Pre-verified release copy and fact sheet for **`r/Windows11`**, **`r/rust`**, an
 > - **PC-Aware Screen Time:** Distinguishes *Focused*, *Visible Split*, *Background Work*, and *Minimized* windows simultaneously, with optional local **Sites & Workspaces**, **Global Privacy Pause**, InPrivate/Incognito suppression, and a Pomodoro Focus timer.
 > - **Hookless Click-Through Gaming OSD v2 (`Ctrl+Alt+O`):** Shows `Present/s`, rolling `1%` / `0.1%` Low FPS, frame-time sparkline, and CPU/GPU bottleneck tags using `WS_EX_TRANSPARENT` + ETW DXGI `Present` events (zero game DLL injection).
 > - **Desktop AC & Laptop BMS Aware:** Automatically adapts to towers (no dead battery panels!) vs. laptops (charge wear %, design vs full Wh, cycles, OEM 80% cap checks).
-> - **Local-first & Portable:** Ships with both an Inno Setup installer (`17.35 MB`) and a zero-install `OmniMeter-2.6.0-portable-x64.zip` (`23.33 MB`, supports `portable.mode` for sibling folder data), plus AES-256-GCM / DPAPI encrypted `.ombak` backups.
+> - **Local-first & Portable:** Ships with both an Inno Setup installer (`17.62 MB`) and a zero-install `OmniMeter-2.6.0-portable-x64.zip` (`22.87 MB`, supports `portable.mode` for sibling folder data), plus AES-256-GCM / DPAPI encrypted `.ombak` backups.
 >
 > **Measured on Windows 11 (`Ryzen 5 5600H`, 12s isolated release run):**
 > - Background agent (`omnimeter.exe --background`): **23.43 MB private RAM** (`58.54 MB` working set), **0.16% CPU** across 12 threads

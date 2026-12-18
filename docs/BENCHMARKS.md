@@ -13,7 +13,7 @@
 | **CPU / Logical Threads** | AMD Ryzen 5 5600H with Radeon Graphics (12 logical threads) |
 | **Installed Physical RAM** | 15.4 GB (15773 MB) |
 | **Release Binary Sizes** | `omnimeter.exe` 7.99 MB · `omnimeter-studio.exe` 48.37 MB · `omnimeter-service.exe` 0.6 MB |
-| **Installer / Packages (`v2.6.0`)** | Setup `.exe`: `17.35 MB` (`18,190,767` bytes · `F49BFF3F4A2FE7B889BB5DF7F98E983D3A0AB208E9C6F3D16BE2C0DC4818DE33`)<br>Portable `.zip`: `23.33 MB` (`24,462,144` bytes · `F0C950EDFC8109BC65109C9F7EBD68F9788EB4CCE934DF1F510F179461973779`) |
+| **Installer / Packages (`v2.6.0`)** | Setup `.exe`: `17.62 MB` (`18,478,060` bytes · `7939ABA975132DBA17B709FDBD22D44AF8C5EAAB3FFA9B1BD9608534AF2491E8`)<br>Portable `.zip`: `22.87 MB` (`23,979,107` bytes · `C7EEEDB1C5D44EFB820CB2237C98758FC3C447E03DA351FF484BC6BBC397C411`) |
 
 ---
 
@@ -50,7 +50,7 @@ The table below compares **documented public architecture, distribution, and fea
 | Dimension | **OmniMeter `v2.6.0`** | **TrafficMonitor** *(zhongyang219)* | **GlassWire** *(Windows)* | **Windows Task Manager** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Stack & UI** | Native **Rust** · Direct2D overlays + DX11 **GPUI** Studio (`0` Electron/WebView) | Native **C++ / MFC / GDI+** | Hardware-accelerated desktop UI + background Windows service | Built-in OS WinUI / Win32 utility |
-| **Installer / Package Size** | `17.35 MB` Inno Setup `.exe` / `23.33 MB` portable `.zip` *(measured v2.6.0)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
+| **Installer / Package Size** | `17.62 MB` Inno Setup `.exe` / `22.87 MB` portable `.zip` *(measured v2.6.0)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
 | **Background Agent Footprint** | **23.43 MB private** (`58.54 MB WS`), **0.16% CPU** *(12s host measurement)* | Minimal tray-only footprint | Persistent WFP service + client UI | Active only while open |
 | **Taskbar & Tray Integration** | **Direct2D Docked/Floating/Separate Pills**, 12 themes, hover flyout, live CPU/Net tray icon | Classic taskbar / floating skinable widget + hardware plugins | Mini graph viewer widget *(no taskbar slot probe)* | Taskbar tooltip icon when minimized |
 | **WAN vs. LAN Attribution** | **Kernel ETW (`TcpIp`)** per-app split (RFC1918 + CGNAT + custom CIDR) & Process I/O separated from Disk I/O | Interface byte totals + historical daily traffic stats | Deep **WFP** firewall connection log, host map & click-to-block | Live per-process rate only *(no WAN/LAN split or history)* |
@@ -105,7 +105,7 @@ The table below compares **documented public architecture, distribution, and fea
 | Dimension | **OmniMeter `v2.6.0`** | **TrafficMonitor** *(zhongyang219)* | **GlassWire** *(Windows)* | **Windows Task Manager** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Stack & UI** | Native **Rust** · Direct2D overlays + DX11 **GPUI** Studio (`0` Electron/WebView) | Native **C++ / MFC / GDI+** | Hardware-accelerated desktop UI + background Windows service | Built-in OS WinUI / Win32 utility |
-| **Installer / Package Size** | `17.35 MB` Inno Setup `.exe` / `23.33 MB` portable `.zip` *(measured v2.6.0)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
+| **Installer / Package Size** | `17.62 MB` Inno Setup `.exe` / `22.87 MB` portable `.zip` *(measured v2.6.0)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
 | **Background Agent Footprint** | **23.43 MB private** (`58.54 MB WS`), **0.16% CPU** *(12s host measurement)* | Minimal tray-only footprint | Persistent WFP service + client UI | Active only while open |
 | **Taskbar & Tray Integration** | **Direct2D Docked/Floating/Separate Pills**, 12 themes, hover flyout, live CPU/Net tray icon | Classic taskbar / floating skinable widget + hardware plugins | Mini graph viewer widget *(no taskbar slot probe)* | Taskbar tooltip icon when minimized |
 | **WAN vs. LAN Attribution** | **Kernel ETW (`TcpIp`)** per-app split (RFC1918 + CGNAT + custom CIDR) & Process I/O separated from Disk I/O | Interface byte totals + historical daily traffic stats | Deep **WFP** firewall connection log, host map & click-to-block | Live per-process rate only *(no WAN/LAN split or history)* |

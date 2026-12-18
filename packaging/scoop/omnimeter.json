@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.6.0/OmniMeter-2.6.0-portable-x64.zip",
-            "hash": "f0c950edfc8109bc65109c9f7ebd68f9788eb4cce934df1f510f179461973779"
+            "hash": "c7eeedb1c5d44efb820cb2237c98758fc3c447e03da351ff484bc6bbc397c411"
         }
     },
     "bin": [
