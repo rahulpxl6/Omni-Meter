@@ -22,7 +22,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Locate Windows SDK fxc.exe for GPUI shaders
+      - name: Locate Windows SDK fxc.exe and rc.exe
         shell: pwsh
         run: |
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
@@ -30,6 +30,13 @@ jobs:
             Select-Object -First 1 -ExpandProperty FullName
           if ($fxc) {
             "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            (Split-Path -Parent $fxc) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($rc) {
+            (Split-Path -Parent $rc) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
 
       - name: Check Formatting
@@ -40,6 +47,35 @@ jobs:
 
       - name: Run Workspace Tests
         run: cargo test --locked --workspace
+
+      - name: Verify Embedded Windows Manifest & Version Resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked --workspace --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = (Get-Location).Path
+          $cargoRaw = Get-Content -Raw (Join-Path $root "Cargo.toml")
+          $m = [regex]::Match($cargoRaw, '\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::Multiline)
+          $ver = $m.Groups[1].Value
+          foreach ($rel in @("target\debug\omnimeter.exe", "target\debug\omnimeter-studio.exe")) {
+            $bin = Join-Path $root $rel
+            if (-not (Test-Path -LiteralPath $bin)) { throw "Missing binary: $bin" }
+            $bytes = [IO.File]::ReadAllBytes($bin)
+            $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+            if (-not $ascii.Contains("Microsoft.Windows.Common-Controls") -or -not $ascii.Contains('version="6.0.0.0"') -or -not $ascii.Contains("PerMonitorV2")) {
+              throw "Missing ComCtl32 v6 / PerMonitorV2 manifest in $bin"
+            }
+          }
+          foreach ($rel in @("target\debug\omnimeter.exe", "target\debug\omnimeter-studio.exe", "target\debug\omnimeter-service.exe")) {
+            $bin = Join-Path $root $rel
+            if (-not (Test-Path -LiteralPath $bin)) { throw "Missing binary: $bin" }
+            $bytes = [IO.File]::ReadAllBytes($bin)
+            if (-not [Text.Encoding]::Unicode.GetString($bytes).Contains($ver)) {
+              throw "Missing embedded VERSIONINFO '$ver' in $bin"
+            }
+          }
+          Write-Host "Verified Common-Controls v6 manifest and VERSIONINFO ($ver) across all Windows binaries."
 
       - name: RustSec Dependency Audit (Advisory)
         continue-on-error: true

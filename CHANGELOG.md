@@ -2,6 +2,16 @@
 
 All notable changes to **OmniMeter** are documented in this file.
 
+## [v2.7.1] — Fix GitHub CI MSVC Common-Controls v6 Manifest & Resource Embedding (`2026-12-18`)
+
+- Release Assets: `OmniMeter-Setup-2.7.1.exe` and `OmniMeter-2.7.1-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- **Windows Release Packaging & MSVC Build Fix (`omnimeter-agent`, `omnimeter-studio`, `omnimeter-service`, `.github/workflows`):**
+  - Fixed `build.rs` across all three executables (`omnimeter.exe`, `omnimeter-studio.exe`, `omnimeter-service.exe`) so `x86_64-pc-windows-msvc` CI builds locate the Windows SDK `rc.exe` reliably (fixing the `--version` probe bug and scanning `Windows Kits\10\bin\*\x64\rc.exe`), pass `/MANIFEST:NO` to avoid MSVC default manifest collisions, embed the stamped **Common-Controls v6** (`6.0.0.0`) + PerMonitorV2 application manifest + `app.ico` + `VERSIONINFO`, and fail fast instead of silently shipping unmanifested binaries.
+  - Resolves startup `Entry Point Not Found` errors (`LoadIconMetric` in `omnimeter.exe` and `TaskDialogIndirect` in `omnimeter-studio.exe`) on GitHub-built installer and portable releases.
+  - Added automated PE manifest + `VERSIONINFO` binary verification gates to both `installer/build.ps1` and `.github/workflows/ci.yml` (plus adding Windows SDK tools to `GITHUB_PATH` in `ci.yml` and `release.yml`).
+
+---
+
 ## [v2.7.0] — Instant Usage History Navigation, Non-Blocking Studio UI & Indexed Storage (`2026-12-18`)
 
 - Installer: `OmniMeter-Setup-2.7.0.exe` (`18,532,176 bytes`, SHA-256 `9F9B98D7A1956D24C4DEBC40492A7F7BD6CC306B483DC2705990587A7F9EDC96`)

@@ -97,6 +97,24 @@ $env:CARGO_BUILD_BUILD_DIR = Join-Path $root "target"
 cargo build --release --locked --workspace --target-dir $targetPath
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 
+# Refuse to package Windows binaries lacking embedded Common-Controls v6 manifests or VERSIONINFO.
+foreach ($exeName in @("omnimeter.exe", "omnimeter-studio.exe")) {
+    $exePath = Join-Path $binaryDir $exeName
+    $bytes = [IO.File]::ReadAllBytes($exePath)
+    $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+    if (-not $ascii.Contains("Microsoft.Windows.Common-Controls") -or -not $ascii.Contains('version="6.0.0.0"') -or -not $ascii.Contains("PerMonitorV2")) {
+        throw "Verification failed: $exePath is missing its embedded ComCtl32 v6 application manifest (LoadIconMetric / TaskDialogIndirect will fail)."
+    }
+}
+foreach ($exeName in @("omnimeter.exe", "omnimeter-studio.exe", "omnimeter-service.exe")) {
+    $exePath = Join-Path $binaryDir $exeName
+    $bytes = [IO.File]::ReadAllBytes($exePath)
+    if (-not [Text.Encoding]::Unicode.GetString($bytes).Contains($version)) {
+        throw "Verification failed: $exePath is missing embedded VERSIONINFO ($version)."
+    }
+}
+Write-Host "Verified Common-Controls v6 manifest and VERSIONINFO ($version) in all release binaries."
+
 if ($shouldSign) {
     foreach ($exeName in @("omnimeter.exe", "omnimeter-studio.exe", "omnimeter-service.exe")) {
         $exePath = Join-Path $binaryDir $exeName
