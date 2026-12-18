@@ -1,7 +1,9 @@
 # OmniMeter Roadmap
 
-## Shipped Milestones (`v2.2.0` – `v2.7.1`)
+## Shipped Milestones (`v2.2.0` – `v2.8.0`)
 
+- **`v2.8.0` — Direct In-Taskbar Free-Space Pill Dragging (`2026-12-18`):**
+  - Enabled default press-and-drag horizontal repositioning for docked unified and separate micro-pill groups across collision-free empty taskbar intervals (`TaskbarInfo::free_slots`), skipping centered taskbar icons and tray bounds cleanly while preserving live telemetry counters, plus an optional **Lock taskbar pill position** toggle in Pill Studio and the tray menu.
 - **`v2.7.1` — MSVC Windows SDK Manifest & Resource Embedding Hotfix (`2026-12-18`):**
   - Fixed `build.rs` across `omnimeter-agent`, `omnimeter-studio`, and `omnimeter-service` so MSVC CI builds locate Windows SDK `rc.exe` cleanly, embed the stamped **Common-Controls v6** (`6.0.0.0`) + `PerMonitorV2` application manifest, `app.ico`, and `VERSIONINFO` (`LoadIconMetric` / `TaskDialogIndirect` startup crash fix), and enforce automated manifest checks in `ci.yml` and `installer/build.ps1`.
 - **`v2.7.0` — Instant Usage History Navigation, Non-Blocking Studio UI & Indexed Storage (`2026-12-18`):**

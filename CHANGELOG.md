@@ -4,7 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.8.0] — Direct In-Taskbar Free-Space Pill Dragging (`2026-12-18`)
 
-- Release Assets: `OmniMeter-Setup-2.8.0.exe` and `OmniMeter-2.8.0-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- Installer: `OmniMeter-Setup-2.8.0.exe` (`18,606,704 bytes`, SHA-256 `828981838353624BBBA6E13E7DD376B2D73FD51B88F8722670BB6D33C49A551C`)
+- Portable ZIP: `OmniMeter-2.8.0-portable-x64.zip` (`24,157,048 bytes`, SHA-256 `71A38A067DF6ABFD947F7B8EF4313B3F16B2164A2B4B0D5F55EF5A880D25BA7E`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **In-Taskbar Horizontal Free-Space Drag (`omnimeter-agent`, `omnimeter-core`, `omnimeter-studio`):**
   - Enabled direct **press-and-drag horizontal repositioning** for docked taskbar pills by default (no modifier keys or drag handles; normal single-click, double-click, and hover flyout remain untouched).
   - Dragging slides unified pills or contiguous Separate Micro-Pill groups horizontally inside valid empty taskbar intervals (`TaskbarInfo::free_slots` + `nearest_free_x`), locking vertical position to the taskbar band and cleanly hopping across centered taskbar app icons without overlapping any icons or the system tray.

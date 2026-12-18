@@ -1,12 +1,12 @@
 {
-    "version": "2.7.1",
+    "version": "2.8.0",
     "description": "Precision Windows 11 telemetry monitor, native Direct2D taskbar pill with hover flyout, live CPU/network tray icon meters, click-through Gaming OSD v2, session-isolated ETW per-app WAN attribution, encrypted .ombak backups, and PC-aware Screen Time in Rust + GPUI.",
     "homepage": "https://omni-meter.vercel.app",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.7.1/OmniMeter-2.7.1-portable-x64.zip",
-            "hash": "8920d675da36d57a682788f6d8e3faa524a984580db15723a2137e224570cf93"
+            "url": "https://github.com/rahulpxl6/Omni-Meter/releases/download/v2.8.0/OmniMeter-2.8.0-portable-x64.zip",
+            "hash": "71a38a067df6abfd947f7b8ef4313b3f16b2164a2b4b0d5f55ef5a880d25ba7e"
         }
     },
     "bin": [

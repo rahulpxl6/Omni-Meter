@@ -6,7 +6,7 @@
 
 **Live Windows 11 & Windows 10 (1809+) telemetry, desktop micro-pill, click-through Gaming OSD, and PC-aware Screen Time — crafted for zero clutter.**
 
-[![Latest Release](https://img.shields.io/badge/v2.7.1-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
+[![Latest Release](https://img.shields.io/badge/v2.8.0-Release-e11d48?style=flat-square)](https://omni-meter.vercel.app/changelog)
 [![Website](https://img.shields.io/badge/Website-omni--meter.vercel.app-09090b?style=flat-square)](https://omni-meter.vercel.app)
 [![CI](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulpxl6/Omni-Meter/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows_11%2F10-x64-18181b?style=flat-square&logo=windows11&logoColor=white)](#install)
@@ -16,7 +16,7 @@
 
 <br />
 
-<img src="assets/screenshots/demo-walkthrough.gif" alt="OmniMeter v2.7.1 Interactive Walkthrough — Live Monitor, Taskbar Pill Morph, Hover Flyout, Ctrl+K HUD, Simple to Pro & Gaming OSD v2" width="820" />
+<img src="assets/screenshots/demo-walkthrough.gif" alt="OmniMeter v2.8.0 Interactive Walkthrough — Live Monitor, Taskbar Pill Morph, Hover Flyout, Ctrl+K HUD, Simple to Pro & Gaming OSD v2" width="820" />
 
 <br /><br />
 
@@ -61,7 +61,7 @@ OmniMeter's signature surface is a crisp, native **Direct2D micro-telemetry Pill
 
 | Placement Mode | Best For | How It Behaves |
 | :--- | :--- | :--- |
-| **Taskbar Docked** *(Left / Right)* | Clean everyday desktops without floating widgets | Probes unused Windows taskbar space via UI Automation so open app icons are never covered, matches OS Light/Dark taskbar polarity, spans **Primary** or **All Monitors**, includes an interactive **hover summary flyout**, supports **per-app profile auto-switching**, and respects taskbar auto-hide reveals. |
+| **Taskbar Docked** *(Left / Right)* | Clean everyday desktops without floating widgets | Probes unused Windows taskbar space via UI Automation so open app icons are never covered, lets you **press-and-hold and drag directly across empty taskbar space** (no keys or handles, with optional position lock), matches OS Light/Dark taskbar polarity, spans **Primary** or **All Monitors**, includes an interactive **hover summary flyout**, supports **per-app profile auto-switching**, and respects taskbar auto-hide reveals. |
 | **Floating Overlay** | Ultrawide displays, dual-monitor setups, or window headers | Drag anywhere with per-monitor coordinate memory, adjustable opacity, hairline borders, elevation shadows (`Off` / `Subtle` / `Medium`), **Always-on-Top** toggle, and fullscreen auto-hide. |
 | **Separate Metric Pills** | Spreading readouts cleanly across corners | Switches from `Unified` to `Separate` so any enabled metric (`NET`, `RTT`, `CPU`, `RAM`, `GPU`, `DISK`, `BAT`, `FOCUS`) becomes its own movable widget while preserving live counter baselines during drags and layout swaps. |
 | **Click-Through Gaming OSD v2** | Borderless & fullscreen games (`Ctrl+Alt+O`) | Pins to any screen corner with `WS_EX_TRANSPARENT` click pass-through, live DXGI `Present/s` FPS + **1% Low / 0.1% Low frame pacing**, sparkline graph, **CPU/GPU bottleneck badge**, fullscreen auto-show, and zero DLL injection. |
@@ -164,9 +164,9 @@ OmniMeter automatically reads **SMBIOS Type 3 System Enclosure** firmware tables
 <details>
 <summary><strong>Capability Matrix — OmniMeter vs. TrafficMonitor, GlassWire &amp; Windows Task Manager</strong></summary>
 
-| Capability | OmniMeter `v2.7.1` | TrafficMonitor | GlassWire | Task Manager |
+| Capability | OmniMeter `v2.8.0` | TrafficMonitor | GlassWire | Task Manager |
 | :--- | :---: | :---: | :---: | :---: |
-| **Install / Package Size** | `17.76 MB` setup / `23.04 MB` ZIP | ~`1.4–2 MB` ZIP | ~`115–120 MB` setup | OS built-in |
+| **Install / Package Size** | `17.74 MB` setup / `23.04 MB` ZIP | ~`1.4–2 MB` ZIP | ~`115–120 MB` setup | OS built-in |
 | **Direct2D Taskbar Pill + Hover Flyout + Live Tray Icon** | Yes *(12 themes, Separate chips)* | Taskbar skin widget | Mini graph viewer | Tray tooltip only |
 | **Kernel ETW Per-App WAN vs. LAN Attribution** | **Yes** *(CGNAT/CIDR aware)* | Adapter totals | WFP packet log *(24h Free)* | Live total only |
 | **Hookless 1% / 0.1% Low Gaming OSD** | **Yes** *(zero DLL injection)* | No | No | Xbox Game Bar |
@@ -262,11 +262,11 @@ Explore the companion web experience at [**omni-meter.vercel.app**](https://omni
 
 ## Install
 
-Download either the **Inno Setup Installer** (**`OmniMeter-Setup-2.7.1.exe`**, `18,617,651 bytes`) or the zero-install **Portable ZIP** (**`OmniMeter-2.7.1-portable-x64.zip`**, `24,154,617 bytes`, with optional `portable.mode` marker for sibling `./OmniMeterData` storage) for `Windows 11 / 10 1809+ x64` from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.7.1`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.7.1) *(includes `.sha256` sidecars and CycloneDX SBOM `sbom-rust.cdx.json`)*.
+Download either the **Inno Setup Installer** (**`OmniMeter-Setup-2.8.0.exe`**, `18,606,704 bytes`) or the zero-install **Portable ZIP** (**`OmniMeter-2.8.0-portable-x64.zip`**, `24,157,048 bytes`, with optional `portable.mode` marker for sibling `./OmniMeterData` storage) for `Windows 11 / 10 1809+ x64` from [**omni-meter.vercel.app/changelog**](https://omni-meter.vercel.app/changelog#download) or [**GitHub Releases (`v2.8.0`)**](https://github.com/rahulpxl6/Omni-Meter/releases/tag/v2.8.0) *(includes `.sha256` sidecars and CycloneDX SBOM `sbom-rust.cdx.json`)*.
 
 ```text
-Installer SHA-256: BF10750C05B0229A76968C338EAF9F1291391929F862CCBABC75D65C05DB34BB
-Portable  SHA-256: 8920D675DA36D57A682788F6D8E3FAA524A984580DB15723A2137E224570CF93
+Installer SHA-256: 828981838353624BBBA6E13E7DD376B2D73FD51B88F8722670BB6D33C49A551C
+Portable  SHA-256: 71A38A067DF6ABFD947F7B8EF4313B3F16B2164A2B4B0D5F55EF5A880D25BA7E
 ```
 
 - Installs (or runs portably) the background telemetry agent (`omnimeter.exe`, with optional live **CPU Load / Network Bars** notification-area tray meters), GPU-accelerated desktop workbench (`omnimeter-studio.exe`), and optional Windows `LocalService` (`OmniMeterTelemetry`, PE-verified under `%ProgramFiles%\OmniMeter`) for **session-isolated** ETW per-app internet capture (`Service.v5.S<sid>`) and `EmptyWorkingSet` trims (OS process I/O is tracked separately from physical disk I/O).
