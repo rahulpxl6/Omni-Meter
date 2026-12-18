@@ -4,8 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.8.3] — Full Data-Accuracy & Rollup Integrity Audit (`2026-12-18`)
 
-- Installer: `OmniMeter-Setup-2.8.3.exe` *(pending release build)*
-- Portable ZIP: `OmniMeter-2.8.3-portable-x64.zip` *(pending release build)*
+- Installer: `OmniMeter-Setup-2.8.3.exe` (`18,630,800 bytes`, SHA-256 `D82BC0DC4614A8D72D681BFB34265A8734B9ECD2D2CEB02A76D9EB8494F55BDB`)
+- Portable ZIP: `OmniMeter-2.8.3-portable-x64.zip` (`24,197,334 bytes`, SHA-256 `36CBEB0482CA4F06AF338A70092EBBB927822D30F4A27AA51FBA261208657435`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **Zero-Masking, Validity Bitmasks & Sensor Honesty (`omnimeter-core`, `omnimeter-ipc`, `omnimeter-sensors`, `omnimeter-agent`):**
   - Strictly gated `cpu_power_metric`, `gpu_temp_metric`, `gpu_power_metric`, and `cpu_temperature_diagnostic` on `valid_mask` (never inferring validity from `> 0.0` or substituting `SensorSource::Dxgi` for GPU temp/power).
   - Removed hardcoded fallbacks across specs/sensors: `DisplayConfig` bpc returns `0` when unknown (shown as `— bit`), `active_power_plan` returns `"Unknown"` on failure, OEM charge limits only confirm explicit registry percentages (no hardcoded `80%`), missing ATA wear defaults to `NaN` (removed `0xE9`), `cpu_power.rs` no longer substitutes PP0 core power for missing package power, `cpu.rs` emits `NaN` for invalid per-core load/clock, `gpu.rs` preserves valid `core_mhz` and returns `u64::MAX` on DXGI shared-VRAM query failure, `network.rs` supports virtual adapters in `Connection::All` when no physical NIC is up, and `processes.rs` queries real OS page size via `GetPerformanceInfo`.

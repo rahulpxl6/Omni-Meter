@@ -1,7 +1,9 @@
 # OmniMeter Roadmap
 
-## Shipped Milestones (`v2.2.0` – `v2.8.2`)
+## Shipped Milestones (`v2.2.0` – `v2.8.3`)
 
+- **`v2.8.3` — Full Data-Accuracy & Rollup Integrity Audit (`2026-12-18`):**
+  - Strictly gated sensor validity bitmasks and removed hardcoded fallbacks across all 7 crates (display `bpc`, power plan, OEM charge limits, ATA wear, PP0 power, per-core `NaN`s, SRUM parsing, `FLAG_ETW_INCOMPLETE`, outage tracking, and LHM age); decoupled `sweep_dead_procs()` and separated `Present` `flow_luid` in `omnimeter-service`; added `battery_day.discharge_samples` and fixed SQLite rollup/coverage bugs in `omnimeter-storage`; and hardened Studio previews, `NaN`-safe charts/tooltips, diagnostics gaps, snapshot reads, and labels.
 - **`v2.8.2` — Active GPU Tie-Break, Stable AC Package Power KPI & Clean Ping Loss Baseline (`2026-12-18`):**
   - Updated `select_gpu` to break total-VRAM and load ties using active `vram_used_bytes` so Virtual Display Driver clones cannot override primary GPUs; widened AC idle trickle tolerance (`is_ac_battery_idle` `< 0.8 W`) to keep `PACKAGE POWER (AC)` steady against `-0.2 W` EC jitter; and added `record_ping_attempt` + sleep-gap resets to eliminate false `80%` startup packet loss spikes.
 - **`v2.8.1` — Virtual Display / Multi-GPU Sensor Resilience, LHM GPU/Board Fallback & Dual-Module AMD PawnIO (`2026-12-18`):**

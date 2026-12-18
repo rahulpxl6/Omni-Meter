@@ -13,7 +13,7 @@
 | **CPU / Logical Threads** | AMD Ryzen 5 5600H with Radeon Graphics (12 logical threads) |
 | **Installed Physical RAM** | 15.4 GB (15773 MB) |
 | **Release Binary Sizes** | `omnimeter.exe` 7.99 MB · `omnimeter-studio.exe` 48.63 MB · `omnimeter-service.exe` 0.6 MB |
-| **Published Release (`v2.8.2` CI)** | Setup `.exe`: `17.77 MB` (`18,630,453` bytes · `0B06F8A338283D671FEEE2829B30BC5AB6EEDFE6D70E059C868E5E100F41A6B2`)<br>Portable `.zip`: `23.07 MB` (`24,188,075` bytes · `AF9CA4C824DE10D4A270527E06FD4A8F0E3B07171FB33530C5F7AC248AB865B0`) |
+| **Published Release (`v2.8.3` CI)** | Setup `.exe`: `17.77 MB` (`18,630,800` bytes · `D82BC0DC4614A8D72D681BFB34265A8734B9ECD2D2CEB02A76D9EB8494F55BDB`)<br>Portable `.zip`: `23.08 MB` (`24,197,334` bytes · `36CBEB0482CA4F06AF338A70092EBBB927822D30F4A27AA51FBA261208657435`) |
 
 ---
 
@@ -67,10 +67,10 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 ## 4. Side-by-Side Comparison
 
-| Dimension | **OmniMeter `v2.8.2`** | **TrafficMonitor** *(zhongyang219)* | **GlassWire** *(Windows)* | **Windows Task Manager** |
+| Dimension | **OmniMeter `v2.8.3`** | **TrafficMonitor** *(zhongyang219)* | **GlassWire** *(Windows)* | **Windows Task Manager** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Implementation Stack** | Native Rust · Direct2D taskbar + DX11 GPUI Studio | Native C++ · MFC / GDI+ | Native desktop + WFP driver/service | Native Windows OS component |
-| **Installer / Package Size** | `17.77 MB` Inno Setup `.exe` / `23.07 MB` portable `.zip` *(GitHub Release `v2.8.2`)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
+| **Installer / Package Size** | `17.77 MB` Inno Setup `.exe` / `23.08 MB` portable `.zip` *(GitHub Release `v2.8.3`)* | ~`1.4 – 2 MB` portable ZIP *(public GitHub releases)* | ~`115 – 120 MB` installer *(public Windows releases)* | `0 MB` *(ships with Windows)* |
 | **Primary Surface** | Adaptive **Direct2D Taskbar Pill** + **Hover Flyout** + **Live Tray Icon** + **Floating Pills** + **GPUI Workbench** | Compact taskbar / floating skin bar | Full security firewall timeline + mini graph | Multi-tab system window |
 | **Network Per-App Tracking** | **Kernel ETW WAN vs. LAN split** (`Service.v5.S<sid>`, CGNAT + CIDR rules) | Adapter-level interface totals | WFP packet monitor *(24h limit in Free tier)* | Live process rate column only |
 | **Hardware Telemetry** | Multi-provider CPU/GPU/RAM/SSD SMART/Battery + **SMBIOS Desktop/Laptop adaptation** | CPU, GPU, RAM, HDD temps *(plugin/OHM)* | No hardware / thermal telemetry | CPU, Memory, Disk, GPU engines *(no temps/wear)* |
