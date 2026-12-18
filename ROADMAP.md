@@ -1,7 +1,9 @@
 # OmniMeter Roadmap
 
-## Shipped Milestones (`v2.2.0` – `v2.8.1`)
+## Shipped Milestones (`v2.2.0` – `v2.8.2`)
 
+- **`v2.8.2` — Active GPU Tie-Break, Stable AC Package Power KPI & Clean Ping Loss Baseline (`2026-12-18`):**
+  - Updated `select_gpu` to break total-VRAM and load ties using active `vram_used_bytes` so Virtual Display Driver clones cannot override primary GPUs; widened AC idle trickle tolerance (`is_ac_battery_idle` `< 0.8 W`) to keep `PACKAGE POWER (AC)` steady against `-0.2 W` EC jitter; and added `record_ping_attempt` + sleep-gap resets to eliminate false `80%` startup packet loss spikes.
 - **`v2.8.1` — Virtual Display / Multi-GPU Sensor Resilience, LHM GPU/Board Fallback & Dual-Module AMD PawnIO (`2026-12-18`):**
   - Preserved AMD ADL2 CPU package temperature, SoC temp, ASIC power, and GPU clocks when Virtual Display Drivers duplicate DXGI adapter LUIDs; broadened LHM/OHM WMI fallback to cover motherboard/chipset temps, `CCD1`/`Core Max` CPU fallbacks, and Intel/NVIDIA/AMD GPU metrics; and separated AMD PawnIO SMN (`RyzenSMU.bin`) and MSR (`AMDFamily17.bin`) handles across expanded trusted `Program Files` paths.
 - **`v2.8.0` — Direct In-Taskbar Free-Space Pill Dragging (`2026-12-18`):**

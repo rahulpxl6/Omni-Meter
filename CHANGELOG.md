@@ -4,7 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.8.2] — Active GPU Tie-Break, Stable AC Power KPI & Clean Ping Loss Baseline (`2026-12-18`)
 
-- Release Assets: `OmniMeter-Setup-2.8.2.exe` and `OmniMeter-2.8.2-portable-x64.zip` *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json` on GitHub Releases)*
+- Installer: `OmniMeter-Setup-2.8.2.exe` (`18,630,453 bytes`, SHA-256 `0B06F8A338283D671FEEE2829B30BC5AB6EEDFE6D70E059C868E5E100F41A6B2`)
+- Portable ZIP: `OmniMeter-2.8.2-portable-x64.zip` (`24,188,075 bytes`, SHA-256 `AF9CA4C824DE10D4A270527E06FD4A8F0E3B07171FB33530C5F7AC248AB865B0`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **Active GPU VRAM Selection Tie-Break (`omnimeter-sensors`):**
   - Updated `select_gpu` to break total-VRAM and active-load ties using active `vram_used_bytes` and lowest adapter index so primary display GPUs (`402 MB`) are never displaced by Virtual Display Driver LUID clones (`~10 MB`).
 - **Stable `PACKAGE POWER (AC)` Card (`omnimeter-studio`):**

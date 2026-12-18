@@ -30,7 +30,7 @@ const HOST_METRICS = [
   },
   {
     label: "Windows x64 Packages",
-    value: "17.76 MB",
+    value: "17.77 MB",
     sub: "Setup .exe · 23.07 MB Portable ZIP",
     accent: "#f87171",
     icon: HardDrive,
@@ -53,7 +53,7 @@ const COMPARISON_ROWS: {
   },
   {
     feature: "Installer / Portable Package",
-    omni: "17.76 MB setup · 23.07 MB ZIP",
+    omni: "17.77 MB setup · 23.07 MB ZIP",
     trafficMonitor: "~1.4 – 2 MB portable ZIP",
     glassWire: "~115 – 120 MB setup",
     taskMgr: "Built into Windows",
