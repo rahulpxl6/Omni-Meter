@@ -5,7 +5,7 @@
 OmniMeter is engineered to run **100% locally** on Windows 11 / Windows 10 (1809+ `x64`):
 
 - **Zero Telemetry Cloud:** OmniMeter never uploads process lists, window titles, URLs, network counters, SRUM records, or hardware sensor readings to any remote server.
-- **Local SQLite Storage, Encrypted Backups & Privacy Controls:** Time-series metrics (`telemetry.db`, 21 tables / Schema v5), rotating backups, AES-256-GCM / Windows DPAPI encrypted `.ombak` snapshots, and logs remain strictly inside `%LOCALAPPDATA%\OmniMeter` (`OMNIMETER_DATA_DIR` when isolated, or user-chosen custom DB path). Screen Time supports one-click **Global Privacy Pause**, configurable exe/domain exclusion lists, optional **Domain-Only Browser Mode**, and automatic **Private / Incognito** suppression before any title is parsed or stored.
+- **Local SQLite Storage, Encrypted Backups & Privacy Controls:** Time-series metrics (`telemetry.db`, 21 tables / Schema v6), rotating backups, AES-256-GCM / Windows DPAPI encrypted `.ombak` snapshots, and logs remain strictly inside `%LOCALAPPDATA%\OmniMeter` (`OMNIMETER_DATA_DIR` when isolated, or user-chosen custom DB path). Screen Time supports one-click **Global Privacy Pause**, configurable exe/domain exclusion lists, optional **Domain-Only Browser Mode**, and automatic **Private / Incognito** suppression before any title is parsed or stored.
 - **Transparent Outbound Activity:** Outbound network connections occur strictly for:
   - User-configured ICMP / DNS / gateway latency probes (default `1.1.1.1` when enabled, switchable or turnable off)
   - Optional manual or scheduled release metadata checks querying HTTPS-pinned endpoints `https://omni-meter.vercel.app/api/release/latest` and `https://api.github.com/repos/rahulpxl6/Omni-Meter/releases/latest` (installer downloads enforce safe filename sanitization and HTTPS host allowlisting).
@@ -17,11 +17,11 @@ OmniMeter is engineered to run **100% locally** on Windows 11 / Windows 10 (1809
 Every release artifact published on [GitHub Releases](https://github.com/rahulpxl6/Omni-Meter/releases) and [`omni-meter.vercel.app/changelog`](https://omni-meter.vercel.app/changelog) includes **SHA-256 checksums** and `.sha256` sidecars. Verify before running:
 
 ```powershell
-Get-FileHash .\OmniMeter-Setup-2.8.3.exe -Algorithm SHA256
-Get-FileHash .\OmniMeter-2.8.3-portable-x64.zip -Algorithm SHA256
+Get-FileHash .\OmniMeter-Setup-2.8.4.exe -Algorithm SHA256
+Get-FileHash .\OmniMeter-2.8.4-portable-x64.zip -Algorithm SHA256
 ```
 
-Compare the output hash against the exact checksum published on the release page (`D82BC0DC4614A8D72D681BFB34265A8734B9ECD2D2CEB02A76D9EB8494F55BDB` for the `v2.8.3` installer, `36CBEB0482CA4F06AF338A70092EBBB927822D30F4A27AA51FBA261208657435` for `v2.8.3` portable x64).
+Compare the output hash against the exact checksum published on the release page (`E909164FCF25B05A915BB50E91DE83B785AEBFD977B5ACE661CB0E5E20BD0932` for the `v2.8.4` installer, `9CE163492D3B43699454D06AD3BBA787C571934C68C9A1DF9988F5E237ED5A3E` for `v2.8.4` portable x64).
 
 ## Supported Versions
 

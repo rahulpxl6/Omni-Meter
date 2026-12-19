@@ -4,8 +4,8 @@ All notable changes to **OmniMeter** are documented in this file.
 
 ## [v2.8.4] — Schema v5 → v6 Migration Hotfix for Pending History Writes (`2026-12-19`)
 
-- Installer: `OmniMeter-Setup-2.8.4.exe` *(pending release build)*
-- Portable ZIP: `OmniMeter-2.8.4-portable-x64.zip` *(pending release build)*
+- Installer: `OmniMeter-Setup-2.8.4.exe` (`18,628,629 bytes`, SHA-256 `E909164FCF25B05A915BB50E91DE83B785AEBFD977B5ACE661CB0E5E20BD0932`)
+- Portable ZIP: `OmniMeter-2.8.4-portable-x64.zip` (`24,205,545 bytes`, SHA-256 `9CE163492D3B43699454D06AD3BBA787C571934C68C9A1DF9988F5E237ED5A3E`) *(published alongside `.sha256` sidecars and CycloneDX `sbom-rust.cdx.json`)*
 - **SQLite Upgrade Hotfix (`omnimeter-storage`):**
   - Bumped `CURRENT_SCHEMA_VERSION` from `5` to `6` so existing `v2.8.2` (and earlier) databases upgrading to `v2.8.3+` automatically run `ALTER TABLE battery_day ADD COLUMN discharge_samples INTEGER NOT NULL DEFAULT 0` instead of returning early and queuing writes in `telemetry.pending`.
   - Added one-time `battery_discharge_samples_v6` backfill (`CASE WHEN avg_discharge_w > 0 THEN samples ELSE 0 END`) so legacy non-zero discharge averages retain their weight when new AC/discharging samples arrive.

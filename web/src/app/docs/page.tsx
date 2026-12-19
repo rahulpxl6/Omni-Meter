@@ -68,7 +68,7 @@ const GLOSSARY = [
   },
   {
     term: "Local Database, Encrypted Backups & Migrations",
-    def: "Telemetry persists locally in %LOCALAPPDATA%\\OmniMeter\\telemetry.db (21 tables, Schema v5 with WAL journaling, SRUM baseline & battery wear history), or a custom folder chosen in Preferences. Supports encrypted .ombak snapshots (AES-256-GCM / Windows DPAPI), automatic pre-restore safety backups, and cancellable formula-safe CSV/JSON exports.",
+    def: "Telemetry persists locally in %LOCALAPPDATA%\\OmniMeter\\telemetry.db (21 tables, Schema v6 with WAL journaling, SRUM baseline & battery wear history), or a custom folder chosen in Preferences. Supports encrypted .ombak snapshots (AES-256-GCM / Windows DPAPI), automatic pre-restore safety backups, and cancellable formula-safe CSV/JSON exports.",
   },
   {
     term: "Gaming OSD v2 & Usage History Comparisons",

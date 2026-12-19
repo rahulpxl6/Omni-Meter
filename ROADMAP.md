@@ -1,7 +1,9 @@
 # OmniMeter Roadmap
 
-## Shipped Milestones (`v2.2.0` – `v2.8.3`)
+## Shipped Milestones (`v2.2.0` – `v2.8.4`)
 
+- **`v2.8.4` — Schema v5 → v6 Migration Hotfix (`2026-12-19`):**
+  - Bumped `CURRENT_SCHEMA_VERSION` to `6` with one-time `battery_discharge_samples_v6` backfill and upgrade regression test so existing `v2.8.2` databases automatically add `battery_day.discharge_samples` and drain queued `.pending` journal records with zero data loss.
 - **`v2.8.3` — Full Data-Accuracy & Rollup Integrity Audit (`2026-12-18`):**
   - Strictly gated sensor validity bitmasks and removed hardcoded fallbacks across all 7 crates (display `bpc`, power plan, OEM charge limits, ATA wear, PP0 power, per-core `NaN`s, SRUM parsing, `FLAG_ETW_INCOMPLETE`, outage tracking, and LHM age); decoupled `sweep_dead_procs()` and separated `Present` `flow_luid` in `omnimeter-service`; added `battery_day.discharge_samples` and fixed SQLite rollup/coverage bugs in `omnimeter-storage`; and hardened Studio previews, `NaN`-safe charts/tooltips, diagnostics gaps, snapshot reads, and labels.
 - **`v2.8.2` — Active GPU Tie-Break, Stable AC Package Power KPI & Clean Ping Loss Baseline (`2026-12-18`):**
