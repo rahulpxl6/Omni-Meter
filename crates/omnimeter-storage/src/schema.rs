@@ -11,7 +11,7 @@ pub(crate) fn table_has_column(c: &Connection, table: &str, column: &str) -> boo
         .map(|rows| rows.flatten().any(|col| col == column))
         .unwrap_or(false)
 }
-const CURRENT_SCHEMA_VERSION: i32 = 5;
+const CURRENT_SCHEMA_VERSION: i32 = 6;
 
 pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     let mut c = Connection::open(path)?;
@@ -284,6 +284,22 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
                 ping_samples = CASE WHEN ping_avg_ms > 0 THEN 1 ELSE 0 END
              WHERE coverage_secs = 0;
              INSERT OR REPLACE INTO meta(k, v) VALUES('minute_cov_v3', '1');",
+        );
+    }
+    if table_has_column(&c, "battery_day", "discharge_samples")
+        && !c
+            .query_row(
+                "SELECT v = '1' FROM meta WHERE k = 'battery_discharge_samples_v6'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    {
+        let _ = c.execute_batch(
+            "UPDATE battery_day SET
+                discharge_samples = CASE WHEN avg_discharge_w > 0 THEN samples ELSE 0 END
+             WHERE discharge_samples = 0;
+             INSERT OR REPLACE INTO meta(k, v) VALUES('battery_discharge_samples_v6', '1');",
         );
     }
     let _ = c.execute_batch(&format!("PRAGMA user_version={CURRENT_SCHEMA_VERSION};"));

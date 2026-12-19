@@ -1547,4 +1547,88 @@ mod tests {
         assert_eq!(years[0].rx, 13_000);
         assert_eq!(years[0].coverage_minutes, 2);
     }
+
+    #[test]
+    fn upgrades_schema_v5_battery_day_and_preserves_discharge_average() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_p = dir.path().join("legacy_v5.db");
+        {
+            let legacy = Connection::open(&db_p).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE battery_day(
+                        day TEXT PRIMARY KEY,
+                        min_health_pct REAL NOT NULL DEFAULT 0,
+                        avg_health_pct REAL NOT NULL DEFAULT 0,
+                        full_mwh INTEGER NOT NULL DEFAULT 0,
+                        design_mwh INTEGER NOT NULL DEFAULT 0,
+                        max_cycles INTEGER NOT NULL DEFAULT 0,
+                        avg_discharge_w REAL NOT NULL DEFAULT 0,
+                        samples INTEGER NOT NULL DEFAULT 0);
+                     CREATE TABLE app(
+                        id INTEGER PRIMARY KEY,
+                        key TEXT NOT NULL UNIQUE,
+                        name TEXT NOT NULL,
+                        file TEXT NOT NULL DEFAULT '');
+                     CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                     INSERT INTO meta(k, v) VALUES('app_dedup_v1', '1');
+                     INSERT INTO meta(k, v) VALUES('minute_cov_v3', '1');
+                     INSERT INTO battery_day(day, min_health_pct, avg_health_pct, full_mwh, design_mwh, max_cycles, avg_discharge_w, samples)
+                     VALUES('2026-12-18', 68.0, 68.0, 34000, 50000, 135, 12.0, 3);
+                     PRAGMA user_version=5;",
+                )
+                .unwrap();
+        }
+        let c = open_writer(&db_p).unwrap();
+        let ver: i32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 6);
+
+        // AC idle (0 W) must succeed without diluting the backfilled 12.0 W discharge average.
+        upsert_battery_day(
+            &c,
+            &BatterySample {
+                day: "2026-12-18".into(),
+                health_pct: 68.0,
+                full_mwh: 34_000,
+                design_mwh: 50_000,
+                cycles: 135,
+                discharge_w: 0.0,
+            },
+        )
+        .unwrap();
+        let (avg_w, n_tot, n_dis): (f64, i64, i64) = c
+            .query_row(
+                "SELECT avg_discharge_w, samples, discharge_samples FROM battery_day WHERE day='2026-12-18'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!((avg_w - 12.0).abs() < 0.001);
+        assert_eq!((n_tot, n_dis), (4, 3));
+
+        // Discharging sample (18 W) averages strictly across discharge_samples: (12*3 + 18) / 4 = 13.5 W.
+        upsert_battery_day(
+            &c,
+            &BatterySample {
+                day: "2026-12-18".into(),
+                health_pct: 68.0,
+                full_mwh: 34_000,
+                design_mwh: 50_000,
+                cycles: 135,
+                discharge_w: 18.0,
+            },
+        )
+        .unwrap();
+        let (avg_w2, n_tot2, n_dis2): (f64, i64, i64) = c
+            .query_row(
+                "SELECT avg_discharge_w, samples, discharge_samples FROM battery_day WHERE day='2026-12-18'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!((avg_w2 - 13.5).abs() < 0.001);
+        assert_eq!((n_tot2, n_dis2), (5, 4));
+    }
 }
